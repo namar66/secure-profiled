@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Security Profiles
+GenericName=System Hardening Orchestrator
+Comment=Inspect security posture and manage transactional hardening profiles
+Exec=xdg-open http://localhost:9090/secure-profiled
+Icon=security-high
+Terminal=false
+Categories=System;Settings;Security;
+Keywords=security;hardening;cis;firewall;sysctl;posture;
