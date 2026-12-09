@@ -1,0 +1,21 @@
+.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.0.0" "System Administration"
+.SH NAME
+secure-profiled \- declarative security profile orchestrator D-Bus daemon
+.SH SYNOPSIS
+.B secure-profiled
+[\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B secure-profiled
+is a system D-Bus service (\fIio.github.namar66.SecureProfile1\fR) managing transactional Linux system hardening profiles across \fBsysctl\fR, \fBsystemd-resolved\fR, \fBfirewalld\fR, and \fBsystemd\fR service sandboxing drop-ins.
+.SH OPTIONS
+.TP
+.B --drift-interval-secs \fISECONDS\fR
+Interval for periodic background drift monitoring (default: 300; 0 disables).
+.TP
+.B --signature-policy \fIoff|warn|enforce\fR
+Detached Ed25519 profile signature verification policy (default: off).
+.TP
+.B --session-bus
+Run on the session bus in non-destructive dry-run mode for testing.
+.SH SEE ALSO
+.BR secureprofilectl (1)
