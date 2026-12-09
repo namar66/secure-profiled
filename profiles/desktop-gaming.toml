@@ -1,0 +1,53 @@
+[meta]
+name = "desktop-gaming"
+description = "Balanced security profile for desktop workstations and gaming (Wine/Proton, Steam, containers)"
+inherits = "base"
+rollback_timeout = 30
+
+[network.firewall]
+default_zone = "home"
+open_services = ["steam-streaming", "mdns", "kdeconnect"]
+
+[network.resolved]
+dns_over_tls = "opportunistic"
+multicast_dns = "resolve"
+
+[kernel.sysctl]
+"kernel.yama.ptrace_scope" = 1
+"kernel.kexec_load_disabled" = { one_of = [0, 1] }
+"kernel.sysrq" = 176
+"vm.max_map_count" = { min = 2147483642 }
+"user.max_user_namespaces" = { min = 15000 }
+"net.ipv4.conf.all.rp_filter" = 2
+"net.ipv4.conf.default.rp_filter" = 2
+"net.ipv6.conf.all.accept_ra" = 1
+"fs.protected_fifos" = 1
+"fs.protected_regular" = 1
+
+[services.hardening]
+targets = ["cups.service", "avahi-daemon.service", "bluetooth.service"]
+
+[services.hardening.directives]
+ProtectSystem = "full"
+ProtectHome = "yes"
+PrivateTmp = true
+ProtectKernelTunables = true
+ProtectKernelModules = true
+RestrictRealtime = true
+
+[services.overrides."cups.service"]
+ReadWritePaths = ["/etc/cups"]
+
+[rationale]
+"kernel.yama.ptrace_scope" = "Allows ptrace on descendant processes – required for Wine/Proton, Steam overlay, and game anti-cheat"
+"kernel.kexec_load_disabled" = "Keeps kexec enabled on desktops for kdump/crash-kernel and kernel testing (value 1 is a one-way lock until reboot)"
+"kernel.sysrq" = "Bitmask 176 enables safe emergency recovery actions (sync, remount-ro, reboot) if the GPU driver hangs"
+"user.max_user_namespaces" = "Required for rootless containers (Podman/Distrobox), Flatpak, and Steam Pressure Vessel sandboxes"
+"net.ipv4.conf.all.rp_filter" = "Loose rp_filter (2) prevents packet drops when using VPNs, WireGuard, or container networks"
+"net.ipv6.conf.all.accept_ra" = "Allows IPv6 Router Advertisements (SLAAC/DHCPv6) on home LAN networks"
+"fs.protected_fifos" = "Level 1 protects FIFOs in /tmp without breaking legacy desktop applications"
+"fs.protected_regular" = "Level 1 protects regular files in /tmp while preserving compatibility with shared lock files"
+"MulticastDNS" = "resolve mode is required for local printer discovery (CUPS), Chromecast, and Steam Link"
+"default_zone" = "Zone 'home' is designed for trusted local home LAN networks"
+"mdns" = "mDNS (UDP 5353) is required on home LANs for printer, Chromecast, and local device discovery"
+"kdeconnect" = "KDE Connect (TCP/UDP 1716) enables phone-to-desktop pairing on a trusted home network"

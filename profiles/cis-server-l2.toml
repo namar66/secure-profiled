@@ -1,0 +1,21 @@
+[meta]
+name = "cis-server-l2"
+description = "CIS Benchmark Level 2 for high-security servers (maximum kernel and DNS restrictions)"
+inherits = "cis-server-l1"
+rollback_timeout = 60
+check_selinux_enforcing = true
+
+[network.resolved]
+required = true
+dnssec = "yes"
+dns_over_tls = "yes"
+llmnr = "no"
+multicast_dns = "no"
+
+[kernel.sysctl]
+"user.max_user_namespaces" = { max = 64 }
+"kernel.perf_event_paranoid" = 3
+"vm.mmap_min_addr" = { min = 65536 }
+
+[rationale]
+"user.max_user_namespaces" = "Caps user namespaces at 64 so systemd PrivateUsers=yes system services (irqbalance, upower) keep working while preventing large container namespace sprawl"

@@ -1,0 +1,79 @@
+[meta]
+name = "cis-server-l1"
+description = "CIS Benchmark Level 1 for Linux servers (network isolation, kernel hardening, SELinux)"
+inherits = "base"
+rollback_timeout = 60
+check_selinux_enforcing = true
+
+[network.firewall]
+required = true
+default_zone = "drop"
+open_services = ["ssh"]
+
+[network.resolved]
+required = true
+dnssec = "yes"
+dns_over_tls = "opportunistic"
+llmnr = "no"
+multicast_dns = "no"
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = 2
+"kernel.dmesg_restrict" = 1
+"kernel.randomize_va_space" = 2
+"kernel.yama.ptrace_scope" = 2
+"kernel.unprivileged_bpf_disabled" = 1
+"kernel.kexec_load_disabled" = 1
+"kernel.sysrq" = 0
+"net.core.bpf_jit_harden" = 2
+"net.ipv4.conf.all.rp_filter" = 1
+"net.ipv4.conf.default.rp_filter" = 1
+"net.ipv4.conf.all.accept_redirects" = 0
+"net.ipv4.conf.default.accept_redirects" = 0
+"net.ipv6.conf.all.accept_redirects" = 0
+"net.ipv6.conf.default.accept_redirects" = 0
+"net.ipv4.conf.all.accept_source_route" = 0
+"net.ipv4.conf.default.accept_source_route" = 0
+"net.ipv6.conf.all.accept_source_route" = 0
+"net.ipv6.conf.default.accept_source_route" = 0
+"net.ipv4.conf.all.send_redirects" = 0
+"net.ipv4.conf.default.send_redirects" = 0
+"net.ipv4.conf.all.log_martians" = 1
+"net.ipv4.conf.default.log_martians" = 1
+"net.ipv4.icmp_echo_ignore_broadcasts" = 1
+"net.ipv4.icmp_ignore_bogus_error_responses" = 1
+"net.ipv4.tcp_syncookies" = 1
+"net.ipv6.conf.all.accept_ra" = 0
+"net.ipv6.conf.default.accept_ra" = 0
+"fs.protected_symlinks" = 1
+"fs.protected_hardlinks" = 1
+"fs.protected_fifos" = 2
+"fs.protected_regular" = 2
+"fs.suid_dumpable" = 0
+
+[services.hardening]
+targets = ["@ssh-server", "@time-sync"]
+
+# sshd sessions inherit the service's mount namespace and no_new_privs: ProtectHome would hide
+# ~/.ssh/authorized_keys and /home, NoNewPrivileges would break sudo/su/passwd for every new
+# login. Existing sessions keep working, so confirm would not notice; hence the explicit opt-out.
+[services.overrides."sshd.service"]
+NoNewPrivileges = false
+ProtectHome = "no"
+
+[services.overrides."ssh.service"]
+NoNewPrivileges = false
+ProtectHome = "no"
+
+[services.hardening.directives]
+ProtectHome = "yes"
+PrivateTmp = true
+ProtectKernelTunables = true
+ProtectKernelModules = true
+ProtectKernelLogs = true
+ProtectControlGroups = true
+NoNewPrivileges = true
+LockPersonality = true
+RestrictSUIDSGID = true
+SystemCallArchitectures = "native"
+SystemCallErrorNumber = "EPERM"
