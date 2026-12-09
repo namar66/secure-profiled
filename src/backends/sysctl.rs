@@ -1,0 +1,354 @@
+use super::{
+    atomic_write_synced, relabel_if_selinux, AuditItem, AuditStatus, BackendOutcome, DiffItem,
+    SubsystemBackend, SystemPaths,
+};
+use crate::profile::{Profile, SysctlRule};
+use crate::validation::is_irreversible_sysctl;
+use anyhow::Result;
+use async_trait::async_trait;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tracing::{debug, warn};
+
+pub struct SysctlBackend;
+
+const MANAGED_FILE: &str = "80-secure-profiled-managed.conf";
+const PENDING_FILE: &str = "85-secure-profiled-pending.conf";
+const MANAGED_REL: &str = "sysctl.d/80-secure-profiled-managed.conf";
+const PENDING_REL: &str = "sysctl.d/85-secure-profiled-pending.conf";
+
+/// The setting a `sysctl.d` file applied after our managed drop-in would impose on reboot.
+struct Shadow {
+    file: String,
+    value: String,
+}
+
+impl SysctlBackend {
+    /// Renders only kernel-supported keys and preserves already-compliant host values for
+    /// directional (`min` / `max`) rules so reboot persistence never downgrades stronger
+    /// distro defaults or fails on disabled subsystems (such as `ipv6.disable=1`).
+    /// Note: `OneOf` rules deliberately always render `target_string()` (`one_of[0]`) so a
+    /// temporary one-way kernel state (e.g. `unprivileged_bpf_disabled = 1`) is never
+    /// persisted as a permanent boot-time lock.
+    fn render_effective(profile: &Profile, paths: &SystemPaths) -> String {
+        let mut lines = vec![
+            format!("# Managed by secure-profiled (profile: {})", profile.meta.name),
+            "# Do not edit manually; changes will be overwritten.".to_string(),
+            String::new(),
+        ];
+        for (key, rule) in &profile.kernel.sysctl {
+            if paths.dry_run_mode {
+                lines.push(format!("{} = {}", key, rule.target_string()));
+                continue;
+            }
+            let Some(live) = paths.ops.read_proc_sys(key) else {
+                continue;
+            };
+            let effective_val = match rule {
+                SysctlRule::Min { .. } | SysctlRule::Max { .. } if rule.is_compliant(&live) => live,
+                _ => rule.target_string(),
+            };
+            lines.push(format!("{} = {}", key, effective_val));
+        }
+        lines.join("\n") + "\n"
+    }
+
+    fn write_live_key(paths: &SystemPaths, key: &str, value: &str) -> Result<()> {
+        if paths.dry_run_mode {
+            return Ok(());
+        }
+        paths.ops.write_proc_sys(key, value)
+    }
+
+    /// Finds the file that decides `key` after our managed drop-in on the next boot.
+    ///
+    /// Mirrors `systemd-sysctl`: the first directory (`/etc`, `/run`, vendor dirs) providing a
+    /// given file name wins and a masked entry (symlink to `/dev/null` or empty file) hides lower
+    /// priority files of that name; files are applied in file-name order and the last writer wins.
+    fn find_shadowing(paths: &SystemPaths, key: &str) -> Option<Shadow> {
+        let mut dirs = vec![
+            paths.etc_root.join("sysctl.d"),
+            paths.run_root.join("sysctl.d"),
+        ];
+        dirs.extend(paths.ops.vendor_sysctl_dirs());
+
+        let mut effective: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("conf") {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string)
+                else {
+                    continue;
+                };
+                if effective.contains_key(&name) {
+                    continue;
+                }
+                let masked = fs::canonicalize(&path).is_ok_and(|real| real == Path::new("/dev/null"))
+                    || fs::metadata(&path).is_ok_and(|m| m.len() == 0);
+                effective.insert(name, if masked { None } else { Some(path) });
+            }
+        }
+
+        let mut winner = None;
+        for (name, path) in effective {
+            let Some(path) = path else {
+                continue;
+            };
+            if name.as_str() <= MANAGED_FILE || name == PENDING_FILE {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                    continue;
+                }
+                let trimmed = trimmed.trim_start_matches('-');
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    if k.trim().replace('/', ".") == key {
+                        winner = Some(Shadow {
+                            file: path.display().to_string(),
+                            value: v.split_whitespace().collect::<Vec<_>>().join(" "),
+                        });
+                    }
+                }
+            }
+        }
+        winner
+    }
+
+    /// A later-applied file only matters when the value it imposes breaks the rule.
+    fn conflicting_shadow(paths: &SystemPaths, key: &str, rule: &SysctlRule) -> Option<Shadow> {
+        Self::find_shadowing(paths, key).filter(|s| !rule.is_compliant(&s.value))
+    }
+}
+
+#[async_trait]
+impl SubsystemBackend for SysctlBackend {
+    fn name(&self) -> &'static str {
+        "sysctl"
+    }
+
+    async fn diff(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<DiffItem>> {
+        let mut items = Vec::new();
+        for (key, rule) in &profile.kernel.sysctl {
+            let current = paths
+                .ops
+                .read_proc_sys(key)
+                .unwrap_or_else(|| "<unsupported>".to_string());
+            let shadowed = Self::conflicting_shadow(paths, key, rule)
+                .map(|s| format!("{} (sets {})", s.file, s.value));
+            let satisfied = current != "<unsupported>" && rule.is_compliant(&current);
+
+            if !satisfied || shadowed.is_some() {
+                items.push(DiffItem {
+                    subsystem: "sysctl".to_string(),
+                    key: key.clone(),
+                    current,
+                    target: rule.display_expected(),
+                    shadowed_by: shadowed,
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>> {
+        let mut items = Vec::new();
+        for (key, rule) in &profile.kernel.sysctl {
+            let expected = rule.display_expected();
+            let shadowed = Self::conflicting_shadow(paths, key, rule);
+            match paths.ops.read_proc_sys(key) {
+                Some(actual) => {
+                    let val_ok = rule.is_compliant(&actual);
+                    let compliant = val_ok && shadowed.is_none();
+                    let status = if compliant {
+                        AuditStatus::Pass
+                    } else {
+                        AuditStatus::Drift
+                    };
+                    let note = if let Some(s) = shadowed {
+                        Some(format!(
+                            "Shadowed by {} (sets {}; will override on reboot)",
+                            s.file, s.value
+                        ))
+                    } else if val_ok && actual != rule.target_string() {
+                        Some(format!("Host value ({}) satisfies rule ({})", actual, expected))
+                    } else {
+                        None
+                    };
+                    items.push(AuditItem {
+                        subsystem: "sysctl".to_string(),
+                        key: key.clone(),
+                        status,
+                        compliant,
+                        expected,
+                        actual,
+                        note,
+                    });
+                }
+                None => {
+                    items.push(AuditItem {
+                        subsystem: "sysctl".to_string(),
+                        key: key.clone(),
+                        status: AuditStatus::Unsupported,
+                        compliant: false,
+                        expected,
+                        actual: "<not supported by kernel>".to_string(),
+                        note: Some("Kernel does not expose this sysctl parameter".to_string()),
+                    });
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    async fn capture_snapshot(
+        &self,
+        profile: &Profile,
+        paths: &SystemPaths,
+        snap_dir: &Path,
+    ) -> Result<()> {
+        let mut live_values = HashMap::new();
+        for key in profile.kernel.sysctl.keys() {
+            if let Some(val) = paths.ops.read_proc_sys(key) {
+                live_values.insert(key.clone(), val);
+            }
+        }
+        fs::write(
+            snap_dir.join("sysctl-live.json"),
+            serde_json::to_string_pretty(&live_values)?,
+        )?;
+
+        let etc_file = paths.etc_root.join(MANAGED_REL);
+        if etc_file.exists() {
+            fs::copy(&etc_file, snap_dir.join("sysctl-etc.conf"))?;
+        }
+        Ok(())
+    }
+
+    async fn apply_runtime(
+        &self,
+        profile: &Profile,
+        paths: &SystemPaths,
+        _timeout_secs: u64,
+    ) -> Result<BackendOutcome> {
+        let mut outcome = BackendOutcome::default();
+        let run_pending = paths.run_root.join(PENDING_REL);
+        atomic_write_synced(&run_pending, &Self::render_effective(profile, paths))?;
+
+        let mut deferred_irreversible: Vec<(String, String, String)> = Vec::new();
+
+        for (key, rule) in &profile.kernel.sysctl {
+            let target = rule.target_string();
+            if paths.dry_run_mode {
+                Self::write_live_key(paths, key, &target)?;
+                continue;
+            }
+            let Some(live) = paths.ops.read_proc_sys(key) else {
+                warn!("Sysctl key '{}' is unsupported on this kernel", key);
+                continue;
+            };
+            if rule.is_compliant(&live) {
+                continue;
+            }
+            // Kernel already holds a one-way lock (e.g. live='1', target='0'): cannot lower at
+            // runtime without rebooting, so record pending_reboot instead of failing apply.
+            if is_irreversible_sysctl(key, &target, &live) {
+                let msg = format!(
+                    "{}: cannot lower {} -> {} at runtime (will apply on reboot)",
+                    key, live, target
+                );
+                warn!("{}", msg);
+                outcome.pending_reboot_reasons.push(msg);
+                continue;
+            }
+            if is_irreversible_sysctl(key, &live, &target) {
+                deferred_irreversible.push((key.clone(), live, target));
+                continue;
+            }
+            Self::write_live_key(paths, key, &target)?;
+        }
+
+        for (key, live, target) in deferred_irreversible {
+            outcome.pending_reboot_reasons.push(format!(
+                "{}: transition {} -> {} is one-way until reboot",
+                key, live, target
+            ));
+            Self::write_live_key(paths, &key, &target)?;
+        }
+
+        Ok(outcome)
+    }
+
+    async fn persist_confirmed(
+        &self,
+        profile: &Profile,
+        paths: &SystemPaths,
+        _snap_dir: &Path,
+    ) -> Result<BackendOutcome> {
+        let etc_file = paths.etc_root.join(MANAGED_REL);
+        atomic_write_synced(&etc_file, &Self::render_effective(profile, paths))?;
+        relabel_if_selinux(paths, &etc_file).await;
+
+        let run_pending = paths.run_root.join(PENDING_REL);
+        if run_pending.exists() {
+            fs::remove_file(run_pending).ok();
+        }
+        Ok(BackendOutcome::default())
+    }
+
+    async fn rollback(&self, paths: &SystemPaths, snap_dir: &Path) -> Result<BackendOutcome> {
+        let mut outcome = BackendOutcome::default();
+        let run_pending = paths.run_root.join(PENDING_REL);
+        if run_pending.exists() {
+            fs::remove_file(run_pending)?;
+        }
+
+        let etc_file = paths.etc_root.join(MANAGED_REL);
+        let etc_bak = snap_dir.join("sysctl-etc.conf");
+        if etc_bak.exists() {
+            let orig = fs::read_to_string(&etc_bak)?;
+            if fs::read_to_string(&etc_file).ok().as_deref() != Some(orig.as_str()) {
+                atomic_write_synced(&etc_file, &orig)?;
+                relabel_if_selinux(paths, &etc_file).await;
+            }
+        } else if etc_file.exists() {
+            fs::remove_file(&etc_file)?;
+        }
+
+        let live_bak = snap_dir.join("sysctl-live.json");
+        if live_bak.exists() {
+            let content = fs::read_to_string(&live_bak)?;
+            let map: HashMap<String, String> = serde_json::from_str(&content)?;
+            for (k, v) in map {
+                if let Some(current) = paths.ops.read_proc_sys(&k) {
+                    if current == v {
+                        continue;
+                    }
+                    if is_irreversible_sysctl(&k, &v, &current) {
+                        let msg = format!(
+                            "{}: cannot revert {} -> {} at runtime (reboot required)",
+                            k, current, v
+                        );
+                        warn!("{}", msg);
+                        outcome.pending_reboot_reasons.push(msg);
+                        continue;
+                    }
+                }
+                debug!("Restoring live sysctl {} = {}", k, v);
+                Self::write_live_key(paths, &k, &v)?;
+            }
+        }
+        Ok(outcome)
+    }
+}

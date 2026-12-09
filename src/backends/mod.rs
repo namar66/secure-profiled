@@ -1,0 +1,123 @@
+pub mod firewalld;
+pub mod resolved;
+pub mod sysctl;
+pub mod units;
+
+use crate::profile::Profile;
+use crate::sys_ops::{LiveSystemOps, SystemOps};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuditStatus {
+    Pass,
+    Drift,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditItem {
+    pub subsystem: String,
+    pub key: String,
+    pub expected: String,
+    pub actual: String,
+    pub status: AuditStatus,
+    pub compliant: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffItem {
+    pub subsystem: String,
+    pub key: String,
+    pub current: String,
+    pub target: String,
+    pub shadowed_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BackendOutcome {
+    pub pending_reboot_reasons: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct SystemPaths {
+    pub state_dir: PathBuf,
+    pub run_root: PathBuf,
+    pub etc_root: PathBuf,
+    pub dry_run_mode: bool,
+    pub ops: Arc<dyn SystemOps>,
+}
+
+impl SystemPaths {
+    pub fn live(state_dir: PathBuf, run_root: PathBuf, etc_root: PathBuf, dry_run_mode: bool) -> Self {
+        Self {
+            state_dir,
+            run_root,
+            etc_root,
+            dry_run_mode,
+            ops: Arc::new(LiveSystemOps),
+        }
+    }
+}
+
+#[async_trait]
+pub trait SubsystemBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    async fn diff(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<DiffItem>>;
+    async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>>;
+
+    async fn capture_snapshot(
+        &self,
+        profile: &Profile,
+        paths: &SystemPaths,
+        snap_dir: &Path,
+    ) -> Result<()>;
+    async fn apply_runtime(
+        &self,
+        profile: &Profile,
+        paths: &SystemPaths,
+        timeout_secs: u64,
+    ) -> Result<BackendOutcome>;
+    async fn persist_confirmed(
+        &self,
+        profile: &Profile,
+        paths: &SystemPaths,
+        snap_dir: &Path,
+    ) -> Result<BackendOutcome>;
+    async fn rollback(&self, paths: &SystemPaths, snap_dir: &Path) -> Result<BackendOutcome>;
+}
+
+pub fn atomic_write_synced(target: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension("conf.tmp");
+    {
+        let mut file = File::create(&tmp)
+            .with_context(|| format!("Failed creating temp file {}", tmp.display()))?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, target)
+        .with_context(|| format!("Failed renaming {} to {}", tmp.display(), target.display()))?;
+    if let Some(parent) = target.parent() {
+        if let Ok(dir_file) = File::open(parent) {
+            dir_file.sync_all().ok();
+        }
+    }
+    Ok(())
+}
+
+pub async fn relabel_if_selinux(paths: &SystemPaths, target: &Path) {
+    if paths.dry_run_mode {
+        return;
+    }
+    paths.ops.restorecon(target).await;
+}
