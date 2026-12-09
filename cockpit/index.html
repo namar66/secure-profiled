@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Security Profiles (secure-profiled)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script src="../base1/cockpit.js"></script>
+  <link rel="stylesheet" href="secure-profiled.css">
+</head>
+<body>
+  <div class="page">
+    <header class="page-header">
+      <div>
+        <h1>Security Profiles</h1>
+        <p class="subtitle">Transactional hardening orchestrator (<code>io.github.namar66.SecureProfile1</code>)</p>
+      </div>
+      <div class="header-actions">
+        <button id="btn-drift-check" class="btn btn-secondary" type="button">Check Drift Now</button>
+        <button id="btn-refresh" class="btn btn-secondary" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <div id="alert-banner" class="banner hidden" role="alert">
+      <span id="alert-text"></span>
+      <button id="btn-unlock-admin" class="btn btn-secondary hidden" type="button" style="margin-left:0.75rem;">Enable Administrative Access</button>
+    </div>
+
+    <section id="pending-tx-card" class="card warning-card hidden">
+      <div class="card-header">
+        <h2>Pending Profile Confirmation</h2>
+        <span id="tx-countdown" class="badge badge-warn">Watchdog armed</span>
+      </div>
+      <p id="tx-summary"></p>
+      <div class="button-row">
+        <button id="btn-confirm" class="btn btn-primary" type="button">Confirm &amp; Persist to /etc</button>
+        <button id="btn-rollback" class="btn btn-danger" type="button">Roll Back Now</button>
+      </div>
+    </section>
+
+    <div class="grid-two">
+      <section class="card">
+        <h2>Active Policy &amp; Profile Switch</h2>
+        <dl class="kv-list">
+          <dt>Active Profile</dt>
+          <dd id="active-profile-name">Loading…</dd>
+          <dt>Recovery / Reboot</dt>
+          <dd id="reboot-status">OK</dd>
+        </dl>
+
+        <div class="form-row">
+          <label for="profile-select">Target Profile</label>
+          <select id="profile-select"></select>
+        </div>
+        <div class="form-row">
+          <label for="timeout-input">Dead-man Rollback Timeout (seconds)</label>
+          <input id="timeout-input" type="number" min="5" max="3600" value="30">
+        </div>
+        <div class="button-row">
+          <button id="btn-preview-diff" class="btn btn-secondary" type="button">Preview Diff</button>
+          <button id="btn-apply" class="btn btn-primary" type="button">Apply Runtime Profile</button>
+        </div>
+
+        <div id="diff-container" class="diff-box hidden">
+          <h3>Planned Changes</h3>
+          <table class="data-table">
+            <thead>
+              <tr><th>Subsystem</th><th>Key</th><th>Current</th><th>Target</th></tr>
+            </thead>
+            <tbody id="diff-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Security Posture Score</h2>
+        <div class="score-grid">
+          <div class="score-tile">
+            <span class="score-label">Baseline Score</span>
+            <span id="baseline-score" class="score-value">--</span>
+          </div>
+          <div class="score-tile">
+            <span class="score-label">Profile Compliance</span>
+            <span id="profile-score" class="score-value">--</span>
+          </div>
+        </div>
+        <div id="posture-counts" class="counts-bar"></div>
+        <label class="checkbox-row">
+          <input id="chk-only-vuln" type="checkbox">
+          Show only <code>VULNERABLE</code> controls
+        </label>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Live System Posture Controls</h2>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Subsystem</th>
+              <th>Control</th>
+              <th>Actual</th>
+              <th>Baseline</th>
+              <th>Rationale / Risk</th>
+            </tr>
+          </thead>
+          <tbody id="posture-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script src="secure-profiled.js"></script>
+</body>
+</html>
