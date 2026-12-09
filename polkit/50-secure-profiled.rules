@@ -1,0 +1,8 @@
+// Allow the root-owned secure-profiled system daemon (already authorized via
+// io.github.namar66.SecureProfile1.*) to manage firewalld zones and services.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "root" &&
+        action.id.indexOf("org.fedoraproject.FirewallD1.") === 0) {
+        return polkit.Result.YES;
+    }
+});
