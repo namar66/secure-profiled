@@ -1,0 +1,66 @@
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.0.0" "User Commands"
+.SH NAME
+secureprofilectl \- declarative security profile CLI for secure-profiled
+.SH SYNOPSIS
+.B secureprofilectl
+[\fIOPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR]
+.SH DESCRIPTION
+.B secureprofilectl
+inspects host security capabilities, evaluates live system posture against a hardened baseline, and applies or rolls back declarative system hardening profiles using a two-phase transaction (\fBapply\fR -> \fBconfirm\fR / dead-man-switch rollback).
+.SH COMMANDS
+.TP
+.B list
+List available security profiles from \fI/etc/secure-profiled/profiles\fR and \fI/usr/lib/secure-profiled/profiles\fR.
+.TP
+.B doctor \fR[\fB--json\fR]
+Inspect host capabilities including kernel sysctls, SELinux, Polkit, \fBfirewalld\fR, and \fBsystemd-resolved\fR.
+.TP
+.B posture \fR[\fB--only-vulnerable\fR] [\fB--json\fR] [\fB--color\fR \fIauto|always|never\fR]
+Evaluate live system controls and listening network sockets against the built-in hardened baseline and active profile trade-offs.
+.TP
+.B lint \fIPROFILE\fR
+Validate profile inheritance, overrides, schema, and security allowlists offline.
+.TP
+.B diff \fIPROFILE\fR [\fB--json\fR]
+Preview changes required to transition the host to \fIPROFILE\fR.
+.TP
+.B apply \fIPROFILE\fR [\fB--timeout\fR \fISECONDS\fR]
+Apply \fIPROFILE\fR to the live runtime state and arm a transient \fBsystemd\fR dead-man-switch rollback timer.
+.TP
+.B confirm \fR[\fB--transaction\fR \fIUUID\fR]
+Persist the pending runtime profile permanently into \fI/etc\fR and disarm the rollback timer.
+.TP
+.B rollback \fR[\fB--transaction\fR \fIUUID\fR]
+Immediately revert the pending transaction from its pre-apply snapshot.
+.TP
+.B audit \fR[\fB--quiet\fR] [\fB--json\fR]
+Audit live system configuration against the confirmed active profile (exits non-zero on drift).
+.TP
+.B status
+Display active profile state, pending transactions, recovery flags, and reboot requirements.
+.TP
+.B keygen \fR[\fB--private-key\fR \fIPATH\fR] [\fB--public-key\fR \fIPATH\fR]
+Generate an Ed25519 signing keypair for profile authentication.
+.TP
+.B sign \fIPROFILE\fR [\fB--private-key\fR \fIPATH\fR]
+Sign a profile TOML file with an Ed25519 private key, creating a detached \fI.toml.sig\fR.
+.TP
+.B verify \fIPROFILE\fR [\fB--json\fR]
+Verify detached Ed25519 signatures across \fIPROFILE\fR and its full inheritance and override chain.
+.TP
+.B completions \fIbash|zsh|fish\fR
+Output shell tab-completion script with dynamic profile name completion.
+.SH FILES
+.TP
+.I /usr/lib/secure-profiled/profiles/*.toml
+Vendor-shipped curated security profiles.
+.TP
+.I /etc/secure-profiled/profiles/
+Administrator custom profiles and \fIoverrides.d/\fR drop-ins.
+.TP
+.I /var/lib/secure-profiled/state.json
+Persistent transaction state and rollback snapshots.
+.SH SEE ALSO
+.BR secure-profiled (8),
+.BR systemctl (1),
+.BR firewall-cmd (1)
