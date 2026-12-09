@@ -1,0 +1,151 @@
+project(
+  'secure-profiled',
+  'rust',
+  version: '1.0.0',
+  license: 'GPL-3.0-or-later',
+  meson_version: '>= 0.63.0',
+)
+
+fs = import('fs')
+cargo = find_program('cargo', required: true)
+
+prefix = get_option('prefix')
+bindir = prefix / get_option('bindir')
+libexecdir = prefix / get_option('libexecdir')
+datadir = prefix / get_option('datadir')
+
+systemd_system_unit_dir = prefix / 'lib/systemd/system'
+systemd_user_unit_dir = prefix / 'lib/systemd/user'
+tmpfiles_dir = prefix / 'lib/tmpfiles.d'
+profiles_install_dir = prefix / 'lib/secure-profiled/profiles'
+dbus_policy_dir = datadir / 'dbus-1/system.d'
+polkit_action_dir = datadir / 'polkit-1/actions'
+polkit_rules_dir = datadir / 'polkit-1/rules.d'
+app_desktop_dir = datadir / 'applications'
+cockpit_dir = datadir / 'cockpit/secure-profiled'
+bash_comp_dir = datadir / 'bash-completion/completions'
+zsh_comp_dir = datadir / 'zsh/site-functions'
+fish_comp_dir = datadir / 'fish/vendor_completions.d'
+man1_dir = datadir / 'man/man1'
+man8_dir = datadir / 'man/man8'
+
+cargo_manifest = meson.project_source_root() / 'Cargo.toml'
+cargo_target_dir = meson.current_build_dir() / 'cargo-target'
+use_offline = get_option('offline') or fs.is_dir('vendor')
+cargo_extra_flags = use_offline ? '--offline --locked' : ''
+
+hardening_rustflags = [
+  '-C', 'relro-level=full',
+  '-C', 'force-frame-pointers=yes',
+  '-C', 'link-arg=-Wl,-z,noexecstack,-z,separate-code,--as-needed',
+]
+if host_machine.cpu_family() == 'x86_64'
+  hardening_rustflags += ['-C', 'link-arg=-Wl,-z,ibt,-z,shstk']
+endif
+default_rustflags = ' '.join(hardening_rustflags)
+
+custom_target(
+  'cargo-build',
+  output: ['secure-profiled', 'secureprofilectl', 'secure-profile-notifier', 'secureprofilectl.bash', '_secureprofilectl', 'secureprofilectl.fish'],
+  build_by_default: true,
+  console: true,
+  command: [
+    'sh', '-c',
+    'RUSTFLAGS="${RUSTFLAGS:-} $4" cargo build --release ' + cargo_extra_flags + ' --manifest-path "$1" --target-dir "$2" && '
+    + 'cp "$2/release/secure-profiled" "$3/secure-profiled" && '
+    + 'cp "$2/release/secureprofilectl" "$3/secureprofilectl" && '
+    + 'cp "$2/release/secure-profile-notifier" "$3/secure-profile-notifier" && '
+    + '"$3/secureprofilectl" completions bash > "$3/secureprofilectl.bash" && '
+    + '"$3/secureprofilectl" completions zsh > "$3/_secureprofilectl" && '
+    + '"$3/secureprofilectl" completions fish > "$3/secureprofilectl.fish"',
+    'sh',
+    cargo_manifest,
+    cargo_target_dir,
+    meson.current_build_dir(),
+    default_rustflags,
+  ],
+  install: true,
+  install_dir: [libexecdir, bindir, bindir, bash_comp_dir, zsh_comp_dir, fish_comp_dir],
+)
+
+clippy = find_program('cargo-clippy', required: false)
+if clippy.found()
+  clippy_args = [
+    'clippy',
+    '--all-targets',
+    '--manifest-path', cargo_manifest,
+    '--target-dir', cargo_target_dir,
+  ]
+  if use_offline
+    clippy_args += ['--offline', '--locked']
+  endif
+  clippy_args += ['--', '-D', 'warnings']
+
+  test('cargo-clippy', cargo, args: clippy_args, timeout: 120)
+endif
+
+install_data(
+  'profiles/base.toml',
+  'profiles/desktop-gaming.toml',
+  'profiles/server-hardened.toml',
+  'profiles/cis-workstation-l1.toml',
+  'profiles/cis-server-l1.toml',
+  'profiles/cis-server-l2.toml',
+  install_dir: profiles_install_dir,
+)
+
+install_data(
+  'systemd/secure-profiled.service',
+  'systemd/secure-profile-audit.service',
+  'systemd/secure-profile-audit.timer',
+  install_dir: systemd_system_unit_dir,
+)
+
+install_data(
+  'systemd/secure-profiled-tmpfiles.conf',
+  rename: 'secure-profiled.conf',
+  install_dir: tmpfiles_dir,
+)
+
+install_data(
+  'dbus/io.github.namar66.SecureProfile1.conf',
+  install_dir: dbus_policy_dir,
+)
+
+install_data(
+  'polkit/io.github.namar66.SecureProfile1.policy',
+  install_dir: polkit_action_dir,
+)
+
+install_data(
+  'polkit/50-secure-profiled.rules',
+  install_dir: polkit_rules_dir,
+)
+
+install_data(
+  'systemd/secure-profile-notifier.service',
+  install_dir: systemd_user_unit_dir,
+)
+
+install_data(
+  'desktop/io.github.namar66.SecureProfile1.desktop',
+  install_dir: app_desktop_dir,
+)
+
+install_data(
+  'cockpit/manifest.json',
+  'cockpit/index.html',
+  'cockpit/secure-profiled.css',
+  'cockpit/secure-profiled.js',
+  install_dir: cockpit_dir,
+)
+
+install_data(
+  'man/secureprofilectl.1',
+  install_dir: man1_dir,
+)
+
+install_data(
+  'man/secure-profiled.8',
+  install_dir: man8_dir,
+)
