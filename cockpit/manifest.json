@@ -1,0 +1,18 @@
+{
+  "version": 0,
+  "requires": {
+    "cockpit": "260"
+  },
+  "menu": {
+    "index": {
+      "label": "Security Profiles",
+      "order": 35,
+      "docs": [
+        {
+          "label": "secure-profiled Documentation",
+          "url": "https://github.com/namar66/secure-profiled"
+        }
+      ]
+    }
+  }
+}
