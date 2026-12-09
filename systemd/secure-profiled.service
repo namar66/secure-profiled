@@ -1,0 +1,32 @@
+[Unit]
+Description=Declarative Security Profile Orchestrator Daemon
+Documentation=https://github.com/namar66/secure-profiled
+After=dbus.service systemd-sysctl.service firewalld.service systemd-resolved.service
+Wants=dbus.service
+
+[Service]
+Type=dbus
+BusName=io.github.namar66.SecureProfile1
+ExecStart=/usr/libexec/secure-profiled
+Restart=on-failure
+StateDirectory=secure-profiled
+StateDirectoryMode=0700
+
+ProtectSystem=strict
+ReadWritePaths=/run -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system -/etc/secure-profiled -/usr/lib/secure-profiled/profiles /var/lib/secure-profiled
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

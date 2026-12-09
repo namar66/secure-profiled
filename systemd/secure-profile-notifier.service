@@ -1,0 +1,13 @@
+[Unit]
+Description=Desktop Notification Agent for Security Profiles (KDE Plasma / GNOME)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/secure-profile-notifier
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

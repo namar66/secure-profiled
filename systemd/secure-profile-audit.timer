@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily security profile compliance audit
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
