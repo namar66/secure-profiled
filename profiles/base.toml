@@ -1,0 +1,44 @@
+[meta]
+name = "base"
+description = "Baseline security policy for general-purpose deployments"
+rollback_timeout = 30
+check_selinux_enforcing = false
+
+[network.firewall]
+default_zone = "public"
+
+[network.resolved]
+dnssec = "allow-downgrade"
+dns_over_tls = "opportunistic"
+llmnr = "no"
+multicast_dns = "no"
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = 1
+"kernel.dmesg_restrict" = 1
+"kernel.randomize_va_space" = 2
+"kernel.unprivileged_bpf_disabled" = { one_of = [2, 1] }
+"net.ipv4.conf.all.rp_filter" = 1
+"net.ipv4.conf.default.rp_filter" = 1
+"net.ipv4.conf.all.accept_redirects" = 0
+"net.ipv4.conf.default.accept_redirects" = 0
+"net.ipv6.conf.all.accept_redirects" = 0
+"net.ipv6.conf.default.accept_redirects" = 0
+"net.ipv4.tcp_syncookies" = 1
+"net.ipv4.conf.all.accept_source_route" = 0
+"net.ipv4.conf.default.accept_source_route" = 0
+"net.ipv4.conf.all.send_redirects" = 0
+"net.ipv4.conf.default.send_redirects" = 0
+"net.ipv4.conf.all.log_martians" = 1
+"net.ipv4.conf.default.log_martians" = 1
+"net.ipv4.icmp_echo_ignore_broadcasts" = 1
+"net.ipv4.icmp_ignore_bogus_error_responses" = 1
+"fs.protected_symlinks" = 1
+"fs.protected_hardlinks" = 1
+"fs.suid_dumpable" = 0
+
+[rationale]
+"kernel.kptr_restrict" = "Hides kernel pointers from unprivileged users (level 1 preserves compatibility with unprivileged profilers)"
+"DNSSEC" = "allow-downgrade prevents DNS resolution failures on local routers without DNSSEC support"
+"DNSOverTLS" = "Opportunistic DoT encrypts DNS when supported by the upstream resolver without breaking captive portals"
+"default_zone" = "Default zone 'public' fits general-purpose network connectivity"
