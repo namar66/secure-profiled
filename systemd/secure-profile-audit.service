@@ -1,0 +1,6 @@
+[Unit]
+Description=Periodic security profile compliance audit
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/secureprofilectl --offline audit --quiet
