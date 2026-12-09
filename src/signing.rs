@@ -1,0 +1,401 @@
+use anyhow::{bail, Context, Result};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand_core::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use tracing::warn;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SignaturePolicy {
+    /// Do not check detached `.sig` files (default for local development).
+    #[default]
+    Off,
+    /// Verify `.sig` if present and log warnings on unsigned/invalid profiles without blocking.
+    Warn,
+    /// Fail closed unless the profile (and every parent in its inheritance chain + override drop-ins)
+    /// has a valid Ed25519 `.sig` signed by a key in `trusted_key_dirs`.
+    Enforce,
+}
+
+impl std::str::FromStr for SignaturePolicy {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Ok(SignaturePolicy::Off),
+            "warn" | "permissive" => Ok(SignaturePolicy::Warn),
+            "enforce" | "strict" => Ok(SignaturePolicy::Enforce),
+            other => bail!(
+                "Invalid signature policy '{}': expected 'off', 'warn', or 'enforce'",
+                other
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetachedSignature {
+    pub version: u32,
+    pub algorithm: String,
+    pub key_id: String,
+    pub public_key_hex: String,
+    pub file_sha256: String,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrustedKey {
+    pub key_id: String,
+    pub source_file: PathBuf,
+    pub verifying_key: VerifyingKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationReport {
+    pub profile: String,
+    pub verified: bool,
+    pub checked_files: Vec<String>,
+    pub key_ids: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub fn sig_path_for(toml_path: &Path) -> PathBuf {
+    let mut os = toml_path.as_os_str().to_os_string();
+    os.push(".sig");
+    PathBuf::from(os)
+}
+
+pub fn key_fingerprint(vk: &VerifyingKey) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(vk.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    hex[..16].to_string()
+}
+
+/// Generates an Ed25519 keypair. Refuses to overwrite existing files (replacing the only trusted
+/// public key would invalidate every existing signature) and creates the private key atomically
+/// with mode 0600, so it is never readable by other users, even briefly.
+pub fn generate_keypair(priv_out: &Path, pub_out: &Path) -> Result<String> {
+    for path in [priv_out, pub_out] {
+        if fs::symlink_metadata(path).is_ok() {
+            bail!(
+                "{} already exists; refusing to overwrite an existing key (remove it first to rotate keys)",
+                path.display()
+            );
+        }
+    }
+    if let Some(parent) = priv_out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = pub_out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let verifying_key = signing_key.verifying_key();
+    let fp = key_fingerprint(&verifying_key);
+
+    let priv_hex = encode_hex(&signing_key.to_bytes());
+    let pub_content = format!(
+        "# secure-profiled Ed25519 trusted public key (key_id: {})\n{}\n",
+        fp,
+        encode_hex(verifying_key.as_bytes())
+    );
+
+    let mut priv_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(priv_out)
+        .with_context(|| format!("Failed creating private key {}", priv_out.display()))?;
+    priv_file
+        .write_all(format!("{}\n", priv_hex).as_bytes())
+        .and_then(|()| priv_file.sync_all())
+        .with_context(|| format!("Failed writing private key to {}", priv_out.display()))?;
+
+    let pub_result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(pub_out)
+        .and_then(|mut f| f.write_all(pub_content.as_bytes()).and_then(|()| f.sync_all()));
+    if let Err(e) = pub_result {
+        fs::remove_file(priv_out).ok();
+        return Err(e).with_context(|| format!("Failed writing public key to {}", pub_out.display()));
+    }
+
+    Ok(fp)
+}
+
+pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
+    let mode = fs::metadata(priv_path)
+        .with_context(|| format!("Failed reading signing key {}", priv_path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        bail!(
+            "Signing key {} has permissions {:04o}; it must not be accessible by group or others (chmod 600)",
+            priv_path.display(),
+            mode & 0o7777
+        );
+    }
+    let raw = fs::read_to_string(priv_path)
+        .with_context(|| format!("Failed reading signing key {}", priv_path.display()))?;
+    let hex_str = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .ok_or_else(|| anyhow::anyhow!("Empty private key file {}", priv_path.display()))?;
+    let bytes = decode_hex(hex_str)?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 private key must be exactly 32 bytes (64 hex chars)"))?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
+    let mut keys = Vec::new();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut entries: Vec<_> = fs::read_dir(dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("pub"))
+            .collect();
+        entries.sort();
+        for path in entries {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("Failed reading public key {}", path.display()))?;
+            let Some(hex_str) = raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+            else {
+                continue;
+            };
+            let bytes = decode_hex(hex_str)
+                .with_context(|| format!("Invalid hex in public key {}", path.display()))?;
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "Ed25519 public key in {} must be 32 bytes (64 hex chars)",
+                    path.display()
+                )
+            })?;
+            let vk = VerifyingKey::from_bytes(&arr)
+                .with_context(|| format!("Invalid Ed25519 curve point in {}", path.display()))?;
+            keys.push(TrustedKey {
+                key_id: key_fingerprint(&vk),
+                source_file: path,
+                verifying_key: vk,
+            });
+        }
+    }
+    Ok(keys)
+}
+
+pub fn sign_profile_file(toml_path: &Path, priv_key_path: &Path) -> Result<PathBuf> {
+    let sk = load_signing_key(priv_key_path)?;
+    let vk = sk.verifying_key();
+    let payload = fs::read(toml_path)
+        .with_context(|| format!("Failed reading profile file {}", toml_path.display()))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&payload);
+    let file_sha256 = format!("{:x}", hasher.finalize());
+
+    let sig: Signature = sk.sign(&payload);
+    let detached = DetachedSignature {
+        version: 1,
+        algorithm: "ed25519".to_string(),
+        key_id: key_fingerprint(&vk),
+        public_key_hex: encode_hex(vk.as_bytes()),
+        file_sha256,
+        signature_hex: encode_hex(&sig.to_bytes()),
+    };
+
+    let sig_file = sig_path_for(toml_path);
+    fs::write(&sig_file, serde_json::to_string_pretty(&detached)? + "\n")
+        .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
+    Ok(sig_file)
+}
+
+pub fn verify_file_signature(
+    toml_path: &Path,
+    trusted_keys: &[TrustedKey],
+) -> Result<String> {
+    let payload = fs::read(toml_path)
+        .with_context(|| format!("Failed reading {}", toml_path.display()))?;
+    verify_payload_signature(toml_path, &payload, trusted_keys)
+}
+
+/// Verifies the detached signature next to `toml_path` against `payload`: the exact bytes the
+/// caller parses. Verifying a second read of the file would leave a window in which the content
+/// that was parsed differs from the content that was signed.
+pub fn verify_payload_signature(
+    toml_path: &Path,
+    payload: &[u8],
+    trusted_keys: &[TrustedKey],
+) -> Result<String> {
+    let sig_file = sig_path_for(toml_path);
+    if !sig_file.exists() {
+        bail!("Missing detached signature file {}", sig_file.display());
+    }
+    let raw_sig = fs::read_to_string(&sig_file)
+        .with_context(|| format!("Failed reading signature {}", sig_file.display()))?;
+    let detached: DetachedSignature = serde_json::from_str(&raw_sig)
+        .with_context(|| format!("Malformed JSON in signature {}", sig_file.display()))?;
+
+    if detached.algorithm != "ed25519" {
+        bail!(
+            "Unsupported signature algorithm '{}' in {}",
+            detached.algorithm,
+            sig_file.display()
+        );
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if actual_sha != detached.file_sha256 {
+        bail!(
+            "SHA-256 mismatch for {}: signature covers {}, file has {}",
+            toml_path.display(),
+            detached.file_sha256,
+            actual_sha
+        );
+    }
+
+    let sig_bytes = decode_hex(&detached.signature_hex)?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid Ed25519 signature length in {}", sig_file.display()))?;
+    let sig = Signature::from_bytes(&sig_arr);
+
+    for tk in trusted_keys {
+        if tk.verifying_key.verify(payload, &sig).is_ok() {
+            return Ok(tk.key_id.clone());
+        }
+    }
+
+    bail!(
+        "Signature in {} (key_id: {}) is not trusted by any key in trusted-keys.d",
+        sig_file.display(),
+        detached.key_id
+    );
+}
+
+pub fn enforce_policy_on_files(
+    profile_name: &str,
+    files: &[PathBuf],
+    policy: SignaturePolicy,
+    trusted_key_dirs: &[PathBuf],
+) -> Result<VerificationReport> {
+    if policy == SignaturePolicy::Off {
+        return enforce_policy_on_loaded(profile_name, &[], policy, trusted_key_dirs);
+    }
+    let loaded = files
+        .iter()
+        .map(|p| {
+            fs::read(p)
+                .map(|bytes| (p.clone(), bytes))
+                .with_context(|| format!("Failed reading {}", p.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    enforce_policy_on_loaded(profile_name, &loaded, policy, trusted_key_dirs)
+}
+
+/// Enforces the signature policy over `(path, bytes)` pairs, where `bytes` are exactly what the
+/// caller parsed.
+pub fn enforce_policy_on_loaded(
+    profile_name: &str,
+    files: &[(PathBuf, Vec<u8>)],
+    policy: SignaturePolicy,
+    trusted_key_dirs: &[PathBuf],
+) -> Result<VerificationReport> {
+    let mut report = VerificationReport {
+        profile: profile_name.to_string(),
+        verified: false,
+        checked_files: files.iter().map(|(p, _)| p.display().to_string()).collect(),
+        key_ids: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    if policy == SignaturePolicy::Off {
+        return Ok(report);
+    }
+
+    let trusted_keys = load_trusted_keys(trusted_key_dirs)?;
+    if trusted_keys.is_empty() && policy == SignaturePolicy::Enforce {
+        bail!(
+            "Signature policy is 'enforce', but no trusted *.pub keys were found in {:?}",
+            trusted_key_dirs
+        );
+    }
+
+    let mut all_ok = true;
+    for (file, bytes) in files {
+        match verify_payload_signature(file, bytes, &trusted_keys) {
+            Ok(kid) => {
+                if !report.key_ids.contains(&kid) {
+                    report.key_ids.push(kid);
+                }
+            }
+            Err(e) => {
+                all_ok = false;
+                if policy == SignaturePolicy::Enforce {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Signature verification failed for profile '{}' under enforce policy",
+                            profile_name
+                        )
+                    });
+                }
+                let msg = format!("Profile '{}': {}", profile_name, e);
+                warn!("{}", msg);
+                report.warnings.push(msg);
+            }
+        }
+    }
+
+    report.verified = all_ok && !files.is_empty();
+    Ok(report)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if !clean.len().is_multiple_of(2) {
+        bail!("Hex string has odd length");
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_bytes().chunks(2) {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_val(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => bail!("Invalid hex character '{}'", b as char),
+    }
+}

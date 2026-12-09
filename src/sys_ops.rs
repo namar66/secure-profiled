@@ -1,0 +1,631 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::net::lookup_host;
+use tokio::process::Command;
+use tracing::warn;
+use zbus::zvariant::OwnedObjectPath;
+use zbus::{proxy, Connection};
+
+const SYSTEMCTL_TIMEOUT_SECS: u64 = 15;
+
+#[proxy(
+    interface = "org.fedoraproject.FirewallD1",
+    default_service = "org.fedoraproject.FirewallD1",
+    default_path = "/org/fedoraproject/FirewallD1"
+)]
+trait FirewallD {
+    #[zbus(name = "getDefaultZone")]
+    fn get_default_zone(&self) -> zbus::Result<String>;
+
+    #[zbus(name = "setDefaultZone")]
+    fn set_default_zone(&self, zone: &str) -> zbus::Result<()>;
+
+    #[zbus(name = "getZones")]
+    fn get_zones(&self) -> zbus::Result<Vec<String>>;
+}
+
+#[proxy(
+    interface = "org.fedoraproject.FirewallD1.zone",
+    default_service = "org.fedoraproject.FirewallD1",
+    default_path = "/org/fedoraproject/FirewallD1"
+)]
+trait FirewallDZone {
+    #[zbus(name = "addService")]
+    fn add_service(&self, zone: &str, service: &str, timeout: u32) -> zbus::Result<String>;
+
+    #[zbus(name = "removeService")]
+    fn remove_service(&self, zone: &str, service: &str) -> zbus::Result<String>;
+
+    #[zbus(name = "getServices")]
+    fn get_services(&self, zone: &str) -> zbus::Result<Vec<String>>;
+}
+
+#[proxy(
+    interface = "org.fedoraproject.FirewallD1.config",
+    default_service = "org.fedoraproject.FirewallD1",
+    default_path = "/org/fedoraproject/FirewallD1/config"
+)]
+trait FirewallDConfig {
+    #[zbus(name = "getZoneByName")]
+    fn get_zone_by_name(&self, zone: &str) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[proxy(
+    interface = "org.fedoraproject.FirewallD1.config.zone",
+    default_service = "org.fedoraproject.FirewallD1"
+)]
+trait FirewallDConfigZone {
+    #[zbus(name = "addService")]
+    fn add_service(&self, service: &str) -> zbus::Result<()>;
+
+    #[zbus(name = "removeService")]
+    fn remove_service(&self, service: &str) -> zbus::Result<()>;
+
+    #[zbus(name = "getServices")]
+    fn get_services(&self) -> zbus::Result<Vec<String>>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.resolve1.Manager",
+    default_service = "org.freedesktop.resolve1",
+    default_path = "/org/freedesktop/resolve1"
+)]
+trait AuditResolvedManager {
+    #[zbus(property, name = "DNSSEC")]
+    fn dnssec(&self) -> zbus::Result<String>;
+
+    #[zbus(property, name = "DNSOverTLS")]
+    fn dns_over_tls(&self) -> zbus::Result<String>;
+
+    #[zbus(property, name = "LLMNR")]
+    fn llmnr(&self) -> zbus::Result<String>;
+
+    #[zbus(property, name = "MulticastDNS")]
+    fn multicast_dns(&self) -> zbus::Result<String>;
+
+    #[zbus(name = "ResolveHostname")]
+    fn resolve_hostname(
+        &self,
+        ifindex: i32,
+        name: &str,
+        family: i32,
+        flags: u64,
+    ) -> zbus::Result<(Vec<(i32, i32, Vec<u8>)>, String, u64)>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub protocol: String,
+    pub port: u16,
+    pub bind_addr: String,
+    pub is_loopback: bool,
+    pub process: Option<String>,
+}
+
+/// Narrow OS/D-Bus adapter separating pure orchestration logic from host side effects.
+#[async_trait]
+pub trait SystemOps: Send + Sync {
+    // Kernel /proc/sys
+    fn read_proc_sys(&self, key: &str) -> Option<String>;
+    fn write_proc_sys(&self, key: &str, value: &str) -> Result<()>;
+
+    /// Vendor `sysctl.d` directories (lowest precedence, after `/etc` and `/run`).
+    /// Part of the host abstraction so audits are hermetic under test doubles.
+    fn vendor_sysctl_dirs(&self) -> Vec<PathBuf> {
+        ["/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d"]
+            .iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    // Systemd & SELinux
+    async fn is_unit_active(&self, unit: &str) -> bool;
+    async fn run_systemctl(&self, args: &[&str]) -> Result<()>;
+    async fn restorecon(&self, path: &Path);
+
+    // systemd-resolved D-Bus properties
+    async fn resolved_live_properties(&self) -> HashMap<String, String>;
+
+    // Post-apply connectivity & DNS health checks
+    async fn has_default_route(&self) -> Result<bool>;
+    async fn resolve_dns_host(&self, host: &str) -> Result<()>;
+
+    // Management access detection (anti-lockout safeguard for SSH & Cockpit)
+    async fn has_active_remote_ssh_session(&self) -> bool;
+    async fn is_tcp_port_listening(&self, port: u16) -> bool;
+    async fn listening_ports(&self) -> Vec<ListeningPort>;
+
+    // firewalld runtime & permanent D-Bus operations
+    async fn firewalld_zones(&self) -> Result<Vec<String>>;
+    async fn firewalld_default_zone(&self) -> Result<String>;
+    async fn firewalld_set_default_zone(&self, zone: &str) -> Result<()>;
+    async fn firewalld_runtime_services(&self, zone: &str) -> Result<Vec<String>>;
+    async fn firewalld_add_runtime_service(
+        &self,
+        zone: &str,
+        service: &str,
+        timeout: u32,
+    ) -> Result<()>;
+    async fn firewalld_remove_runtime_service(&self, zone: &str, service: &str) -> Result<()>;
+    async fn firewalld_permanent_services(&self, zone: &str) -> Result<Vec<String>>;
+    async fn firewalld_add_permanent_service(&self, zone: &str, service: &str) -> Result<()>;
+    async fn firewalld_remove_permanent_service(&self, zone: &str, service: &str) -> Result<()>;
+}
+
+/// Production implementation talking to `/proc/sys`, `systemctl`, `restorecon`, and system D-Bus.
+pub struct LiveSystemOps;
+
+#[async_trait]
+impl SystemOps for LiveSystemOps {
+    fn read_proc_sys(&self, key: &str) -> Option<String> {
+        let proc_path = Path::new("/proc/sys").join(key.replace('.', "/"));
+        fs::read_to_string(proc_path)
+            .ok()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    fn write_proc_sys(&self, key: &str, value: &str) -> Result<()> {
+        let proc_path = Path::new("/proc/sys").join(key.replace('.', "/"));
+        if !proc_path.exists() {
+            bail!("Sysctl key '{}' does not exist in /proc/sys", key);
+        }
+        fs::write(&proc_path, format!("{}\n", value))
+            .with_context(|| format!("Failed writing {}={} to {}", key, value, proc_path.display()))?;
+        let verify = self.read_proc_sys(key).unwrap_or_default();
+        if verify != value {
+            bail!(
+                "Verification failed for sysctl '{}': wrote '{}', read back '{}'",
+                key,
+                value,
+                verify
+            );
+        }
+        Ok(())
+    }
+
+    async fn is_unit_active(&self, unit: &str) -> bool {
+        let Ok(mut child) = Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            return false;
+        };
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .is_some_and(|st| st.success())
+    }
+
+    async fn run_systemctl(&self, args: &[&str]) -> Result<()> {
+        let label = args.join(" ");
+        let mut child = Command::new("systemctl")
+            .args(args)
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("Failed spawning systemctl for {}", label))?;
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
+            child.wait(),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Timed out after {}s waiting for systemctl {}",
+                SYSTEMCTL_TIMEOUT_SECS, label
+            )
+        })??;
+
+        if !status.success() {
+            bail!("systemctl {} exited with status {}", label, status);
+        }
+        Ok(())
+    }
+
+    async fn restorecon(&self, path: &Path) {
+        if !Path::new("/sys/fs/selinux/enforce").exists() {
+            return;
+        }
+        match Command::new("restorecon").arg("-F").arg(path).status().await {
+            Ok(status) if !status.success() => {
+                warn!(
+                    "restorecon -F {} exited with non-zero status {}",
+                    path.display(),
+                    status
+                );
+            }
+            Err(e) => {
+                warn!("Failed running restorecon -F {}: {}", path.display(), e);
+            }
+            Ok(_) => {}
+        }
+    }
+
+    async fn resolved_live_properties(&self) -> HashMap<String, String> {
+        let mut props = HashMap::new();
+        if let Ok(conn) = Connection::system().await {
+            if let Ok(proxy) = AuditResolvedManagerProxy::new(&conn).await {
+                if let Ok(v) = proxy.dnssec().await {
+                    props.insert("DNSSEC".to_string(), v.trim().to_string());
+                }
+                if let Ok(v) = proxy.dns_over_tls().await {
+                    props.insert("DNSOverTLS".to_string(), v.trim().to_string());
+                }
+                if let Ok(v) = proxy.llmnr().await {
+                    props.insert("LLMNR".to_string(), v.trim().to_string());
+                }
+                if let Ok(v) = proxy.multicast_dns().await {
+                    props.insert("MulticastDNS".to_string(), v.trim().to_string());
+                }
+            }
+        }
+        props
+    }
+
+    async fn has_default_route(&self) -> Result<bool> {
+        let ipv4_route = fs::read_to_string("/proc/net/route")
+            .ok()
+            .is_some_and(|content| {
+                content.lines().skip(1).any(|line| {
+                    let cols: Vec<_> = line.split_whitespace().collect();
+                    // Destination == 00000000 and RTF_UP (0x1) flag set
+                    cols.len() >= 4
+                        && cols[1] == "00000000"
+                        && u32::from_str_radix(cols[3], 16).is_ok_and(|flags| (flags & 0x1) != 0)
+                })
+            });
+        if ipv4_route {
+            return Ok(true);
+        }
+
+        let ipv6_route = fs::read_to_string("/proc/net/ipv6_route")
+            .ok()
+            .is_some_and(|content| {
+                content.lines().any(|line| {
+                    let cols: Vec<_> = line.split_whitespace().collect();
+                    // dest == 00000000000000000000000000000000, prefix == 00, RTF_UP (0x1)
+                    cols.len() >= 9
+                        && cols[0] == "00000000000000000000000000000000"
+                        && cols[1] == "00"
+                        && u32::from_str_radix(cols[8], 16).is_ok_and(|flags| (flags & 0x1) != 0)
+                })
+            });
+        Ok(ipv6_route)
+    }
+
+    async fn resolve_dns_host(&self, host: &str) -> Result<()> {
+        // Prefer systemd-resolved over AF_UNIX D-Bus so health checks work under
+        // RestrictAddressFamilies=AF_UNIX even when glibc NSS lacks nss-resolve.
+        if self.is_unit_active("systemd-resolved.service").await {
+            let conn = Connection::system()
+                .await
+                .with_context(|| "Failed connecting to system D-Bus for DNS health check")?;
+            let proxy = AuditResolvedManagerProxy::new(&conn)
+                .await
+                .with_context(|| "Failed creating org.freedesktop.resolve1.Manager proxy")?;
+            let (addrs, _canonical, _flags) = tokio::time::timeout(
+                Duration::from_secs(5),
+                proxy.resolve_hostname(0, host, 0, 0),
+            )
+            .await
+            .with_context(|| format!("D-Bus DNS lookup timed out after 5s for '{}'", host))?
+            .with_context(|| format!("D-Bus DNS lookup failed for '{}'", host))?;
+            if addrs.is_empty() {
+                bail!("D-Bus DNS lookup returned no addresses for '{}'", host);
+            }
+            return Ok(());
+        }
+
+        let target = format!("{}:443", host);
+        let addrs = tokio::time::timeout(Duration::from_secs(5), lookup_host(&target))
+            .await
+            .with_context(|| format!("DNS lookup timed out after 5s for '{}'", host))?
+            .with_context(|| format!("DNS lookup failed for '{}'", host))?;
+        if addrs.count() == 0 {
+            bail!("DNS lookup returned no addresses for '{}'", host);
+        }
+        Ok(())
+    }
+
+    async fn has_active_remote_ssh_session(&self) -> bool {
+        // Check established TCP connections on local port 22 (0x0016) from non-loopback peers
+        let check_proc_tcp = |path: &str, is_v6: bool| -> bool {
+            let Ok(content) = fs::read_to_string(path) else {
+                return false;
+            };
+            content.lines().skip(1).any(|line| {
+                let cols: Vec<_> = line.split_whitespace().collect();
+                if cols.len() < 4 || cols[3] != "01" {
+                    // 01 == TCP_ESTABLISHED
+                    return false;
+                }
+                let Some((_, local_port_hex)) = cols[1].split_once(':') else {
+                    return false;
+                };
+                if u16::from_str_radix(local_port_hex, 16).ok() != Some(22) {
+                    return false;
+                }
+                let Some((rem_ip_hex, _)) = cols[2].split_once(':') else {
+                    return false;
+                };
+                if is_v6 {
+                    // Exclude ::1 (00000000000000000000000001000000) and ::ffff:127.x.x.x
+                    rem_ip_hex != "00000000000000000000000001000000"
+                        && !rem_ip_hex.starts_with("0000000000000000FFFF00007F")
+                        && !rem_ip_hex.starts_with("0000000000000000ffff00007f")
+                } else {
+                    // Little-endian IPv4: 127.x.x.x ends with "7F"
+                    !rem_ip_hex.ends_with("7F") && !rem_ip_hex.ends_with("7f")
+                }
+            })
+        };
+        check_proc_tcp("/proc/net/tcp", false) || check_proc_tcp("/proc/net/tcp6", true)
+    }
+
+    async fn is_tcp_port_listening(&self, port: u16) -> bool {
+        self.listening_ports()
+            .await
+            .iter()
+            .any(|p| p.protocol == "tcp" && p.port == port)
+    }
+
+    async fn listening_ports(&self) -> Vec<ListeningPort> {
+        let inode_procs = map_socket_inodes_to_processes();
+        let (ephemeral_lo, ephemeral_hi) = read_ip_local_port_range();
+        let mut out = Vec::new();
+        for (path, proto, is_v6, listen_state) in [
+            ("/proc/net/tcp", "tcp", false, "0A"),
+            ("/proc/net/tcp6", "tcp", true, "0A"),
+            ("/proc/net/udp", "udp", false, "07"),
+            ("/proc/net/udp6", "udp", true, "07"),
+        ] {
+            let Ok(content) = fs::read_to_string(path) else {
+                continue;
+            };
+            for line in content.lines().skip(1) {
+                let cols: Vec<_> = line.split_whitespace().collect();
+                if cols.len() < 10 || cols[3] != listen_state {
+                    continue;
+                }
+                let Some((addr_hex, port_hex)) = cols[1].split_once(':') else {
+                    continue;
+                };
+                let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+                    continue;
+                };
+                if port == 0 {
+                    continue;
+                }
+                // Unconnected outbound UDP client sockets (e.g. WebRTC/QUIC in browsers) bind
+                // an ephemeral port from ip_local_port_range and appear in state 07; skip them
+                // unless they are well-known service ports below the ephemeral range.
+                if proto == "udp" && port >= ephemeral_lo && port <= ephemeral_hi {
+                    continue;
+                }
+                let (bind_addr, is_loopback) = decode_proc_net_addr(addr_hex, is_v6);
+                let inode = cols[9].parse::<u64>().ok();
+                let process = inode.and_then(|ino| inode_procs.get(&ino).cloned());
+                out.push(ListeningPort {
+                    protocol: proto.to_string(),
+                    port,
+                    bind_addr,
+                    is_loopback,
+                    process,
+                });
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    async fn firewalld_zones(&self) -> Result<Vec<String>> {
+        let conn = Connection::system().await?;
+        let proxy = FirewallDProxy::new(&conn).await?;
+        Ok(proxy.get_zones().await?)
+    }
+
+    async fn firewalld_default_zone(&self) -> Result<String> {
+        let conn = Connection::system().await?;
+        let proxy = FirewallDProxy::new(&conn).await?;
+        Ok(proxy.get_default_zone().await?)
+    }
+
+    async fn firewalld_set_default_zone(&self, zone: &str) -> Result<()> {
+        let conn = Connection::system().await?;
+        let proxy = FirewallDProxy::new(&conn).await?;
+        if let Err(first_err) = proxy.set_default_zone(zone).await {
+            // If firewalld crashed mid-reload and unloaded its zones (`INVALID_ZONE`),
+            // restart firewalld.service so zones are reloaded cleanly before retrying.
+            if first_err.to_string().contains("INVALID_ZONE") {
+                warn!("firewalld reported INVALID_ZONE while setting '{}'; restarting firewalld.service", zone);
+                self.run_systemctl(&["restart", "firewalld.service"]).await.ok();
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if proxy.set_default_zone(zone).await.is_err() {
+                let status = tokio::time::timeout(
+                    Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
+                    Command::new("firewall-cmd")
+                        .arg(format!("--set-default-zone={}", zone))
+                        .status(),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "Timed out running firewall-cmd --set-default-zone={} after D-Bus error: {}",
+                        zone, first_err
+                    )
+                })?
+                .with_context(|| {
+                    format!(
+                        "Failed spawning firewall-cmd --set-default-zone={} after D-Bus error: {}",
+                        zone, first_err
+                    )
+                })?;
+                if !status.success() {
+                    return Err(first_err).with_context(|| {
+                        format!(
+                            "firewall-cmd --set-default-zone={} also exited with {}",
+                            zone, status
+                        )
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn firewalld_runtime_services(&self, zone: &str) -> Result<Vec<String>> {
+        let conn = Connection::system().await?;
+        let zone_proxy = FirewallDZoneProxy::new(&conn).await?;
+        Ok(zone_proxy.get_services(zone).await?)
+    }
+
+    async fn firewalld_add_runtime_service(
+        &self,
+        zone: &str,
+        service: &str,
+        timeout: u32,
+    ) -> Result<()> {
+        let conn = Connection::system().await?;
+        let zone_proxy = FirewallDZoneProxy::new(&conn).await?;
+        zone_proxy.add_service(zone, service, timeout).await?;
+        Ok(())
+    }
+
+    async fn firewalld_remove_runtime_service(&self, zone: &str, service: &str) -> Result<()> {
+        let conn = Connection::system().await?;
+        let zone_proxy = FirewallDZoneProxy::new(&conn).await?;
+        zone_proxy.remove_service(zone, service).await?;
+        Ok(())
+    }
+
+    async fn firewalld_permanent_services(&self, zone: &str) -> Result<Vec<String>> {
+        let conn = Connection::system().await?;
+        let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
+        let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
+        let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
+            .path(zone_obj_path)?
+            .build()
+            .await?;
+        Ok(cfg_zone_proxy.get_services().await?)
+    }
+
+    async fn firewalld_add_permanent_service(&self, zone: &str, service: &str) -> Result<()> {
+        let conn = Connection::system().await?;
+        let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
+        let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
+        let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
+            .path(zone_obj_path)?
+            .build()
+            .await?;
+        cfg_zone_proxy.add_service(service).await?;
+        Ok(())
+    }
+
+    async fn firewalld_remove_permanent_service(&self, zone: &str, service: &str) -> Result<()> {
+        let conn = Connection::system().await?;
+        let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
+        let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
+        let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
+            .path(zone_obj_path)?
+            .build()
+            .await?;
+        cfg_zone_proxy.remove_service(service).await?;
+        Ok(())
+    }
+}
+
+fn decode_proc_net_addr(hex: &str, is_v6: bool) -> (String, bool) {
+    if !is_v6 {
+        if let Ok(raw) = u32::from_str_radix(hex, 16) {
+            let bytes = raw.to_ne_bytes();
+            let ip = std::net::Ipv4Addr::from(bytes);
+            return (ip.to_string(), ip.is_loopback());
+        }
+        return (hex.to_string(), false);
+    }
+    if hex.len() == 32 {
+        let mut octets = [0u8; 16];
+        let mut ok = true;
+        for (word_idx, chunk) in hex.as_bytes().chunks(8).enumerate() {
+            let Ok(s) = std::str::from_utf8(chunk) else {
+                ok = false;
+                break;
+            };
+            let Ok(word) = u32::from_str_radix(s, 16) else {
+                ok = false;
+                break;
+            };
+            let b = word.to_ne_bytes();
+            octets[word_idx * 4..word_idx * 4 + 4].copy_from_slice(&b);
+        }
+        if ok {
+            let ip = std::net::Ipv6Addr::from(octets);
+            let is_lo = ip.is_loopback()
+                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
+            return (ip.to_string(), is_lo);
+        }
+    }
+    (hex.to_string(), false)
+}
+
+fn map_socket_inodes_to_processes() -> HashMap<u64, String> {
+    let mut map = HashMap::new();
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return map;
+    };
+    for entry in proc_entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_str) = file_name.to_str() else {
+            continue;
+        };
+        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let Ok(fd_entries) = fs::read_dir(pid_dir.join("fd")) else {
+            continue;
+        };
+        let mut comm_cache: Option<String> = None;
+        for fd in fd_entries.flatten() {
+            let Ok(link) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Some(target) = link.to_str() else {
+                continue;
+            };
+            if let Some(ino_str) = target
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                if let Ok(ino) = ino_str.parse::<u64>() {
+                    let proc_name = comm_cache.get_or_insert_with(|| {
+                        fs::read_to_string(pid_dir.join("comm"))
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_else(|_| format!("pid:{}", pid_str))
+                    });
+                    map.insert(ino, proc_name.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn read_ip_local_port_range() -> (u16, u16) {
+    fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| {
+            let mut nums = s.split_whitespace().filter_map(|t| t.parse::<u16>().ok());
+            Some((nums.next()?, nums.next()?))
+        })
+        .unwrap_or((32768, 60999))
+}

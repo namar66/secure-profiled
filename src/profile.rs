@@ -1,0 +1,474 @@
+use crate::signing::{enforce_policy_on_loaded, SignaturePolicy, VerificationReport};
+use crate::validation::validate_profile;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub meta: MetaConfig,
+    #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default)]
+    pub kernel: KernelConfig,
+    #[serde(default)]
+    pub services: ServicesConfig,
+    #[serde(default)]
+    pub checks: HealthChecksConfig,
+    #[serde(default)]
+    pub rationale: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MetaConfig {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub inherits: Option<String>,
+    #[serde(default = "default_rollback_timeout")]
+    pub rollback_timeout: u64,
+    #[serde(default)]
+    pub check_selinux_enforcing: bool,
+}
+
+fn default_rollback_timeout() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    #[serde(default)]
+    pub firewall: FirewallConfig,
+    #[serde(default)]
+    pub resolved: ResolvedConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallConfig {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default_zone: Option<String>,
+    #[serde(default)]
+    pub open_services: Vec<String>,
+    /// Keep `ssh` allowed in the active zone when sshd/ssh is active or a remote SSH session is detected.
+    #[serde(default = "default_true")]
+    pub preserve_ssh: bool,
+    /// Keep `cockpit` allowed in the active zone when cockpit.socket/service is active or listening.
+    #[serde(default = "default_true")]
+    pub preserve_cockpit: bool,
+}
+
+impl Default for FirewallConfig {
+    fn default() -> Self {
+        Self {
+            required: false,
+            default_zone: None,
+            open_services: Vec::new(),
+            preserve_ssh: true,
+            preserve_cockpit: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedConfig {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub dnssec: Option<String>,
+    #[serde(default)]
+    pub dns_over_tls: Option<String>,
+    #[serde(default)]
+    pub llmnr: Option<String>,
+    #[serde(default)]
+    pub multicast_dns: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SysctlRule {
+    ExactInt(i64),
+    ExactBool(bool),
+    ExactStr(String),
+    Min { min: i64 },
+    Max { max: i64 },
+    /// Any listed value is compliant; the first one is written when a change is needed.
+    OneOf { one_of: Vec<i64> },
+}
+
+impl SysctlRule {
+    pub fn target_string(&self) -> String {
+        match self {
+            SysctlRule::ExactInt(i) => i.to_string(),
+            SysctlRule::ExactBool(b) => if *b { "1" } else { "0" }.to_string(),
+            SysctlRule::ExactStr(s) => s.clone(),
+            SysctlRule::Min { min } => min.to_string(),
+            SysctlRule::Max { max } => max.to_string(),
+            SysctlRule::OneOf { one_of } => {
+                one_of.first().map(|v| v.to_string()).unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn display_expected(&self) -> String {
+        match self {
+            SysctlRule::Min { min } => format!(">= {}", min),
+            SysctlRule::Max { max } => format!("<= {}", max),
+            SysctlRule::OneOf { one_of } => format!(
+                "one of [{}]",
+                one_of
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            other => other.target_string(),
+        }
+    }
+
+    pub fn is_compliant(&self, actual: &str) -> bool {
+        match self {
+            SysctlRule::Min { min } => actual.parse::<i64>().map(|v| v >= *min).unwrap_or(false),
+            SysctlRule::Max { max } => actual.parse::<i64>().map(|v| v <= *max).unwrap_or(false),
+            SysctlRule::OneOf { one_of } => actual
+                .parse::<i64>()
+                .map(|v| one_of.contains(&v))
+                .unwrap_or(false),
+            other => actual == other.target_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct KernelConfig {
+    #[serde(default)]
+    pub sysctl: BTreeMap<String, SysctlRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ServicesConfig {
+    #[serde(default)]
+    pub hardening: ServiceHardeningConfig,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, BTreeMap<String, toml::Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceHardeningConfig {
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub targets_remove: Vec<String>,
+    #[serde(default)]
+    pub directives: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct HealthChecksConfig {
+    #[serde(default)]
+    pub verify_default_route: bool,
+    #[serde(default)]
+    pub verify_dns_host: Option<String>,
+}
+
+pub struct ProfileLoader {
+    search_dirs: Vec<PathBuf>,
+    trusted_key_dirs: Vec<PathBuf>,
+    signature_policy: SignaturePolicy,
+}
+
+impl ProfileLoader {
+    pub fn new(search_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            search_dirs,
+            trusted_key_dirs: Vec::new(),
+            signature_policy: SignaturePolicy::Off,
+        }
+    }
+
+    pub fn with_signing(
+        search_dirs: Vec<PathBuf>,
+        trusted_key_dirs: Vec<PathBuf>,
+        signature_policy: SignaturePolicy,
+    ) -> Self {
+        Self {
+            search_dirs,
+            trusted_key_dirs,
+            signature_policy,
+        }
+    }
+
+    pub fn find_profile_file_public(&self, name: &str) -> Result<PathBuf> {
+        Self::validate_profile_name(name)?;
+        self.find_profile_file(name)
+    }
+
+    pub fn verify_profile_signatures(&self, name: &str) -> Result<VerificationReport> {
+        Self::validate_profile_name(name)?;
+        let mut visited = Vec::new();
+        let mut loaded_files = Vec::new();
+        let _ = self.load_ast_recursive(name, &mut visited, &mut loaded_files)?;
+        for dir in self.search_dirs.iter().rev() {
+            let override_dir = dir.join("overrides.d").join(format!("{}.d", name));
+            if override_dir.is_dir() {
+                let mut dropins: Vec<_> = fs::read_dir(&override_dir)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+                    .collect();
+                dropins.sort();
+                for dropin in dropins {
+                    let bytes = fs::read(&dropin)
+                        .with_context(|| format!("Failed to read override {}", dropin.display()))?;
+                    loaded_files.push((dropin, bytes));
+                }
+            }
+        }
+        enforce_policy_on_loaded(
+            name,
+            &loaded_files,
+            SignaturePolicy::Enforce,
+            &self.trusted_key_dirs,
+        )
+    }
+
+    pub fn validate_profile_name(name: &str) -> Result<()> {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            bail!(
+                "Invalid profile name '{}': only [a-zA-Z0-9_-] characters are allowed",
+                name
+            );
+        }
+        Ok(())
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for dir in &self.search_dirs {
+            if !dir.exists() {
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if Self::validate_profile_name(stem).is_ok()
+                            && !names.contains(&stem.to_string())
+                        {
+                            names.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn load_resolved(&self, name: &str) -> Result<(Profile, String, String)> {
+        Self::validate_profile_name(name)?;
+        let mut visited = Vec::new();
+        let mut loaded_files = Vec::new();
+        let mut merged_value = self.load_ast_recursive(name, &mut visited, &mut loaded_files)?;
+
+        for dir in self.search_dirs.iter().rev() {
+            let override_dir = dir.join("overrides.d").join(format!("{}.d", name));
+            if override_dir.is_dir() {
+                let mut dropins: Vec<_> = fs::read_dir(&override_dir)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+                    .collect();
+                dropins.sort();
+                for dropin in dropins {
+                    let bytes = fs::read(&dropin)?;
+                    let raw = std::str::from_utf8(&bytes).with_context(|| {
+                        format!("Override {} is not valid UTF-8", dropin.display())
+                    })?;
+                    let dropin_val: toml::Value = toml::from_str(raw)
+                        .with_context(|| format!("Failed parsing override {}", dropin.display()))?;
+                    loaded_files.push((dropin, bytes));
+                    merge_toml_ast(&mut merged_value, dropin_val);
+                }
+            }
+        }
+
+        enforce_policy_on_loaded(
+            name,
+            &loaded_files,
+            self.signature_policy,
+            &self.trusted_key_dirs,
+        )?;
+
+        let mut profile: Profile = merged_value
+            .try_into()
+            .with_context(|| format!("Failed to deserialize merged profile '{}'", name))?;
+
+        if profile.meta.name != name {
+            bail!(
+                "Profile file '{}.toml' declares meta.name = '{}'; they must match",
+                name,
+                profile.meta.name
+            );
+        }
+
+        if !profile.services.hardening.targets_remove.is_empty() {
+            let remove_set = &profile.services.hardening.targets_remove;
+            profile
+                .services
+                .hardening
+                .targets
+                .retain(|t| !remove_set.contains(t));
+            profile.services.hardening.targets_remove.clear();
+        }
+
+        validate_profile(&profile)?;
+
+        let canonical_toml = toml::to_string(&profile)?;
+        let mut hasher = Sha256::new();
+        hasher.update(canonical_toml.as_bytes());
+        let sha256_hex = format!("{:x}", hasher.finalize());
+
+        Ok((profile, canonical_toml, sha256_hex))
+    }
+
+    fn load_ast_recursive(
+        &self,
+        name: &str,
+        visited: &mut Vec<String>,
+        loaded_files: &mut Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<toml::Value> {
+        Self::validate_profile_name(name)?;
+        if visited.contains(&name.to_string()) {
+            bail!("Cyclic profile inheritance detected involving '{}'", name);
+        }
+        visited.push(name.to_string());
+
+        let path = self.find_profile_file(name)?;
+        // Read once: the bytes that get parsed are the very bytes whose signature is verified.
+        let bytes = fs::read(&path)
+            .with_context(|| format!("Failed to read profile at {}", path.display()))?;
+        let raw = std::str::from_utf8(&bytes)
+            .with_context(|| format!("Profile {} is not valid UTF-8", path.display()))?;
+        let child_val: toml::Value = toml::from_str(raw)
+            .with_context(|| format!("Failed to parse TOML in {}", path.display()))?;
+        loaded_files.push((path, bytes));
+
+        let parent_name = child_val
+            .get("meta")
+            .and_then(|m| m.get("inherits"))
+            .and_then(|i| i.as_str())
+            .map(|s| s.to_string());
+
+        if let Some(parent) = parent_name {
+            let mut base_val = self.load_ast_recursive(&parent, visited, loaded_files)?;
+            merge_toml_ast(&mut base_val, child_val);
+            Ok(base_val)
+        } else {
+            Ok(child_val)
+        }
+    }
+
+    fn find_profile_file(&self, name: &str) -> Result<PathBuf> {
+        let filename = format!("{}.toml", name);
+        for dir in &self.search_dirs {
+            let candidate = dir.join(&filename);
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+        bail!("Profile '{}' not found in search directories", name);
+    }
+}
+
+fn merge_toml_ast(base: &mut toml::Value, child: toml::Value) {
+    match (base, child) {
+        (toml::Value::Table(base_map), toml::Value::Table(child_map)) => {
+            for (k, v) in child_map {
+                if k == "sysctl" {
+                    if let (Some(toml::Value::Table(b_sysctl)), toml::Value::Table(c_sysctl)) =
+                        (base_map.get_mut(&k), &v)
+                    {
+                        for (sk, sv) in c_sysctl {
+                            b_sysctl.insert(sk.clone(), sv.clone());
+                        }
+                        continue;
+                    }
+                }
+                if let Some(existing) = base_map.get_mut(&k) {
+                    if k == "targets" {
+                        if let (toml::Value::Array(b_arr), toml::Value::Array(c_arr)) =
+                            (&mut *existing, &v)
+                        {
+                            for item in c_arr {
+                                if !b_arr.contains(item) {
+                                    b_arr.push(item.clone());
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    merge_toml_ast(existing, v);
+                } else {
+                    base_map.insert(k, v);
+                }
+            }
+        }
+        (b, c) => *b = c,
+    }
+}
+
+pub fn unit_file_exists(unit: &str, etc_root: &Path) -> bool {
+    let search_bases = [
+        etc_root.join("systemd/system"),
+        PathBuf::from("/usr/lib/systemd/system"),
+        PathBuf::from("/lib/systemd/system"),
+    ];
+    search_bases.iter().any(|b| b.join(unit).exists())
+}
+
+pub fn resolve_installed_units(target: &str, etc_root: &Path, check_host_units: bool) -> Vec<String> {
+    let candidates: Vec<String> = if target.starts_with('@') {
+        let list: &[&str] = match target {
+            "@ssh-server" => &["sshd.service", "ssh.service"],
+            "@web-server" => &["nginx.service", "httpd.service", "apache2.service"],
+            "@time-sync" => &["chronyd.service", "systemd-timesyncd.service"],
+            _ => return Vec::new(),
+        };
+        list.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        vec![target.to_string()]
+    };
+
+    if !check_host_units {
+        return candidates;
+    }
+
+    candidates
+        .into_iter()
+        .filter(|u| unit_file_exists(u, etc_root))
+        .collect()
+}
