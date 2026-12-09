@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/polkit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="io.github.namar66.SecureProfile1.apply">
+    <description>Apply a temporary runtime security profile</description>
+    <message>Authentication is required to apply a system security profile</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.namar66.SecureProfile1.confirm">
+    <description>Persist a pending security profile permanently to /etc</description>
+    <message>Authentication is required to permanently persist the security profile</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.namar66.SecureProfile1.rollback">
+    <description>Roll back a pending security profile transaction</description>
+    <message>Authentication is required to roll back the pending security profile</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="io.github.namar66.SecureProfile1.sign">
+    <description>Generate Ed25519 signing keys or sign security profile files</description>
+    <message>Authentication is required to manage profile signing keys or sign profiles</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
