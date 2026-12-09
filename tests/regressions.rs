@@ -1,0 +1,355 @@
+//! Regression tests for issues found during code review.
+
+use secure_profiled::backends::firewalld::FirewalldBackend;
+use secure_profiled::backends::SystemPaths;
+use secure_profiled::validation::{is_irreversible_sysctl, validate_sysctl_key};
+use secure_profiled::{build_loader, AppConfig};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use tempfile::TempDir;
+
+fn env() -> (TempDir, AppConfig) {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let cfg = AppConfig {
+        profiles_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles"),
+        etc_profiles_dir: root.join("etc-profiles"),
+        trusted_keys_dir: root.join("trusted-keys.d"),
+        vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
+        signature_policy: secure_profiled::signing::SignaturePolicy::Off,
+        state_dir: root.join("state"),
+        run_root: root.join("run"),
+        etc_root: root.join("etc"),
+        dry_run_mode: true,
+        enable_watchdog: false,
+    };
+    fs::create_dir_all(&cfg.etc_profiles_dir).unwrap();
+    (tmp, cfg)
+}
+
+#[test]
+fn meta_name_with_control_characters_is_rejected() {
+    let (_tmp, cfg) = env();
+    fs::write(
+        cfg.etc_profiles_dir.join("inj.toml"),
+        "[meta]\nname = \"x)\\nkernel.core_pattern = |/tmp/evil\\n#\"\n",
+    )
+    .unwrap();
+    assert!(build_loader(&cfg).load_resolved("inj").is_err());
+}
+
+#[test]
+fn meta_name_must_match_file_name() {
+    let (_tmp, cfg) = env();
+    fs::write(cfg.etc_profiles_dir.join("one.toml"), "[meta]\nname = \"two\"\n").unwrap();
+    assert!(build_loader(&cfg).load_resolved("one").is_err());
+
+    fs::write(
+        cfg.etc_profiles_dir.join("child.toml"),
+        "[meta]\ninherits = \"base\"\n",
+    )
+    .unwrap();
+    assert!(build_loader(&cfg).load_resolved("child").is_err());
+}
+
+#[test]
+fn dangerous_kernel_sysctl_keys_are_rejected() {
+    assert!(validate_sysctl_key("kernel.core_pattern").is_err());
+    assert!(validate_sysctl_key("kernel.modprobe").is_err());
+    assert!(validate_sysctl_key("kernel.poweroff_cmd").is_err());
+    assert!(validate_sysctl_key("kernel.kptr_restrict").is_ok());
+    assert!(validate_sysctl_key("kernel.yama.ptrace_scope").is_ok());
+}
+
+#[test]
+fn profile_hash_is_deterministic() {
+    let (_tmp, cfg) = env();
+    let loader = build_loader(&cfg);
+    let hashes: HashSet<String> = (0..20)
+        .map(|_| loader.load_resolved("desktop-gaming").unwrap().2)
+        .collect();
+    assert_eq!(hashes.len(), 1, "canonical TOML must not depend on HashMap order");
+}
+
+#[test]
+fn irreversible_sysctl_table_matches_kernel_semantics() {
+    let bpf = "kernel.unprivileged_bpf_disabled";
+    assert!(is_irreversible_sysctl(bpf, "0", "1"), "writing 1 locks the knob");
+    assert!(is_irreversible_sysctl(bpf, "2", "1"));
+    assert!(!is_irreversible_sysctl(bpf, "0", "2"), "2 stays changeable");
+    assert!(!is_irreversible_sysctl(bpf, "2", "0"));
+    assert!(!is_irreversible_sysctl(bpf, "1", "1"));
+
+    let ptrace = "kernel.yama.ptrace_scope";
+    assert!(is_irreversible_sysctl(ptrace, "1", "3"));
+    assert!(!is_irreversible_sysctl(ptrace, "1", "2"));
+
+    assert!(is_irreversible_sysctl("kernel.kexec_load_disabled", "0", "1"));
+    assert!(is_irreversible_sysctl("kernel.modules_disabled", "0", "1"));
+}
+
+#[test]
+fn base_profile_accepts_locked_and_default_bpf_values() {
+    let (_tmp, cfg) = env();
+    let (p, _, _) = build_loader(&cfg).load_resolved("base").unwrap();
+    let rule = &p.kernel.sysctl["kernel.unprivileged_bpf_disabled"];
+    assert!(rule.is_compliant("2"));
+    assert!(rule.is_compliant("1"), "1 is stricter than 2 and must not count as drift");
+    assert!(!rule.is_compliant("0"));
+    assert_eq!(rule.target_string(), "2", "never write the one-way value by default");
+}
+
+#[test]
+fn child_sysctl_rule_replaces_parent_rule_instead_of_mixing_shapes() {
+    let (_tmp, cfg) = env();
+    fs::write(
+        cfg.etc_profiles_dir.join("strict-bpf.toml"),
+        "[meta]\nname = \"strict-bpf\"\ninherits = \"base\"\n[kernel.sysctl]\n\"kernel.unprivileged_bpf_disabled\" = { max = 0 }\n",
+    )
+    .unwrap();
+    let (p, _, _) = build_loader(&cfg).load_resolved("strict-bpf").unwrap();
+    let rule = &p.kernel.sysctl["kernel.unprivileged_bpf_disabled"];
+    assert!(rule.is_compliant("0"));
+    assert!(!rule.is_compliant("2"), "child's max rule must win over the parent's rule");
+}
+
+#[test]
+fn firewalld_manifest_lives_in_persistent_state_dir() {
+    let (_tmp, cfg) = env();
+    let paths = SystemPaths::live(
+        cfg.state_dir.clone(),
+        cfg.run_root.clone(),
+        cfg.etc_root.clone(),
+        true,
+    );
+    let manifest = FirewalldBackend::manifest_path(&paths);
+    assert!(manifest.starts_with(&cfg.state_dir));
+    assert!(!manifest.starts_with(&cfg.run_root));
+}
+
+#[test]
+fn cis_benchmark_profiles_resolve_and_validate_cleanly() {
+    let (_tmp, cfg) = env();
+    let loader = build_loader(&cfg);
+
+    for name in ["cis-workstation-l1", "cis-server-l1", "cis-server-l2"] {
+        let (prof, _toml, sha) = loader
+            .load_resolved(name)
+            .unwrap_or_else(|e| panic!("CIS profile '{}' failed validation: {}", name, e));
+        assert_eq!(prof.meta.name, name);
+        assert!(!sha.is_empty());
+        assert!(prof.meta.check_selinux_enforcing);
+    }
+
+    let (srv_l2, _, _) = loader.load_resolved("cis-server-l2").unwrap();
+    assert_eq!(srv_l2.network.firewall.default_zone.as_deref(), Some("drop"));
+    assert_eq!(srv_l2.network.resolved.dns_over_tls.as_deref(), Some("yes"));
+    assert_eq!(
+        srv_l2.kernel.sysctl["net.ipv4.conf.all.log_martians"].target_string(),
+        "1"
+    );
+}
+
+#[test]
+fn ed25519_profile_signing_and_enforce_policy_verification() {
+    use secure_profiled::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+
+    let (tmp, mut cfg) = env();
+    let root = tmp.path();
+    let priv_key = root.join("admin.key");
+    let pub_key = cfg.trusted_keys_dir.join("admin.pub");
+    let key_id = generate_keypair(&priv_key, &pub_key).unwrap();
+    assert_eq!(key_id.len(), 16);
+
+    // Copy `base.toml` and `cis-server-l1.toml` into `etc_profiles_dir` so we can sign them
+    let vendor_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles");
+    let base_copy = cfg.etc_profiles_dir.join("base.toml");
+    let cis_copy = cfg.etc_profiles_dir.join("cis-server-l1.toml");
+    fs::copy(vendor_dir.join("base.toml"), &base_copy).unwrap();
+    fs::copy(vendor_dir.join("cis-server-l1.toml"), &cis_copy).unwrap();
+    cfg.profiles_dir = root.join("empty-vendor");
+    cfg.signature_policy = SignaturePolicy::Enforce;
+
+    // Unsigned profile must fail under Enforce
+    assert!(build_loader(&cfg).load_resolved("cis-server-l1").is_err());
+
+    // Sign only child without parent `base.toml` -> must still fail (full inheritance chain checked!)
+    sign_profile_file(&cis_copy, &priv_key).unwrap();
+    assert!(build_loader(&cfg).load_resolved("cis-server-l1").is_err());
+
+    // Sign parent `base.toml` -> now full chain verifies!
+    sign_profile_file(&base_copy, &priv_key).unwrap();
+    let loader = build_loader(&cfg);
+    let rep = loader.verify_profile_signatures("cis-server-l1").unwrap();
+    assert!(rep.verified);
+    assert_eq!(rep.checked_files.len(), 2);
+    assert_eq!(rep.key_ids, vec![key_id]);
+    assert!(loader.load_resolved("cis-server-l1").is_ok());
+
+    // Tampering with signed profile content must immediately fail SHA-256 / signature check
+    use std::io::Write;
+    fs::OpenOptions::new().append(true).open(&cis_copy).unwrap().write_all(b"
+# tampered
+").unwrap();
+    assert!(loader.load_resolved("cis-server-l1").is_err());
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Signing hardening
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn keygen_refuses_to_overwrite_existing_keys() {
+    use secure_profiled::signing::generate_keypair;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let (key, publ) = (tmp.path().join("signing.key"), tmp.path().join("local-admin.pub"));
+    generate_keypair(&key, &publ).unwrap();
+    assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+    let (key_before, pub_before) = (fs::read(&key).unwrap(), fs::read(&publ).unwrap());
+
+    // A second run must not silently replace the only trusted key (that would invalidate every
+    // existing signature under `enforce`).
+    assert!(generate_keypair(&key, &publ).is_err());
+    assert_eq!(fs::read(&key).unwrap(), key_before);
+    assert_eq!(fs::read(&publ).unwrap(), pub_before);
+
+    // An existing public key blocks generation without leaving a private key behind.
+    let (key2, pub2) = (tmp.path().join("other.key"), tmp.path().join("other.pub"));
+    fs::write(&pub2, "existing").unwrap();
+    assert!(generate_keypair(&key2, &pub2).is_err());
+    assert!(!key2.exists());
+}
+
+#[test]
+fn signing_key_accessible_by_others_is_rejected() {
+    use secure_profiled::signing::{generate_keypair, sign_profile_file};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let (key, publ) = (tmp.path().join("k"), tmp.path().join("k.pub"));
+    generate_keypair(&key, &publ).unwrap();
+    let profile = tmp.path().join("p.toml");
+    fs::write(&profile, "[meta]\nname = \"p\"\n").unwrap();
+    assert!(sign_profile_file(&profile, &key).is_ok());
+
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = sign_profile_file(&profile, &key).unwrap_err().to_string();
+    assert!(err.contains("chmod 600"), "unexpected error: {err}");
+}
+
+#[test]
+fn enforce_rejects_unsigned_dropins_and_untrusted_keys() {
+    use secure_profiled::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+
+    let (tmp, mut cfg) = env();
+    let root = tmp.path();
+    let trusted_priv = root.join("trusted.key");
+    generate_keypair(&trusted_priv, &cfg.trusted_keys_dir.join("admin.pub")).unwrap();
+    let rogue_priv = root.join("rogue.key");
+    generate_keypair(&rogue_priv, &root.join("rogue.pub")).unwrap(); // not in trusted-keys.d
+
+    let vendor = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles");
+    let base = cfg.etc_profiles_dir.join("base.toml");
+    fs::copy(vendor.join("base.toml"), &base).unwrap();
+    cfg.profiles_dir = root.join("empty-vendor");
+    cfg.signature_policy = SignaturePolicy::Enforce;
+
+    // Signed only by a key that is not trusted.
+    sign_profile_file(&base, &rogue_priv).unwrap();
+    assert!(build_loader(&cfg).load_resolved("base").is_err(), "untrusted signer accepted");
+
+    sign_profile_file(&base, &trusted_priv).unwrap();
+    assert!(build_loader(&cfg).load_resolved("base").is_ok());
+
+    // An unsigned override drop-in must be rejected as well, then accepted once signed.
+    let dropin_dir = cfg.etc_profiles_dir.join("overrides.d/base.d");
+    fs::create_dir_all(&dropin_dir).unwrap();
+    let dropin = dropin_dir.join("10-local.toml");
+    fs::write(&dropin, "[kernel.sysctl]\n\"kernel.kptr_restrict\" = 2\n").unwrap();
+    assert!(build_loader(&cfg).load_resolved("base").is_err(), "unsigned drop-in accepted");
+    sign_profile_file(&dropin, &trusted_priv).unwrap();
+    assert!(build_loader(&cfg).load_resolved("base").is_ok());
+}
+
+#[test]
+fn signature_verification_covers_the_bytes_that_were_parsed() {
+    use secure_profiled::signing::{
+        generate_keypair, load_trusted_keys, sign_profile_file, verify_payload_signature,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let (key, publ) = (tmp.path().join("k"), tmp.path().join("k.pub"));
+    generate_keypair(&key, &publ).unwrap();
+    let profile = tmp.path().join("p.toml");
+    fs::write(&profile, "[meta]\nname = \"p\"\n").unwrap();
+    sign_profile_file(&profile, &key).unwrap();
+    let keys = load_trusted_keys(&[tmp.path().to_path_buf()]).unwrap();
+
+    let signed = fs::read(&profile).unwrap();
+    assert!(verify_payload_signature(&profile, &signed, &keys).is_ok());
+    // The file on disk still carries the valid signature, but the bytes handed to the verifier
+    // differ (e.g. the file was swapped after it was read for parsing): must fail.
+    assert!(verify_payload_signature(&profile, b"[meta]\nname = \"evil\"\n", &keys).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// sshd lockout guard
+// ---------------------------------------------------------------------------------------------
+
+fn load_inline(name: &str, body: &str) -> anyhow::Result<()> {
+    let (_tmp, cfg) = env();
+    fs::write(
+        cfg.etc_profiles_dir.join(format!("{name}.toml")),
+        format!("[meta]\nname = \"{name}\"\n{body}"),
+    )
+    .unwrap();
+    build_loader(&cfg).load_resolved(name).map(|_| ())
+}
+
+#[test]
+fn hardening_sshd_with_lockout_directives_is_refused() {
+    for (directive, why) in [
+        ("NoNewPrivileges = true", "sudo"),
+        ("ProtectHome = \"yes\"", "authorized_keys"),
+        ("ProtectHome = \"read-only\"", "authorized_keys"),
+    ] {
+        let body = format!(
+            "[services.hardening]\ntargets = [\"@ssh-server\"]\n[services.hardening.directives]\n{directive}\n"
+        );
+        let err = load_inline("lockout", &body).unwrap_err().to_string();
+        assert!(err.contains(why), "{directive}: unexpected error {err}");
+    }
+
+    // An override for only one of the two alias members is not enough: the other still inherits it.
+    let one_override = "[services.hardening]\ntargets = [\"@ssh-server\"]\n[services.hardening.directives]\nNoNewPrivileges = true\n[services.overrides.\"sshd.service\"]\nNoNewPrivileges = false\n";
+    assert!(load_inline("half", one_override).is_err());
+}
+
+#[test]
+fn sshd_can_still_be_hardened_when_lockout_directives_are_opted_out() {
+    let body = "[services.hardening]\ntargets = [\"@ssh-server\", \"@time-sync\"]\n[services.hardening.directives]\nProtectHome = \"yes\"\nNoNewPrivileges = true\nPrivateTmp = true\n[services.overrides.\"sshd.service\"]\nNoNewPrivileges = false\nProtectHome = \"no\"\n[services.overrides.\"ssh.service\"]\nNoNewPrivileges = false\nProtectHome = \"no\"\n";
+    load_inline("optout", body).unwrap();
+
+    // Template socket-activated SSH units are also guarded.
+    let tmpl = "[services.hardening]\ntargets = [\"sshd@.service\"]\n[services.hardening.directives]\nProtectHome = \"yes\"\n";
+    assert!(load_inline("tmpl-ssh", tmpl).is_err());
+
+    // Other services are unaffected by the guard.
+    let other = "[services.hardening]\ntargets = [\"chronyd.service\"]\n[services.hardening.directives]\nProtectHome = \"yes\"\nNoNewPrivileges = true\n";
+    load_inline("other", other).unwrap();
+}
+
+#[test]
+fn every_bundled_profile_loads() {
+    let (_tmp, cfg) = env();
+    let loader = build_loader(&cfg);
+    let names = loader.list_profiles().unwrap();
+    assert!(names.iter().any(|n| n == "cis-server-l1"), "profiles: {names:?}");
+    for name in names {
+        loader.load_resolved(&name).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+    }
+}
