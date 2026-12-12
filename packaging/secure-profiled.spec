@@ -1,13 +1,13 @@
 Name:           secure-profiled
 Version:        1.1.0
-Release:        0.26.rc11%{?dist}
+Release:        0.28.rc13%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/namar66/secure-profiled
-Source0:        %{name}-v%{version}.tar.gz
+Source0:        %{name}-v%{version}.tar.xz
 # Generate offline crate bundle with:
-#   cargo generate-lockfile && cargo vendor && tar -cJf secure-profiled-1.1.0-vendor.tar.xz vendor
+#   cargo generate-lockfile && cargo vendor && tar -cJf secure-profiled-1.1.0-vendor.tar.xz vendor Cargo.lock
 Source1:        %{name}-%{version}-vendor.tar.xz
 
 BuildRequires:  cargo
@@ -129,6 +129,13 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.desktop
 
 %changelog
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.28.rc13
+- Replace nested ternary operator in `meson.build` with an `if` block.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.27.rc12
+- Pass `--locked` to Cargo in `meson.build` only when `Cargo.lock` is present
+  so offline RPM builds succeed with `vendor/` alone or with `Cargo.lock`.
+
 * Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.26.rc11
 - Add `--signatures-dir` global option to `secureprofilectl` `Cli`.
 

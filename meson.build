@@ -1,7 +1,7 @@
 project(
   'secure-profiled',
   'rust',
-  version: '1.1.0-rc.11',
+  version: '1.1.0-rc.13',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
 )
@@ -33,7 +33,11 @@ man8_dir = datadir / 'man/man8'
 cargo_manifest = meson.project_source_root() / 'Cargo.toml'
 cargo_target_dir = meson.current_build_dir() / 'cargo-target'
 use_offline = get_option('offline') or fs.is_dir('vendor')
-cargo_extra_flags = use_offline ? '--offline --locked' : ''
+has_lockfile = fs.is_file('Cargo.lock')
+cargo_extra_flags = ''
+if use_offline
+  cargo_extra_flags = has_lockfile ? '--offline --locked' : '--offline'
+endif
 
 hardening_rustflags = [
   '-C', 'relro-level=full',
@@ -78,7 +82,10 @@ if clippy.found()
     '--target-dir', cargo_target_dir,
   ]
   if use_offline
-    clippy_args += ['--offline', '--locked']
+    clippy_args += ['--offline']
+    if has_lockfile
+      clippy_args += ['--locked']
+    endif
   endif
   clippy_args += ['--', '-D', 'warnings']
 

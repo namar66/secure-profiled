@@ -2,6 +2,15 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.1.0-rc.13` (2026-12-12)
+
+- Replaced nested ternary operator in `meson.build` with an `if` block (`Nested ternary operators are not allowed`).
+
+## `1.1.0-rc.12` (2026-12-12)
+
+- **Offline RPM Build Fix (`meson.build`, `packaging/secure-profiled.spec`):**
+  - Only pass `--locked` alongside `--offline` to Cargo when `Cargo.lock` is present in the unpacked source tree so `rpmbuild -bb` succeeds whether `Cargo.lock` was bundled in `Source1` or not.
+
 ## `1.1.0-rc.11` (2026-12-12)
 
 - Added `--signatures-dir` global option on `secureprofilectl` `Cli` (`E0609`).
