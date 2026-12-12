@@ -51,8 +51,10 @@ multicast_dns = "no"
 "fs.protected_regular" = 2
 "fs.suid_dumpable" = 0
 
+# Leave vendor time-sync units (such as Fedora's chronyd.service, which already ships with
+# ProtectSystem=strict, DevicePolicy=closed, and MemoryDenyWriteExecute=yes) unmodified.
 [services.hardening]
-targets = ["@ssh-server", "@time-sync"]
+targets = ["@ssh-server"]
 
 # sshd sessions inherit the service's mount namespace and no_new_privs: ProtectHome would hide
 # ~/.ssh/authorized_keys and /home, NoNewPrivileges would break sudo/su/passwd for every new

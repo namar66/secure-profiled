@@ -1,4 +1,4 @@
-.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.0.0" "User Commands"
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.1.0-rc.9" "User Commands"
 .SH NAME
 secureprofilectl \- declarative security profile CLI for secure-profiled
 .SH SYNOPSIS
@@ -38,6 +38,21 @@ Audit live system configuration against the confirmed active profile (exits non-
 .TP
 .B status
 Display active profile state, pending transactions, recovery flags, and reboot requirements.
+.TP
+.B recovery-status R[B--jsonR]
+Display recovery status and details/reason of the most recent transaction or rollback.
+.TP
+.B history R[B--sinceR IDURATIONR] [B--jsonR]
+Display structured audit log entries (timestamp, Unix UID, username, source, action, profile, outcome).
+.TP
+.B support-bundle R[B--outputR IPATHR]
+Generate a compressed I.tar.gzR diagnostic archive containing BdoctorR, BstatusR, BpostureR, BauditR, 30-day BhistoryR, active profile, and BjournalctlR logs.
+.TP
+.B analyze-unit IUNITR [B--strictnessR Ibalanced|strictR] [B--probeR] [B--test-cmdR ICMDR] [B--jsonR]
+Inspect Bsystemd-analyze securityR for IUNITR, optionally probe sandboxing directives in I/runR, and output TOML overrides.
+.TP
+.B suggest-profile INAMER [B--roleR Iserver|workstationR] [B--inheritsR IPROFILER] [B--outR IPATHR] [B--jsonR]
+Generate a tailored profile template from live listening ports, DNS connectivity, and kernel capabilities.
 .TP
 .B keygen \fR[\fB--private-key\fR \fIPATH\fR] [\fB--public-key\fR \fIPATH\fR]
 Generate an Ed25519 signing keypair for profile authentication.

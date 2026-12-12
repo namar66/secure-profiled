@@ -1,22 +1,23 @@
 Name:           secure-profiled
-Version:        1.0.0
-Release:        1%{?dist}
+Version:        1.1.0
+Release:        0.24.rc9%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/namar66/secure-profiled
 Source0:        %{name}-v%{version}.tar.gz
 # Generate offline crate bundle with:
-#   cargo vendor && tar -cJf secure-profiled-0.6.0-vendor.tar.xz vendor
+#   cargo generate-lockfile && cargo vendor && tar -cJf secure-profiled-1.1.0-vendor.tar.xz vendor
 Source1:        %{name}-%{version}-vendor.tar.xz
 
 BuildRequires:  cargo
-BuildRequires:  rust >= 1.75
+BuildRequires:  rust >= 1.82
 BuildRequires:  meson >= 0.63.0
 BuildRequires:  systemd-rpm-macros
 
 Requires:       systemd
 Requires:       polkit
+Requires:       policycoreutils
 Recommends:     firewalld
 
 %description
@@ -24,6 +25,29 @@ Declarative security profile orchestrator for systemd-based Linux systems
 supporting transactional two-phase apply (runtime -> confirm / dead-man-switch
 rollback), offline CLI management, security posture inspection, and D-Bus
 integration with Polkit.
+
+%package cockpit
+Summary:        Cockpit web console module for %{name}
+BuildArch:      noarch
+Requires:       %{name} = %{version}-%{release}
+Requires:       cockpit-bridge
+
+%description cockpit
+Web-based Cockpit user interface for inspecting live security posture scores,
+previewing profile diffs, and applying or rolling back security profiles via
+%{name}.
+
+%package notifier
+Summary:        Desktop session notification agent for %{name}
+Requires:       %{name} = %{version}-%{release}
+Requires:       systemd
+Recommends:     libnotify
+Recommends:     xdg-utils
+
+%description notifier
+Lightweight D-Bus user session daemon and desktop launcher that alerts logged-in
+desktop users to unconfirmed profile transactions and runtime configuration
+drift.
 
 %prep
 %autosetup -n %{name} -a 1
@@ -45,6 +69,7 @@ EOF
 %meson_install
 install -d -m 0755 %{buildroot}%{_sysconfdir}/secure-profiled/profiles/overrides.d
 install -d -m 0755 %{buildroot}%{_sysconfdir}/secure-profiled/trusted-keys.d
+install -d -m 0755 %{buildroot}%{_sysconfdir}/secure-profiled/signatures
 install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 
 %post
@@ -57,11 +82,16 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %postun
 %systemd_postun_with_restart secure-profiled.service
 
+%post notifier
+%systemd_user_post secure-profile-notifier.service
+
+%preun notifier
+%systemd_user_preun secure-profile-notifier.service
+
 %files
 %license LICENSE
-%doc README.md
+%doc README.md CHANGES.md
 %{_bindir}/secureprofilectl
-%{_bindir}/secure-profile-notifier
 %{_libexecdir}/secure-profiled
 %dir %{_prefix}/lib/secure-profiled
 %dir %{_prefix}/lib/secure-profiled/profiles
@@ -69,15 +99,11 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_unitdir}/secure-profiled.service
 %{_unitdir}/secure-profile-audit.service
 %{_unitdir}/secure-profile-audit.timer
-%{_userunitdir}/secure-profile-notifier.service
 %{_tmpfilesdir}/secure-profiled.conf
 %{_datadir}/dbus-1/system.d/io.github.namar66.SecureProfile1.conf
+%{_datadir}/dbus-1/system-services/io.github.namar66.SecureProfile1.service
 %{_datadir}/polkit-1/actions/io.github.namar66.SecureProfile1.policy
 %{_datadir}/polkit-1/rules.d/50-secure-profiled.rules
-%{_datadir}/applications/io.github.namar66.SecureProfile1.desktop
-%dir %{_datadir}/cockpit
-%dir %{_datadir}/cockpit/secure-profiled
-%{_datadir}/cockpit/secure-profiled/*
 %{_datadir}/bash-completion/completions/secureprofilectl.bash
 %{_datadir}/zsh/site-functions/_secureprofilectl
 %{_datadir}/fish/vendor_completions.d/secureprofilectl.fish
@@ -87,9 +113,173 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %dir %{_sysconfdir}/secure-profiled/profiles
 %dir %{_sysconfdir}/secure-profiled/profiles/overrides.d
 %dir %{_sysconfdir}/secure-profiled/trusted-keys.d
+%dir %{_sysconfdir}/secure-profiled/signatures
 %dir %attr(0700,root,root) %{_sharedstatedir}/secure-profiled
 
+%files cockpit
+%license LICENSE
+%dir %{_datadir}/cockpit
+%dir %{_datadir}/cockpit/secure-profiled
+%{_datadir}/cockpit/secure-profiled/*
+
+%files notifier
+%license LICENSE
+%{_bindir}/secure-profile-notifier
+%{_userunitdir}/secure-profile-notifier.service
+%{_datadir}/applications/io.github.namar66.SecureProfile1.desktop
+
 %changelog
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.24.rc9
+- Promote to 1.1.0-rc.9.
+- Store detached signatures for vendor `/usr/lib` profiles in
+  `/etc/secure-profiled/signatures/` so signing works under systemd
+  `ProtectSystem=strict` and immutable OSTree/Kinoite `/usr`.
+- Fix temporary string lifetime in `SystemdUnitsBackend::audit()` and
+  align `FakeHost` unit test fixtures in `tests/fake_host_scenarios.rs`.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.23.rc8
+- Promote to 1.1.0-rc.8.
+- Canonicalize profile paths in D-Bus `SignProfile` (`canonical_toml_within`).
+- Use distinct `-confirm` transient timer name in `rearm_external_watchdog`.
+- Reject whitespace in non-path unit array elements and normalize booleans
+  in live systemd unit property audits.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.22.rc7
+- Promote to 1.1.0-rc.7.
+- Split RPM packaging into `secure-profiled`, `secure-profiled-cockpit`
+  (noarch), and `secure-profiled-notifier` subpackages so headless servers
+  do not pull desktop or Cockpit dependencies.
+- Update retry assertion in `units_and_resolved_rollback_retry_is_idempotent_after_failed_reload`.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.21.rc6
+- Fix startup `RwLock` write lock in `src/main.rs` and add `fail_systemctl_subcommand`
+  to `FakeHostState` in `tests/fake_host_scenarios.rs`.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.20.rc5
+- Promote to 1.1.0-rc.5.
+- Add D-Bus system-service activation file and `Requires: policycoreutils`.
+- Move `acquire_lock` to `spawn_blocking`, use `RwLock` for read queries, and
+  restrict D-Bus signing/keygen paths to managed directories.
+- Verify live systemd unit properties in `audit()`, quote whitespace in unit
+  array values, and pass explicit `transaction_id` in Cockpit UI.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.19.rc4
+- Fix Clippy lints (`suspicious_open_options`, `unnecessary_map_or`,
+  `manual_is_multiple_of`), align `BuildRequires: rust >= 1.82`, and fix
+  `listening_ports` test fixture in `tests/fake_host_scenarios.rs`.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.18.rc3
+- Promote to 1.1.0-rc.3.
+- Use `tempfile` 0700 staging directories, `--force-local`, and 0600 permissions
+  in `secureprofilectl support-bundle`.
+- Synchronize `audit.jsonl` rotation with `audit.lock` and ensure Rust 1.75 MSRV.
+- Enforce per-layer `meta.name` matching and `verify_strict()` for Ed25519 profiles.
+- Add Polkit `.read` and `.manage-keys` actions plus `imply` on `.apply`.
+- Remove `/usr/lib/secure-profiled/profiles` from `ReadWritePaths=` for OSTree/Kinoite.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.17.rc2
+- Track dirty units/resolved state via persistent markers so untouched backends
+  skip restarts on early apply failure while failed rollback reloads stay idempotent.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.16.rc1
+- Promote to 1.1.0-rc.1.
+- Enforce `RuntimeApplied` phase check in `confirm`, abort `apply` on concurrent
+  `RECOVERY_REQUIRED`, and persist `RollbackFailed` on late revert errors.
+- Restore default firewalld zone first during rollback, verify runtime services
+  post-rollback, and fail closed on corrupted `firewalld-owned.json`.
+- Use `systemctl try-restart` for systemd unit hardening, make units/resolved
+  rollback idempotent, and remove stale resolved drop-ins on empty profiles.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.15.beta2
+- Fix async block and `anyhow::Context` import in `run_support_bundle`.
+- Use `u64::try_from` in `format_epoch_iso8601` (`clippy::cast_sign_loss`).
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.14.beta1
+- Promote to 1.1.0-beta.1.
+- Add structured append-only audit journal (`audit.jsonl` with 2 MiB rotation),
+  D-Bus `GetHistory()`, and `secureprofilectl history [--since ...] [--json]`.
+- Add `secureprofilectl support-bundle` generating a diagnostic `.tar.gz` archive.
+- Split documentation into English `README.md` and `CHANGES.md`.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.13.alpha13
+- Fix `failed_firewalld_permanent_rollback_enters_recovery_required` test setup
+  to simulate a mid-confirm failure after permanent firewalld mutations.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.12.alpha12
+- Update remaining `Option<u8>` `profile_score` assertions in
+  `tests/fake_host_scenarios.rs`.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.11.alpha11
+- Make `FirewalldBackend` snapshot and rollback strictly fail-closed (propagate
+  D-Bus errors into `RECOVERY_REQUIRED` and verify post-rollback firewalld state).
+- Require live firewalld zone enforcement before marking external ports `EXPECTED`
+  in `posture`, and return `Option<u8>` (`null` / `N/A`) when no controls apply.
+- Parse real overall exposure score from `systemd-analyze security <unit>` with
+  explicit `exposure_is_estimated` fallback.
+- Record `last_transaction` outcome/reason in `state.json`, add `secureprofilectl
+  recovery-status`, and use unique atomic temp files across all state/manifest/sig writes.
+
+* Fri Dec 11 2026 Martin (namar66) - 1.1.0-0.10.alpha10
+- Calibrate exposure score estimation in `analyze-unit` (`GOOD_EXPOSURE_THRESHOLD = 4.0`)
+  so already-hardened vendor units like `chronyd.service` trigger `leave_untouched: true`.
+- Skip `PrivateDevices` when `DevicePolicy=closed/strict` is already configured and skip
+  `RestrictRealtime` on NTP time-sync daemons.
+
+* Fri Dec 11 2026 Martin (namar66) - 1.1.0-0.9.alpha9
+- Align mock `systemd-analyze security` fixture in
+  `critical_recovery_units_and_vendor_strict_chronyd_are_guarded` with a
+  low-exposure hardened vendor unit (`overall_exposure <= 3.0`).
+
+* Fri Dec 11 2026 Martin (namar66) - 1.1.0-0.8.alpha8
+- Fix doc-comment placement above `is_protected_system_unit` in `src/validation.rs`
+  to satisfy `clippy::empty_line_after_doc_comments` and `clippy::doc_lazy_continuation`.
+
+* Fri Dec 11 2026 Martin (namar66) - 1.1.0-0.7.alpha7
+- Remove `chronyd.service` / `@time-sync` from `cis-server-l1.toml` and
+  `server-hardened.toml` so Fedora's already-hardened vendor `chronyd.service`
+  is left completely unmodified.
+- Estimate overall `systemd-analyze security` exposure score in `analyze-unit`
+  and recommend leaving vendor units unmodified when exposure <= 3.0/10.0.
+
+* Fri Dec 11 2026 Martin (namar66) - 1.1.0-0.6.alpha6
+- Guard critical recovery and core system units (`emergency.service`, `rescue.service`,
+  `dbus.service`, `polkit.service`, `systemd-journald.service`, `systemd-logind.service`)
+  in `validate_profile` and `analyze_unit`.
+- Skip `ProtectClock` on NTP time-sync daemons and skip `NoNewPrivileges` when a vendor
+  unit already sets `ProtectSystem=strict` with an explicit `NoNewPrivileges=no` opt-out;
+  add `NoNewPrivileges = false` override for `chronyd.service` in `cis-server-l1.toml`.
+
+* Fri Dec 11 2026 Martin (namar66) - 1.1.0-0.5.alpha5
+- Sample `NRestarts` immediately before each individual `--probe` isolation
+  attempt rather than once at probe start, so a failed bulk probe does not taint
+  subsequent single-directive health checks.
+
+* Fri Dec 11 2026 Martin (namar66) - 1.1.0-0.4.alpha4
+- Set `StartLimitIntervalSec=0` in transient probe drop-ins and reload daemon
+  before `reset-failed` so sequential `--probe` isolation never trips systemd's
+  `StartLimitBurst` after 5 rapid restarts.
+- Deduplicate inherited sysctl, firewall, and resolved settings in `suggest-profile`
+  when `--inherits` is specified.
+
+* Thu Dec 10 2026 Martin (namar66) - 1.1.0-0.3.alpha3
+- Track `owned_runtime_services` separately from `owned_permanent_services` in
+  `FirewalldBackend` so preexisting permanent zone services are never removed on
+  profile switches and permanent firewalld edits are reverted on rollback.
+- Expose daemon `signature_policy` via `GetStatus()` and fail closed in
+  `secureprofilectl apply` if CLI requests a stricter policy than the daemon.
+- Propagate errors from `cleanup_probe_dropin` in `src/advisor.rs` and avoid
+  auto-opening database/desktop services or forcing `DNSSEC=yes` in `suggest-profile`.
+
+* Thu Dec 10 2026 Martin (namar66) - 1.1.0-0.2.alpha2
+- Fix JSON deserialization of `systemd-analyze security --json=short` where
+  `exposure` is serialized as a string (`"0.1"`) or `null`, and `set` may be `null`.
+- Add `UMask = "0027"` and `RestrictNamespaces=~...` mapping in `src/advisor.rs`.
+
+* Thu Dec 10 2026 Martin (namar66) - 1.1.0-0.1.alpha1
+- Add `src/advisor.rs` and CLI commands `secureprofilectl analyze-unit` (parsing
+  `systemd-analyze security --json=short` with live `--probe` sandboxing and
+  automatic `ProtectSystem=strict` -> `full` fallback) and `suggest-profile`.
+
 * Wed Dec 09 2026 Martin (namar66) - 1.0.0-1
 - Release 1.0.0.
 - Avoid removing and re-adding already-active runtime firewalld services during

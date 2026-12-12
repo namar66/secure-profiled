@@ -45,11 +45,21 @@ struct FakeHostState {
     listening_ports: BTreeSet<u16>,
     /// If set, `firewalld_add_runtime_service` returns an error for this service name.
     fail_fw_add_service: Option<String>,
+    /// If set, `firewalld_remove_permanent_service` returns an error for this service name.
+    fail_fw_remove_permanent: Option<String>,
     /// Chronological trace of firewalld mutations to verify ordering (e.g. add_service before set_default_zone).
     fw_events: Vec<String>,
     /// Simulated vendor `sysctl.d` directory. `None` keeps tests independent of the real host's
     /// `/usr/lib/sysctl.d` (e.g. Debian/Ubuntu ship `99-protect-links.conf`).
     vendor_sysctl_dir: Option<PathBuf>,
+    /// Simulated `systemd-analyze security --json=short <unit>` output.
+    unit_security_json: BTreeMap<String, String>,
+    /// Simulated `systemctl show` properties per unit.
+    unit_properties: BTreeMap<String, BTreeMap<String, String>>,
+    /// If set, simulated unit fails to start when `ProtectSystem=strict` is present in its drop-in.
+    fail_unit_on_strict_protect_system: BTreeSet<String>,
+    /// If set, `run_systemctl` fails when `args[0]` matches this subcommand.
+    fail_systemctl_subcommand: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -171,9 +181,14 @@ impl SystemOps for FakeHost {
         let mut st = self.inner.lock().unwrap();
         st.systemctl_calls
             .push(args.iter().map(|s| (*s).to_string()).collect());
+        if let (Some(ref fail_cmd), Some(&first)) = (&st.fail_systemctl_subcommand, args.first()) {
+            if fail_cmd == first {
+                bail!("simulated systemctl failure for '{}'", first);
+            }
+        }
         // Simulate systemd-resolved reloading its drop-ins when restarted/reloaded
         if args.len() == 2
-            && matches!(args[0], "reload" | "try-reload-or-restart")
+            && matches!(args[0], "reload" | "try-reload-or-restart" | "try-restart")
             && args[1] == "systemd-resolved.service"
         {
             st.resolved_props
@@ -221,6 +236,53 @@ impl SystemOps for FakeHost {
             .unwrap()
             .restorecon_calls
             .push(path.to_path_buf());
+    }
+
+    async fn analyze_unit_security_json(&self, unit: &str) -> Result<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .unit_security_json
+            .get(unit)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No mock security analysis for {}", unit))
+    }
+
+    async fn query_unit_properties(
+        &self,
+        unit: &str,
+        _props: &[&str],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let st = self.inner.lock().unwrap();
+        let mut out = std::collections::HashMap::new();
+        out.insert("ActiveState".to_string(), "active".to_string());
+        out.insert("SubState".to_string(), "running".to_string());
+        out.insert("Result".to_string(), "success".to_string());
+        out.insert("NRestarts".to_string(), "0".to_string());
+        out.insert("Type".to_string(), "notify".to_string());
+        if let Some(custom) = st.unit_properties.get(unit) {
+            for (k, v) in custom {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        // If a probe drop-in has ProtectSystem=strict and the unit is marked incompatible,
+        // report ActiveState=failed so the advisor falls back to ProtectSystem="full".
+        if st.fail_unit_on_strict_protect_system.contains(unit) {
+            let probe = st
+                .run_root
+                .join(format!("systemd/system/{}.d/90-secure-profiled-probe.conf", unit));
+            if let Ok(content) = fs::read_to_string(&probe) {
+                if content.contains("ProtectSystem=strict") {
+                    out.insert("ActiveState".to_string(), "failed".to_string());
+                    out.insert("SubState".to_string(), "failed".to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn run_probe_command(&self, _cmd: &str) -> Result<()> {
+        Ok(())
     }
 
     async fn resolved_live_properties(&self) -> std::collections::HashMap<String, String> {
@@ -372,6 +434,9 @@ impl SystemOps for FakeHost {
 
     async fn firewalld_remove_permanent_service(&self, zone: &str, service: &str) -> Result<()> {
         let mut st = self.inner.lock().unwrap();
+        if st.fail_fw_remove_permanent.as_deref() == Some(service) {
+            bail!("simulated firewalld permanent remove failure for '{}'", service);
+        }
         if let Some(svcs) = st.fw_permanent_zones.get_mut(zone) {
             svcs.remove(service);
         }
@@ -907,14 +972,14 @@ async fn posture_evaluates_listening_ports_and_weighted_scores() {
         .find(|i| i.subsystem == "ports" && i.key == "tcp/8080")
         .unwrap();
     assert_eq!(p_8080.status, PostureStatus::Vulnerable);
-    assert!(rep1.summary.profile_score < 100);
+    assert!(rep1.summary.profile_score.unwrap() < 100);
     assert!(rep1.summary.baseline_score <= rep1.summary.profile_score);
 
     // Close the unexpected external port 8080 -> profile_score reaches 100/100!
     host.inner.lock().unwrap().listening_ports.remove(&8080);
     let rep2 = evaluate_posture_report(&paths, Some(&server)).await.unwrap();
     assert_eq!(rep2.summary.vulnerable, 0);
-    assert_eq!(rep2.summary.profile_score, 100);
+    assert_eq!(rep2.summary.profile_score, Some(100));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -967,4 +1032,836 @@ async fn failed_confirm_does_not_leave_ssh_disabled_in_the_zone() {
         "ssh must still be enabled in 'drop' however confirm ended (events: {:?})",
         st.fw_events
     );
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// advisor: systemd-analyze security parsing, SSH lockout safety, and live --probe fallback
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn advisor_analyzes_unit_and_falls_back_on_strict_protect_system_probe() {
+    use secure_profiled::advisor::{
+        analyze_unit, suggest_profile, AdvisorRole, AdvisorStrictness, ProbeOutcome,
+        UnitProbeOptions,
+    };
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let sample_json = serde_json::json!([
+        {"name": "PrivateTmp=", "description": "Private /tmp", "exposure": "0.2", "set": false},
+        {"name": "ProtectSystem=", "description": "Protect OS tree", "exposure": "0.4", "set": false},
+        {"name": "ProtectHome=", "description": "Protect /home", "exposure": "0.2", "set": false},
+        {"name": "NoNewPrivileges=", "description": "No new privs", "exposure": "0.2", "set": false},
+        {"name": "UMask=", "description": "File creation mask", "exposure": "0.1", "set": false},
+        {"name": "RemoveIPC=", "description": "Not applicable", "exposure": null, "set": null},
+        {"name": "LockPersonality=", "description": "Lock personality", "exposure": null, "set": true}
+    ])
+    .to_string();
+
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.unit_security_json
+            .insert("nginx.service".to_string(), sample_json.clone());
+        st.unit_security_json
+            .insert("sshd.service".to_string(), sample_json);
+        st.fail_unit_on_strict_protect_system
+            .insert("nginx.service".to_string());
+        st.listening_ports.insert(22);
+        st.listening_ports.insert(80);
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+
+    // 1. SSH unit must never receive NoNewPrivileges or ProtectHome suggestions
+    let ssh_rep = analyze_unit(
+        &paths,
+        "sshd.service",
+        AdvisorStrictness::Strict,
+        &UnitProbeOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!ssh_rep
+        .suggestions
+        .iter()
+        .any(|s| matches!(s.directive.as_str(), "NoNewPrivileges" | "ProtectHome")));
+    assert!(ssh_rep.suggestions.iter().any(|s| s.directive == "PrivateTmp"));
+
+    // 2. Live probe on nginx.service: ProtectSystem="strict" fails -> automatically falls back to "full"
+    let nginx_rep = analyze_unit(
+        &paths,
+        "nginx.service",
+        AdvisorStrictness::Strict,
+        &UnitProbeOptions {
+            run_probe: true,
+            settle_millis: 0,
+            test_cmd: Some("true".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let ps = nginx_rep
+        .suggestions
+        .iter()
+        .find(|s| s.directive == "ProtectSystem")
+        .expect("ProtectSystem suggestion");
+    assert_eq!(ps.suggested_value.as_str(), Some("full"));
+    assert_eq!(ps.probe_status, Some(ProbeOutcome::Passed));
+    // Temporary probe drop-in must be cleaned up afterwards
+    assert!(!cfg
+        .run_root
+        .join("systemd/system/nginx.service.d/90-secure-profiled-probe.conf")
+        .exists());
+
+    // 3. Profile suggestion detects live TCP/80 (http) and TCP/22 (ssh)
+    let prof_rep = suggest_profile(&cfg, &paths, "auto-web", AdvisorRole::Server, "base")
+        .await
+        .unwrap();
+    assert!(prof_rep.rendered_profile_toml.contains("\"http\""));
+    assert!(prof_rep.rendered_profile_toml.contains("\"ssh\""));
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// firewalld permanent ownership & rollback on failed confirm
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn preexisting_permanent_firewalld_service_is_preserved_across_profile_switches() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        // Admin previously enabled `http` permanently in `drop`, even though runtime `drop` lacks it
+        st.fw_permanent_zones
+            .get_mut("drop")
+            .unwrap()
+            .insert("http".to_string());
+    }
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    // 1. Apply and confirm `server-hardened` (zone = drop)
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+
+    // 2. Switch to `desktop-gaming` (zone = home) -> `http` in `drop` must remain untouched
+    let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
+
+    let st = host.inner.lock().unwrap();
+    assert!(
+        st.fw_permanent_zones["drop"].contains("http"),
+        "preexisting permanent service 'http' must never be removed when switching profiles"
+    );
+}
+
+#[tokio::test]
+async fn rollback_reverts_permanent_firewalld_services() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+    assert!(host.inner.lock().unwrap().fw_permanent_zones["drop"].contains("ssh"));
+
+    // Simulate a subsequent `apply` followed by `rollback`: `ssh` in `drop` was preexisting
+    // before the second transaction and must stay intact.
+    let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
+    mgr.rollback(Some(&tx2.transaction_id)).await.unwrap();
+
+    let st = host.inner.lock().unwrap();
+    assert!(st.fw_permanent_zones["drop"].contains("ssh"));
+    assert!(!st.fw_permanent_zones["home"].contains("steam-streaming"));
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// critical recovery units & vendor ProtectSystem=strict exceptions
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn critical_recovery_units_and_vendor_strict_chronyd_are_guarded() {
+    use secure_profiled::advisor::{analyze_unit, AdvisorStrictness, UnitProbeOptions};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let chrony_json = serde_json::json!([
+        {"name": "NoNewPrivileges=", "description": "No new privs", "exposure": "0.2", "set": false},
+        {"name": "ProtectClock=", "description": "Protect clock", "exposure": "0.2", "set": false},
+        {"name": "PrivateDevices=", "description": "Private devices", "exposure": "0.2", "set": false},
+        {"name": "RestrictRealtime=", "description": "Restrict realtime", "exposure": "0.1", "set": false},
+        {"name": "UMask=", "description": "File creation mask", "exposure": "0.1", "set": false},
+        {"name": "ProtectSystem=", "description": "Protect OS tree", "exposure": null, "set": true},
+        {"name": "ProtectHome=", "description": "Protect /home", "exposure": null, "set": true},
+        {"name": "PrivateTmp=", "description": "Private /tmp", "exposure": null, "set": true},
+        {"name": "ProtectKernelTunables=", "description": "Protect tunables", "exposure": null, "set": true},
+        {"name": "ProtectKernelModules=", "description": "Protect modules", "exposure": null, "set": true},
+        {"name": "ProtectKernelLogs=", "description": "Protect kmsg", "exposure": null, "set": true},
+        {"name": "ProtectControlGroups=", "description": "Protect cgroups", "exposure": null, "set": true},
+        {"name": "LockPersonality=", "description": "Lock personality", "exposure": null, "set": true},
+        {"name": "MemoryDenyWriteExecute=", "description": "W^X", "exposure": null, "set": true},
+        {"name": "RestrictNamespaces=", "description": "Restrict namespaces", "exposure": null, "set": true},
+        {"name": "RestrictSUIDSGID=", "description": "Restrict SUID", "exposure": null, "set": true}
+    ])
+    .to_string();
+
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.unit_security_json
+            .insert("chronyd.service".to_string(), chrony_json);
+        let mut props = BTreeMap::new();
+        props.insert("ProtectSystem".to_string(), "strict".to_string());
+        props.insert("NoNewPrivileges".to_string(), "no".to_string());
+        props.insert("DevicePolicy".to_string(), "closed".to_string());
+        st.unit_properties
+            .insert("chronyd.service".to_string(), props);
+    }
+
+    // Profile targeting `emergency.service` or `rescue.service` must fail validation
+    for crit in ["emergency.service", "rescue.service", "dbus.service"] {
+        fs::write(
+            cfg.etc_profiles_dir.join("bad-crit.toml"),
+            format!(
+                "[meta]\nname = \"bad-crit\"\n[services.hardening]\ntargets = [\"{}\"]\n[services.hardening.directives]\nPrivateTmp = true\n",
+                crit
+            ),
+        )
+        .unwrap();
+        assert!(
+            build_loader(&cfg).load_resolved("bad-crit").is_err(),
+            "profile targeting critical unit '{}' must be rejected",
+            crit
+        );
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+
+    // Advisor must refuse analyzing `emergency.service`
+    assert!(analyze_unit(
+        &paths,
+        "emergency.service",
+        AdvisorStrictness::Strict,
+        &UnitProbeOptions::default(),
+    )
+    .await
+    .is_err());
+
+    // Advisor on vendor ProtectSystem=strict `chronyd.service` skips ProtectClock & NoNewPrivileges
+    let rep = analyze_unit(
+        &paths,
+        "chronyd.service",
+        AdvisorStrictness::Strict,
+        &UnitProbeOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!rep.suggestions.iter().any(|s| matches!(
+        s.directive.as_str(),
+        "ProtectClock" | "NoNewPrivileges" | "PrivateDevices" | "RestrictRealtime"
+    )));
+    assert!(rep.suggestions.iter().any(|s| s.directive == "UMask"));
+    assert!(rep
+        .warnings
+        .iter()
+        .any(|w| w.contains("ProtectSystem=strict")));
+    // With 1/5 unhardened controls, estimated exposure is ~2.0 (<= 3.0) -> recommend leaving untouched
+    assert!(rep.recommend_leave_untouched);
+    assert!(rep.rendered_toml_override.contains("leave this vendor unit unmodified"));
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// fail-closed firewalld rollback, posture live-firewall check, and last_transaction
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn failed_firewalld_permanent_rollback_enters_recovery_required() {
+    use secure_profiled::transaction::TransactionOutcome;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    // 1. Apply and confirm `server-hardened` (`ssh` added permanently to `drop`)
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+
+    // 2. Apply `desktop-gaming`, then cause `confirm` to fail in `SysctlBackend` AFTER
+    //    `FirewalldBackend::persist_confirmed` already added `steam-streaming` permanently to `home`,
+    //    while `firewalld_remove_permanent_service("home", "steam-streaming")` also fails during rollback.
+    let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
+
+    let sysctl_dir = cfg.etc_root.join("sysctl.d");
+    fs::set_permissions(&sysctl_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fail_fw_remove_permanent = Some("steam-streaming".to_string());
+    }
+
+    let confirm_res = mgr.confirm(Some(&tx2.transaction_id)).await;
+    // Restore permissions so TempDir cleanup succeeds
+    fs::set_permissions(&sysctl_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        confirm_res.is_err(),
+        "confirm + rollback must fail closed when firewalld permanent revert fails"
+    );
+
+    let state = mgr.load_state().unwrap();
+    assert!(state.recovery_required);
+    let last = state.last_transaction.expect("last_transaction recorded");
+    assert_eq!(last.outcome, TransactionOutcome::RollbackFailed);
+    assert!(last
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("steam-streaming"));
+}
+
+#[tokio::test]
+async fn posture_marks_profile_port_vulnerable_when_missing_from_live_firewalld() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fw_default_zone = "home".to_string();
+        // Profile `desktop-gaming` allows `kdeconnect` (1716), but live firewalld `home` lacks it
+        st.fw_runtime_zones.get_mut("home").unwrap().clear();
+    }
+
+    let loader = build_loader(&cfg);
+    let (gaming, _, _) = loader.load_resolved("desktop-gaming").unwrap();
+
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.listening_ports.insert(1716);
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+
+    let rep = evaluate_posture_report(&paths, Some(&gaming)).await.unwrap();
+    let kde = rep
+        .items
+        .iter()
+        .find(|i| i.subsystem == "ports" && i.key == "tcp/1716")
+        .unwrap();
+    assert_eq!(
+        kde.status,
+        PostureStatus::Vulnerable,
+        "port permitted in profile but absent from live firewalld must not be EXPECTED"
+    );
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// structured audit journal (`history`) & support-bundle verification
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn audit_journal_records_apply_confirm_rollback_and_filters_by_since() {
+    use secure_profiled::audit_log::{parse_since_duration, AuditActor};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+    let loader = build_loader(&cfg);
+
+    let actor = AuditActor {
+        uid: 1000,
+        user: "martin".to_string(),
+        source: "dbus".to_string(),
+    };
+
+    // 1. Apply and confirm `desktop-gaming`
+    let (desk, t1, s1) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx1 = mgr
+        .begin_apply_with_actor(&desk, &t1, s1, Some(30), &actor)
+        .await
+        .unwrap();
+    mgr.confirm_with_actor(Some(&tx1.transaction_id), &actor)
+        .await
+        .unwrap();
+
+    // 2. Apply `server-hardened` and explicitly roll back
+    let (srv, t2, s2) = loader.load_resolved("server-hardened").unwrap();
+    let tx2 = mgr
+        .begin_apply_with_actor(&srv, &t2, s2, Some(60), &actor)
+        .await
+        .unwrap();
+    mgr.rollback_with_actor(Some(&tx2.transaction_id), &actor)
+        .await
+        .unwrap();
+
+    let seven_days = parse_since_duration("7d").unwrap();
+    assert_eq!(seven_days, 7 * 86_400);
+
+    let entries = mgr.read_audit_history(Some(seven_days)).unwrap();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0].action, "apply");
+    assert_eq!(entries[0].profile, "desktop-gaming");
+    assert_eq!(entries[0].uid, 1000);
+    assert_eq!(entries[0].user, "martin");
+    assert_eq!(entries[0].outcome, "success");
+
+    assert_eq!(entries[1].action, "confirm");
+    assert_eq!(entries[1].profile, "desktop-gaming");
+    assert_eq!(entries[1].outcome, "success");
+
+    assert_eq!(entries[2].action, "apply");
+    assert_eq!(entries[2].profile, "server-hardened");
+    assert_eq!(entries[2].outcome, "success");
+
+    assert_eq!(entries[3].action, "rollback");
+    assert_eq!(entries[3].profile, "server-hardened");
+    assert_eq!(entries[3].outcome, "success");
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// v1.1.0-rc.1 P0 regression tests: transaction phase guards, firewalld rollback order,
+// write-ahead manifest, idempotent units/resolved rollback, and empty resolved transition
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn confirm_rejects_snapshotted_transaction_before_runtime_applied() {
+    use secure_profiled::transaction::{ActiveState, PendingTransaction, TransactionPhase};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+
+    // Simulate a transaction still in `Snapshotted` phase (while `apply_runtime` is in progress)
+    let st = ActiveState {
+        pending_transaction: Some(PendingTransaction {
+            transaction_id: "tx-snapshotted-only".to_string(),
+            target_profile: "desktop-gaming".to_string(),
+            target_sha256: "deadbeef".to_string(),
+            timeout_secs: 30,
+            phase: TransactionPhase::Snapshotted,
+        }),
+        ..Default::default()
+    };
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::write(
+        cfg.state_dir.join("state.json"),
+        serde_json::to_string_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    let err = mgr
+        .confirm(Some("tx-snapshotted-only"))
+        .await
+        .expect_err("confirm must reject a transaction still in Snapshotted phase");
+    assert!(
+        err.to_string().contains("Snapshotted"),
+        "unexpected error message: {}",
+        err
+    );
+}
+
+#[tokio::test]
+async fn corrupted_firewalld_manifest_fails_closed() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+    let loader = build_loader(&cfg);
+
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::write(
+        cfg.state_dir.join("firewalld-owned.json"),
+        "{corrupted-json",
+    )
+    .unwrap();
+
+    let (desk, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let err = mgr
+        .begin_apply(&desk, &toml, sha, Some(30))
+        .await
+        .expect_err("corrupted firewalld-owned.json must fail closed");
+    assert!(
+        err.to_string().contains("Corrupted firewalld ownership manifest"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[tokio::test]
+async fn transitioning_to_profile_without_resolved_removes_old_managed_dropin() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+    let loader = build_loader(&cfg);
+
+    // 1. Apply and confirm `base` (configures systemd-resolved)
+    let (base, t1, s1) = loader.load_resolved("base").unwrap();
+    let tx1 = mgr.begin_apply(&base, &t1, s1, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+    let managed_resolved = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
+    assert!(managed_resolved.exists());
+
+    // 2. Create a profile without any `[network.resolved]` settings and confirm it
+    let no_res_toml = r#"
+[meta]
+name = "no-resolved"
+description = "Profile without resolved configuration"
+rollback_timeout = 30
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = 1
+"#;
+    fs::write(cfg.etc_profiles_dir.join("no-resolved.toml"), no_res_toml).unwrap();
+    let (no_res, t2, s2) = loader.load_resolved("no-resolved").unwrap();
+    let tx2 = mgr.begin_apply(&no_res, &t2, s2, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
+
+    assert!(
+        !managed_resolved.exists(),
+        "stale 80-secure-profiled-managed.conf must be removed when new profile omits resolved settings"
+    );
+}
+
+#[tokio::test]
+async fn firewalld_rollback_restores_default_zone_before_removing_services() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    // Enable active remote SSH session so `ssh` is added to `drop` during `server-hardened`
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.has_remote_ssh_session = true;
+    }
+
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+
+    // Clear recorded events before rollback so we inspect exact rollback ordering
+    host.inner.lock().unwrap().fw_events.clear();
+    mgr.rollback(Some(&tx1.transaction_id)).await.unwrap();
+
+    let events = host.inner.lock().unwrap().fw_events.clone();
+    let zone_idx = events
+        .iter()
+        .position(|e| e == "set_default_zone:FedoraWorkstation")
+        .expect("default zone must be restored");
+    if let Some(rem_idx) = events
+        .iter()
+        .position(|e| e == "remove_runtime:drop:ssh")
+    {
+        assert!(
+            zone_idx < rem_idx,
+            "default zone must be restored BEFORE removing ssh from drop: {:?}",
+            events
+        );
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// v1.1.0-rc.3 P1/P2 regression tests: parent meta.name enforcement, manually opened firewall
+// service vs active profile, and global resolved drop-in ordering + /dev/null masks
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn enforce_rejects_renamed_signed_parent_profile() {
+    use secure_profiled::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+
+    let (_tmp, mut cfg, _host) = setup_host_env();
+    cfg.signature_policy = SignaturePolicy::Enforce;
+
+    let priv_key = cfg.state_dir.join("signing.key");
+    let pub_key = cfg.trusted_keys_dir.join("admin.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+
+    // Sign `desktop-gaming` legitimately, then copy both `.toml` and `.toml.sig` to `base.toml`
+    // in `etc_profiles_dir` to attempt a signed-parent substitution attack.
+    let desk_src = cfg.profiles_dir.join("desktop-gaming.toml");
+    let desk_copy = cfg.etc_profiles_dir.join("desktop-gaming.toml");
+    fs::copy(&desk_src, &desk_copy).unwrap();
+    let sig_copy = sign_profile_file(&desk_copy, &priv_key).unwrap();
+
+    fs::copy(&desk_copy, cfg.etc_profiles_dir.join("base.toml")).unwrap();
+    fs::copy(&sig_copy, cfg.etc_profiles_dir.join("base.toml.sig")).unwrap();
+
+    // Sign child `cis-server-l1`
+    let srv_src = cfg.profiles_dir.join("cis-server-l1.toml");
+    let srv_copy = cfg.etc_profiles_dir.join("cis-server-l1.toml");
+    fs::copy(&srv_src, &srv_copy).unwrap();
+    sign_profile_file(&srv_copy, &priv_key).unwrap();
+
+    let loader = build_loader(&cfg);
+    let err = loader
+        .load_resolved("cis-server-l1")
+        .expect_err("renamed signed parent profile must be rejected");
+    assert!(
+        err.to_string().contains("meta.name"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[tokio::test]
+async fn posture_marks_manually_opened_firewall_port_vulnerable_when_not_in_profile() {
+    use secure_profiled::posture::{evaluate_posture_report, PostureStatus};
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    let (base, t1, s1) = loader.load_resolved("base").unwrap();
+    let tx1 = mgr.begin_apply(&base, &t1, s1, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+
+    // Manually open `http` in firewalld runtime zone `public` without adding it to `base.toml`
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fw_runtime_zones
+            .entry("public".to_string())
+            .or_default()
+            .insert("http".to_string());
+        st.listening_ports.insert(80);
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let rep = evaluate_posture_report(&paths, Some(&base)).await.unwrap();
+    let http_item = rep
+        .items
+        .iter()
+        .find(|i| i.subsystem == "ports" && i.key == "tcp/80")
+        .expect("tcp/80 present");
+    assert_eq!(http_item.status, PostureStatus::Vulnerable);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// v1.1.0-rc.5 regression tests: idempotent retry after failed rollback reload,
+// advisor --probe failure recovery, concurrent audit.jsonl rotation, and live unit property drift
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn units_and_resolved_rollback_retry_is_idempotent_after_failed_reload() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    let unit_dir = cfg.etc_root.join("systemd/system");
+    fs::create_dir_all(&unit_dir).unwrap();
+    fs::write(unit_dir.join("nginx.service"), "").unwrap();
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+
+    // Simulate `systemctl daemon-reload` failing during the first rollback attempt
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fail_systemctl_subcommand = Some("daemon-reload".to_string());
+    }
+    let err = mgr
+        .rollback(Some(&tx.transaction_id))
+        .await
+        .expect_err("first rollback must fail on daemon-reload and enter RECOVERY_REQUIRED");
+    assert!(err.to_string().contains("RECOVERY_REQUIRED"));
+    assert!(mgr.load_state().unwrap().recovery_required);
+
+    // Clear the transient systemctl fault and retry rollback: even though the drop-in files
+    // were already unlinked during attempt #1, dirty markers must trigger daemon-reload + restart.
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fail_systemctl_subcommand = None;
+        st.systemctl_calls.clear();
+    }
+    mgr.rollback(Some(&tx.transaction_id))
+        .await
+        .expect("second rollback retry must succeed and clear RECOVERY_REQUIRED");
+    assert!(!mgr.load_state().unwrap().recovery_required);
+
+    let calls = host.inner.lock().unwrap().systemctl_calls.clone();
+    assert!(
+        calls.iter().any(|c| c == &vec!["daemon-reload".to_string()]),
+        "retry must still run daemon-reload: {:?}",
+        calls
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == &vec!["try-restart".to_string(), "nginx.service".to_string()]),
+        "retry must still restart nginx.service via units-dirty marker: {:?}",
+        calls
+    );
+}
+
+#[tokio::test]
+async fn concurrent_audit_log_rotation_preserves_all_entries() {
+    use secure_profiled::audit_log::{AuditActor, AuditLogger};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().to_path_buf();
+
+    // Seed audit.jsonl just below the 2 MiB rotation threshold
+    let seed_logger = AuditLogger::new(state_dir.clone());
+    let actor = AuditActor {
+        uid: 1000,
+        user: "martin".to_string(),
+        source: "test".to_string(),
+    };
+    let big_detail = "x".repeat(4000);
+    for _ in 0..520 {
+        seed_logger
+            .try_append(&actor, "audit", "base", None, "success", Some(big_detail.clone()))
+            .unwrap();
+    }
+
+    // Spawn two concurrent tasks that push the log past 2 MiB simultaneously
+    let d1 = state_dir.clone();
+    let d2 = state_dir.clone();
+    let t1 = tokio::spawn(async move {
+        let l = AuditLogger::new(d1);
+        let a = AuditActor {
+            uid: 1000,
+            user: "worker1".to_string(),
+            source: "dbus".to_string(),
+        };
+        for i in 0..25 {
+            l.try_append(&a, "apply", "base", None, "success", Some(format!("w1-{}", i)))
+                .unwrap();
+        }
+    });
+    let t2 = tokio::spawn(async move {
+        let l = AuditLogger::new(d2);
+        let a = AuditActor {
+            uid: 0,
+            user: "worker2".to_string(),
+            source: "offline-cli".to_string(),
+        };
+        for i in 0..25 {
+            l.try_append(&a, "confirm", "base", None, "success", Some(format!("w2-{}", i)))
+                .unwrap();
+        }
+    });
+    t1.await.unwrap();
+    t2.await.unwrap();
+
+    let entries = seed_logger.read_entries(None).unwrap();
+    let w1_count = entries.iter().filter(|e| e.user == "worker1").count();
+    let w2_count = entries.iter().filter(|e| e.user == "worker2").count();
+    assert_eq!(w1_count, 25);
+    assert_eq!(w2_count, 25);
+}
+
+#[tokio::test]
+async fn units_audit_detects_live_property_override_by_higher_priority_dropin() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    let unit_dir = cfg.etc_root.join("systemd/system");
+    fs::create_dir_all(&unit_dir).unwrap();
+    fs::write(unit_dir.join("nginx.service"), "").unwrap();
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    // Simulate a later 90-local.conf drop-in overriding `ProtectSystem=no` on `nginx.service`
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.unit_properties
+            .entry("nginx.service".to_string())
+            .or_default()
+            .insert("ProtectSystem".to_string(), "no".to_string());
+    }
+
+    let items = mgr.audit(&srv).await.unwrap();
+    let drift_item = items
+        .iter()
+        .find(|i| i.subsystem == "systemd-units" && i.key == "nginx.service:ProtectSystem")
+        .expect("live ProtectSystem drift must be reported");
+    assert!(!drift_item.compliant);
+    assert_eq!(drift_item.actual, "no");
+}
+
+
+#[test]
+fn ipv4_mapped_ipv6_loopback_addr_is_classified_as_loopback() {
+    let addr: std::net::Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
+    assert!(addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+    let ext: std::net::Ipv6Addr = "::ffff:192.0.2.10".parse().unwrap();
+    assert!(!ext.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+}
+
+
+#[test]
+fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
+    use secure_profiled::signing::{
+        generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, mut cfg, _host) = setup_host_env();
+    // Simulate a read-only /usr/lib/secure-profiled/profiles directory
+    let ro_vendor = tmp.path().join("ro-usr-profiles");
+    fs::create_dir_all(&ro_vendor).unwrap();
+    fs::copy(cfg.profiles_dir.join("base.toml"), ro_vendor.join("base.toml")).unwrap();
+    fs::copy(
+        cfg.profiles_dir.join("desktop-gaming.toml"),
+        ro_vendor.join("desktop-gaming.toml"),
+    )
+    .unwrap();
+    fs::set_permissions(&ro_vendor, fs::Permissions::from_mode(0o555)).unwrap();
+
+    cfg.profiles_dir = ro_vendor.clone();
+    cfg.signatures_dir = tmp.path().join("etc-signatures");
+    cfg.signature_policy = SignaturePolicy::Enforce;
+
+    let priv_key = cfg.state_dir.join("signing.key");
+    let pub_key = cfg.trusted_keys_dir.join("admin.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+
+    // Sign both vendor profiles into `/etc/secure-profiled/signatures/` without writing to `/usr`
+    sign_profile_to_sig_path(
+        &ro_vendor.join("base.toml"),
+        &priv_key,
+        &cfg.signatures_dir.join("base.toml.sig"),
+    )
+    .unwrap();
+    sign_profile_to_sig_path(
+        &ro_vendor.join("desktop-gaming.toml"),
+        &priv_key,
+        &cfg.signatures_dir.join("desktop-gaming.toml.sig"),
+    )
+    .unwrap();
+
+    let loader = build_loader(&cfg);
+    let rep = loader.verify_profile_signatures("desktop-gaming").unwrap();
+    assert!(rep.verified);
+    assert!(loader.load_resolved("desktop-gaming").is_ok());
+
+    // Restore permissions so TempDir cleanup succeeds
+    fs::set_permissions(&ro_vendor, fs::Permissions::from_mode(0o755)).unwrap();
 }

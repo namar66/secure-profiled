@@ -4,13 +4,12 @@ use super::{
 };
 use crate::profile::{resolve_installed_units, Profile};
 use crate::validation::is_additive_list_directive;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use tracing::warn;
 
 pub struct SystemdUnitsBackend;
 
@@ -45,6 +44,13 @@ impl SystemdUnitsBackend {
                 toml::Value::Array(arr) => arr
                     .iter()
                     .filter_map(|v| v.as_str())
+                    .map(|item| {
+                        if item.chars().any(char::is_whitespace) {
+                            format!("\"{}\"", item.replace('\\', "\\\\").replace('"', "\\\""))
+                        } else {
+                            item.to_string()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(" "),
                 other => other.to_string(),
@@ -88,6 +94,39 @@ impl SystemdUnitsBackend {
         units
     }
 
+    fn dirty_marker_path(paths: &SystemPaths) -> std::path::PathBuf {
+        paths.state_dir.join("units-dirty.json")
+    }
+
+    fn record_dirty_units(paths: &SystemPaths, units: &[String]) -> Result<()> {
+        if units.is_empty() {
+            return Ok(());
+        }
+        let mut set: BTreeSet<String> = fs::read_to_string(Self::dirty_marker_path(paths))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        for u in units {
+            set.insert(u.clone());
+        }
+        let list: Vec<String> = set.into_iter().collect();
+        atomic_write_synced(
+            &Self::dirty_marker_path(paths),
+            &serde_json::to_string(&list)?,
+        )
+    }
+
+    fn load_dirty_units(paths: &SystemPaths) -> Vec<String> {
+        fs::read_to_string(Self::dirty_marker_path(paths))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn clear_dirty_units(paths: &SystemPaths) {
+        fs::remove_file(Self::dirty_marker_path(paths)).ok();
+    }
+
     async fn daemon_reload(paths: &SystemPaths) -> Result<()> {
         if paths.dry_run_mode {
             return Ok(());
@@ -122,9 +161,11 @@ impl SystemdUnitsBackend {
                 .run_systemctl(&["reset-failed", "--quiet", unit])
                 .await
                 .ok();
+            // Use `try-restart` (not `try-reload-or-restart`): sandboxing directives only take
+            // effect across a fresh `exec()`, whereas `reload` merely sends SIGHUP.
             paths
                 .ops
-                .run_systemctl(&["try-reload-or-restart", unit])
+                .run_systemctl(&["try-restart", unit])
                 .await?;
         }
         Ok(())
@@ -178,15 +219,16 @@ impl SubsystemBackend for SystemdUnitsBackend {
 
     async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>> {
         let mut items = Vec::new();
-        for (unit, expected) in Self::resolved_targets(profile, paths) {
+        let targets = Self::resolved_targets(profile, paths);
+        for (unit, expected) in &targets {
             let etc_dropin = paths
                 .etc_root
                 .join(format!("systemd/system/{}.d/{}", unit, MANAGED_NAME));
             let actual = fs::read_to_string(&etc_dropin).unwrap_or_default();
-            let ok = actual == expected;
+            let ok = &actual == expected;
             items.push(AuditItem {
                 subsystem: "systemd-units".to_string(),
-                key: unit,
+                key: unit.clone(),
                 status: if ok {
                     AuditStatus::Pass
                 } else {
@@ -201,6 +243,75 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 },
                 note: None,
             });
+        }
+        for existing_unit in Self::find_existing_managed_units(&paths.etc_root) {
+            if !targets.contains_key(&existing_unit) {
+                items.push(AuditItem {
+                    subsystem: "systemd-units".to_string(),
+                    key: existing_unit,
+                    status: AuditStatus::Drift,
+                    compliant: false,
+                    expected: "<no managed drop-in>".to_string(),
+                    actual: "stale managed drop-in present".to_string(),
+                    note: Some("Unit is not targeted by the active profile".to_string()),
+                });
+            }
+        }
+
+        if !paths.dry_run_mode {
+            for unit in targets.keys() {
+                let mut effective = profile.services.hardening.directives.clone();
+                if let Some(ov) = profile.services.overrides.get(unit) {
+                    effective.extend(ov.clone());
+                }
+                let tracked_keys: Vec<&str> = ["ProtectSystem", "NoNewPrivileges", "ProtectHome", "PrivateTmp"]
+                    .iter()
+                    .copied()
+                    .filter(|k| effective.contains_key(*k))
+                    .collect();
+                if tracked_keys.is_empty() {
+                    continue;
+                }
+                if let Ok(live_props) = paths.ops.query_unit_properties(unit, &tracked_keys).await {
+                    for k in tracked_keys {
+                        let Some(live_val) = live_props.get(k) else {
+                            continue;
+                        };
+                        if live_val.is_empty() {
+                            continue;
+                        }
+                        let exp_str = match &effective[k] {
+                            toml::Value::Boolean(b) => if *b { "yes" } else { "no" }.to_string(),
+                            toml::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                                "true" | "1" | "on" | "yes" => "yes".to_string(),
+                                "false" | "0" | "off" | "no" => "no".to_string(),
+                                _ => s.clone(),
+                            },
+                            other => other.to_string(),
+                        };
+                        let live_lower = live_val.trim().to_ascii_lowercase();
+                        let live_norm = match live_lower.as_str() {
+                            "true" | "1" | "on" | "yes" => "yes",
+                            "false" | "0" | "off" | "no" => "no",
+                            other => other,
+                        };
+                        if live_norm != exp_str.to_ascii_lowercase() {
+                            items.push(AuditItem {
+                                subsystem: "systemd-units".to_string(),
+                                key: format!("{}:{}", unit, k),
+                                status: AuditStatus::Drift,
+                                compliant: false,
+                                expected: exp_str,
+                                actual: live_val.clone(),
+                                note: Some(
+                                    "Effective systemd unit property overridden by a higher-priority drop-in"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
         Ok(items)
     }
@@ -232,9 +343,9 @@ impl SubsystemBackend for SystemdUnitsBackend {
             previous_units,
             new_units,
         };
-        fs::write(
-            snap_dir.join("units-manifest.json"),
-            serde_json::to_string_pretty(&snap)?,
+        atomic_write_synced(
+            &snap_dir.join("units-manifest.json"),
+            &serde_json::to_string_pretty(&snap)?,
         )?;
         Ok(())
     }
@@ -259,12 +370,14 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 .ok()
                 .as_deref()
                 == Some(content.as_str());
+            Self::record_dirty_units(paths, std::slice::from_ref(&unit))?;
             atomic_write_synced(&run_dropin, &content)?;
             if !already_active {
                 affected.push(unit);
             }
         }
         Self::daemon_reload_and_restart(paths, &affected).await?;
+        Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
     }
 
@@ -288,7 +401,9 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 .run_root
                 .join(format!("systemd/system/{}.d/{}", unit, PENDING_NAME));
             if run_dropin.exists() {
-                fs::remove_file(&run_dropin).ok();
+                fs::remove_file(&run_dropin).with_context(|| {
+                    format!("Failed removing pending drop-in {}", run_dropin.display())
+                })?;
                 if let Some(parent) = run_dropin.parent() {
                     fs::remove_dir(parent).ok();
                 }
@@ -304,7 +419,10 @@ impl SubsystemBackend for SystemdUnitsBackend {
                         .etc_root
                         .join(format!("systemd/system/{}.d/{}", old_unit, MANAGED_NAME));
                     if old_dropin.exists() {
-                        fs::remove_file(&old_dropin).ok();
+                        Self::record_dirty_units(paths, std::slice::from_ref(&old_unit))?;
+                        fs::remove_file(&old_dropin).with_context(|| {
+                            format!("Failed removing stale drop-in {}", old_dropin.display())
+                        })?;
                         if let Some(parent) = old_dropin.parent() {
                             fs::remove_dir(parent).ok();
                         }
@@ -317,9 +435,8 @@ impl SubsystemBackend for SystemdUnitsBackend {
         if !targets.is_empty() || !affected.is_empty() {
             Self::daemon_reload(paths).await?;
         }
-        if let Err(e) = Self::restart_units(paths, &affected).await {
-            warn!("Non-fatal unit reload/restart warning during confirm: {}", e);
-        }
+        Self::restart_units(paths, &affected).await?;
+        Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
     }
 
@@ -329,7 +446,9 @@ impl SubsystemBackend for SystemdUnitsBackend {
             return Ok(BackendOutcome::default());
         }
         let snap: UnitsSnapshot = serde_json::from_str(&fs::read_to_string(manifest_path)?)?;
-        let mut affected: Vec<String> = Vec::new();
+        let mut units_to_reload: BTreeSet<String> = Self::load_dirty_units(paths)
+            .into_iter()
+            .collect();
 
         for unit in &snap.new_units {
             let run_dropin = paths
@@ -340,7 +459,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 if let Some(parent) = run_dropin.parent() {
                     fs::remove_dir(parent).ok();
                 }
-                affected.push(unit.clone());
+                units_to_reload.insert(unit.clone());
             }
             if !snap.previous_units.contains(unit) {
                 let etc_dropin = paths
@@ -351,9 +470,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
                     if let Some(parent) = etc_dropin.parent() {
                         fs::remove_dir(parent).ok();
                     }
-                    if !affected.contains(unit) {
-                        affected.push(unit.clone());
-                    }
+                    units_to_reload.insert(unit.clone());
                 }
             }
         }
@@ -370,14 +487,17 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 if current.as_deref() != Some(original.as_str()) {
                     atomic_write_synced(&etc_dropin, &original)?;
                     relabel_if_selinux(paths, &etc_dropin).await;
-                    if !affected.contains(unit) {
-                        affected.push(unit.clone());
-                    }
+                    units_to_reload.insert(unit.clone());
                 }
             }
         }
 
-        Self::daemon_reload_and_restart(paths, &affected).await?;
+        let affected: Vec<String> = units_to_reload.into_iter().collect();
+        if !affected.is_empty() {
+            Self::record_dirty_units(paths, &affected)?;
+            Self::daemon_reload_and_restart(paths, &affected).await?;
+        }
+        Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
     }
 }

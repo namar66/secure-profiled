@@ -9,6 +9,7 @@
   const manager = dbus.proxy(IFACE, OBJ_PATH);
 
   let latestPosture = null;
+  let currentPendingTxId = "";
 
   const adminPerm = cockpit.permission({ admin: true });
 
@@ -117,11 +118,13 @@
       const txCard = document.getElementById("pending-tx-card");
       if (status.pending_transaction) {
         const tx = status.pending_transaction;
+        currentPendingTxId = tx.transaction_id || "";
         txCard.classList.remove("hidden");
         document.getElementById("tx-summary").textContent =
           "Profile '" + tx.target_profile + "' applied to runtime (tx: " +
           tx.transaction_id + ", timeout: " + tx.timeout_secs + "s). Confirm to persist to /etc.";
       } else {
+        currentPendingTxId = "";
         txCard.classList.add("hidden");
       }
 
@@ -141,8 +144,10 @@
       }
 
       const s = latestPosture.summary;
-      document.getElementById("baseline-score").textContent = s.baseline_score + " / 100";
-      document.getElementById("profile-score").textContent = s.profile_score + " / 100";
+      document.getElementById("baseline-score").textContent =
+        s.baseline_score !== null && s.baseline_score !== undefined ? s.baseline_score + " / 100" : "N/A";
+      document.getElementById("profile-score").textContent =
+        s.profile_score !== null && s.profile_score !== undefined ? s.profile_score + " / 100" : "N/A";
       document.getElementById("posture-counts").textContent =
         s.secured + " secured, " + s.expected + " expected, " + s.vulnerable + " vulnerable";
 
@@ -224,7 +229,7 @@
   document.getElementById("btn-confirm").addEventListener("click", async () => {
     clearBanner();
     try {
-      const active = await manager.Confirm("");
+      const active = await manager.Confirm(currentPendingTxId);
       showBanner("Confirmed and persisted profile '" + active + "' to /etc.", true);
       await refreshAll();
     } catch (err) {
@@ -235,7 +240,7 @@
   document.getElementById("btn-rollback").addEventListener("click", async () => {
     clearBanner();
     try {
-      const txId = await manager.Rollback("");
+      const txId = await manager.Rollback(currentPendingTxId);
       showBanner("Rolled back transaction " + txId + ".", true);
       await refreshAll();
     } catch (err) {

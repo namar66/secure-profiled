@@ -1,4 +1,4 @@
-use crate::signing::{enforce_policy_on_loaded, SignaturePolicy, VerificationReport};
+use crate::signing::{enforce_policy_on_loaded_with_sig_dirs, SignaturePolicy, VerificationReport};
 use crate::validation::validate_profile;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -192,6 +192,7 @@ pub struct HealthChecksConfig {
 pub struct ProfileLoader {
     search_dirs: Vec<PathBuf>,
     trusted_key_dirs: Vec<PathBuf>,
+    signature_dirs: Vec<PathBuf>,
     signature_policy: SignaturePolicy,
 }
 
@@ -200,6 +201,7 @@ impl ProfileLoader {
         Self {
             search_dirs,
             trusted_key_dirs: Vec::new(),
+            signature_dirs: Vec::new(),
             signature_policy: SignaturePolicy::Off,
         }
     }
@@ -209,9 +211,24 @@ impl ProfileLoader {
         trusted_key_dirs: Vec<PathBuf>,
         signature_policy: SignaturePolicy,
     ) -> Self {
+        Self::with_signing_and_sig_dirs(
+            search_dirs,
+            trusted_key_dirs,
+            Vec::new(),
+            signature_policy,
+        )
+    }
+
+    pub fn with_signing_and_sig_dirs(
+        search_dirs: Vec<PathBuf>,
+        trusted_key_dirs: Vec<PathBuf>,
+        signature_dirs: Vec<PathBuf>,
+        signature_policy: SignaturePolicy,
+    ) -> Self {
         Self {
             search_dirs,
             trusted_key_dirs,
+            signature_dirs,
             signature_policy,
         }
     }
@@ -242,11 +259,12 @@ impl ProfileLoader {
                 }
             }
         }
-        enforce_policy_on_loaded(
+        enforce_policy_on_loaded_with_sig_dirs(
             name,
             &loaded_files,
             SignaturePolicy::Enforce,
             &self.trusted_key_dirs,
+            &self.signature_dirs,
         )
     }
 
@@ -316,11 +334,12 @@ impl ProfileLoader {
             }
         }
 
-        enforce_policy_on_loaded(
+        enforce_policy_on_loaded_with_sig_dirs(
             name,
             &loaded_files,
             self.signature_policy,
             &self.trusted_key_dirs,
+            &self.signature_dirs,
         )?;
 
         let mut profile: Profile = merged_value
@@ -375,6 +394,18 @@ impl ProfileLoader {
             .with_context(|| format!("Profile {} is not valid UTF-8", path.display()))?;
         let child_val: toml::Value = toml::from_str(raw)
             .with_context(|| format!("Failed to parse TOML in {}", path.display()))?;
+        let layer_meta_name = child_val
+            .get("meta")
+            .and_then(|m| m.get("name"))
+            .and_then(|n| n.as_str());
+        if layer_meta_name != Some(name) {
+            bail!(
+                "Profile file '{}' declares meta.name = '{}'; expected '{}'",
+                path.display(),
+                layer_meta_name.unwrap_or("<missing>"),
+                name
+            );
+        }
         loaded_files.push((path, bytes));
 
         let parent_name = child_val

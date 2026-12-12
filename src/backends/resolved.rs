@@ -3,7 +3,7 @@ use super::{
     SubsystemBackend, SystemPaths,
 };
 use crate::profile::Profile;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use std::fs;
 use std::path::Path;
@@ -43,6 +43,23 @@ impl ResolvedBackend {
         lines.join("\n") + "\n"
     }
 
+    fn dirty_marker_path(paths: &SystemPaths) -> std::path::PathBuf {
+        paths.state_dir.join("resolved-dirty.flag")
+    }
+
+    fn mark_dirty(paths: &SystemPaths) -> Result<()> {
+        atomic_write_synced(&Self::dirty_marker_path(paths), "1
+")
+    }
+
+    fn is_dirty(paths: &SystemPaths) -> bool {
+        Self::dirty_marker_path(paths).exists()
+    }
+
+    fn clear_dirty(paths: &SystemPaths) {
+        fs::remove_file(Self::dirty_marker_path(paths)).ok();
+    }
+
     async fn is_available(paths: &SystemPaths) -> bool {
         if paths.dry_run_mode {
             return true;
@@ -79,7 +96,19 @@ impl SubsystemBackend for ResolvedBackend {
 
     async fn diff(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<DiffItem>> {
         let mut items = Vec::new();
+        let etc_file = paths.etc_root.join(MANAGED_REL);
+        let current_content = fs::read_to_string(&etc_file).unwrap_or_default();
+
         if !Self::has_any_setting(profile) {
+            if !current_content.is_empty() {
+                items.push(DiffItem {
+                    subsystem: "resolved".to_string(),
+                    key: MANAGED_REL.to_string(),
+                    current: "<existing drop-in>".to_string(),
+                    target: "<will be removed>".to_string(),
+                    shadowed_by: None,
+                });
+            }
             return Ok(items);
         }
         if !Self::is_available(paths).await {
@@ -98,9 +127,6 @@ impl SubsystemBackend for ResolvedBackend {
         }
 
         let target_content = Self::render(profile);
-        let etc_file = paths.etc_root.join(MANAGED_REL);
-        let current_content = fs::read_to_string(&etc_file).unwrap_or_default();
-
         if current_content != target_content {
             items.push(DiffItem {
                 subsystem: "resolved".to_string(),
@@ -118,7 +144,19 @@ impl SubsystemBackend for ResolvedBackend {
     }
 
     async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>> {
+        let etc_file = paths.etc_root.join(MANAGED_REL);
         if !Self::has_any_setting(profile) {
+            if etc_file.exists() {
+                return Ok(vec![AuditItem {
+                    subsystem: "resolved".to_string(),
+                    key: MANAGED_REL.to_string(),
+                    status: AuditStatus::Drift,
+                    compliant: false,
+                    expected: "<no managed drop-in>".to_string(),
+                    actual: "stale managed drop-in present".to_string(),
+                    note: Some("Active profile does not configure systemd-resolved".to_string()),
+                }]);
+            }
             return Ok(Vec::new());
         }
         if !Self::is_available(paths).await {
@@ -144,7 +182,6 @@ impl SubsystemBackend for ResolvedBackend {
         }
 
         let expected = Self::render(profile);
-        let etc_file = paths.etc_root.join(MANAGED_REL);
         let actual = fs::read_to_string(&etc_file).unwrap_or_default();
         let file_ok = actual == expected;
         let mut items = vec![AuditItem {
@@ -208,19 +245,21 @@ impl SubsystemBackend for ResolvedBackend {
         paths: &SystemPaths,
         snap_dir: &Path,
     ) -> Result<()> {
-        if Self::has_any_setting(profile) && !Self::is_available(paths).await {
-            if profile.network.resolved.required {
-                bail!(
-                    "Profile '{}' requires systemd-resolved.service, which is not active",
-                    profile.meta.name
-                );
-            }
-            return Ok(());
+        if Self::has_any_setting(profile)
+            && profile.network.resolved.required
+            && !Self::is_available(paths).await
+        {
+            bail!(
+                "Profile '{}' requires systemd-resolved.service, which is not active",
+                profile.meta.name
+            );
         }
+        // Always snapshot existing `/etc` drop-in and write a marker so rollback is idempotent
         let etc_file = paths.etc_root.join(MANAGED_REL);
         if etc_file.exists() {
             fs::copy(&etc_file, snap_dir.join("resolved-etc.conf"))?;
         }
+        atomic_write_synced(&snap_dir.join("resolved-snapshot.flag"), "1\n")?;
         Ok(())
     }
 
@@ -230,7 +269,19 @@ impl SubsystemBackend for ResolvedBackend {
         paths: &SystemPaths,
         _timeout_secs: u64,
     ) -> Result<BackendOutcome> {
+        let run_pending = paths.run_root.join(PENDING_REL);
         if !Self::has_any_setting(profile) {
+            if run_pending.exists() {
+                fs::remove_file(&run_pending).with_context(|| {
+                    format!("Failed removing pending drop-in {}", run_pending.display())
+                })?;
+                if let Some(parent) = run_pending.parent() {
+                    fs::remove_dir(parent).ok();
+                }
+                if Self::is_available(paths).await {
+                    Self::reload_resolved(paths).await?;
+                }
+            }
             return Ok(BackendOutcome::default());
         }
         if !Self::is_available(paths).await {
@@ -246,9 +297,10 @@ impl SubsystemBackend for ResolvedBackend {
             );
             return Ok(BackendOutcome::default());
         }
-        let run_pending = paths.run_root.join(PENDING_REL);
+        Self::mark_dirty(paths)?;
         atomic_write_synced(&run_pending, &Self::render(profile))?;
         Self::reload_resolved(paths).await?;
+        Self::clear_dirty(paths);
         Ok(BackendOutcome::default())
     }
 
@@ -258,9 +310,35 @@ impl SubsystemBackend for ResolvedBackend {
         paths: &SystemPaths,
         _snap_dir: &Path,
     ) -> Result<BackendOutcome> {
+        let etc_file = paths.etc_root.join(MANAGED_REL);
+        let run_pending = paths.run_root.join(PENDING_REL);
+
         if !Self::has_any_setting(profile) {
+            let mut changed = false;
+            if run_pending.exists() {
+                fs::remove_file(&run_pending).with_context(|| {
+                    format!("Failed removing pending drop-in {}", run_pending.display())
+                })?;
+                if let Some(parent) = run_pending.parent() {
+                    fs::remove_dir(parent).ok();
+                }
+                changed = true;
+            }
+            if etc_file.exists() {
+                fs::remove_file(&etc_file).with_context(|| {
+                    format!("Failed removing stale managed drop-in {}", etc_file.display())
+                })?;
+                if let Some(parent) = etc_file.parent() {
+                    fs::remove_dir(parent).ok();
+                }
+                changed = true;
+            }
+            if changed && Self::is_available(paths).await {
+                Self::reload_resolved(paths).await?;
+            }
             return Ok(BackendOutcome::default());
         }
+
         if !Self::is_available(paths).await {
             if profile.network.resolved.required {
                 bail!(
@@ -270,13 +348,13 @@ impl SubsystemBackend for ResolvedBackend {
             }
             return Ok(BackendOutcome::default());
         }
-        let etc_file = paths.etc_root.join(MANAGED_REL);
         atomic_write_synced(&etc_file, &Self::render(profile))?;
         relabel_if_selinux(paths, &etc_file).await;
 
-        let run_pending = paths.run_root.join(PENDING_REL);
         if run_pending.exists() {
-            fs::remove_file(&run_pending).ok();
+            fs::remove_file(&run_pending).with_context(|| {
+                format!("Failed removing pending drop-in {}", run_pending.display())
+            })?;
             if let Some(parent) = run_pending.parent() {
                 fs::remove_dir(parent).ok();
             }
@@ -286,18 +364,23 @@ impl SubsystemBackend for ResolvedBackend {
     }
 
     async fn rollback(&self, paths: &SystemPaths, snap_dir: &Path) -> Result<BackendOutcome> {
+        let snap_flag = snap_dir.join("resolved-snapshot.flag");
+        let etc_bak = snap_dir.join("resolved-etc.conf");
+        if !snap_flag.exists() && !etc_bak.exists() {
+            return Ok(BackendOutcome::default());
+        }
+
+        let mut changed = Self::is_dirty(paths);
         let run_pending = paths.run_root.join(PENDING_REL);
-        let had_pending = run_pending.exists();
-        if had_pending {
+        if run_pending.exists() {
             fs::remove_file(&run_pending)?;
             if let Some(parent) = run_pending.parent() {
                 fs::remove_dir(parent).ok();
             }
+            changed = true;
         }
 
         let etc_file = paths.etc_root.join(MANAGED_REL);
-        let etc_bak = snap_dir.join("resolved-etc.conf");
-        let mut changed = had_pending;
         if etc_bak.exists() {
             let orig = fs::read_to_string(&etc_bak)?;
             if fs::read_to_string(&etc_file).ok().as_deref() != Some(orig.as_str()) {
@@ -314,8 +397,12 @@ impl SubsystemBackend for ResolvedBackend {
         }
 
         if changed {
-            Self::reload_resolved(paths).await?;
+            Self::mark_dirty(paths)?;
+            if Self::is_available(paths).await {
+                Self::reload_resolved(paths).await?;
+            }
         }
+        Self::clear_dirty(paths);
         Ok(BackendOutcome::default())
     }
 }

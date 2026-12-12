@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -170,8 +170,13 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
             .collect();
         entries.sort();
         for path in entries {
-            let raw = fs::read_to_string(&path)
-                .with_context(|| format!("Failed reading public key {}", path.display()))?;
+            let raw = match fs::read_to_string(&path) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("Skipping unreadable public key {}: {}", path.display(), e);
+                    continue;
+                }
+            };
             let Some(hex_str) = raw
                 .lines()
                 .map(str::trim)
@@ -179,16 +184,21 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
             else {
                 continue;
             };
-            let bytes = decode_hex(hex_str)
-                .with_context(|| format!("Invalid hex in public key {}", path.display()))?;
-            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-                anyhow::anyhow!(
-                    "Ed25519 public key in {} must be 32 bytes (64 hex chars)",
+            let Ok(bytes) = decode_hex(hex_str) else {
+                warn!("Skipping public key {} with invalid hex encoding", path.display());
+                continue;
+            };
+            let Ok(arr) = <[u8; 32]>::try_from(bytes) else {
+                warn!(
+                    "Skipping public key {}: Ed25519 key must be 32 bytes (64 hex chars)",
                     path.display()
-                )
-            })?;
-            let vk = VerifyingKey::from_bytes(&arr)
-                .with_context(|| format!("Invalid Ed25519 curve point in {}", path.display()))?;
+                );
+                continue;
+            };
+            let Ok(vk) = VerifyingKey::from_bytes(&arr) else {
+                warn!("Skipping public key {}: invalid Ed25519 curve point", path.display());
+                continue;
+            };
             keys.push(TrustedKey {
                 key_id: key_fingerprint(&vk),
                 source_file: path,
@@ -200,6 +210,14 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
 }
 
 pub fn sign_profile_file(toml_path: &Path, priv_key_path: &Path) -> Result<PathBuf> {
+    sign_profile_to_sig_path(toml_path, priv_key_path, &sig_path_for(toml_path))
+}
+
+pub fn sign_profile_to_sig_path(
+    toml_path: &Path,
+    priv_key_path: &Path,
+    sig_file: &Path,
+) -> Result<PathBuf> {
     let sk = load_signing_key(priv_key_path)?;
     let vk = sk.verifying_key();
     let payload = fs::read(toml_path)
@@ -219,10 +237,23 @@ pub fn sign_profile_file(toml_path: &Path, priv_key_path: &Path) -> Result<PathB
         signature_hex: encode_hex(&sig.to_bytes()),
     };
 
-    let sig_file = sig_path_for(toml_path);
-    fs::write(&sig_file, serde_json::to_string_pretty(&detached)? + "\n")
+    crate::backends::atomic_write_synced(sig_file, &(serde_json::to_string_pretty(&detached)? + "\n"))
         .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
-    Ok(sig_file)
+    Ok(sig_file.to_path_buf())
+}
+
+pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> PathBuf {
+    if let Some(fname) = toml_path.file_name() {
+        let mut sig_name = fname.to_os_string();
+        sig_name.push(".sig");
+        for dir in sig_dirs {
+            let candidate = dir.join(&sig_name);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    sig_path_for(toml_path)
 }
 
 pub fn verify_file_signature(
@@ -234,15 +265,24 @@ pub fn verify_file_signature(
     verify_payload_signature(toml_path, &payload, trusted_keys)
 }
 
-/// Verifies the detached signature next to `toml_path` against `payload`: the exact bytes the
-/// caller parses. Verifying a second read of the file would leave a window in which the content
-/// that was parsed differs from the content that was signed.
+/// Verifies the detached signature next to `toml_path` (or in `sig_dirs`) against `payload`:
+/// the exact bytes the caller parses. Verifying a second read of the file would leave a window
+/// in which the content that was parsed differs from the content that was signed.
 pub fn verify_payload_signature(
     toml_path: &Path,
     payload: &[u8],
     trusted_keys: &[TrustedKey],
 ) -> Result<String> {
-    let sig_file = sig_path_for(toml_path);
+    verify_payload_signature_with_dirs(toml_path, payload, trusted_keys, &[])
+}
+
+pub fn verify_payload_signature_with_dirs(
+    toml_path: &Path,
+    payload: &[u8],
+    trusted_keys: &[TrustedKey],
+    sig_dirs: &[PathBuf],
+) -> Result<String> {
+    let sig_file = resolve_detached_sig_file(toml_path, sig_dirs);
     if !sig_file.exists() {
         bail!("Missing detached signature file {}", sig_file.display());
     }
@@ -278,7 +318,7 @@ pub fn verify_payload_signature(
     let sig = Signature::from_bytes(&sig_arr);
 
     for tk in trusted_keys {
-        if tk.verifying_key.verify(payload, &sig).is_ok() {
+        if tk.verifying_key.verify_strict(payload, &sig).is_ok() {
             return Ok(tk.key_id.clone());
         }
     }
@@ -318,6 +358,16 @@ pub fn enforce_policy_on_loaded(
     policy: SignaturePolicy,
     trusted_key_dirs: &[PathBuf],
 ) -> Result<VerificationReport> {
+    enforce_policy_on_loaded_with_sig_dirs(profile_name, files, policy, trusted_key_dirs, &[])
+}
+
+pub fn enforce_policy_on_loaded_with_sig_dirs(
+    profile_name: &str,
+    files: &[(PathBuf, Vec<u8>)],
+    policy: SignaturePolicy,
+    trusted_key_dirs: &[PathBuf],
+    sig_dirs: &[PathBuf],
+) -> Result<VerificationReport> {
     let mut report = VerificationReport {
         profile: profile_name.to_string(),
         verified: false,
@@ -340,7 +390,7 @@ pub fn enforce_policy_on_loaded(
 
     let mut all_ok = true;
     for (file, bytes) in files {
-        match verify_payload_signature(file, bytes, &trusted_keys) {
+        match verify_payload_signature_with_dirs(file, bytes, &trusted_keys, sig_dirs) {
             Ok(kid) => {
                 if !report.key_ids.contains(&kid) {
                     report.key_ids.push(kid);
@@ -398,4 +448,28 @@ fn hex_val(b: u8) -> Result<u8> {
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => bail!("Invalid hex character '{}'", b as char),
     }
+}
+
+
+/// Resolves `path` (following `..` and symlinks) and verifies that the real location is a
+/// regular `*.toml` file inside one of `roots` (also resolved). A purely lexical
+/// `Path::starts_with` check is NOT sufficient: `/root-dir/../../x.toml` has `/root-dir` as a
+/// prefix component-wise.
+pub fn canonical_toml_within(
+    path: &std::path::Path,
+    roots: &[&std::path::Path],
+) -> Result<std::path::PathBuf> {
+    let real = fs::canonicalize(path)
+        .with_context(|| format!("Cannot resolve profile path {}", path.display()))?;
+    if !real.is_file() || real.extension().and_then(|e| e.to_str()) != Some("toml") {
+        anyhow::bail!("{} is not a regular .toml file", real.display());
+    }
+    let inside = roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .any(|r| real.starts_with(&r));
+    if !inside {
+        anyhow::bail!("Profile path over D-Bus must reside inside managed profile directories");
+    }
+    Ok(real)
 }

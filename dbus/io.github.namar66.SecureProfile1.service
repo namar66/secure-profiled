@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.namar66.SecureProfile1
+Exec=/usr/libexec/secure-profiled
+User=root
+SystemdService=secure-profiled.service

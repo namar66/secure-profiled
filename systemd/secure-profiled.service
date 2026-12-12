@@ -13,7 +13,7 @@ StateDirectory=secure-profiled
 StateDirectoryMode=0700
 
 ProtectSystem=strict
-ReadWritePaths=/run -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system -/etc/secure-profiled -/usr/lib/secure-profiled/profiles /var/lib/secure-profiled
+ReadWritePaths=/run -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system -/etc/secure-profiled /var/lib/secure-profiled
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelModules=yes

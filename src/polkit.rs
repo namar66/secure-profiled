@@ -56,3 +56,29 @@ pub async fn check_bus_caller_authorized(
         bail!("Not authorized by Polkit for action '{}'", action_id);
     }
 }
+
+#[proxy(
+    interface = "org.freedesktop.DBus",
+    default_service = "org.freedesktop.DBus",
+    default_path = "/org/freedesktop/DBus"
+)]
+trait DBusCallerInfo {
+    fn get_connection_unix_user(&self, name: &str) -> zbus::Result<u32>;
+}
+
+/// Resolves the Unix UID and username of a D-Bus caller for structured audit logging.
+pub async fn resolve_bus_caller_actor(
+    conn: &Connection,
+    sender: Option<&str>,
+    source: &str,
+) -> crate::audit_log::AuditActor {
+    let Some(bus_name) = sender else {
+        return crate::audit_log::AuditActor::current_process(source);
+    };
+    if let Ok(proxy) = DBusCallerInfoProxy::new(conn).await {
+        if let Ok(uid) = proxy.get_connection_unix_user(bus_name).await {
+            return crate::audit_log::AuditActor::from_uid(uid, source);
+        }
+    }
+    crate::audit_log::AuditActor::current_process(source)
+}

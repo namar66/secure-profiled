@@ -2,16 +2,20 @@ use anyhow::Result;
 use clap::Parser;
 use secure_profiled::backends::{AuditStatus, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
-use secure_profiled::polkit::check_bus_caller_authorized;
+use secure_profiled::audit_log::AuditActor;
+use secure_profiled::polkit::{check_bus_caller_authorized, resolve_bus_caller_actor};
 use secure_profiled::posture::evaluate_posture_report;
 use secure_profiled::profile::ProfileLoader;
-use secure_profiled::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+use secure_profiled::signing::{
+    canonical_toml_within, generate_keypair, sig_path_for, sign_profile_to_sig_path,
+    SignaturePolicy,
+};
 use secure_profiled::transaction::TransactionManager;
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{error, info, warn};
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
@@ -19,10 +23,12 @@ use zbus::{connection, fdo, interface, Connection};
 
 const OBJECT_PATH: &str = "/io/github/namar66/SecureProfile1";
 
+pub const POLKIT_ACTION_READ: &str = "io.github.namar66.SecureProfile1.read";
 pub const POLKIT_ACTION_APPLY: &str = "io.github.namar66.SecureProfile1.apply";
 pub const POLKIT_ACTION_CONFIRM: &str = "io.github.namar66.SecureProfile1.confirm";
 pub const POLKIT_ACTION_ROLLBACK: &str = "io.github.namar66.SecureProfile1.rollback";
 pub const POLKIT_ACTION_SIGN: &str = "io.github.namar66.SecureProfile1.sign";
+pub const POLKIT_ACTION_MANAGE_KEYS: &str = "io.github.namar66.SecureProfile1.manage-keys";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -69,7 +75,7 @@ struct SecureProfileService {
     session_bus: bool,
     cfg: AppConfig,
     loader: ProfileLoader,
-    tx_manager: Arc<Mutex<TransactionManager>>,
+    tx_manager: Arc<RwLock<TransactionManager>>,
     last_drift_fingerprint: Arc<Mutex<Option<String>>>,
 }
 
@@ -104,7 +110,7 @@ impl SecureProfileService {
 
     async fn check_runtime_drift_once(&self) -> Result<()> {
         let (active_name, has_pending) = {
-            let mgr = self.tx_manager.lock().await;
+            let mgr = self.tx_manager.read().await;
             let st = mgr.load_state()?;
             (st.active_profile, st.pending_transaction.is_some())
         };
@@ -117,7 +123,7 @@ impl SecureProfileService {
         };
         let (profile, _, _) = self.loader.load_resolved(&active)?;
         let items = {
-            let mgr = self.tx_manager.lock().await;
+            let mgr = self.tx_manager.read().await;
             mgr.audit(&profile).await?
         };
         let drifted: Vec<_> = items
@@ -149,6 +155,14 @@ impl SecureProfileService {
 
         let drift_count = u32::try_from(drifted.len()).unwrap_or(u32::MAX);
         let summary_json = serde_json::to_string(&drifted)?;
+        self.tx_manager.write().await.audit_logger().append(
+            &AuditActor::system("drift-monitor"),
+            "drift_detected",
+            &active,
+            None,
+            "drift",
+            Some(format!("{} control(s) drifted: {}", drift_count, keys.join(", "))),
+        );
         warn!(
             profile = %active,
             drift_count,
@@ -173,7 +187,7 @@ impl SecureProfileService {
 impl SecureProfileService {
     #[zbus(property)]
     async fn active_profile(&self) -> String {
-        let mgr = self.tx_manager.lock().await;
+        let mgr = self.tx_manager.read().await;
         mgr.load_state()
             .ok()
             .and_then(|s| s.active_profile)
@@ -182,7 +196,7 @@ impl SecureProfileService {
 
     #[zbus(property)]
     async fn pending_transaction_id(&self) -> String {
-        let mgr = self.tx_manager.lock().await;
+        let mgr = self.tx_manager.read().await;
         mgr.load_state()
             .ok()
             .and_then(|s| s.pending_transaction)
@@ -219,16 +233,42 @@ impl SecureProfileService {
     }
 
     async fn get_status(&self) -> fdo::Result<String> {
-        let mgr = self.tx_manager.lock().await;
-        let state = mgr
+        let mgr = self.tx_manager.read().await;
+        let mut state = mgr
             .load_state()
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        state.signature_policy = Some(self.cfg.signature_policy);
         serde_json::to_string_pretty(&state).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
-    async fn get_posture(&self) -> fdo::Result<String> {
+    async fn get_history(&self, #[zbus(header)] hdr: Header<'_>, since_secs: u64) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(&self.conn, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let mgr = self.tx_manager.read().await;
+        let since_opt = if since_secs > 0 {
+            Some(since_secs)
+        } else {
+            None
+        };
+        let entries = mgr
+            .read_audit_history(since_opt)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string_pretty(&entries).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn get_posture(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(&self.conn, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
         let active_name = {
-            let mgr = self.tx_manager.lock().await;
+            let mgr = self.tx_manager.read().await;
             mgr.load_state()
                 .ok()
                 .and_then(|s| s.active_profile)
@@ -248,12 +288,18 @@ impl SecureProfileService {
         serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
-    async fn diff(&self, profile_name: String) -> fdo::Result<String> {
+    async fn diff(&self, #[zbus(header)] hdr: Header<'_>, profile_name: String) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(&self.conn, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
         let (profile, _, _) = self
             .loader
             .load_resolved(&profile_name)
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        let mgr = self.tx_manager.lock().await;
+        let mgr = self.tx_manager.read().await;
         let items = mgr
             .diff(&profile)
             .await
@@ -261,8 +307,14 @@ impl SecureProfileService {
         serde_json::to_string_pretty(&items).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
-    async fn audit(&self) -> fdo::Result<String> {
-        let mgr = self.tx_manager.lock().await;
+    async fn audit(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(&self.conn, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let mgr = self.tx_manager.read().await;
         let state = mgr
             .load_state()
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
@@ -280,7 +332,13 @@ impl SecureProfileService {
         serde_json::to_string_pretty(&items).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
-    async fn trigger_drift_check(&self) -> fdo::Result<u32> {
+    async fn trigger_drift_check(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<u32> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(&self.conn, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
         self.check_runtime_drift_once()
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
@@ -296,21 +354,45 @@ impl SecureProfileService {
     ) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(&self.conn, sender, POLKIT_ACTION_SIGN, true)
+            check_bus_caller_authorized(&self.conn, sender, POLKIT_ACTION_MANAGE_KEYS, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
+        let default_priv_dir = PathBuf::from("/etc/secure-profiled");
         let priv_p = if private_key_path.is_empty() {
-            PathBuf::from("/etc/secure-profiled/signing.key")
+            default_priv_dir.join("signing.key")
         } else {
-            PathBuf::from(private_key_path)
+            let p = PathBuf::from(private_key_path);
+            if p.parent() != Some(default_priv_dir.as_path()) {
+                return Err(fdo::Error::AccessDenied(
+                    "Private key path over D-Bus must reside inside /etc/secure-profiled".to_string(),
+                ));
+            }
+            p
         };
         let pub_p = if public_key_path.is_empty() {
             self.cfg.trusted_keys_dir.join("local-admin.pub")
         } else {
-            PathBuf::from(public_key_path)
+            let p = PathBuf::from(public_key_path);
+            if p.parent() != Some(self.cfg.trusted_keys_dir.as_path()) {
+                return Err(fdo::Error::AccessDenied(format!(
+                    "Public key path over D-Bus must reside inside {}",
+                    self.cfg.trusted_keys_dir.display()
+                )));
+            }
+            p
         };
-        generate_keypair(&priv_p, &pub_p).map_err(|e| fdo::Error::Failed(e.to_string()))
+        let actor = resolve_bus_caller_actor(&self.conn, hdr.sender().map(|s| s.as_str()), "dbus").await;
+        let fp = generate_keypair(&priv_p, &pub_p).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        self.tx_manager.write().await.audit_logger().append(
+            &actor,
+            "keygen",
+            "<keys>",
+            None,
+            "success",
+            Some(format!("Generated keypair {}", fp)),
+        );
+        Ok(fp)
     }
 
     async fn sign_profile(
@@ -326,20 +408,51 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
         let candidate = PathBuf::from(&profile_or_path);
-        let toml_path = if candidate.exists() {
-            candidate
+        let toml_path = if candidate.is_absolute() && candidate.exists() {
+            let roots = [
+                self.cfg.etc_profiles_dir.as_path(),
+                self.cfg.profiles_dir.as_path(),
+            ];
+            canonical_toml_within(&candidate, &roots)
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?
         } else {
             self.loader
                 .find_profile_file_public(&profile_or_path)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?
         };
+        let default_priv_dir = PathBuf::from("/etc/secure-profiled");
         let priv_p = if private_key_path.is_empty() {
-            PathBuf::from("/etc/secure-profiled/signing.key")
+            default_priv_dir.join("signing.key")
         } else {
-            PathBuf::from(private_key_path)
+            let p = PathBuf::from(private_key_path);
+            if p.parent() != Some(default_priv_dir.as_path()) {
+                return Err(fdo::Error::AccessDenied(
+                    "Private key path over D-Bus must reside inside /etc/secure-profiled".to_string(),
+                ));
+            }
+            p
         };
-        let sig_path = sign_profile_file(&toml_path, &priv_p)
+        let actor = resolve_bus_caller_actor(&self.conn, hdr.sender().map(|s| s.as_str()), "dbus").await;
+        let target_sig = if toml_path.starts_with(&self.cfg.profiles_dir) {
+            let fname = toml_path
+                .file_name()
+                .ok_or_else(|| fdo::Error::Failed("Invalid profile filename".to_string()))?;
+            let mut sig_name = fname.to_os_string();
+            sig_name.push(".sig");
+            self.cfg.signatures_dir.join(sig_name)
+        } else {
+            sig_path_for(&toml_path)
+        };
+        let sig_path = sign_profile_to_sig_path(&toml_path, &priv_p, &target_sig)
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        self.tx_manager.write().await.audit_logger().append(
+            &actor,
+            "sign",
+            &profile_or_path,
+            None,
+            "success",
+            Some(format!("Signed -> {}", sig_path.display())),
+        );
         Ok(sig_path.to_string_lossy().to_string())
     }
 
@@ -367,9 +480,10 @@ impl SecureProfileService {
             None
         };
 
+        let actor = resolve_bus_caller_actor(&self.conn, hdr.sender().map(|s| s.as_str()), "dbus").await;
         let result = {
-            let mgr = self.tx_manager.lock().await;
-            mgr.begin_apply(&profile, &canonical_toml, sha256, timeout_opt)
+            let mgr = self.tx_manager.write().await;
+            mgr.begin_apply_with_actor(&profile, &canonical_toml, sha256, timeout_opt, &actor)
                 .await
         };
 
@@ -399,9 +513,10 @@ impl SecureProfileService {
             Some(expected_tx_id.as_str())
         };
 
+        let actor = resolve_bus_caller_actor(&self.conn, hdr.sender().map(|s| s.as_str()), "dbus").await;
         let result = {
-            let mgr = self.tx_manager.lock().await;
-            mgr.confirm(expected).await
+            let mgr = self.tx_manager.write().await;
+            mgr.confirm_with_actor(expected, &actor).await
         };
 
         *self.last_drift_fingerprint.lock().await = None;
@@ -431,9 +546,10 @@ impl SecureProfileService {
             Some(expected_tx_id.as_str())
         };
 
+        let actor = resolve_bus_caller_actor(&self.conn, hdr.sender().map(|s| s.as_str()), "dbus").await;
         let result = {
-            let mgr = self.tx_manager.lock().await;
-            mgr.rollback(expected).await
+            let mgr = self.tx_manager.write().await;
+            mgr.rollback_with_actor(expected, &actor).await
         };
 
         *self.last_drift_fingerprint.lock().await = None;
@@ -479,12 +595,17 @@ async fn main() -> Result<()> {
     for w in &capabilities.warnings {
         warn!("Preflight: {}", w);
     }
+    if cfg.signature_policy == SignaturePolicy::Off {
+        warn!(
+            "Profile signature verification is currently 'off'. For production deployments, generate keys with `secureprofilectl keygen`, sign profiles, and run `secure-profiled --signature-policy enforce`."
+        );
+    }
 
     let loader = build_loader(&cfg);
-    let tx_manager = Arc::new(Mutex::new(build_tx_manager(&cfg)));
+    let tx_manager = Arc::new(RwLock::new(build_tx_manager(&cfg)));
 
     {
-        let mgr = tx_manager.lock().await;
+        let mgr = tx_manager.write().await;
         match mgr.load_state() {
             Ok(state) => {
                 if let Some(pending) = state.pending_transaction {
@@ -492,7 +613,11 @@ async fn main() -> Result<()> {
                         "Found unconfirmed transaction '{}' on startup, rolling back",
                         pending.transaction_id
                     );
-                    if let Err(e) = mgr.rollback(Some(&pending.transaction_id)).await {
+                    let startup_actor = AuditActor::system("daemon-startup");
+                    if let Err(e) = mgr
+                        .rollback_with_actor(Some(&pending.transaction_id), &startup_actor)
+                        .await
+                    {
                         error!("Startup rollback failed: {}", e);
                     }
                 }

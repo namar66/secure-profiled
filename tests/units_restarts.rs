@@ -94,7 +94,7 @@ impl Host {
         fs::read_to_string(&self.log).unwrap().lines().map(String::from).collect()
     }
     fn restarts(&self, unit: &str) -> usize {
-        let needle = format!("try-reload-or-restart {}", unit);
+        let needle = format!("try-restart {}", unit);
         self.calls().iter().filter(|l| **l == needle).count()
     }
     fn manager(&self, backends: Vec<Box<dyn SubsystemBackend>>) -> TransactionManager {

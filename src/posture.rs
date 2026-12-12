@@ -34,10 +34,10 @@ pub struct PostureSummary {
     pub expected: usize,
     pub vulnerable: usize,
     pub unsupported: usize,
-    /// Strict score (0-100) measuring proximity to the built-in hardened baseline.
-    pub baseline_score: u8,
+    /// Strict score (0-100) measuring proximity to the built-in hardened baseline (`None` if no controls supported).
+    pub baseline_score: Option<u8>,
     /// Effective score (0-100) counting profile-approved trade-offs (`EXPECTED`) as compliant.
-    pub profile_score: u8,
+    pub profile_score: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,26 +492,23 @@ fn evaluate_listening_ports(
                     prof.network.resolved.multicast_dns.as_deref(),
                     Some("yes" | "resolve")
                 );
-            let zone_matches_profile = fw_zone.is_some()
-                && prof.network.firewall.default_zone.as_deref() == fw_zone;
-            let allowed_by_zone_default = zone_matches_profile
+            let fw_enforced_for_svc = fw_zone.is_some()
                 && mapped_svc.is_some_and(|svc| fw_runtime_svcs.iter().any(|s| s == svc));
-            let allowed_by_profile = mdns_allowed_by_resolved
-                || allowed_by_zone_default
-                || mapped_svc.is_some_and(|svc| {
-                    prof.network.firewall.open_services.iter().any(|s| s == svc)
-                        || (svc == "ssh" && prof.network.firewall.preserve_ssh)
-                        || (svc == "cockpit" && prof.network.firewall.preserve_cockpit)
-                });
-            if allowed_by_profile {
+            let profile_permits_svc = mapped_svc.is_some_and(|svc| {
+                prof.network.firewall.open_services.iter().any(|s| s == svc)
+                    || (svc == "ssh" && prof.network.firewall.preserve_ssh)
+                    || (svc == "cockpit" && prof.network.firewall.preserve_cockpit)
+            });
+            let allowed_by_profile_and_fw =
+                mdns_allowed_by_resolved || (profile_permits_svc && fw_enforced_for_svc);
+            if allowed_by_profile_and_fw {
                 let svc_name = mapped_svc.unwrap_or("service");
                 let rationale = lookup_rationale(prof, "ports", &key)
                     .or_else(|| lookup_rationale(prof, "firewalld", svc_name))
                     .unwrap_or_else(|| {
                         format!(
-                            "Permitted by active profile '{}' (service '{}' in zone '{}').",
+                            "Permitted by active profile '{}' and enforced in active firewalld zone '{}'.",
                             prof.meta.name,
-                            svc_name,
                             fw_zone.unwrap_or("default")
                         )
                     });
@@ -618,7 +615,7 @@ fn compute_summary(items: &[PostureItem]) -> PostureSummary {
     }
 
     let (baseline_score, profile_score) = if total_weight == 0 {
-        (100, 100)
+        (None, None)
     } else {
         let b = u8::try_from(
             (u64::from(secured_weight) * 100 + u64::from(total_weight) / 2)
@@ -630,7 +627,7 @@ fn compute_summary(items: &[PostureItem]) -> PostureSummary {
                 / u64::from(total_weight),
         )
         .unwrap_or(100);
-        (b, p)
+        (Some(b), Some(p))
     };
 
     PostureSummary {
@@ -703,29 +700,47 @@ fn parse_resolved_file(path: &Path, map: &mut HashMap<String, String>) {
     }
 }
 
-fn parse_resolved_dropin_dir(dir: &Path, map: &mut HashMap<String, String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<_> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
-        .collect();
-    files.sort();
-    for f in files {
-        parse_resolved_file(&f, map);
-    }
-}
-
 fn read_resolved_config_hierarchy(paths: &SystemPaths) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    if !paths.dry_run_mode {
-        parse_resolved_dropin_dir(Path::new("/usr/lib/systemd/resolved.conf.d"), &mut map);
-    }
     parse_resolved_file(&paths.etc_root.join("systemd/resolved.conf"), &mut map);
-    parse_resolved_dropin_dir(&paths.etc_root.join("systemd/resolved.conf.d"), &mut map);
-    parse_resolved_dropin_dir(&paths.run_root.join("systemd/resolved.conf.d"), &mut map);
+
+    // Mirror systemd drop-in precedence: `/etc` > `/run` > `/usr/lib` for identical filenames
+    // (including `/dev/null` masks), sorted globally by filename across directories.
+    let mut dirs = vec![
+        paths.etc_root.join("systemd/resolved.conf.d"),
+        paths.run_root.join("systemd/resolved.conf.d"),
+    ];
+    if !paths.dry_run_mode {
+        dirs.push(Path::new("/usr/lib/systemd/resolved.conf.d").to_path_buf());
+    }
+
+    let mut effective: BTreeMap<String, Option<std::path::PathBuf>> = BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("conf") {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if effective.contains_key(&name) {
+                continue;
+            }
+            let masked = fs::canonicalize(&path).is_ok_and(|real| real == Path::new("/dev/null"))
+                || fs::metadata(&path).is_ok_and(|m| m.len() == 0);
+            effective.insert(name, if masked { None } else { Some(path) });
+        }
+    }
+
+    for (_name, path_opt) in effective {
+        if let Some(path) = path_opt {
+            parse_resolved_file(&path, &mut map);
+        }
+    }
     map
 }
 

@@ -1,7 +1,7 @@
 project(
   'secure-profiled',
   'rust',
-  version: '1.0.0',
+  version: '1.1.0-rc.9',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
 )
@@ -19,6 +19,7 @@ systemd_user_unit_dir = prefix / 'lib/systemd/user'
 tmpfiles_dir = prefix / 'lib/tmpfiles.d'
 profiles_install_dir = prefix / 'lib/secure-profiled/profiles'
 dbus_policy_dir = datadir / 'dbus-1/system.d'
+dbus_service_dir = datadir / 'dbus-1/system-services'
 polkit_action_dir = datadir / 'polkit-1/actions'
 polkit_rules_dir = datadir / 'polkit-1/rules.d'
 app_desktop_dir = datadir / 'applications'
@@ -110,6 +111,11 @@ install_data(
 install_data(
   'dbus/io.github.namar66.SecureProfile1.conf',
   install_dir: dbus_policy_dir,
+)
+
+install_data(
+  'dbus/io.github.namar66.SecureProfile1.service',
+  install_dir: dbus_service_dir,
 )
 
 install_data(

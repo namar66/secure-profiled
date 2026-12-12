@@ -1,0 +1,187 @@
+# Changelog
+
+All notable changes to `secure-profiled` are documented in this file.
+
+## `1.1.0-rc.9` (2026-12-12)
+
+- **Detached Signatures Directory for Vendor Profiles (`src/signing.rs`, `src/profile.rs`, `src/main.rs`, `src/bin/secureprofilectl.rs`, `packaging/secure-profiled.spec`):**
+  - Stored `.toml.sig` signatures for vendor profiles (`/usr/lib/secure-profiled/profiles/*.toml`) under `/etc/secure-profiled/signatures/` and checked `/etc/secure-profiled/signatures/` during verification so signing works under `ProtectSystem=strict` and immutable `/usr` (Fedora Kinoite / Silverblue).
+- **Build & Test Fixes (`src/backends/units.rs`, `tests/fake_host_scenarios.rs`):**
+  - Bound `live_lower` to a local `String` in `SystemdUnitsBackend::audit()` (`E0716`) and added dummy `nginx.service` unit files in `tests/fake_host_scenarios.rs`.
+
+## `1.1.0-rc.8` (2026-12-12)
+
+- **Canonical Path Verification for D-Bus `SignProfile` (`src/signing.rs`, `src/main.rs`, `tests/signing_paths.rs`):**
+  - Added `canonical_toml_within()` using `fs::canonicalize()` and regular `.toml` file checks so `..` traversal or symlinks escaping managed profile directories are rejected.
+- **Distinct Transient Unit Name on Watchdog Re-Arm (`src/transaction.rs`):**
+  - Used `-confirm.timer` / `-confirm.service` in `rearm_external_watchdog()` so `systemd` starts the full post-apply confirmation timer before stopping the initial timer.
+- **Validation & Boolean Property Normalization (`src/validation.rs`, `src/backends/units.rs`):**
+  - Rejected whitespace inside individual array items for non-path unit directives (`SystemCallFilter`, `CapabilityBoundingSet`, etc.) and normalized boolean strings (`true`/`1`/`on`/`yes`) during live `SystemdUnitsBackend::audit()` property comparison.
+
+## `1.1.0-rc.7` (2026-12-12)
+
+- **Modular RPM Subpackages (`packaging/secure-profiled.spec`):**
+  - Split RPM packaging into `secure-profiled` (core daemon, CLI, systemd units, Polkit/D-Bus policies, profiles, completions, manpages), `secure-profiled-cockpit` (`noarch` Cockpit web console module), and `secure-profiled-notifier` (desktop notification agent, user systemd service, and `.desktop` launcher) with `%systemd_user_post` / `%systemd_user_preun` scriptlets.
+- **Test Suite Alignment (`tests/fake_host_scenarios.rs`):**
+  - Updated `units_and_resolved_rollback_retry_is_idempotent_after_failed_reload` assertion to verify `try-restart nginx.service` after a simulated `daemon-reload` failure.
+
+## `1.1.0-rc.6` (2026-12-12)
+
+- Fixed startup `tx_manager.write().await` borrow on `RwLock<TransactionManager>` in `src/main.rs`.
+- Added `fail_systemctl_subcommand` fault injection support to `FakeHost` in `tests/fake_host_scenarios.rs`.
+
+## `1.1.0-rc.5` (2026-12-12)
+
+- **D-Bus System Service Activation & Packaging (`dbus/`, `meson.build`, `packaging/secure-profiled.spec`, `README.md`):**
+  - Added `dbus/io.github.namar66.SecureProfile1.service` so D-Bus activates `secure-profiled.service` on demand without requiring manual preset enablement, added `Requires: policycoreutils` for `restorecon`, and documented offline `Cargo.lock` generation and `/etc` drop-in retention on package removal.
+- **Non-Blocking State Locks & Concurrent Read Operations (`src/transaction.rs`, `src/main.rs`):**
+  - Moved `FileExt::lock_exclusive()` in `TransactionManager::acquire_lock()` onto `tokio::task::spawn_blocking` and switched `SecureProfileService::tx_manager` to `tokio::sync::RwLock` so concurrent read queries (`GetStatus`, `GetHistory`, `Diff`, `Audit`) do not serialize against each other.
+  - Restricted D-Bus `GenerateKeypair` and `SignProfile` paths to managed directories (`/etc/secure-profiled`, `trusted-keys.d`, and configured profile directories).
+- **Backend & UI Polish (`src/backends/firewalld.rs`, `src/backends/units.rs`, `src/signing.rs`, `cockpit/secure-profiled.js`):**
+  - Re-verified and restored `effective_svcs` after `firewalld_set_default_zone` in case `firewalld` restarted upon `INVALID_ZONE`.
+  - Added whitespace quoting for array items in `SystemdUnitsBackend::render_unit_dropin()` and live systemd property drift checks (`ProtectSystem`, `NoNewPrivileges`, `ProtectHome`, `PrivateTmp`) in `SystemdUnitsBackend::audit()`.
+  - Skipped malformed/backup `*.pub` files with a warning in `load_trusted_keys()` instead of aborting profile resolution, and updated Cockpit UI to pass explicit `transaction_id` values to `Confirm()` and `Rollback()`.
+
+## `1.1.0-rc.4` (2026-12-12)
+
+- Fixed Clippy warnings (`unused_imports` in `src/signing.rs`, `clippy::suspicious_open_options` and `clippy::unnecessary_map_or` in `src/audit_log.rs`, `clippy::manual_is_multiple_of` in `src/signing.rs`) and aligned `BuildRequires: rust >= 1.82` in `packaging/secure-profiled.spec`.
+- Fixed `FakeHostState::listening_ports` fixture insertion in `tests/fake_host_scenarios.rs`.
+
+## `1.1.0-rc.3` (2026-12-12)
+
+- **Secure Diagnostic Bundle Staging (`src/bin/secureprofilectl.rs`):**
+  - Replaced predictable `/tmp` staging paths in `run_support_bundle()` with atomic `0700` `tempfile::Builder` directories (RAII-cleaned on drop), `0600` file permissions, explicit private-key denylist verification, and `--force-local` for `tar`.
+- **Synchronized Audit Journal Rotation & MSRV Compatibility (`src/audit_log.rs`):**
+  - Added exclusive `flock` (`audit.lock`) synchronization around size checks, 2 MiB rotation, and `0600` log appends, and replaced `.is_none_or()` / `.is_multiple_of()` with Rust 1.75-compatible constructs.
+- **Strict Signature Context Binding & Polkit Read Protection (`src/profile.rs`, `src/signing.rs`, `src/main.rs`, `polkit/`):**
+  - Enforced `meta.name == filename` on every individual layer in `load_ast_recursive()` and switched Ed25519 verification to `VerifyingKey::verify_strict()`.
+  - Protected `GetHistory`, `GetPosture`, `Audit`, `Diff`, and `TriggerDriftCheck` with `io.github.namar66.SecureProfile1.read`, separated key generation into `.manage-keys`, and added `org.freedesktop.policykit.imply` from `apply` to `confirm` and `rollback`.
+- **Probe RAII Cleanup, Posture Precision, & OSTree Compatibility (`src/advisor.rs`, `src/posture.rs`, `src/sys_ops.rs`, `systemd/`):**
+  - Used full `systemctl restart` with an RAII drop guard and stale drop-in cleanup during `analyze-unit --probe`.
+  - Removed the redundant live-firewall fallback in `evaluate_listening_ports()`, limited ephemeral UDP client filtering to browser/client processes, implemented global drop-in sorting in `read_resolved_config_hierarchy()`, and removed `/usr/lib/secure-profiled/profiles` from `ReadWritePaths=` in `secure-profiled.service`.
+
+## `1.1.0-rc.2` (2026-12-12)
+
+- Refined idempotent rollback tracking in `SystemdUnitsBackend` and `ResolvedBackend` using persistent dirty markers (`units-dirty.json` / `resolved-dirty.flag`) so untouched backends do not restart services when an earlier backend fails during `apply`, while retries after a failed `daemon-reload` still reload affected services.
+
+## `1.1.0-rc.1` (2026-12-12)
+
+- **Transaction State Machine Hardening (`src/transaction.rs`):**
+  - Enforced `pending.phase == TransactionPhase::RuntimeApplied` in `confirm_with_actor()` so a concurrent offline `confirm` cannot commit an in-flight `Snapshotted` transaction.
+  - Updated `tx_is_pending()` to abort remaining backend steps immediately if a concurrent rollback enters `RECOVERY_REQUIRED`.
+  - Persisted `recovery_required = true` and `TransactionOutcome::RollbackFailed` when `revert_after_concurrent_rollback_unlocked()` encounters backend rollback errors.
+  - Removed unlocked disk writes from `load_state()` (reconciling `boot_id` only under `state.lock`), re-armed the dead-man watchdog after runtime apply completes, and cleaned up snapshot directories if `arm_external_watchdog()` fails.
+- **Fail-Closed `FirewalldBackend` Ordering & Write-Ahead Manifest (`src/backends/firewalld.rs`):**
+  - Reordered `FirewalldBackend::rollback()` to restore `previous_zone` first before removing temporary services from restrictive zones, accumulating errors without early `?`, and verifying live runtime + permanent services post-rollback.
+  - Added write-ahead `pending_runtime_add` / `pending_permanent_add` manifest tracking, fail-closed JSON parsing in `load_manifest()`, and error propagation when removing stale runtime services.
+- **Idempotent Rollback & Effective Restarts (`src/backends/units.rs`, `src/backends/resolved.rs`):**
+  - Switched `SystemdUnitsBackend` to `systemctl try-restart` so sandboxing directives take effect across a fresh `exec()` even on services defining `ExecReload=`.
+  - Made `rollback()` idempotent in both `SystemdUnitsBackend` and `ResolvedBackend` so retrying rollback after a failed `daemon-reload` still reloads/restarts affected services.
+  - Cleaned up stale `/etc/systemd/resolved.conf.d/80-secure-profiled-managed.conf` drop-ins when transitioning to a profile with no `[network.resolved]` settings.
+
+## `1.1.0-beta.2` (2026-12-12)
+
+- Fixed `async` block and `anyhow::Context` import in `run_support_bundle` (`src/bin/secureprofilectl.rs`).
+- Replaced `as u64` with `u64::try_from(...)` in `format_epoch_iso8601` (`src/audit_log.rs`) to satisfy `clippy::cast_sign_loss`.
+
+## `1.1.0-beta.1` (2026-12-12)
+
+- **Structured Audit Journal (`src/audit_log.rs`, `secureprofilectl history`):**
+  - Added append-only JSONL audit logging (`/var/lib/secure-profiled/audit.jsonl` with automatic 2 MiB rotation to `audit.jsonl.1`) recording `timestamp_epoch_secs`, `timestamp_iso`, caller `uid` and `user` (resolved via `org.freedesktop.DBus.GetConnectionUnixUser` over D-Bus or `/proc/self/status` in offline mode), `source` (`dbus`, `offline-cli`, `watchdog`, `daemon-startup`, `drift-monitor`), `action`, `profile`, `transaction_id`, `outcome`, and `detail`.
+  - Added D-Bus method `GetHistory(since_secs)` and CLI subcommand `secureprofilectl history [--since <30m|24h|7d|2w>] [--json]`.
+- **Diagnostic Support Bundle (`secureprofilectl support-bundle`):**
+  - Added `secureprofilectl support-bundle [--output <path>]` generating a `.tar.gz` archive containing host metadata, `status.json`, 30-day audit history, `doctor.json`, `posture.json`, `audit.json`, the resolved `active-profile.toml`, and the last 200 lines of `journalctl -u secure-profiled.service`.
+- **Documentation Split (`README.md` & `CHANGES.md`):**
+  - Translated `README.md` into clean English for upstream distribution and moved the complete release history into `CHANGES.md`.
+
+## `1.1.0-alpha.13` (2026-12-12)
+
+- Fixed `failed_firewalld_permanent_rollback_enters_recovery_required` test setup to simulate a mid-confirm failure after permanent firewalld mutations.
+
+## `1.1.0-alpha.12` (2026-12-12)
+
+- Updated remaining `Option<u8>` `profile_score` assertions in `tests/fake_host_scenarios.rs`.
+
+## `1.1.0-alpha.11` (2026-12-12)
+
+- **Fail-Closed `FirewalldBackend` Snapshot & Rollback (`src/backends/firewalld.rs`):**
+  - Removed error suppression (`.ok()`, `.unwrap_or_default()`) during snapshot capture and runtime/permanent service rollback; rollback errors now propagate cleanly into `RECOVERY_REQUIRED`, and post-rollback verification confirms the restored default zone and permanent services.
+- **Live Firewall Enforcement Check in `posture` (`src/posture.rs`):**
+  - External listening ports are classified as `EXPECTED` only when permitted by the active profile *and* actively enforced in the live `firewalld` runtime zone; `PostureSummary` returns `Option<u8>` (`null` / `N/A`) when no controls apply (`total_weight == 0`).
+- **Real `systemd-analyze security` Score Parsing (`src/advisor.rs`, `src/sys_ops.rs`):**
+  - `analyze-unit` reads the actual overall exposure score from `systemd-analyze security <unit>` text output and falls back to estimation (`exposure_is_estimated: true`) only when unavailable.
+- **Last Transaction History, `recovery-status`, & Unique Atomic Writes (`src/transaction.rs`, `src/backends/mod.rs`):**
+  - Recorded `last_transaction` outcome and rollback reason in `state.json`, added `secureprofilectl recovery-status`, and switched `atomic_write_synced` to unique per-process temporary filenames across `state.json`, `firewalld-owned.json`, snapshots, and `.toml.sig` signatures.
+
+## `1.1.0-alpha.10` (2026-12-11)
+
+- Calibrated exposure score estimation in `analyze-unit` (`GOOD_EXPOSURE_THRESHOLD = 4.0`) so already-hardened vendor units like `chronyd.service` trigger `leave_untouched: true`.
+- Skipped `PrivateDevices` when `DevicePolicy=closed/strict` is already configured and skipped `RestrictRealtime` on NTP time-sync daemons.
+
+## `1.1.0-alpha.9` (2026-12-11)
+
+- Aligned mock `systemd-analyze security` fixture in `critical_recovery_units_and_vendor_strict_chronyd_are_guarded` with a low-exposure hardened vendor unit.
+
+## `1.1.0-alpha.8` (2026-12-11)
+
+- Fixed doc-comment placement above `is_protected_system_unit` in `src/validation.rs` to satisfy `clippy::empty_line_after_doc_comments` and `clippy::doc_lazy_continuation`.
+
+## `1.1.0-alpha.7` (2026-12-11)
+
+- Removed `chronyd.service` / `@time-sync` from `cis-server-l1.toml` and `server-hardened.toml` so Fedora's already-hardened vendor `chronyd.service` is left completely unmodified.
+- Estimated overall `systemd-analyze security` exposure score in `analyze-unit` and recommended leaving vendor units unmodified when exposure is low.
+
+## `1.1.0-alpha.6` (2026-12-11)
+
+- Guarded critical recovery and core system units (`emergency.service`, `rescue.service`, `dbus.service`, `polkit.service`, `systemd-journald.service`, `systemd-logind.service`, `secure-profiled.service`) in `validate_profile` and `analyze_unit`.
+- Skipped `ProtectClock` on NTP time-sync daemons and skipped `NoNewPrivileges` when a vendor unit already sets `ProtectSystem=strict` with an explicit `NoNewPrivileges=no` opt-out.
+
+## `1.1.0-alpha.5` (2026-12-11)
+
+- Sampled `NRestarts` immediately before each individual `--probe` isolation attempt rather than once at probe start, so a failed bulk probe does not taint subsequent single-directive health checks.
+
+## `1.1.0-alpha.4` (2026-12-11)
+
+- Set `StartLimitIntervalSec=0` in transient probe drop-ins and reloaded daemon before `reset-failed` so sequential `--probe` isolation never trips systemd's `StartLimitBurst` after 5 rapid restarts.
+- Deduplicated inherited sysctl, firewall, and resolved settings in `suggest-profile` when `--inherits` is specified.
+
+## `1.1.0-alpha.3` (2026-12-10)
+
+- Tracked `owned_runtime_services` separately from `owned_permanent_services` in `FirewalldBackend` so preexisting permanent zone services are never removed on profile switches and permanent firewalld edits are reverted on rollback.
+- Exposed daemon `signature_policy` via `GetStatus()` and failed closed in `secureprofilectl apply` if CLI requested a stricter policy than the daemon.
+- Propagated errors from `cleanup_probe_dropin` in `src/advisor.rs` and avoided auto-opening database/desktop services or forcing `DNSSEC=yes` in `suggest-profile`.
+
+## `1.1.0-alpha.2` (2026-12-10)
+
+- Fixed JSON deserialization of `systemd-analyze security --json=short` where `exposure` is serialized as a string (`"0.1"`) or `null`, and `set` may be `null`.
+- Added `UMask = "0027"` and `RestrictNamespaces=~...` mapping in `src/advisor.rs`.
+
+## `1.1.0-alpha.1` (2026-12-10)
+
+- Added `src/advisor.rs` and CLI commands `secureprofilectl analyze-unit` (parsing `systemd-analyze security --json=short` with live `--probe` sandboxing and automatic `ProtectSystem=strict` -> `full` fallback) and `suggest-profile`.
+
+## `1.0.0` (2026-12-09)
+
+- Final `1.0.0` release: avoided removing and re-adding already-active runtime firewalld services during `FirewalldBackend::persist_confirmed` and removed redundant `ReadWritePaths` on `chronyd.service` in `cis-server-l1.toml`.
+
+## `1.0.0-rc.1` – `1.0.0-rc.13` (2026-12-07 – 2026-12-09)
+
+- Added `chronyd.service` runtime write paths and `user.max_user_namespaces = { max = 64 }` for `PrivateUsers=yes` services (`rc.12`–`rc.13`).
+- Eliminated duplicate service restarts during `confirm` (`rc.11`) and aligned `@ssh-server` expansion in `validate_sshd_lockout_guard` (`rc.10`).
+- Added three-phase VM verification script `scripts/live-system-diff.sh` (`rc.9`), SSH session lockout protection (`rc.8`), SIGHUP reload for `systemd-resolved` (`rc.6`), `firewalld` Python 3.15 `timeout=0` fix (`rc.5`), `scripts/live-boot-verify.sh` (`rc.3`), `scripts/live-profile-matrix-test.sh` (`rc.2`), shell completions, and manpages (`rc.1`).
+
+## `0.9.0-beta.1` / `0.9.0-alpha.1` – `0.9.0-alpha.2` (2026-12-07)
+
+- Added Polkit rule `50-secure-profiled.rules` for `firewalld`, `secure-profile-notifier` desktop agent, Cockpit web console module (`/usr/share/cockpit/secure-profiled`), D-Bus `GenerateKeypair`/`SignProfile` methods, background runtime drift monitoring (`DriftDetected` / `TransactionEvent`), and fine-grained `.apply`/`.confirm`/`.rollback` Polkit actions.
+
+## `0.8.0` (2026-12-07)
+
+- Added CIS Benchmark curated profiles (`cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`) and built-in Ed25519 profile signing and verification (`src/signing.rs`, `keygen`, `sign`, `verify`, `--signature-policy`).
+
+## `0.7.0` (2026-12-07)
+
+- Added listening network socket posture inspection (`[ports]`), weighted `baseline_score` / `profile_score`, hermetic `sysctl.d` shadow detection, D-Bus `ResolveHostname` DNS health checks, and automatic `preserve_ssh` / `preserve_cockpit` anti-lockout protection.
+
+## `0.6.0-beta.1` – `0.6.0-beta.2` (2026-12-06)
+
+- Introduced `SystemOps` abstraction and `FakeHost` test suite, post-apply `[checks]` (`verify_default_route`, `verify_dns_host`), rootless Podman + `systemd` E2E smoke test (`scripts/e2e-podman-smoke.sh`), and grouped colorized `posture` output.

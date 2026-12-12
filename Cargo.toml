@@ -1,6 +1,6 @@
 [package]
 name = "secure-profiled"
-version = "1.0.0"
+version = "1.1.0-rc.9"
 edition = "2021"
 description = "Declarative security profile orchestrator for systemd-based Linux systems"
 license = "GPL-3.0-or-later"
@@ -25,6 +25,7 @@ clap_complete = "4.5"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 fs2 = "0.4"
+tempfile = "3.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -34,9 +35,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
 zbus = { version = "5.0", default-features = false, features = ["tokio"] }
-
-[dev-dependencies]
-tempfile = "3.13"
 
 [profile.release]
 opt-level = 3

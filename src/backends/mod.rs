@@ -95,22 +95,42 @@ pub trait SubsystemBackend: Send + Sync {
 }
 
 pub fn atomic_write_synced(target: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = target.with_extension("conf.tmp");
-    {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Target path {} has no parent directory", target.display()))?;
+    fs::create_dir_all(parent)?;
+
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{}.tmp.{}.{}", fname, std::process::id(), seq));
+
+    let write_res = (|| -> Result<()> {
         let mut file = File::create(&tmp)
             .with_context(|| format!("Failed creating temp file {}", tmp.display()))?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        fs::remove_file(&tmp).ok();
+        return Err(e);
     }
-    fs::rename(&tmp, target)
-        .with_context(|| format!("Failed renaming {} to {}", tmp.display(), target.display()))?;
-    if let Some(parent) = target.parent() {
-        if let Ok(dir_file) = File::open(parent) {
-            dir_file.sync_all().ok();
-        }
+
+    if let Err(e) = fs::rename(&tmp, target)
+        .with_context(|| format!("Failed renaming {} to {}", tmp.display(), target.display()))
+    {
+        fs::remove_file(&tmp).ok();
+        return Err(e);
+    }
+
+    if let Ok(dir_file) = File::open(parent) {
+        dir_file.sync_all().ok();
     }
     Ok(())
 }

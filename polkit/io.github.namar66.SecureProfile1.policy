@@ -3,6 +3,16 @@
  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/polkit/1/policyconfig.dtd">
 <policyconfig>
+  <action id="io.github.namar66.SecureProfile1.read">
+    <description>Inspect security posture, audit history, and configuration diffs</description>
+    <message>Authentication is required to inspect security posture and audit history</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
   <action id="io.github.namar66.SecureProfile1.apply">
     <description>Apply a temporary runtime security profile</description>
     <message>Authentication is required to apply a system security profile</message>
@@ -11,6 +21,7 @@
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
+    <annotate key="org.freedesktop.policykit.imply">io.github.namar66.SecureProfile1.confirm io.github.namar66.SecureProfile1.rollback</annotate>
   </action>
 
   <action id="io.github.namar66.SecureProfile1.confirm">
@@ -32,13 +43,24 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
+
   <action id="io.github.namar66.SecureProfile1.sign">
-    <description>Generate Ed25519 signing keys or sign security profile files</description>
-    <message>Authentication is required to manage profile signing keys or sign profiles</message>
+    <description>Sign security profile files</description>
+    <message>Authentication is required to sign security profile files</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.namar66.SecureProfile1.manage-keys">
+    <description>Generate Ed25519 profile signing keys</description>
+    <message>Authentication is required to generate Ed25519 signing keys</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 </policyconfig>

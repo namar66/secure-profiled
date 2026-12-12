@@ -90,6 +90,7 @@ pub fn validate_profile(profile: &Profile) -> Result<()> {
     validate_firewall_config(profile)?;
     validate_resolved_config(profile)?;
     validate_health_checks(profile)?;
+    validate_critical_units_guard(profile)?;
     validate_sshd_lockout_guard(profile)?;
 
     for (key, rule) in &profile.kernel.sysctl {
@@ -128,6 +129,45 @@ fn directive_enabled(value: &toml::Value) -> bool {
         ),
         _ => true,
     }
+}
+
+/// Critical recovery shells and core system infrastructure units that must never be
+/// sandboxed or restarted via profile hardening (doing so can brick emergency/rescue
+/// access or break system D-Bus, Polkit, journald, or logind).
+pub fn is_protected_system_unit(unit: &str) -> bool {
+    matches!(
+        unit,
+        "emergency.service"
+            | "emergency.target"
+            | "emergency@.service"
+            | "rescue.service"
+            | "rescue.target"
+            | "rescue@.service"
+            | "dbus.service"
+            | "dbus-broker.service"
+            | "polkit.service"
+            | "systemd-journald.service"
+            | "systemd-logind.service"
+            | "secure-profiled.service"
+    )
+}
+
+fn validate_critical_units_guard(profile: &Profile) -> Result<()> {
+    for unit in profile
+        .services
+        .hardening
+        .targets
+        .iter()
+        .chain(profile.services.overrides.keys())
+    {
+        if is_protected_system_unit(unit) {
+            bail!(
+                "Refusing to apply service hardening to critical system/recovery unit '{}'",
+                unit
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Sessions spawned by `sshd` inherit the service's mount namespace and `no_new_privs` flag, so
@@ -316,6 +356,13 @@ pub fn validate_toml_directive_value(directive: &str, val: &toml::Value) -> Resu
                     bail!("Array elements for directive '{}' must be strings", directive);
                 };
                 validate_scalar_string(directive, s)?;
+                if !PATH_DIRECTIVES.contains(&directive) && s.chars().any(char::is_whitespace) {
+                    bail!(
+                        "Array element '{}' for directive '{}' must not contain whitespace; pass separate array items instead",
+                        s,
+                        directive
+                    );
+                }
             }
             Ok(())
         }

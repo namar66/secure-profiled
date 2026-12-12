@@ -1,0 +1,277 @@
+use anyhow::{bail, Context, Result};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use tracing::warn;
+
+const MAX_AUDIT_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditActor {
+    pub uid: u32,
+    pub user: String,
+    pub source: String,
+}
+
+impl AuditActor {
+    pub fn system(source: &str) -> Self {
+        Self {
+            uid: 0,
+            user: "root".to_string(),
+            source: source.to_string(),
+        }
+    }
+
+    pub fn from_uid(uid: u32, source: &str) -> Self {
+        Self {
+            uid,
+            user: resolve_uid_username(uid),
+            source: source.to_string(),
+        }
+    }
+
+    pub fn current_process(source: &str) -> Self {
+        let uid = current_process_uid().unwrap_or(0);
+        let user = resolve_uid_username(uid);
+        Self {
+            uid,
+            user,
+            source: source.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub timestamp_epoch_secs: u64,
+    pub timestamp_iso: String,
+    pub uid: u32,
+    pub user: String,
+    pub source: String,
+    pub action: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<String>,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+pub struct AuditLogger {
+    state_dir: PathBuf,
+}
+
+impl AuditLogger {
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self { state_dir }
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.state_dir.join("audit.jsonl")
+    }
+
+    pub fn backup_log_path(&self) -> PathBuf {
+        self.state_dir.join("audit.jsonl.1")
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.state_dir.join("audit.lock")
+    }
+
+    fn acquire_audit_lock(&self) -> Result<File> {
+        fs::create_dir_all(&self.state_dir)
+            .with_context(|| format!("Failed creating state dir {}", self.state_dir.display()))?;
+        let lp = self.lock_path();
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lp)
+            .with_context(|| format!("Failed opening audit lock {}", lp.display()))?;
+        file.lock_exclusive()
+            .with_context(|| "Failed acquiring exclusive audit log lock")?;
+        Ok(file)
+    }
+
+    pub fn append(
+        &self,
+        actor: &AuditActor,
+        action: &str,
+        profile: &str,
+        transaction_id: Option<&str>,
+        outcome: &str,
+        detail: Option<String>,
+    ) {
+        if let Err(e) = self.try_append(actor, action, profile, transaction_id, outcome, detail) {
+            warn!("Failed writing structured audit journal entry: {}", e);
+        }
+    }
+
+    pub fn try_append(
+        &self,
+        actor: &AuditActor,
+        action: &str,
+        profile: &str,
+        transaction_id: Option<&str>,
+        outcome: &str,
+        detail: Option<String>,
+    ) -> Result<()> {
+        let _lock = self.acquire_audit_lock()?;
+        let path = self.log_path();
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() >= MAX_AUDIT_LOG_BYTES {
+                let bak = self.backup_log_path();
+                fs::rename(&path, &bak).ok();
+            }
+        }
+
+        let now = now_epoch_secs();
+        let entry = AuditLogEntry {
+            timestamp_epoch_secs: now,
+            timestamp_iso: format_epoch_iso8601(now),
+            uid: actor.uid,
+            user: actor.user.clone(),
+            source: actor.source.clone(),
+            action: action.to_string(),
+            profile: profile.to_string(),
+            transaction_id: transaction_id.map(str::to_string),
+            outcome: outcome.to_string(),
+            detail,
+        };
+
+        let line = serde_json::to_string(&entry)? + "\n";
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("Failed opening audit journal {}", path.display()))?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub fn read_entries(&self, since_secs: Option<u64>) -> Result<Vec<AuditLogEntry>> {
+        let _lock = self.acquire_audit_lock()?;
+        let cutoff = since_secs.map(|s| now_epoch_secs().saturating_sub(s));
+        let mut entries = Vec::new();
+        for path in [self.backup_log_path(), self.log_path()] {
+            if !path.exists() {
+                continue;
+            }
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("Failed reading audit journal {}", path.display()))?;
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<AuditLogEntry>(trimmed) {
+                    if cutoff.is_none_or(|c| entry.timestamp_epoch_secs >= c) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    }
+}
+
+pub fn parse_since_duration(spec: &str) -> Result<u64> {
+    let s = spec.trim();
+    if s.is_empty() {
+        bail!("Duration specification must not be empty");
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return Ok(secs);
+    }
+    let (num_part, unit_char) = s.split_at(s.len() - 1);
+    let n: u64 = num_part
+        .parse()
+        .with_context(|| format!("Invalid duration '{}': expected e.g. 30m, 24h, 7d", spec))?;
+    let mult = match unit_char {
+        "s" | "S" => 1,
+        "m" | "M" => 60,
+        "h" | "H" => 3600,
+        "d" | "D" => 86_400,
+        "w" | "W" => 604_800,
+        _ => bail!(
+            "Unknown duration unit '{}' in '{}': supported units are s, m, h, d, w",
+            unit_char,
+            spec
+        ),
+    };
+    n.checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("Duration '{}' overflows u64 seconds", spec))
+}
+
+pub fn resolve_uid_username(uid: u32) -> String {
+    if uid == 0 {
+        return "root".to_string();
+    }
+    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+        let uid_str = uid.to_string();
+        for line in passwd.lines() {
+            let mut cols = line.split(':');
+            let Some(name) = cols.next() else { continue };
+            let _pw = cols.next();
+            let Some(uid_col) = cols.next() else { continue };
+            if uid_col == uid_str && !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    if let Ok(env_user) = std::env::var("SUDO_USER").or_else(|_| std::env::var("USER")) {
+        if !env_user.trim().is_empty() && current_process_uid() == Some(uid) {
+            return env_user;
+        }
+    }
+    format!("uid:{}", uid)
+}
+
+fn current_process_uid() -> Option<u32> {
+    let status = fs::read_to_string(Path::new("/proc/self/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn format_epoch_iso8601(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let rem = epoch_secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant civil_from_days algorithm (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, m, d, hour, min, sec
+    )
+}

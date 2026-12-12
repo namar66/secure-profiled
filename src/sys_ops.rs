@@ -127,6 +127,12 @@ pub trait SystemOps: Send + Sync {
     async fn is_unit_active(&self, unit: &str) -> bool;
     async fn run_systemctl(&self, args: &[&str]) -> Result<()>;
     async fn restorecon(&self, path: &Path);
+    async fn analyze_unit_security_json(&self, unit: &str) -> Result<String>;
+    async fn analyze_unit_security_score(&self, _unit: &str) -> Result<Option<f64>> {
+        Ok(None)
+    }
+    async fn query_unit_properties(&self, unit: &str, props: &[&str]) -> Result<HashMap<String, String>>;
+    async fn run_probe_command(&self, cmd: &str) -> Result<()>;
 
     // systemd-resolved D-Bus properties
     async fn resolved_live_properties(&self) -> HashMap<String, String>;
@@ -248,6 +254,108 @@ impl SystemOps for LiveSystemOps {
         }
     }
 
+    async fn analyze_unit_security_json(&self, unit: &str) -> Result<String> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
+            Command::new("systemd-analyze")
+                .args(["security", "--json=short", unit])
+                .output(),
+        )
+        .await
+        .with_context(|| format!("Timed out running systemd-analyze security for '{}'", unit))?
+        .with_context(|| format!("Failed spawning systemd-analyze security for '{}'", unit))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "systemd-analyze security {} failed ({}): {}",
+                unit,
+                output.status,
+                stderr.trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    async fn analyze_unit_security_score(&self, unit: &str) -> Result<Option<f64>> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
+            Command::new("systemd-analyze")
+                .args(["security", unit])
+                .output(),
+        )
+        .await
+        .with_context(|| format!("Timed out running systemd-analyze security for '{}'", unit))?
+        .with_context(|| format!("Failed spawning systemd-analyze security for '{}'", unit))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines().rev() {
+            if let Some((_, rest)) = line.split_once("Overall exposure level for ") {
+                if let Some((_, after_colon)) = rest.split_once(':') {
+                    if let Some(num_tok) = after_colon.split_whitespace().next() {
+                        if let Ok(score) = num_tok.parse::<f64>() {
+                            return Ok(Some(score));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn query_unit_properties(
+        &self,
+        unit: &str,
+        props: &[&str],
+    ) -> Result<HashMap<String, String>> {
+        let mut cmd = Command::new("systemctl");
+        cmd.arg("show");
+        for p in props {
+            cmd.arg("-p").arg(p);
+        }
+        cmd.arg(unit);
+
+        let output = tokio::time::timeout(Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS), cmd.output())
+            .await
+            .with_context(|| format!("Timed out querying properties for '{}'", unit))?
+            .with_context(|| format!("Failed spawning systemctl show for '{}'", unit))?;
+        if !output.status.success() {
+            bail!(
+                "systemctl show {} exited with status {}",
+                unit,
+                output.status
+            );
+        }
+        let mut map = HashMap::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        Ok(map)
+    }
+
+    async fn run_probe_command(&self, cmd: &str) -> Result<()> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
+            Command::new("sh").args(["-c", cmd]).output(),
+        )
+        .await
+        .with_context(|| format!("Timed out running probe health command '{}'", cmd))?
+        .with_context(|| format!("Failed spawning probe health command '{}'", cmd))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "Probe command '{}' failed ({}): {}",
+                cmd,
+                output.status,
+                stderr.trim()
+            );
+        }
+        Ok(())
+    }
+
     async fn resolved_live_properties(&self) -> HashMap<String, String> {
         let mut props = HashMap::new();
         if let Ok(conn) = Connection::system().await {
@@ -355,15 +463,8 @@ impl SystemOps for LiveSystemOps {
                 let Some((rem_ip_hex, _)) = cols[2].split_once(':') else {
                     return false;
                 };
-                if is_v6 {
-                    // Exclude ::1 (00000000000000000000000001000000) and ::ffff:127.x.x.x
-                    rem_ip_hex != "00000000000000000000000001000000"
-                        && !rem_ip_hex.starts_with("0000000000000000FFFF00007F")
-                        && !rem_ip_hex.starts_with("0000000000000000ffff00007f")
-                } else {
-                    // Little-endian IPv4: 127.x.x.x ends with "7F"
-                    !rem_ip_hex.ends_with("7F") && !rem_ip_hex.ends_with("7f")
-                }
+                let (_rem_addr, is_lo) = decode_proc_net_addr(rem_ip_hex, is_v6);
+                !is_lo
             })
         };
         check_proc_tcp("/proc/net/tcp", false) || check_proc_tcp("/proc/net/tcp6", true)
@@ -403,15 +504,18 @@ impl SystemOps for LiveSystemOps {
                 if port == 0 {
                     continue;
                 }
-                // Unconnected outbound UDP client sockets (e.g. WebRTC/QUIC in browsers) bind
-                // an ephemeral port from ip_local_port_range and appear in state 07; skip them
-                // unless they are well-known service ports below the ephemeral range.
-                if proto == "udp" && port >= ephemeral_lo && port <= ephemeral_hi {
-                    continue;
-                }
                 let (bind_addr, is_loopback) = decode_proc_net_addr(addr_hex, is_v6);
                 let inode = cols[9].parse::<u64>().ok();
                 let process = inode.and_then(|ino| inode_procs.get(&ino).cloned());
+                // Skip ephemeral UDP client sockets owned by desktop browsers/clients (WebRTC/QUIC)
+                // while keeping real UDP daemons on high ports (e.g. WireGuard 51820/udp) visible.
+                if proto == "udp"
+                    && port >= ephemeral_lo
+                    && port <= ephemeral_hi
+                    && process.as_deref().is_some_and(is_ephemeral_udp_client_proc)
+                {
+                    continue;
+                }
                 out.push(ListeningPort {
                     protocol: proto.to_string(),
                     port,
@@ -628,4 +732,29 @@ fn read_ip_local_port_range() -> (u16, u16) {
             Some((nums.next()?, nums.next()?))
         })
         .unwrap_or((32768, 60999))
+}
+
+fn is_ephemeral_udp_client_proc(comm: &str) -> bool {
+    let lower = comm.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "firefox"
+            | "firefox-bin"
+            | "chromium"
+            | "chrome"
+            | "vivaldi-bin"
+            | "brave"
+            | "msedge"
+            | "opera"
+            | "epiphany"
+            | "webprocess"
+            | "webkitwebproces"
+            | "isolated web co"
+            | "socket process"
+            | "steam"
+            | "steamwebhelper"
+            | "discord"
+            | "telegram-deskto"
+            | "thunderbird"
+    )
 }

@@ -1,12 +1,17 @@
-use crate::backends::{AuditItem, AuditStatus, DiffItem, SubsystemBackend, SystemPaths};
+use crate::audit_log::{AuditActor, AuditLogEntry, AuditLogger};
+use crate::backends::{
+    atomic_write_synced, AuditItem, AuditStatus, DiffItem, SubsystemBackend, SystemPaths,
+};
 use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tracing::{error, info, warn};
+
+const WATCHDOG_CONFIRM_SUFFIX: &str = "-confirm";
 use uuid::Uuid;
 use zbus::zvariant::{OwnedObjectPath, Value};
 use zbus::{proxy, Connection};
@@ -35,11 +40,31 @@ pub enum TransactionPhase {
     RecoveryRequired,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransactionOutcome {
+    Confirmed,
+    RolledBack,
+    RollbackFailed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastTransactionRecord {
+    pub transaction_id: String,
+    pub target_profile: String,
+    pub outcome: TransactionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub timestamp_epoch_secs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ActiveState {
     pub active_profile: Option<String>,
     pub profile_sha256: Option<String>,
     pub pending_transaction: Option<PendingTransaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_transaction: Option<LastTransactionRecord>,
     #[serde(default)]
     pub recovery_required: bool,
     #[serde(default)]
@@ -50,6 +75,8 @@ pub struct ActiveState {
     pub pending_reboot_reasons: Vec<String>,
     #[serde(default)]
     pub pending_reboot_boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_policy: Option<crate::signing::SignaturePolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,14 +116,18 @@ impl TransactionManager {
         Ok(())
     }
 
-    fn acquire_lock(&self) -> Result<File> {
+    async fn acquire_lock(&self) -> Result<File> {
         self.ensure_state_dirs()?;
         let lock_path = self.state_dir.join("state.lock");
-        let file = File::create(&lock_path)
-            .with_context(|| format!("Failed opening lock file {}", lock_path.display()))?;
-        file.lock_exclusive()
-            .with_context(|| "Failed acquiring exclusive state lock")?;
-        Ok(file)
+        tokio::task::spawn_blocking(move || -> Result<File> {
+            let file = File::create(&lock_path)
+                .with_context(|| format!("Failed opening lock file {}", lock_path.display()))?;
+            file.lock_exclusive()
+                .with_context(|| "Failed acquiring exclusive state lock")?;
+            Ok(file)
+        })
+        .await
+        .with_context(|| "Join error while acquiring state lock")?
     }
 
     fn state_file(&self) -> PathBuf {
@@ -123,22 +154,48 @@ impl TransactionManager {
         }
     }
 
+    fn reconcile_boot_id_in_memory(state: &mut ActiveState) -> bool {
+        if state.pending_reboot {
+            if let (Some(saved_boot), Some(now_boot)) =
+                (&state.pending_reboot_boot_id, Self::current_boot_id())
+            {
+                if saved_boot != &now_boot {
+                    state.pending_reboot = false;
+                    state.pending_reboot_reasons.clear();
+                    state.pending_reboot_boot_id = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Read-only state loader (never writes to `state.json` without `state.lock`).
     pub fn load_state(&self) -> Result<ActiveState> {
         let path = self.state_file();
         match fs::read_to_string(&path) {
             Ok(content) => {
                 let mut state: ActiveState = serde_json::from_str(&content)?;
-                if state.pending_reboot {
-                    if let (Some(saved_boot), Some(now_boot)) =
-                        (&state.pending_reboot_boot_id, Self::current_boot_id())
-                    {
-                        if saved_boot != &now_boot {
-                            state.pending_reboot = false;
-                            state.pending_reboot_reasons.clear();
-                            state.pending_reboot_boot_id = None;
-                            self.save_state(&state).ok();
-                        }
-                    }
+                let _ = Self::reconcile_boot_id_in_memory(&mut state);
+                Ok(state)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(ActiveState::default()),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => bail!(
+                "Permission denied reading {} (run via D-Bus daemon or with sudo)",
+                path.display()
+            ),
+            Err(e) => Err(e).with_context(|| format!("Failed reading {}", path.display())),
+        }
+    }
+
+    /// Loads state under an already-held `state.lock` and persists `boot_id` reconciliation if needed.
+    fn load_and_reconcile_locked(&self) -> Result<ActiveState> {
+        let path = self.state_file();
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                let mut state: ActiveState = serde_json::from_str(&content)?;
+                if Self::reconcile_boot_id_in_memory(&mut state) {
+                    self.save_state(&state).ok();
                 }
                 Ok(state)
             }
@@ -151,20 +208,17 @@ impl TransactionManager {
         }
     }
 
+    fn now_epoch_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
     fn save_state(&self, state: &ActiveState) -> Result<()> {
         self.ensure_state_dirs()?;
-        let tmp = self.state_dir.join("state.json.tmp");
         let content = serde_json::to_string_pretty(state)?;
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(content.as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, self.state_file())?;
-        if let Ok(dir_f) = File::open(&self.state_dir) {
-            dir_f.sync_all().ok();
-        }
-        Ok(())
+        atomic_write_synced(&self.state_file(), &content)
     }
 
     fn prune_old_snapshots(&self, preserve_tx_id: Option<&str>) {
@@ -210,14 +264,43 @@ impl TransactionManager {
             .unwrap_or_else(|| "/usr/bin/secureprofilectl".to_string())
     }
 
+    fn watchdog_unit_names(tx_id: &str, suffix: &str) -> (String, String) {
+        (
+            format!("secure-profile-rollback-{}{}.timer", tx_id, suffix),
+            format!("secure-profile-rollback-{}{}.service", tx_id, suffix),
+        )
+    }
+
     async fn arm_external_watchdog(&self, tx_id: &str, timeout_secs: u64) -> Result<()> {
+        self.start_watchdog_unit(tx_id, timeout_secs, "").await
+    }
+
+    /// Gives the operator a full confirmation window counted from the end of `apply`.
+    ///
+    /// systemd refuses to create a transient unit whose name already exists, so the original
+    /// timer cannot simply be re-armed under the same name. The replacement timer is therefore
+    /// started under a different name FIRST and the original one is stopped only afterwards: at
+    /// no point is the transaction left without a dead-man timer. If starting the replacement
+    /// fails, the original (shorter) timer stays armed, which is the fail-safe direction.
+    async fn rearm_external_watchdog(&self, tx_id: &str, timeout_secs: u64) -> Result<()> {
+        self.start_watchdog_unit(tx_id, timeout_secs, WATCHDOG_CONFIRM_SUFFIX)
+            .await?;
+        self.stop_watchdog_unit(tx_id, "").await;
+        Ok(())
+    }
+
+    async fn start_watchdog_unit(
+        &self,
+        tx_id: &str,
+        timeout_secs: u64,
+        suffix: &str,
+    ) -> Result<()> {
         if !self.enable_watchdog || self.paths.dry_run_mode {
             return Ok(());
         }
         let conn = Connection::system().await?;
         let proxy = SystemdWatchdogManagerProxy::new(&conn).await?;
-        let unit_name = format!("secure-profile-rollback-{}.timer", tx_id);
-        let service_name = format!("secure-profile-rollback-{}.service", tx_id);
+        let (unit_name, service_name) = Self::watchdog_unit_names(tx_id, suffix);
 
         let usec = timeout_secs
             .checked_mul(1_000_000)
@@ -230,6 +313,7 @@ impl TransactionManager {
             ),
             ("OnActiveSec", Value::from(usec)),
             ("AccuracySec", Value::from(100_000u64)),
+            ("RemainAfterElapse", Value::from(false)),
         ];
 
         let ctl_path = Self::resolve_ctl_binary();
@@ -277,16 +361,29 @@ impl TransactionManager {
         Ok(())
     }
 
-    async fn disarm_external_watchdog(&self, tx_id: &str) {
+    async fn stop_watchdog_unit(&self, tx_id: &str, suffix: &str) {
         if !self.enable_watchdog || self.paths.dry_run_mode {
             return;
         }
         if let Ok(conn) = Connection::system().await {
             if let Ok(proxy) = SystemdWatchdogManagerProxy::new(&conn).await {
-                let unit_name = format!("secure-profile-rollback-{}.timer", tx_id);
+                let (unit_name, _) = Self::watchdog_unit_names(tx_id, suffix);
                 proxy.stop_unit(&unit_name, "replace").await.ok();
             }
         }
+    }
+
+    async fn disarm_external_watchdog(&self, tx_id: &str) {
+        self.stop_watchdog_unit(tx_id, "").await;
+        self.stop_watchdog_unit(tx_id, WATCHDOG_CONFIRM_SUFFIX).await;
+    }
+
+    pub fn audit_logger(&self) -> AuditLogger {
+        AuditLogger::new(self.state_dir.clone())
+    }
+
+    pub fn read_audit_history(&self, since_secs: Option<u64>) -> Result<Vec<AuditLogEntry>> {
+        self.audit_logger().read_entries(since_secs)
     }
 
     pub async fn diff(&self, profile: &Profile) -> Result<Vec<DiffItem>> {
@@ -334,6 +431,19 @@ impl TransactionManager {
         sha256: String,
         timeout_override: Option<u64>,
     ) -> Result<PendingTransaction> {
+        let actor = AuditActor::current_process("local");
+        self.begin_apply_with_actor(profile, canonical_toml, sha256, timeout_override, &actor)
+            .await
+    }
+
+    pub async fn begin_apply_with_actor(
+        &self,
+        profile: &Profile,
+        canonical_toml: &str,
+        sha256: String,
+        timeout_override: Option<u64>,
+        actor: &AuditActor,
+    ) -> Result<PendingTransaction> {
         let tx_id = Uuid::new_v4().to_string();
         let timeout = timeout_override.unwrap_or(profile.meta.rollback_timeout);
         if !(5..=3600).contains(&timeout) {
@@ -349,8 +459,8 @@ impl TransactionManager {
         };
 
         {
-            let _lock = self.acquire_lock()?;
-            let mut state = self.load_state()?;
+            let _lock = self.acquire_lock().await?;
+            let mut state = self.load_and_reconcile_locked()?;
 
             if state.recovery_required {
                 bail!(
@@ -372,9 +482,13 @@ impl TransactionManager {
             fs::write(snap_dir.join("resolved-profile.toml"), canonical_toml)?;
 
             for backend in &self.backends {
-                backend
+                if let Err(e) = backend
                     .capture_snapshot(profile, &self.paths, &snap_dir)
-                    .await?;
+                    .await
+                {
+                    fs::remove_dir_all(&snap_dir).ok();
+                    return Err(e);
+                }
             }
 
             state.pending_transaction = Some(pending.clone());
@@ -382,8 +496,8 @@ impl TransactionManager {
         }
 
         if let Err(e) = self.arm_external_watchdog(&tx_id, timeout).await {
-            let _lock = self.acquire_lock()?;
-            let mut state = self.load_state()?;
+            let _lock = self.acquire_lock().await?;
+            let mut state = self.load_and_reconcile_locked()?;
             if state
                 .pending_transaction
                 .as_ref()
@@ -393,6 +507,7 @@ impl TransactionManager {
                 state.pending_transaction = None;
                 self.save_state(&state).ok();
             }
+            fs::remove_dir_all(self.state_dir.join("snapshots").join(&tx_id)).ok();
             bail!(
                 "Refusing to apply profile because rollback watchdog failed to arm: {}",
                 e
@@ -401,9 +516,11 @@ impl TransactionManager {
 
         let mut reboot_reasons = Vec::new();
         for backend in &self.backends {
-            if !self.tx_is_pending(&tx_id)? {
-                let _lock = self.acquire_lock()?;
-                return Err(self.revert_after_concurrent_rollback_unlocked(&tx_id).await);
+            if !self.tx_is_pending(&tx_id).await? {
+                let _lock = self.acquire_lock().await?;
+                return Err(self
+                    .revert_after_concurrent_rollback_unlocked(&tx_id, &profile.meta.name, actor)
+                    .await);
             }
             match backend.apply_runtime(profile, &self.paths, timeout).await {
                 Ok(outcome) => {
@@ -416,22 +533,44 @@ impl TransactionManager {
                         e,
                         tx_id
                     );
-                    let _lock = self.acquire_lock()?;
+                    let _lock = self.acquire_lock().await?;
                     let still_pending = self
-                        .load_state()
+                        .load_and_reconcile_locked()
                         .ok()
                         .and_then(|s| s.pending_transaction)
-                        .map(|p| p.transaction_id == tx_id)
+                        .map(|p| {
+                            p.transaction_id == tx_id
+                                && p.phase != TransactionPhase::RecoveryRequired
+                        })
                         .unwrap_or(false);
                     if !still_pending {
-                        let reverted = self.revert_after_concurrent_rollback_unlocked(&tx_id).await;
+                        let reverted = self
+                            .revert_after_concurrent_rollback_unlocked(
+                                &tx_id,
+                                &profile.meta.name,
+                                actor,
+                            )
+                            .await;
                         return Err(reverted.context(format!(
                             "Backend '{}' failed during apply: {}",
                             backend.name(),
                             e
                         )));
                     }
-                    if let Err(rb_err) = self.rollback_unlocked(Some(&tx_id)).await {
+                    let apply_reason =
+                        format!("Backend '{}' failed during apply: {}", backend.name(), e);
+                    self.audit_logger().append(
+                        actor,
+                        "apply",
+                        &profile.meta.name,
+                        Some(&tx_id),
+                        "failed",
+                        Some(apply_reason.clone()),
+                    );
+                    if let Err(rb_err) = self
+                        .rollback_unlocked_with_reason(Some(&tx_id), Some(apply_reason), actor)
+                        .await
+                    {
                         return Err(anyhow::anyhow!(
                             "Apply failed ({}) AND rollback failed ({}) -> RECOVERY_REQUIRED",
                             e,
@@ -449,18 +588,38 @@ impl TransactionManager {
                     "Post-apply health check failed ({}), rolling back transaction {}",
                     hc_err, tx_id
                 );
-                let _lock = self.acquire_lock()?;
+                let _lock = self.acquire_lock().await?;
                 let still_pending = self
-                    .load_state()
+                    .load_and_reconcile_locked()
                     .ok()
                     .and_then(|s| s.pending_transaction)
-                    .map(|p| p.transaction_id == tx_id)
+                    .map(|p| {
+                        p.transaction_id == tx_id && p.phase != TransactionPhase::RecoveryRequired
+                    })
                     .unwrap_or(false);
                 if !still_pending {
-                    let reverted = self.revert_after_concurrent_rollback_unlocked(&tx_id).await;
+                    let reverted = self
+                        .revert_after_concurrent_rollback_unlocked(
+                            &tx_id,
+                            &profile.meta.name,
+                            actor,
+                        )
+                        .await;
                     return Err(reverted.context(format!("Health check failed: {}", hc_err)));
                 }
-                if let Err(rb_err) = self.rollback_unlocked(Some(&tx_id)).await {
+                let hc_reason = format!("Post-apply health check failed: {}", hc_err);
+                self.audit_logger().append(
+                    actor,
+                    "apply",
+                    &profile.meta.name,
+                    Some(&tx_id),
+                    "failed",
+                    Some(hc_reason.clone()),
+                );
+                if let Err(rb_err) = self
+                    .rollback_unlocked_with_reason(Some(&tx_id), Some(hc_reason), actor)
+                    .await
+                {
                     return Err(anyhow::anyhow!(
                         "Health check failed ({}) AND rollback failed ({}) -> RECOVERY_REQUIRED",
                         hc_err,
@@ -472,15 +631,20 @@ impl TransactionManager {
         }
 
         {
-            let _lock = self.acquire_lock()?;
-            let mut state = self.load_state()?;
-            if state
-                .pending_transaction
-                .as_ref()
-                .map(|p| p.transaction_id.as_str())
-                != Some(tx_id.as_str())
+            let _lock = self.acquire_lock().await?;
+            let mut state = self.load_and_reconcile_locked()?;
+            if state.recovery_required
+                || state
+                    .pending_transaction
+                    .as_ref()
+                    .map(|p| {
+                        p.transaction_id == tx_id && p.phase != TransactionPhase::RecoveryRequired
+                    })
+                    != Some(true)
             {
-                return Err(self.revert_after_concurrent_rollback_unlocked(&tx_id).await);
+                return Err(self
+                    .revert_after_concurrent_rollback_unlocked(&tx_id, &profile.meta.name, actor)
+                    .await);
             }
             pending.phase = TransactionPhase::RuntimeApplied;
             state.pending_transaction = Some(pending.clone());
@@ -488,6 +652,23 @@ impl TransactionManager {
             self.save_state(&state)?;
         }
 
+        // Re-arm watchdog with full confirmation window starting after runtime apply & health checks
+        if let Err(e) = self.rearm_external_watchdog(&tx_id, timeout).await {
+            // Fail-safe: the original timer is still armed, the window is merely shorter.
+            warn!(
+                "Failed to re-arm rollback watchdog for transaction {} (original timer stays armed): {}",
+                tx_id, e
+            );
+        }
+
+        self.audit_logger().append(
+            actor,
+            "apply",
+            &profile.meta.name,
+            Some(&tx_id),
+            "success",
+            Some(format!("Runtime applied (timeout={}s)", timeout)),
+        );
         info!(
             "Runtime profile '{}' applied (tx: {}, awaiting confirmation within {}s)",
             profile.meta.name, tx_id, timeout
@@ -496,26 +677,46 @@ impl TransactionManager {
     }
 
     pub async fn confirm(&self, expected_tx_id: Option<&str>) -> Result<String> {
-        let _lock = self.acquire_lock()?;
-        let mut state = self.load_state()?;
+        let actor = AuditActor::current_process("local");
+        self.confirm_with_actor(expected_tx_id, &actor).await
+    }
 
-        if state.recovery_required {
-            bail!("System is in RECOVERY_REQUIRED state; cannot confirm transaction");
-        }
+    pub async fn confirm_with_actor(
+        &self,
+        expected_tx_id: Option<&str>,
+        actor: &AuditActor,
+    ) -> Result<String> {
+        let pending = {
+            let _lock = self.acquire_lock().await?;
+            let state = self.load_and_reconcile_locked()?;
 
-        let Some(pending) = state.pending_transaction.clone() else {
-            bail!("No pending transaction to confirm");
-        };
+            if state.recovery_required {
+                bail!("System is in RECOVERY_REQUIRED state; cannot confirm transaction");
+            }
 
-        if let Some(expected) = expected_tx_id {
-            if pending.transaction_id != expected {
+            let Some(pending) = state.pending_transaction.clone() else {
+                bail!("No pending transaction to confirm");
+            };
+
+            if pending.phase != TransactionPhase::RuntimeApplied {
                 bail!(
-                    "Transaction mismatch: expected '{}', active is '{}'",
-                    expected,
-                    pending.transaction_id
+                    "Cannot confirm transaction '{}' while in phase {:?} (wait for apply to finish)",
+                    pending.transaction_id,
+                    pending.phase
                 );
             }
-        }
+
+            if let Some(expected) = expected_tx_id {
+                if pending.transaction_id != expected {
+                    bail!(
+                        "Transaction mismatch: expected '{}', active is '{}'",
+                        expected,
+                        pending.transaction_id
+                    );
+                }
+            }
+            pending
+        };
 
         let snap_dir = self.state_dir.join("snapshots").join(&pending.transaction_id);
         let frozen_raw = fs::read_to_string(snap_dir.join("resolved-profile.toml"))
@@ -523,6 +724,16 @@ impl TransactionManager {
         let frozen_profile: Profile = toml::from_str(&frozen_raw)?;
 
         for backend in &self.backends {
+            if !self.tx_is_pending(&pending.transaction_id).await? {
+                let _lock = self.acquire_lock().await?;
+                return Err(self
+                    .revert_after_concurrent_rollback_unlocked(
+                        &pending.transaction_id,
+                        &pending.target_profile,
+                        actor,
+                    )
+                    .await);
+            }
             if let Err(e) = backend
                 .persist_confirmed(&frozen_profile, &self.paths, &snap_dir)
                 .await
@@ -533,7 +744,25 @@ impl TransactionManager {
                     e,
                     pending.transaction_id
                 );
-                if let Err(rb_err) = self.rollback_unlocked(Some(&pending.transaction_id)).await {
+                let _lock = self.acquire_lock().await?;
+                let confirm_reason =
+                    format!("Backend '{}' failed during confirm: {}", backend.name(), e);
+                self.audit_logger().append(
+                    actor,
+                    "confirm",
+                    &pending.target_profile,
+                    Some(&pending.transaction_id),
+                    "failed",
+                    Some(confirm_reason.clone()),
+                );
+                if let Err(rb_err) = self
+                    .rollback_unlocked_with_reason(
+                        Some(&pending.transaction_id),
+                        Some(confirm_reason),
+                        actor,
+                    )
+                    .await
+                {
                     return Err(anyhow::anyhow!(
                         "Confirm failed ({}) AND rollback failed ({}) -> RECOVERY_REQUIRED",
                         e,
@@ -544,14 +773,52 @@ impl TransactionManager {
             }
         }
 
-        state.pending_transaction = None;
-        state.active_profile = Some(pending.target_profile.clone());
-        state.profile_sha256 = Some(pending.target_sha256);
-        self.save_state(&state)?;
+        {
+            let _lock = self.acquire_lock().await?;
+            let mut state = self.load_and_reconcile_locked()?;
+            if state.recovery_required
+                || state
+                    .pending_transaction
+                    .as_ref()
+                    .map(|p| {
+                        p.transaction_id == pending.transaction_id
+                            && p.phase == TransactionPhase::RuntimeApplied
+                    })
+                    != Some(true)
+            {
+                return Err(self
+                    .revert_after_concurrent_rollback_unlocked(
+                        &pending.transaction_id,
+                        &pending.target_profile,
+                        actor,
+                    )
+                    .await);
+            }
+
+            state.pending_transaction = None;
+            state.active_profile = Some(pending.target_profile.clone());
+            state.profile_sha256 = Some(pending.target_sha256);
+            state.last_transaction = Some(LastTransactionRecord {
+                transaction_id: pending.transaction_id.clone(),
+                target_profile: pending.target_profile.clone(),
+                outcome: TransactionOutcome::Confirmed,
+                reason: None,
+                timestamp_epoch_secs: Self::now_epoch_secs(),
+            });
+            self.save_state(&state)?;
+        }
 
         self.disarm_external_watchdog(&pending.transaction_id).await;
         self.prune_old_snapshots(None);
 
+        self.audit_logger().append(
+            actor,
+            "confirm",
+            &pending.target_profile,
+            Some(&pending.transaction_id),
+            "success",
+            Some("Persisted profile permanently to /etc".to_string()),
+        );
         info!(
             "Confirmed transaction '{}' -> active profile '{}' persisted to /etc",
             pending.transaction_id, pending.target_profile
@@ -560,8 +827,25 @@ impl TransactionManager {
     }
 
     pub async fn rollback(&self, expected_tx_id: Option<&str>) -> Result<String> {
-        let _lock = self.acquire_lock()?;
-        self.rollback_unlocked(expected_tx_id).await
+        let actor = AuditActor::current_process("local");
+        self.rollback_with_actor(expected_tx_id, &actor).await
+    }
+
+    pub async fn rollback_with_actor(
+        &self,
+        expected_tx_id: Option<&str>,
+        actor: &AuditActor,
+    ) -> Result<String> {
+        let _lock = self.acquire_lock().await?;
+        self.rollback_unlocked_with_reason(
+            expected_tx_id,
+            Some(format!(
+                "Rolled back via {} (user: {})",
+                actor.source, actor.user
+            )),
+            actor,
+        )
+        .await
     }
 
     async fn run_health_checks(&self, profile: &Profile) -> Result<()> {
@@ -586,21 +870,30 @@ impl TransactionManager {
         Ok(())
     }
 
-    fn tx_is_pending(&self, tx_id: &str) -> Result<bool> {
-        let _lock = self.acquire_lock()?;
-        Ok(self
-            .load_state()?
-            .pending_transaction
-            .as_ref()
-            .map(|p| p.transaction_id.as_str())
-            == Some(tx_id))
+    async fn tx_is_pending(&self, tx_id: &str) -> Result<bool> {
+        let _lock = self.acquire_lock().await?;
+        let state = self.load_and_reconcile_locked()?;
+        Ok(!state.recovery_required
+            && state.pending_transaction.as_ref().is_some_and(|p| {
+                p.transaction_id == tx_id && p.phase != TransactionPhase::RecoveryRequired
+            }))
     }
 
-    async fn revert_after_concurrent_rollback_unlocked(&self, tx_id: &str) -> anyhow::Error {
-        let mut state = match self.load_state() {
-            Ok(st) if st.pending_transaction.is_some() => {
+    async fn revert_after_concurrent_rollback_unlocked(
+        &self,
+        tx_id: &str,
+        target_profile: &str,
+        actor: &AuditActor,
+    ) -> anyhow::Error {
+        let mut state = match self.load_and_reconcile_locked() {
+            Ok(st)
+                if st
+                    .pending_transaction
+                    .as_ref()
+                    .is_some_and(|p| p.transaction_id != tx_id) =>
+            {
                 return anyhow::anyhow!(
-                    "Transaction '{}' was rolled back while apply was in progress and another                      transaction is now pending; not reverting",
+                    "Transaction '{}' was rolled back while apply was in progress and another transaction is now pending; not reverting",
                     tx_id
                 );
             }
@@ -619,24 +912,55 @@ impl TransactionManager {
         }
         if !reboot_reasons.is_empty() {
             Self::record_pending_reboot(&mut state, reboot_reasons);
-            self.save_state(&state).ok();
         }
         if failures.is_empty() {
+            self.save_state(&state).ok();
+            self.prune_old_snapshots(None);
             anyhow::anyhow!(
-                "Transaction '{}' was rolled back while apply was in progress; changes applied                  in the meantime were reverted",
+                "Transaction '{}' was rolled back while apply was in progress; late changes were reverted",
                 tx_id
             )
         } else {
+            let reason = failures.join("; ");
+            state.recovery_required = true;
+            state.recovery_reason = Some(reason.clone());
+            if let Some(ref mut p) = state.pending_transaction {
+                if p.transaction_id == tx_id {
+                    p.phase = TransactionPhase::RecoveryRequired;
+                }
+            }
+            state.last_transaction = Some(LastTransactionRecord {
+                transaction_id: tx_id.to_string(),
+                target_profile: target_profile.to_string(),
+                outcome: TransactionOutcome::RollbackFailed,
+                reason: Some(reason.clone()),
+                timestamp_epoch_secs: Self::now_epoch_secs(),
+            });
+            self.save_state(&state).ok();
+            self.audit_logger().append(
+                actor,
+                "rollback",
+                target_profile,
+                Some(tx_id),
+                "failed",
+                Some(reason.clone()),
+            );
+            self.prune_old_snapshots(Some(tx_id));
             anyhow::anyhow!(
-                "Transaction '{}' was rolled back while apply was in progress and reverting the                  late changes failed ({}); inspect the host and re-run rollback",
+                "Transaction '{}' was rolled back while apply was in progress and reverting late changes failed ({}) -> RECOVERY_REQUIRED",
                 tx_id,
-                failures.join("; ")
+                reason
             )
         }
     }
 
-    async fn rollback_unlocked(&self, expected_tx_id: Option<&str>) -> Result<String> {
-        let mut state = self.load_state()?;
+    async fn rollback_unlocked_with_reason(
+        &self,
+        expected_tx_id: Option<&str>,
+        rollback_reason: Option<String>,
+        actor: &AuditActor,
+    ) -> Result<String> {
+        let mut state = self.load_and_reconcile_locked()?;
         let Some(mut pending) = state.pending_transaction.clone() else {
             bail!("No pending transaction to roll back");
         };
@@ -673,11 +997,31 @@ impl TransactionManager {
         if !errors.is_empty() {
             let reason = errors.join("; ");
             let keep_id = pending.transaction_id.clone();
+            let target_prof = pending.target_profile.clone();
             pending.phase = TransactionPhase::RecoveryRequired;
             state.pending_transaction = Some(pending);
             state.recovery_required = true;
             state.recovery_reason = Some(reason.clone());
+            state.last_transaction = Some(LastTransactionRecord {
+                transaction_id: keep_id.clone(),
+                target_profile: target_prof,
+                outcome: TransactionOutcome::RollbackFailed,
+                reason: Some(reason.clone()),
+                timestamp_epoch_secs: Self::now_epoch_secs(),
+            });
             self.save_state(&state)?;
+            self.audit_logger().append(
+                actor,
+                "rollback",
+                &state
+                    .last_transaction
+                    .as_ref()
+                    .map(|l| l.target_profile.clone())
+                    .unwrap_or_default(),
+                Some(&keep_id),
+                "failed",
+                Some(reason.clone()),
+            );
             self.prune_old_snapshots(Some(&keep_id));
             bail!(
                 "Rollback encountered errors (entered RECOVERY_REQUIRED state): {}",
@@ -688,11 +1032,43 @@ impl TransactionManager {
         state.pending_transaction = None;
         state.recovery_required = false;
         state.recovery_reason = None;
+        let target_prof = pending.target_profile.clone();
+        state.last_transaction = Some(LastTransactionRecord {
+            transaction_id: pending.transaction_id.clone(),
+            target_profile: target_prof.clone(),
+            outcome: TransactionOutcome::RolledBack,
+            reason: rollback_reason.clone(),
+            timestamp_epoch_secs: Self::now_epoch_secs(),
+        });
         Self::record_pending_reboot(&mut state, reboot_reasons);
         self.save_state(&state)?;
+        self.audit_logger().append(
+            actor,
+            "rollback",
+            &target_prof,
+            Some(&pending.transaction_id),
+            "success",
+            rollback_reason,
+        );
 
         self.disarm_external_watchdog(&pending.transaction_id).await;
         self.prune_old_snapshots(None);
         Ok(pending.transaction_id)
+    }
+}
+
+
+#[cfg(test)]
+mod watchdog_name_tests {
+    use super::*;
+
+    #[test]
+    fn rearmed_timer_uses_a_distinct_unit_name() {
+        let (t0, s0) = TransactionManager::watchdog_unit_names("abc", "");
+        let (t1, s1) = TransactionManager::watchdog_unit_names("abc", WATCHDOG_CONFIRM_SUFFIX);
+        assert_ne!(t0, t1, "systemd rejects a second transient unit with the same name");
+        assert_ne!(s0, s1);
+        assert_eq!(t0, "secure-profile-rollback-abc.timer");
+        assert_eq!(t1, "secure-profile-rollback-abc-confirm.timer");
     }
 }

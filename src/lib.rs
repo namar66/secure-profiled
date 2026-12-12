@@ -1,3 +1,5 @@
+pub mod advisor;
+pub mod audit_log;
 pub mod backends;
 pub mod capabilities;
 pub mod polkit;
@@ -23,6 +25,7 @@ use std::sync::Arc;
 pub struct AppConfig {
     pub profiles_dir: PathBuf,
     pub etc_profiles_dir: PathBuf,
+    pub signatures_dir: PathBuf,
     pub trusted_keys_dir: PathBuf,
     pub vendor_trusted_keys_dir: PathBuf,
     pub signature_policy: SignaturePolicy,
@@ -38,6 +41,7 @@ impl Default for AppConfig {
         Self {
             profiles_dir: PathBuf::from("/usr/lib/secure-profiled/profiles"),
             etc_profiles_dir: PathBuf::from("/etc/secure-profiled/profiles"),
+            signatures_dir: PathBuf::from("/etc/secure-profiled/signatures"),
             trusted_keys_dir: PathBuf::from("/etc/secure-profiled/trusted-keys.d"),
             vendor_trusted_keys_dir: PathBuf::from("/usr/share/secure-profiled/trusted-keys.d"),
             signature_policy: SignaturePolicy::Off,
@@ -51,12 +55,13 @@ impl Default for AppConfig {
 }
 
 pub fn build_loader(cfg: &AppConfig) -> ProfileLoader {
-    ProfileLoader::with_signing(
+    ProfileLoader::with_signing_and_sig_dirs(
         vec![cfg.etc_profiles_dir.clone(), cfg.profiles_dir.clone()],
         vec![
             cfg.trusted_keys_dir.clone(),
             cfg.vendor_trusted_keys_dir.clone(),
         ],
+        vec![cfg.signatures_dir.clone()],
         cfg.signature_policy,
     )
 }
