@@ -52,6 +52,7 @@ async fn rollback_during_apply_reverts_late_changes() {
     let cfg = AppConfig {
         profiles_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles"),
         etc_profiles_dir: root.join("etc-profiles"),
+        signatures_dir: root.join("signatures"),
         trusted_keys_dir: root.join("trusted-keys.d"),
         vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
         signature_policy: secure_profiled::signing::SignaturePolicy::Off,

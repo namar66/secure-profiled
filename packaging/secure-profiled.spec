@@ -1,6 +1,6 @@
 Name:           secure-profiled
 Version:        1.1.0
-Release:        0.24.rc9%{?dist}
+Release:        0.26.rc11%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -129,6 +129,13 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.desktop
 
 %changelog
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.26.rc11
+- Add `--signatures-dir` global option to `secureprofilectl` `Cli`.
+
+* Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.25.rc10
+- Add `--signatures-dir` CLI flag and populate `AppConfig::signatures_dir`
+  across daemon, CLI, and integration tests.
+
 * Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.24.rc9
 - Promote to 1.1.0-rc.9.
 - Store detached signatures for vendor `/usr/lib` profiles in

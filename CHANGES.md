@@ -2,6 +2,14 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.1.0-rc.11` (2026-12-12)
+
+- Added `--signatures-dir` global option on `secureprofilectl` `Cli` (`E0609`).
+
+## `1.1.0-rc.10` (2026-12-12)
+
+- Added `--signatures-dir` CLI option (default `/etc/secure-profiled/signatures`) and populated `AppConfig::signatures_dir` across `secure-profiled`, `secureprofilectl`, and integration tests (`E0063`).
+
 ## `1.1.0-rc.9` (2026-12-12)
 
 - **Detached Signatures Directory for Vendor Profiles (`src/signing.rs`, `src/profile.rs`, `src/main.rs`, `src/bin/secureprofilectl.rs`, `packaging/secure-profiled.spec`):**

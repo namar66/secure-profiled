@@ -44,6 +44,9 @@ struct Args {
     #[arg(long, default_value = "/etc/secure-profiled/profiles")]
     etc_profiles_dir: PathBuf,
 
+    #[arg(long, default_value = "/etc/secure-profiled/signatures")]
+    signatures_dir: PathBuf,
+
     #[arg(long, default_value = "/etc/secure-profiled/trusted-keys.d")]
     trusted_keys_dir: PathBuf,
 
@@ -571,6 +574,7 @@ async fn main() -> Result<()> {
     let cfg = AppConfig {
         profiles_dir: args.profiles_dir,
         etc_profiles_dir: args.etc_profiles_dir,
+        signatures_dir: args.signatures_dir,
         trusted_keys_dir: args.trusted_keys_dir,
         vendor_trusted_keys_dir: args.vendor_trusted_keys_dir,
         signature_policy: args.signature_policy,

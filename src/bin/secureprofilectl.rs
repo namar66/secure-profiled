@@ -70,6 +70,10 @@ struct Cli {
     #[arg(long, global = true, default_value = "/etc/secure-profiled/profiles")]
     etc_profiles_dir: PathBuf,
 
+    /// Detached signatures directory for vendor/system profiles
+    #[arg(long, global = true, default_value = "/etc/secure-profiled/signatures")]
+    signatures_dir: PathBuf,
+
     /// Administrator trusted public keys directory (*.pub)
     #[arg(long, global = true, default_value = "/etc/secure-profiled/trusted-keys.d")]
     trusted_keys_dir: PathBuf,
@@ -261,6 +265,7 @@ async fn main() -> Result<()> {
     let cfg = AppConfig {
         profiles_dir: cli.profiles_dir,
         etc_profiles_dir: cli.etc_profiles_dir,
+        signatures_dir: cli.signatures_dir,
         trusted_keys_dir: cli.trusted_keys_dir,
         vendor_trusted_keys_dir: cli.vendor_trusted_keys_dir,
         signature_policy: cli.signature_policy,

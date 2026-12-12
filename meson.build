@@ -1,7 +1,7 @@
 project(
   'secure-profiled',
   'rust',
-  version: '1.1.0-rc.9',
+  version: '1.1.0-rc.11',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
 )
