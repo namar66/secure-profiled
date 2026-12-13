@@ -4,6 +4,7 @@ description = "Curated strict hardening policy for network-facing servers"
 inherits = "base"
 rollback_timeout = 60
 check_selinux_enforcing = true
+check_secure_boot = true
 
 [network.firewall]
 required = true

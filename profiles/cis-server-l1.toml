@@ -4,6 +4,7 @@ description = "CIS Benchmark Level 1 for Linux servers (network isolation, kerne
 inherits = "base"
 rollback_timeout = 60
 check_selinux_enforcing = true
+check_secure_boot = true
 
 [network.firewall]
 required = true

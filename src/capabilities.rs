@@ -60,9 +60,23 @@ pub struct SysctlCapabilities {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootFirmwareCapabilities {
+    pub uefi: bool,
+    pub secure_boot: Option<bool>,
+    pub tpm_present: bool,
+    pub lockdown_mode: Option<String>,
+    pub iommu_enabled: Option<bool>,
+    pub cmdline: Option<String>,
+    pub cmdline_warnings: Vec<String>,
+    pub cpu_vulnerabilities_total: usize,
+    pub vulnerable_cpu_mitigations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemCapabilities {
     pub kernel_release: String,
     pub dry_run_mode: bool,
+    pub boot: BootFirmwareCapabilities,
     pub selinux: SelinuxCapability,
     pub polkit: ServiceCapability,
     pub firewalld: ServiceCapability,
@@ -82,6 +96,7 @@ impl SystemCapabilities {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
 
+        let boot = probe_boot_firmware(ops, &mut warnings);
         let selinux = probe_selinux();
         if selinux.status != "disabled" && !selinux.restorecon_available {
             warnings.push(
@@ -180,6 +195,7 @@ impl SystemCapabilities {
         Self {
             kernel_release,
             dry_run_mode: cfg.dry_run_mode,
+            boot,
             selinux,
             polkit,
             firewalld,
@@ -360,4 +376,112 @@ fn is_currently_locked(key: &str, value: &str) -> bool {
             | ("kernel.modules_disabled", "1")
             | ("kernel.yama.ptrace_scope", "3")
     )
+}
+
+pub fn inspect_cmdline_security_flags(cmdline: &str) -> Vec<(&'static str, &'static str)> {
+    let mut findings = Vec::new();
+    for token in cmdline.split_whitespace() {
+        let finding = match token {
+            "mitigations=off" => Some((
+                "mitigations=off",
+                "Kernel cmdline disables all CPU speculative execution mitigations",
+            )),
+            "selinux=0" => Some((
+                "selinux=0",
+                "Kernel cmdline completely disables SELinux Mandatory Access Control",
+            )),
+            "enforcing=0" => Some((
+                "enforcing=0",
+                "Kernel cmdline forces SELinux into non-enforcing permissive mode",
+            )),
+            "lockdown=none" => Some((
+                "lockdown=none",
+                "Kernel cmdline disables kernel lockdown integrity/confidentiality protection",
+            )),
+            "nopti" | "pti=off" => Some((
+                "nopti",
+                "Kernel cmdline disables Page Table Isolation (PTI) against Meltdown",
+            )),
+            "nospectre_v1" => Some((
+                "nospectre_v1",
+                "Kernel cmdline disables Spectre v1 bounds-check bypass mitigations",
+            )),
+            "nospectre_v2" | "spectre_v2=off" => Some((
+                "nospectre_v2",
+                "Kernel cmdline disables Spectre v2 branch target injection mitigations",
+            )),
+            "mds=off" => Some((
+                "mds=off",
+                "Kernel cmdline disables Microarchitectural Data Sampling (MDS) mitigations",
+            )),
+            "tsx_async_abort=off" => Some((
+                "tsx_async_abort=off",
+                "Kernel cmdline disables Intel TSX Async Abort mitigations",
+            )),
+            "retbleed=off" => Some((
+                "retbleed=off",
+                "Kernel cmdline disables Retbleed speculative execution mitigations",
+            )),
+            "gather_data_sampling=off" => Some((
+                "gather_data_sampling=off",
+                "Kernel cmdline disables Gather Data Sampling (Downfall) mitigations",
+            )),
+            "intel_iommu=off" | "amd_iommu=off" | "iommu=off" => Some((
+                "iommu=off",
+                "Kernel cmdline disables IOMMU hardware DMA isolation",
+            )),
+            _ => None,
+        };
+        if let Some(item) = finding {
+            if !findings.contains(&item) {
+                findings.push(item);
+            }
+        }
+    }
+    findings
+}
+
+fn probe_boot_firmware(ops: &dyn SystemOps, warnings: &mut Vec<String>) -> BootFirmwareCapabilities {
+    let secure_boot = ops.secure_boot_enabled();
+    let uefi = ops.uefi_booted() || secure_boot.is_some();
+    let tpm_present = ops.tpm_present();
+    let lockdown_mode = ops.kernel_lockdown_mode();
+    let iommu_enabled = ops.iommu_enabled();
+    let cmdline = ops.kernel_cmdline();
+
+    let mut cmdline_warnings = Vec::new();
+    if let Some(ref cmd) = cmdline {
+        for (_flag, desc) in inspect_cmdline_security_flags(cmd) {
+            cmdline_warnings.push(desc.to_string());
+            warnings.push(desc.to_string());
+        }
+    }
+
+    let vulns = ops.cpu_vulnerabilities();
+    let cpu_vulnerabilities_total = vulns.len();
+    let mut vulnerable_cpu_mitigations = Vec::new();
+    for (name, status) in &vulns {
+        if status.trim().to_ascii_lowercase().starts_with("vulnerable") {
+            vulnerable_cpu_mitigations.push(format!("{}: {}", name, status.trim()));
+        }
+    }
+    if !vulnerable_cpu_mitigations.is_empty() {
+        warnings.push(format!(
+            "{} CPU vulnerability mitigation(s) report Vulnerable: {}",
+            vulnerable_cpu_mitigations.len(),
+            vulnerable_cpu_mitigations.join("; ")
+        ));
+    }
+
+    BootFirmwareCapabilities {
+        uefi,
+        secure_boot,
+        tpm_present,
+        lockdown_mode,
+        iommu_enabled,
+        cmdline,
+        cmdline_warnings,
+        cpu_vulnerabilities_total,
+        vulnerable_cpu_mitigations,
+    }
 }

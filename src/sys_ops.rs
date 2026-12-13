@@ -154,6 +154,29 @@ pub trait SystemOps: Send + Sync {
     async fn is_tcp_port_listening(&self, port: u16) -> bool;
     async fn listening_ports(&self) -> Vec<ListeningPort>;
 
+    // Boot, firmware & CPU mitigation inspection (read-only)
+    fn uefi_booted(&self) -> bool {
+        self.secure_boot_enabled().is_some()
+    }
+    fn secure_boot_enabled(&self) -> Option<bool> {
+        None
+    }
+    fn tpm_present(&self) -> bool {
+        false
+    }
+    fn kernel_lockdown_mode(&self) -> Option<String> {
+        None
+    }
+    fn kernel_cmdline(&self) -> Option<String> {
+        None
+    }
+    fn iommu_enabled(&self) -> Option<bool> {
+        None
+    }
+    fn cpu_vulnerabilities(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::new()
+    }
+
     // firewalld runtime & permanent D-Bus operations
     async fn firewalld_zones(&self) -> Result<Vec<String>>;
     async fn firewalld_default_zone(&self) -> Result<String>;
@@ -548,6 +571,85 @@ impl SystemOps for LiveSystemOps {
         out
     }
 
+    fn uefi_booted(&self) -> bool {
+        Path::new("/sys/firmware/efi").exists()
+    }
+
+    fn secure_boot_enabled(&self) -> Option<bool> {
+        let efivars_dir = Path::new("/sys/firmware/efi/efivars");
+        let entries = fs::read_dir(efivars_dir).ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with("SecureBoot-") {
+                if let Ok(bytes) = fs::read(entry.path()) {
+                    if let Some(state) = parse_secure_boot_efivar_bytes(&bytes) {
+                        return Some(state);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn tpm_present(&self) -> bool {
+        ["/sys/class/tpm/tpm0", "/dev/tpmrm0", "/dev/tpm0"]
+            .iter()
+            .any(|p| Path::new(p).exists())
+    }
+
+    fn kernel_lockdown_mode(&self) -> Option<String> {
+        let raw = fs::read_to_string("/sys/kernel/security/lockdown").ok()?;
+        parse_lockdown_mode(&raw)
+    }
+
+    fn kernel_cmdline(&self) -> Option<String> {
+        fs::read_to_string("/proc/cmdline")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn iommu_enabled(&self) -> Option<bool> {
+        let groups_dir = Path::new("/sys/kernel/iommu_groups");
+        if groups_dir.is_dir() {
+            let has_groups = fs::read_dir(groups_dir)
+                .ok()
+                .is_some_and(|mut it| it.next().is_some());
+            return Some(has_groups);
+        }
+        if let Some(cmd) = self.kernel_cmdline() {
+            for tok in cmd.split_whitespace() {
+                if matches!(tok, "intel_iommu=off" | "amd_iommu=off" | "iommu=off") {
+                    return Some(false);
+                }
+            }
+        }
+        None
+    }
+
+    fn cpu_vulnerabilities(&self) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let Ok(entries) = fs::read_dir("/sys/devices/system/cpu/vulnerabilities") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(val) = fs::read_to_string(&path) {
+                out.insert(name.to_string(), val.trim().to_string());
+            }
+        }
+        out
+    }
+
     async fn firewalld_zones(&self) -> Result<Vec<String>> {
         let conn = Connection::system().await?;
         let proxy = FirewallDProxy::new(&conn).await?;
@@ -778,6 +880,26 @@ fn is_ephemeral_udp_client_proc(comm: &str) -> bool {
     )
 }
 
+
+pub fn parse_secure_boot_efivar_bytes(bytes: &[u8]) -> Option<bool> {
+    // EFI variable payload in efivarfs starts with 4-byte attributes followed by 1-byte value
+    if bytes.len() < 5 {
+        return None;
+    }
+    Some(bytes[4] == 1)
+}
+
+pub fn parse_lockdown_mode(raw: &str) -> Option<String> {
+    for token in raw.split_whitespace() {
+        if let Some(inner) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if !inner.is_empty() {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod ipv6_mapped_loopback_tests {
     use super::decode_proc_net_addr;
@@ -805,5 +927,23 @@ mod ipv6_mapped_loopback_tests {
         let ext: Ipv6Addr = "::ffff:192.0.2.10".parse().unwrap();
         let (_, is_lo_ext) = decode_proc_net_addr(&encode_proc_v6(ext), true);
         assert!(!is_lo_ext);
+    }
+
+    #[test]
+    fn parses_efivar_secure_boot_and_lockdown_modes() {
+        // 4 bytes EFI attributes (0x00000006 LE) + 1 byte payload (1 = enabled, 0 = disabled)
+        assert_eq!(parse_secure_boot_efivar_bytes(&[6, 0, 0, 0, 1]), Some(true));
+        assert_eq!(parse_secure_boot_efivar_bytes(&[6, 0, 0, 0, 0]), Some(false));
+        assert_eq!(parse_secure_boot_efivar_bytes(&[6, 0, 0]), None);
+
+        assert_eq!(
+            parse_lockdown_mode("none [integrity] confidentiality\n").as_deref(),
+            Some("integrity")
+        );
+        assert_eq!(
+            parse_lockdown_mode("[none] integrity confidentiality").as_deref(),
+            Some("none")
+        );
+        assert_eq!(parse_lockdown_mode(""), None);
     }
 }

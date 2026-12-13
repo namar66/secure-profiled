@@ -2,6 +2,12 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.2.0-alpha.1` (2026-12-13)
+
+- **Boot, Firmware & Kernel Cmdline Posture (`src/sys_ops.rs`, `src/capabilities.rs`, `src/posture.rs`, `src/transaction.rs`):**
+  - Added read-only inspection of UEFI Secure Boot (`/sys/firmware/efi/efivars/SecureBoot-*`), TPM 2.0 presence, Linux Kernel Lockdown (`/sys/kernel/security/lockdown`), IOMMU DMA groups (`/sys/kernel/iommu_groups`), CPU hardware vulnerability mitigations (`/sys/devices/system/cpu/vulnerabilities/*`), and insecure `/proc/cmdline` overrides (`mitigations=off`, `selinux=0`, `enforcing=0`, `lockdown=none`, `nopti`, `nospectre_v1/v2`, `iommu=off`) in `doctor` and `posture`.
+  - Added `[meta] check_secure_boot = true` passive audit verification across `cis-server-l1`, `cis-server-l2`, `cis-workstation-l1`, and `server-hardened`, plus documented Secure Boot trade-off rationale in `desktop-gaming`.
+
 ## `1.1.0` (2026-12-13)
 
 Final `1.1.0` release consolidating all features and hardening from `1.1.0-alpha.1` through `1.1.0-rc.24`:

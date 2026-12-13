@@ -35,6 +35,8 @@ pub struct MetaConfig {
     pub rollback_timeout: u64,
     #[serde(default)]
     pub check_selinux_enforcing: bool,
+    #[serde(default)]
+    pub check_secure_boot: bool,
 }
 
 fn default_rollback_timeout() -> u64 {

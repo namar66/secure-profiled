@@ -51,3 +51,4 @@ ReadWritePaths = ["/etc/cups"]
 "default_zone" = "Zone 'home' is designed for trusted local home LAN networks"
 "mdns" = "mDNS (UDP 5353) is required on home LANs for printer, Chromecast, and local device discovery"
 "kdeconnect" = "KDE Connect (TCP/UDP 1716) enables phone-to-desktop pairing on a trusted home network"
+"secure_boot" = "Desktop/gaming systems may disable UEFI Secure Boot to load custom kernels (e.g. CachyOS) or out-of-tree GPU/kernel modules"

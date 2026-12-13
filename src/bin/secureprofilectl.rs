@@ -658,6 +658,31 @@ async fn run_doctor(cfg: &AppConfig, offline: bool, as_json: bool) -> Result<()>
     println!("System Preflight & Capabilities Report");
     println!("------------------------------------------------------------------------");
     println!("Kernel release    : {}", caps.kernel_release);
+    let sb_label = match caps.boot.secure_boot {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "n/a",
+    };
+    let iommu_label = match caps.boot.iommu_enabled {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "n/a",
+    };
+    println!(
+        "Boot / Firmware   : {} (SecureBoot: {}, TPM: {}, lockdown: {}, IOMMU: {}, CPU mitigations: {})",
+        if caps.boot.uefi { "UEFI" } else { "BIOS/non-EFI" },
+        sb_label,
+        if caps.boot.tpm_present { "present" } else { "absent" },
+        caps.boot.lockdown_mode.as_deref().unwrap_or("n/a"),
+        iommu_label,
+        if caps.boot.cpu_vulnerabilities_total == 0 {
+            "n/a".to_string()
+        } else if caps.boot.vulnerable_cpu_mitigations.is_empty() {
+            format!("{}/{} ok", caps.boot.cpu_vulnerabilities_total, caps.boot.cpu_vulnerabilities_total)
+        } else {
+            format!("{} vulnerable", caps.boot.vulnerable_cpu_mitigations.len())
+        }
+    );
     println!(
         "SELinux           : {} (restorecon: {})",
         caps.selinux.status,
@@ -813,6 +838,8 @@ fn subsystem_heading(subsystem: &str) -> (&'static str, &'static str) {
         "firewalld" => ("firewalld", "Host Firewall Policy (firewalld)"),
         "ports" => ("ports", "Listening Network Sockets (/proc/net)"),
         "selinux" => ("selinux", "Mandatory Access Control (SELinux)"),
+        "firmware" => ("firmware", "Firmware & UEFI Boot Security"),
+        "boot" => ("boot", "Kernel Boot & CPU Mitigations"),
         _ => ("other", "Other Controls"),
     }
 }
@@ -855,7 +882,15 @@ fn print_posture(report: &PostureReport, as_json: bool, use_color: bool) -> Resu
     );
 
     let mut ordered_subsystems: Vec<String> = Vec::new();
-    for preferred in ["sysctl", "resolved", "firewalld", "ports", "selinux"] {
+    for preferred in [
+        "sysctl",
+        "resolved",
+        "firewalld",
+        "ports",
+        "selinux",
+        "firmware",
+        "boot",
+    ] {
         if items.iter().any(|i| i.subsystem == preferred) {
             ordered_subsystems.push(preferred.to_string());
         }

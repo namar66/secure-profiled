@@ -62,6 +62,18 @@ struct FakeHostState {
     fail_unit_on_strict_protect_system: BTreeSet<String>,
     /// If set, `run_systemctl` fails when `args[0]` matches this subcommand.
     fail_systemctl_subcommand: Option<String>,
+    /// Simulated UEFI Secure Boot state (`None` = non-UEFI / efivars unavailable).
+    secure_boot: Option<bool>,
+    /// Simulated TPM 2.0 device presence.
+    tpm_present: bool,
+    /// Simulated `/sys/kernel/security/lockdown` active mode (`none`, `integrity`, `confidentiality`).
+    lockdown_mode: Option<String>,
+    /// Simulated `/proc/cmdline`.
+    kernel_cmdline: Option<String>,
+    /// Simulated IOMMU DMA protection state.
+    iommu_enabled: Option<bool>,
+    /// Simulated `/sys/devices/system/cpu/vulnerabilities/*` map.
+    cpu_vulnerabilities: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default)]
@@ -140,6 +152,30 @@ impl FakeHost {
 
 #[async_trait]
 impl SystemOps for FakeHost {
+    fn secure_boot_enabled(&self) -> Option<bool> {
+        self.inner.lock().unwrap().secure_boot
+    }
+
+    fn tpm_present(&self) -> bool {
+        self.inner.lock().unwrap().tpm_present
+    }
+
+    fn kernel_lockdown_mode(&self) -> Option<String> {
+        self.inner.lock().unwrap().lockdown_mode.clone()
+    }
+
+    fn kernel_cmdline(&self) -> Option<String> {
+        self.inner.lock().unwrap().kernel_cmdline.clone()
+    }
+
+    fn iommu_enabled(&self) -> Option<bool> {
+        self.inner.lock().unwrap().iommu_enabled
+    }
+
+    fn cpu_vulnerabilities(&self) -> BTreeMap<String, String> {
+        self.inner.lock().unwrap().cpu_vulnerabilities.clone()
+    }
+
     fn read_proc_sys(&self, key: &str) -> Option<String> {
         self.inner.lock().unwrap().proc_sys.get(key).cloned()
     }
@@ -2143,4 +2179,124 @@ open_services = ["mdns"]
         assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"));
         assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
     }
+}
+
+#[tokio::test]
+async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doctor_posture_and_audit() {
+    let (_tmp, cfg, host) = setup_fake_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.secure_boot = Some(false);
+        st.tpm_present = true;
+        st.lockdown_mode = Some("none".to_string());
+        st.iommu_enabled = Some(false);
+        st.kernel_cmdline = Some(
+            "BOOT_IMAGE=/vmlinuz-7.3 ro root=UUID=1234 mitigations=off enforcing=0 lockdown=none"
+                .to_string(),
+        );
+        st.cpu_vulnerabilities.insert(
+            "spectre_v2".to_string(),
+            "Vulnerable: Retpoline without IBPB".to_string(),
+        );
+        st.cpu_vulnerabilities
+            .insert("meltdown".to_string(), "Not affected".to_string());
+    }
+
+    // 1. doctor (`SystemCapabilities::probe_with_ops`) surfaces cmdline flags & vulnerable CPU mitigations
+    let caps = SystemCapabilities::probe_with_ops(&cfg, &host).await;
+    assert!(caps.boot.uefi);
+    assert_eq!(caps.boot.secure_boot, Some(false));
+    assert!(caps.boot.tpm_present);
+    assert_eq!(caps.boot.lockdown_mode.as_deref(), Some("none"));
+    assert_eq!(caps.boot.iommu_enabled, Some(false));
+    assert_eq!(caps.boot.cmdline_warnings.len(), 3);
+    assert_eq!(caps.boot.vulnerable_cpu_mitigations.len(), 1);
+    assert!(caps
+        .warnings
+        .iter()
+        .any(|w| w.contains("CPU speculative execution mitigations")));
+    assert!(caps
+        .warnings
+        .iter()
+        .any(|w| w.contains("permissive mode (enforcing=0)")));
+
+    // 2. posture flags secure_boot, kernel_lockdown, cmdline_hardening, cpu_mitigations, and iommu as VULNERABLE
+    let loader = build_loader(&cfg);
+    let (cis_l1, canon_cis, sha_cis) = loader.load_resolved("cis-server-l1").unwrap();
+    assert!(cis_l1.meta.check_secure_boot);
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let report = evaluate_posture_report(&paths, Some(&cis_l1)).await.unwrap();
+    for key in [
+        "secure_boot",
+        "kernel_lockdown",
+        "cmdline_hardening",
+        "cpu_mitigations",
+        "iommu",
+    ] {
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.key == key)
+            .unwrap_or_else(|| panic!("missing posture item '{}'", key));
+        assert_eq!(item.status, PostureStatus::Vulnerable, "key '{}' should be VULNERABLE", key);
+    }
+
+    // 3. audit reports firmware-passive/secure_boot DRIFT when cis-server-l1 is active and Secure Boot is off
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    mgr.begin_apply(&cis_l1, &canon_cis, sha_cis, Some(30))
+        .await
+        .unwrap();
+    mgr.confirm(None).await.unwrap();
+    let audit_items = mgr.audit(&cis_l1).await.unwrap();
+    let sb_audit = audit_items
+        .iter()
+        .find(|i| i.subsystem == "firmware-passive" && i.key == "secure_boot")
+        .expect("missing firmware-passive secure_boot audit item");
+    assert_eq!(sb_audit.status, AuditStatus::Drift);
+    assert_eq!(sb_audit.actual, "disabled");
+
+    // 4. Switching to desktop-gaming documents Secure Boot trade-off -> posture marks secure_boot EXPECTED
+    let (gaming, _, _) = loader.load_resolved("desktop-gaming").unwrap();
+    assert!(!gaming.meta.check_secure_boot);
+    let gaming_report = evaluate_posture_report(&paths, Some(&gaming)).await.unwrap();
+    let gaming_sb = gaming_report
+        .items
+        .iter()
+        .find(|i| i.subsystem == "firmware" && i.key == "secure_boot")
+        .unwrap();
+    assert_eq!(gaming_sb.status, PostureStatus::Expected);
+
+    // 5. Enabling Secure Boot + integrity lockdown + clean cmdline + IOMMU -> SECURED & audit PASS
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.secure_boot = Some(true);
+        st.lockdown_mode = Some("integrity".to_string());
+        st.iommu_enabled = Some(true);
+        st.kernel_cmdline = Some("BOOT_IMAGE=/vmlinuz-7.3 ro root=UUID=1234 rhgb quiet".to_string());
+        st.cpu_vulnerabilities
+            .insert("spectre_v2".to_string(), "Mitigation: Enhanced IBRS".to_string());
+    }
+    let clean_report = evaluate_posture_report(&paths, Some(&cis_l1)).await.unwrap();
+    for key in [
+        "secure_boot",
+        "kernel_lockdown",
+        "cmdline_hardening",
+        "cpu_mitigations",
+        "iommu",
+    ] {
+        let item = clean_report.items.iter().find(|i| i.key == key).unwrap();
+        assert_eq!(item.status, PostureStatus::Secured, "key '{}' should be SECURED", key);
+    }
+    let clean_audit = mgr.audit(&cis_l1).await.unwrap();
+    let sb_pass = clean_audit
+        .iter()
+        .find(|i| i.subsystem == "firmware-passive" && i.key == "secure_boot")
+        .unwrap();
+    assert_eq!(sb_pass.status, AuditStatus::Pass);
 }

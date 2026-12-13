@@ -407,6 +407,8 @@ pub async fn evaluate_posture_report(
         ));
     }
 
+    report.extend(evaluate_firmware_and_boot(paths, active_profile));
+
     let summary = compute_summary(&report);
     Ok(PostureReport {
         active_profile: profile_name,
@@ -572,7 +574,11 @@ fn evaluate_listening_ports(
 
 fn item_weight(item: &PostureItem) -> u32 {
     match (item.subsystem.as_str(), item.key.as_str()) {
-        ("firewalld", _) | ("selinux", _) | ("ports", _) => 3,
+        ("firewalld", _)
+        | ("selinux", _)
+        | ("ports", _)
+        | ("firmware", "secure_boot")
+        | ("boot", "cmdline_hardening") => 3,
         (
             "sysctl",
             "kernel.kptr_restrict"
@@ -580,7 +586,8 @@ fn item_weight(item: &PostureItem) -> u32 {
             | "kernel.kexec_load_disabled"
             | "kernel.unprivileged_bpf_disabled",
         )
-        | ("resolved", "DNSSEC" | "DNSOverTLS") => 2,
+        | ("resolved", "DNSSEC" | "DNSOverTLS")
+        | ("boot", "kernel_lockdown" | "cpu_mitigations") => 2,
         _ => 1,
     }
 }
@@ -775,4 +782,240 @@ async fn read_firewall_zone(paths: &SystemPaths) -> Option<String> {
         .await
         .ok()
         .map(|z| z.trim().to_string())
+}
+
+fn evaluate_firmware_and_boot(paths: &SystemPaths, active_profile: Option<&Profile>) -> Vec<PostureItem> {
+    let profile_name = active_profile.map(|p| p.meta.name.clone());
+    let mut items = Vec::new();
+
+    // 1. UEFI Secure Boot
+    match paths.ops.secure_boot_enabled() {
+        Some(true) => items.push(PostureItem {
+            subsystem: "firmware".to_string(),
+            key: "secure_boot".to_string(),
+            title: "UEFI Secure Boot verification".to_string(),
+            status: PostureStatus::Secured,
+            actual: "enabled".to_string(),
+            recommended: "enabled".to_string(),
+            active_profile: profile_name.clone(),
+            detail: "UEFI firmware enforces cryptographic signature verification on bootloaders and kernel images.".to_string(),
+        }),
+        Some(false) => {
+            let expected_off = active_profile.is_some_and(|prof| {
+                !prof.meta.check_secure_boot
+                    && lookup_rationale(prof, "firmware", "secure_boot").is_some()
+            });
+            if expected_off {
+                let rationale = active_profile
+                    .and_then(|p| lookup_rationale(p, "firmware", "secure_boot"))
+                    .unwrap_or_else(|| "Secure Boot is disabled as documented by active profile.".to_string());
+                items.push(PostureItem {
+                    subsystem: "firmware".to_string(),
+                    key: "secure_boot".to_string(),
+                    title: "UEFI Secure Boot verification".to_string(),
+                    status: PostureStatus::Expected,
+                    actual: "disabled".to_string(),
+                    recommended: "enabled".to_string(),
+                    active_profile: profile_name.clone(),
+                    detail: rationale,
+                });
+            } else {
+                items.push(PostureItem {
+                    subsystem: "firmware".to_string(),
+                    key: "secure_boot".to_string(),
+                    title: "UEFI Secure Boot verification".to_string(),
+                    status: PostureStatus::Vulnerable,
+                    actual: "disabled".to_string(),
+                    recommended: "enabled".to_string(),
+                    active_profile: profile_name.clone(),
+                    detail: "UEFI Secure Boot is disabled; unsigned bootloaders or kernel modules can execute before OS startup.".to_string(),
+                });
+            }
+        }
+        None => items.push(PostureItem {
+            subsystem: "firmware".to_string(),
+            key: "secure_boot".to_string(),
+            title: "UEFI Secure Boot verification".to_string(),
+            status: PostureStatus::Unsupported,
+            actual: "<not available>".to_string(),
+            recommended: "enabled".to_string(),
+            active_profile: profile_name.clone(),
+            detail: "UEFI SecureBoot efivar is not exposed on this host.".to_string(),
+        }),
+    }
+
+    // 2. Kernel Lockdown LSM
+    match paths.ops.kernel_lockdown_mode() {
+        Some(mode) if matches!(mode.as_str(), "integrity" | "confidentiality") => {
+            items.push(PostureItem {
+                subsystem: "boot".to_string(),
+                key: "kernel_lockdown".to_string(),
+                title: "Linux Kernel Lockdown LSM".to_string(),
+                status: PostureStatus::Secured,
+                actual: mode,
+                recommended: "integrity or confidentiality".to_string(),
+                active_profile: profile_name.clone(),
+                detail: "Kernel lockdown restricts direct kernel memory and unsigned module modification from userspace.".to_string(),
+            });
+        }
+        Some(mode) => {
+            if let Some(rationale) =
+                active_profile.and_then(|p| lookup_rationale(p, "boot", "kernel_lockdown"))
+            {
+                items.push(PostureItem {
+                    subsystem: "boot".to_string(),
+                    key: "kernel_lockdown".to_string(),
+                    title: "Linux Kernel Lockdown LSM".to_string(),
+                    status: PostureStatus::Expected,
+                    actual: mode,
+                    recommended: "integrity or confidentiality".to_string(),
+                    active_profile: profile_name.clone(),
+                    detail: rationale,
+                });
+            } else {
+                items.push(PostureItem {
+                    subsystem: "boot".to_string(),
+                    key: "kernel_lockdown".to_string(),
+                    title: "Linux Kernel Lockdown LSM".to_string(),
+                    status: PostureStatus::Vulnerable,
+                    actual: mode,
+                    recommended: "integrity or confidentiality".to_string(),
+                    active_profile: profile_name.clone(),
+                    detail: "Kernel lockdown is set to 'none'; root userspace can modify running kernel memory (/dev/mem, kexec, unsigned modules).".to_string(),
+                });
+            }
+        }
+        None => items.push(PostureItem {
+            subsystem: "boot".to_string(),
+            key: "kernel_lockdown".to_string(),
+            title: "Linux Kernel Lockdown LSM".to_string(),
+            status: PostureStatus::Unsupported,
+            actual: "<not available>".to_string(),
+            recommended: "integrity or confidentiality".to_string(),
+            active_profile: profile_name.clone(),
+            detail: "/sys/kernel/security/lockdown is not exposed on this kernel.".to_string(),
+        }),
+    }
+
+    // 3. Kernel cmdline security flags
+    match paths.ops.kernel_cmdline() {
+        Some(cmdline) => {
+            let findings = crate::capabilities::inspect_cmdline_security_flags(&cmdline);
+            if findings.is_empty() {
+                items.push(PostureItem {
+                    subsystem: "boot".to_string(),
+                    key: "cmdline_hardening".to_string(),
+                    title: "Kernel boot parameters (/proc/cmdline)".to_string(),
+                    status: PostureStatus::Secured,
+                    actual: "no insecure boot overrides".to_string(),
+                    recommended: "no mitigations=off / selinux=0 / lockdown=none".to_string(),
+                    active_profile: profile_name.clone(),
+                    detail: "No security-disabling flags found in kernel command line.".to_string(),
+                });
+            } else {
+                let flags: Vec<&str> = findings.iter().map(|(f, _)| *f).collect();
+                let details: Vec<&str> = findings.iter().map(|(_, d)| *d).collect();
+                items.push(PostureItem {
+                    subsystem: "boot".to_string(),
+                    key: "cmdline_hardening".to_string(),
+                    title: "Kernel boot parameters (/proc/cmdline)".to_string(),
+                    status: PostureStatus::Vulnerable,
+                    actual: flags.join(", "),
+                    recommended: "no mitigations=off / selinux=0 / lockdown=none".to_string(),
+                    active_profile: profile_name.clone(),
+                    detail: details.join("; "),
+                });
+            }
+        }
+        None => items.push(PostureItem {
+            subsystem: "boot".to_string(),
+            key: "cmdline_hardening".to_string(),
+            title: "Kernel boot parameters (/proc/cmdline)".to_string(),
+            status: PostureStatus::Unsupported,
+            actual: "<not available>".to_string(),
+            recommended: "no mitigations=off / selinux=0 / lockdown=none".to_string(),
+            active_profile: profile_name.clone(),
+            detail: "/proc/cmdline is not available.".to_string(),
+        }),
+    }
+
+    // 4. CPU hardware vulnerability mitigations
+    let vulns = paths.ops.cpu_vulnerabilities();
+    if vulns.is_empty() {
+        items.push(PostureItem {
+            subsystem: "boot".to_string(),
+            key: "cpu_mitigations".to_string(),
+            title: "CPU hardware vulnerability mitigations".to_string(),
+            status: PostureStatus::Unsupported,
+            actual: "<not available>".to_string(),
+            recommended: "all mitigations active".to_string(),
+            active_profile: profile_name.clone(),
+            detail: "/sys/devices/system/cpu/vulnerabilities is not exposed on this host.".to_string(),
+        });
+    } else {
+        let vulnerable: Vec<String> = vulns
+            .iter()
+            .filter(|(_, v)| v.trim().to_ascii_lowercase().starts_with("vulnerable"))
+            .map(|(k, v)| format!("{} ({})", k, v.trim()))
+            .collect();
+        if vulnerable.is_empty() {
+            items.push(PostureItem {
+                subsystem: "boot".to_string(),
+                key: "cpu_mitigations".to_string(),
+                title: "CPU hardware vulnerability mitigations".to_string(),
+                status: PostureStatus::Secured,
+                actual: format!("{} mitigations active", vulns.len()),
+                recommended: "all mitigations active".to_string(),
+                active_profile: profile_name.clone(),
+                detail: "All reported CPU speculative execution and microarchitectural vulnerabilities are mitigated or not affected.".to_string(),
+            });
+        } else {
+            items.push(PostureItem {
+                subsystem: "boot".to_string(),
+                key: "cpu_mitigations".to_string(),
+                title: "CPU hardware vulnerability mitigations".to_string(),
+                status: PostureStatus::Vulnerable,
+                actual: vulnerable.join("; "),
+                recommended: "all mitigations active".to_string(),
+                active_profile: profile_name.clone(),
+                detail: "One or more CPU hardware vulnerabilities are unmitigated (check microcode updates and kernel cmdline).".to_string(),
+            });
+        }
+    }
+
+    // 5. IOMMU DMA isolation
+    match paths.ops.iommu_enabled() {
+        Some(true) => items.push(PostureItem {
+            subsystem: "boot".to_string(),
+            key: "iommu".to_string(),
+            title: "IOMMU hardware DMA protection".to_string(),
+            status: PostureStatus::Secured,
+            actual: "enabled".to_string(),
+            recommended: "enabled".to_string(),
+            active_profile: profile_name,
+            detail: "IOMMU translation groups are active, isolating PCIe/Thunderbolt devices against DMA attacks.".to_string(),
+        }),
+        Some(false) => items.push(PostureItem {
+            subsystem: "boot".to_string(),
+            key: "iommu".to_string(),
+            title: "IOMMU hardware DMA protection".to_string(),
+            status: PostureStatus::Vulnerable,
+            actual: "disabled".to_string(),
+            recommended: "enabled".to_string(),
+            active_profile: profile_name,
+            detail: "No active IOMMU groups detected; enable VT-d / AMD-Vi in firmware or iommu=force on kernel cmdline.".to_string(),
+        }),
+        None => items.push(PostureItem {
+            subsystem: "boot".to_string(),
+            key: "iommu".to_string(),
+            title: "IOMMU hardware DMA protection".to_string(),
+            status: PostureStatus::Unsupported,
+            actual: "<not available>".to_string(),
+            recommended: "enabled".to_string(),
+            active_profile: profile_name,
+            detail: "/sys/kernel/iommu_groups is not exposed on this host.".to_string(),
+        }),
+    }
+
+    items
 }

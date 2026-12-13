@@ -4,6 +4,7 @@ description = "CIS Benchmark Level 1 for workstations (network stack, ASLR, ptra
 inherits = "base"
 rollback_timeout = 30
 check_selinux_enforcing = true
+check_secure_boot = true
 
 [network.firewall]
 default_zone = "public"

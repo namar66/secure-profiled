@@ -3,8 +3,8 @@
 %endif
 
 Name:           secure-profiled
-Version:        1.1.0
-Release:        1%{?dist}
+Version:        1.2.0
+Release:        0.1.alpha1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -133,6 +133,11 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.desktop
 
 %changelog
+* Sun Dec 13 2026 Martin (namar66) - 1.2.0-0.1.alpha1
+- Add read-only UEFI Secure Boot, TPM 2.0, kernel lockdown, IOMMU, CPU
+  mitigation, and /proc/cmdline security inspection in `doctor`, `posture`,
+  and `audit` (`check_secure_boot`).
+
 * Sun Dec 13 2026 Martin (namar66) - 1.1.0-1
 - Release 1.1.0.
 
