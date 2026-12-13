@@ -1,4 +1,4 @@
-# secure-profiled (v1.1.0-rc.13)
+# secure-profiled (v1.1.0-rc.18)
 
 Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
 
@@ -89,9 +89,10 @@ secureprofilectl verify desktop-gaming
 
 ## Packaging & Removal Notes
 
-- **Offline RPM builds (`-Doffline=true`):** Generate `Cargo.lock` and vendor crates before running `rpmbuild`:
+- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.1.0.tar.xz`, vendor crates (`secure-profiled-1.1.0-vendor.tar.xz`), and invoke `rpmbuild`:
   ```bash
-  cargo generate-lockfile
-  cargo vendor && tar -cJf secure-profiled-1.1.0-vendor.tar.xz vendor
+  ./scripts/build-rpm.sh -bb   # build binary RPMs
+  ./scripts/build-rpm.sh -bs   # build source RPM (.src.rpm)
+  ./scripts/build-rpm.sh -ba   # build both binary and source RPMs
   ```
 - **Package removal (`dnf remove secure-profiled`):** Managed drop-in files already persisted in `/etc/sysctl.d/80-secure-profiled-managed.conf`, `/etc/systemd/resolved.conf.d/80-secure-profiled-managed.conf`, and `/etc/systemd/system/*.d/80-secure-profiled-managed.conf` are intentionally left in place on package removal so active hardening policies are not silently dropped during package replacement or removal.

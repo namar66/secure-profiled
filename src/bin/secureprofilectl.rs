@@ -9,7 +9,7 @@ use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::posture::{evaluate_posture_report, PostureItem, PostureReport, PostureStatus};
 use secure_profiled::audit_log::{parse_since_duration, AuditActor, AuditLogEntry, AuditLogger};
 use secure_profiled::signing::{
-    generate_keypair, sig_path_for, sign_profile_to_sig_path, SignaturePolicy,
+    detached_sig_target, generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
 };
 use secure_profiled::transaction::ActiveState;
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
@@ -325,16 +325,8 @@ async fn main() -> Result<()> {
                 let loader = build_loader(&cfg);
                 loader.find_profile_file_public(profile)?
             };
-            let target_sig = if toml_path.starts_with(&cfg.profiles_dir) {
-                let fname = toml_path
-                    .file_name()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid profile filename"))?;
-                let mut sig_name = fname.to_os_string();
-                sig_name.push(".sig");
-                cfg.signatures_dir.join(sig_name)
-            } else {
-                sig_path_for(&toml_path)
-            };
+            let target_sig =
+                detached_sig_target(&toml_path, &cfg.profiles_dir, &cfg.signatures_dir);
             let sig_path = sign_profile_to_sig_path(&toml_path, private_key, &target_sig)?;
             AuditLogger::new(cfg.state_dir.clone()).append(
                 &AuditActor::current_process("offline-cli"),
@@ -1352,39 +1344,114 @@ async fn run_support_bundle(
         }
     }
 
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    pack_support_bundle_archive(stage_parent, &out_path)?;
+
+    println!("Created support bundle: {}", out_path.display());
+    Ok(())
+}
+
+
+fn pack_support_bundle_archive(
+    stage_parent: &std::path::Path,
+    out_path: &std::path::Path,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    if let Ok(meta) = std::fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Refusing to write support bundle to symlink '{}'",
+                out_path.display()
+            );
         }
     }
 
-    // Pre-create destination file with 0600 permissions and pass `--force-local` so paths with `:`
-    // are never interpreted by GNU tar as remote `host:path` targets.
-    {
-        let out_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&out_path)
-            .with_context(|| format!("Failed creating output archive {}", out_path.display()))?;
-        out_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    let out_parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to create support bundle inside symlinked directory '{}'",
+                        p.display()
+                    );
+                }
+            }
+            std::fs::create_dir_all(p)?;
+            p.to_path_buf()
+        }
+        _ => PathBuf::from("."),
+    };
+
+    let tmp_archive = tempfile::Builder::new()
+        .prefix(".secure-profiled-bundle-")
+        .suffix(".tar.gz.tmp")
+        .tempfile_in(&out_parent)
+        .with_context(|| {
+            format!(
+                "Failed creating temporary archive in {}",
+                out_parent.display()
+            )
+        })?;
+    tmp_archive
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
 
     let tar_status = Command::new("tar")
         .arg("--force-local")
         .arg("-czf")
-        .arg(&out_path)
+        .arg(tmp_archive.path())
         .arg("-C")
         .arg(stage_parent)
         .arg("secure-profiled-support")
         .status()
         .with_context(|| "Failed spawning `tar` to build support bundle")?;
     if !tar_status.success() {
-        std::fs::remove_file(&out_path).ok();
         bail!("`tar -czf` exited with status {}", tar_status);
     }
 
-    println!("Created support bundle: {}", out_path.display());
+    // Re-check right before rename so a symlink swapped in during `tar` is never followed/replaced
+    if let Ok(meta) = std::fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Refusing to replace symlink '{}' with support bundle",
+                out_path.display()
+            );
+        }
+    }
+
+    std::fs::rename(tmp_archive.path(), out_path).with_context(|| {
+        format!(
+            "Failed moving support bundle archive into {}",
+            out_path.display()
+        )
+    })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod support_bundle_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn support_bundle_refuses_symlink_output_and_preserves_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stage = tmp.path().join("stage");
+        let bundle_dir = stage.join("secure-profiled-support");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::write(bundle_dir.join("meta.txt"), "ok").unwrap();
+
+        let victim = tmp.path().join("important-target.txt");
+        std::fs::write(&victim, "DO NOT OVERWRITE").unwrap();
+
+        let evil_link = tmp.path().join("bundle-out.tar.gz");
+        symlink(&victim, &evil_link).unwrap();
+
+        let err = pack_support_bundle_archive(&stage, &evil_link)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "DO NOT OVERWRITE");
+    }
 }

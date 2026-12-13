@@ -723,32 +723,37 @@ impl SubsystemBackend for FirewalldBackend {
 
         // 1. Restore the previous default zone FIRST so removing temporary services from a
         //    restrictive zone (e.g. `drop`) can never sever active SSH/Cockpit access mid-rollback.
+        let mut zone_restored = false;
         match paths.ops.firewalld_default_zone().await {
             Ok(current_zone) => {
-                if current_zone != snap.previous_zone {
-                    if let Err(e) = paths
+                if current_zone == snap.previous_zone {
+                    zone_restored = true;
+                } else {
+                    match paths
                         .ops
                         .firewalld_set_default_zone(&snap.previous_zone)
                         .await
                     {
-                        errors.push(format!(
+                        Ok(()) => zone_restored = true,
+                        Err(e) => errors.push(format!(
                             "Failed restoring default zone '{}': {}",
                             snap.previous_zone, e
-                        ));
+                        )),
                     }
                 }
             }
             Err(e) => {
                 errors.push(format!("Failed reading current default zone: {}", e));
-                if let Err(set_e) = paths
+                match paths
                     .ops
                     .firewalld_set_default_zone(&snap.previous_zone)
                     .await
                 {
-                    errors.push(format!(
+                    Ok(()) => zone_restored = true,
+                    Err(set_e) => errors.push(format!(
                         "Failed restoring default zone '{}': {}",
                         snap.previous_zone, set_e
-                    ));
+                    )),
                 }
             }
         }
@@ -800,6 +805,16 @@ impl SubsystemBackend for FirewalldBackend {
             {
                 Ok(cur_rt) => {
                     for svc in &rt_to_revert {
+                        if !zone_restored
+                            && current_manifest.managed_zone != snap.previous_zone
+                            && matches!(svc.as_str(), "ssh" | "cockpit")
+                        {
+                            warn!(
+                                "Preserving runtime management service '{}' in active zone '{}' because restoring default zone '{}' failed",
+                                svc, current_manifest.managed_zone, snap.previous_zone
+                            );
+                            continue;
+                        }
                         if !snap.target_zone_preexisting_services.contains(svc)
                             && cur_rt.contains(svc)
                         {

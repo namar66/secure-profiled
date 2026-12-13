@@ -2,6 +2,37 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.1.0-rc.18` (2026-12-13)
+
+- Added `scripts/build-rpm.sh` supporting `-bb`, `-bs`, and `-ba` (plus `--topdir` and `--reuse-vendor`) to automate source archive creation, Cargo crate vendoring, and `rpmbuild` execution.
+
+## `1.1.0-rc.17` (2026-12-13)
+
+- Handled `OnceLock::set()` `Result` in `src/main.rs` (`clippy::let_underscore_must_use`).
+
+## `1.1.0-rc.16` (2026-12-13)
+
+- **D-Bus Activation Race & Cold-Start Fix (`src/main.rs`):**
+  - Registered `/io/github/namar66/SecureProfile1` via `Connection::builder().serve_at(...)` *before* requesting `io.github.namar66.SecureProfile1` on D-Bus and moved startup `SystemCapabilities::probe` into a background task so the very first D-Bus-activated CLI invocation on Fedora Kinoite never stalls or drops its queued initial call.
+
+## `1.1.0-rc.15` (2026-12-13)
+
+- Fixed Clippy `cloned-ref-to-slice-refs` lint in `tests/signing_paths.rs` (`std::slice::from_ref(&sigs)`).
+- Fixed initial zone name (`FedoraWorkstation`) in `firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails` test.
+
+## `1.1.0-rc.14` (2026-12-13)
+
+- **Location-Bound Vendor Signatures (`src/signing.rs`, `src/main.rs`, `src/bin/secureprofilectl.rs`, `tests/signing_paths.rs` — N-8):**
+  - Keyed detached signatures inside `/etc/secure-profiled/signatures/` as `<sha256(canonical parent dir)[..16]>-<filename>.sig` and canonicalized `profiles_dir` in `detached_sig_target()` so local profile copies, same-named drop-ins across different `overrides.d/<profile>.d/` directories, and symlinked `/lib` -> `/usr/lib` roots never collide.
+- **Fail-Safe Firewalld Rollback (`src/backends/firewalld.rs`, `tests/fake_host_scenarios.rs` — FW-05):**
+  - Preserved `ssh` and `cockpit` runtime services in the active restrictive zone if restoring the previous default zone fails during rollback, while still entering `RECOVERY_REQUIRED`.
+- **Immediate Runtime Removal of Stale Resolved Drop-Ins (`src/backends/resolved.rs`, `tests/fake_host_scenarios.rs` — R-01):**
+  - Removed `/etc/systemd/resolved.conf.d/80-secure-profiled-managed.conf` immediately during `apply_runtime()` (with dirty marker + snapshot rollback restoration) when transitioning to a profile with no `[network.resolved]` settings.
+- **Symlink-Safe Support Bundle Output (`src/bin/secureprofilectl.rs` — SB-02):**
+  - Built `support-bundle` archives in a `0600` temporary file inside the target directory, rejected symlinks via `symlink_metadata`, and atomically renamed into place.
+- **RHEL Empty Debuginfo Fix (`packaging/secure-profiled.spec`):**
+  - Added `%if 0%{?rhel} / %global debug_package %{nil} / %endif` to prevent empty `debugsourcefiles.list` build failures on RHEL/AlmaLinux.
+
 ## `1.1.0-rc.13` (2026-12-12)
 
 - Replaced nested ternary operator in `meson.build` with an `if` block (`Nested ternary operators are not allowed`).

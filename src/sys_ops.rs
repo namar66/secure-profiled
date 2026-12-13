@@ -758,3 +758,34 @@ fn is_ephemeral_udp_client_proc(comm: &str) -> bool {
             | "thunderbird"
     )
 }
+
+
+#[cfg(test)]
+mod ipv6_mapped_loopback_tests {
+    use super::decode_proc_net_addr;
+    use std::net::Ipv6Addr;
+
+    fn encode_proc_v6(ip: Ipv6Addr) -> String {
+        let octets = ip.octets();
+        let mut hex = String::with_capacity(32);
+        for chunk in octets.chunks(4) {
+            let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            hex.push_str(&format!("{:08X}", word));
+        }
+        hex
+    }
+
+    #[test]
+    fn ipv4_mapped_loopback_addresses_decode_as_loopback() {
+        for literal in ["::ffff:127.0.0.1", "::ffff:127.0.0.53"] {
+            let ip: Ipv6Addr = literal.parse().unwrap();
+            let (decoded, is_lo) = decode_proc_net_addr(&encode_proc_v6(ip), true);
+            assert_eq!(decoded, literal);
+            assert!(is_lo, "{} must be classified as loopback", literal);
+        }
+
+        let ext: Ipv6Addr = "::ffff:192.0.2.10".parse().unwrap();
+        let (_, is_lo_ext) = decode_proc_net_addr(&encode_proc_v6(ext), true);
+        assert!(!is_lo_ext);
+    }
+}

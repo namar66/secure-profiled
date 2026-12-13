@@ -242,12 +242,49 @@ pub fn sign_profile_to_sig_path(
     Ok(sig_file.to_path_buf())
 }
 
+/// File name under which a detached signature for `toml_path` is stored in a signatures
+/// directory: `<16 hex of sha256(canonical parent dir)>-<file name>.sig`.
+///
+/// A bare `<file name>.sig` is ambiguous: a local copy of a vendor profile, or two override
+/// drop-ins with the same name in different `overrides.d/<profile>.d/` directories, would share
+/// (and overwrite) one signature. Deriving the name from the file's location keeps every file's
+/// signature separate.
+pub fn located_sig_name(toml_path: &Path) -> Option<std::ffi::OsString> {
+    let fname = toml_path.file_name()?;
+    let parent = toml_path.parent()?;
+    let canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(std::os::unix::ffi::OsStrExt::as_bytes(canon.as_os_str()));
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in digest.iter().take(8) {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    let mut name = std::ffi::OsString::from(format!("{}-", hex));
+    name.push(fname);
+    name.push(".sig");
+    Some(name)
+}
+
+/// Where a signature for `toml_path` must be written: inside `signatures_dir` (named by
+/// location) for files located under `vendor_root`, next to the file for everything else.
+/// Both paths are canonicalized first so symlinked `/lib` -> `/usr/lib` cannot cause a
+/// vendor file to be mistaken for a local one.
+pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir: &Path) -> PathBuf {
+    let real = fs::canonicalize(toml_path).unwrap_or_else(|_| toml_path.to_path_buf());
+    let root = fs::canonicalize(vendor_root).unwrap_or_else(|_| vendor_root.to_path_buf());
+    if real.starts_with(&root) {
+        if let Some(name) = located_sig_name(&real) {
+            return signatures_dir.join(name);
+        }
+    }
+    sig_path_for(toml_path)
+}
+
 pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> PathBuf {
-    if let Some(fname) = toml_path.file_name() {
-        let mut sig_name = fname.to_os_string();
-        sig_name.push(".sig");
+    if let Some(name) = located_sig_name(toml_path) {
         for dir in sig_dirs {
-            let candidate = dir.join(&sig_name);
+            let candidate = dir.join(&name);
             if candidate.exists() {
                 return candidate;
             }

@@ -270,17 +270,34 @@ impl SubsystemBackend for ResolvedBackend {
         _timeout_secs: u64,
     ) -> Result<BackendOutcome> {
         let run_pending = paths.run_root.join(PENDING_REL);
+        let etc_file = paths.etc_root.join(MANAGED_REL);
         if !Self::has_any_setting(profile) {
+            let mut changed = false;
             if run_pending.exists() {
+                Self::mark_dirty(paths)?;
                 fs::remove_file(&run_pending).with_context(|| {
                     format!("Failed removing pending drop-in {}", run_pending.display())
                 })?;
                 if let Some(parent) = run_pending.parent() {
                     fs::remove_dir(parent).ok();
                 }
+                changed = true;
+            }
+            if etc_file.exists() {
+                Self::mark_dirty(paths)?;
+                fs::remove_file(&etc_file).with_context(|| {
+                    format!("Failed removing stale managed drop-in {}", etc_file.display())
+                })?;
+                if let Some(parent) = etc_file.parent() {
+                    fs::remove_dir(parent).ok();
+                }
+                changed = true;
+            }
+            if changed {
                 if Self::is_available(paths).await {
                     Self::reload_resolved(paths).await?;
                 }
+                Self::clear_dirty(paths);
             }
             return Ok(BackendOutcome::default());
         }

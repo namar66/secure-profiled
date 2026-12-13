@@ -1,6 +1,10 @@
+%if 0%{?rhel}
+%global debug_package %{nil}
+%endif
+
 Name:           secure-profiled
 Version:        1.1.0
-Release:        0.28.rc13%{?dist}
+Release:        0.33.rc18%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -129,6 +133,33 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.desktop
 
 %changelog
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.33.rc18
+- Add `scripts/build-rpm.sh` helper supporting `-bb`, `-bs`, and `-ba`.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.32.rc17
+- Propagate `OnceLock::set()` error in `src/main.rs` (`clippy::let_underscore_must_use`).
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.31.rc16
+- Register D-Bus object via `serve_at()` before requesting bus name and move
+  startup preflight probe to background task to fix first-call D-Bus activation
+  hang on Fedora Kinoite.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.30.rc15
+- Fix Clippy `cloned-ref-to-slice-refs` lint in `tests/signing_paths.rs` and
+  target initial zone name in `firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails`.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.29.rc14
+- Disable empty debuginfo subpackage on RHEL/EL (`%global debug_package %{nil}`).
+- Key detached vendor signatures in `/etc/secure-profiled/signatures/` by
+  canonical parent directory hash (`located_sig_name`) and canonicalize
+  `profiles_dir` for merged-usr compatibility (N-8).
+- Preserve SSH/Cockpit runtime services during `FirewalldBackend::rollback()`
+  if restoring the previous default zone fails (FW-05).
+- Remove stale `/etc` resolved drop-ins immediately during `apply_runtime()`
+  when switching to a profile without `[network.resolved]` (R-01).
+- Write `support-bundle` archives via a symlink-safe temporary file and
+  atomic rename (SB-02).
+
 * Sat Dec 12 2026 Martin (namar66) - 1.1.0-0.28.rc13
 - Replace nested ternary operator in `meson.build` with an `if` block.
 

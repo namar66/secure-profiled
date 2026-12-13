@@ -47,6 +47,8 @@ struct FakeHostState {
     fail_fw_add_service: Option<String>,
     /// If set, `firewalld_remove_permanent_service` returns an error for this service name.
     fail_fw_remove_permanent: Option<String>,
+    /// If set, `firewalld_set_default_zone` returns an error for this target zone.
+    fail_fw_set_default_zone: Option<String>,
     /// Chronological trace of firewalld mutations to verify ordering (e.g. add_service before set_default_zone).
     fw_events: Vec<String>,
     /// Simulated vendor `sysctl.d` directory. `None` keeps tests independent of the real host's
@@ -363,6 +365,9 @@ impl SystemOps for FakeHost {
 
     async fn firewalld_set_default_zone(&self, zone: &str) -> Result<()> {
         let mut st = self.inner.lock().unwrap();
+        if st.fail_fw_set_default_zone.as_deref() == Some(zone) {
+            bail!("Simulated D-Bus failure setting default zone '{}'", zone);
+        }
         if !st.fw_runtime_zones.contains_key(zone) {
             bail!("Unknown zone {}", zone);
         }
@@ -1523,7 +1528,7 @@ async fn transitioning_to_profile_without_resolved_removes_old_managed_dropin() 
         .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
     assert!(managed_resolved.exists());
 
-    // 2. Create a profile without any `[network.resolved]` settings and confirm it
+    // 2. Create a profile without any `[network.resolved]` settings
     let no_res_toml = r#"
 [meta]
 name = "no-resolved"
@@ -1535,12 +1540,26 @@ rollback_timeout = 30
 "#;
     fs::write(cfg.etc_profiles_dir.join("no-resolved.toml"), no_res_toml).unwrap();
     let (no_res, t2, s2) = loader.load_resolved("no-resolved").unwrap();
-    let tx2 = mgr.begin_apply(&no_res, &t2, s2, Some(30)).await.unwrap();
-    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
 
+    // Verify R-01: runtime apply immediately removes stale /etc drop-in and rollback restores it
+    let tx_rb = mgr.begin_apply(&no_res, &t2, s2.clone(), Some(30)).await.unwrap();
     assert!(
         !managed_resolved.exists(),
-        "stale 80-secure-profiled-managed.conf must be removed when new profile omits resolved settings"
+        "stale 80-secure-profiled-managed.conf must be removed immediately during runtime apply"
+    );
+    mgr.rollback(Some(&tx_rb.transaction_id)).await.unwrap();
+    assert!(
+        managed_resolved.exists(),
+        "rollback must restore previous 80-secure-profiled-managed.conf"
+    );
+
+    // Confirming permanently removes the stale drop-in
+    let tx2 = mgr.begin_apply(&no_res, &t2, s2, Some(30)).await.unwrap();
+    assert!(!managed_resolved.exists());
+    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
+    assert!(
+        !managed_resolved.exists(),
+        "stale 80-secure-profiled-managed.conf must remain removed after confirm"
     );
 }
 
@@ -1820,7 +1839,7 @@ fn ipv4_mapped_ipv6_loopback_addr_is_classified_as_loopback() {
 #[test]
 fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
     use secure_profiled::signing::{
-        generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
+        detached_sig_target, generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -1848,13 +1867,13 @@ fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
     sign_profile_to_sig_path(
         &ro_vendor.join("base.toml"),
         &priv_key,
-        &cfg.signatures_dir.join("base.toml.sig"),
+        &detached_sig_target(&ro_vendor.join("base.toml"), &ro_vendor, &cfg.signatures_dir),
     )
     .unwrap();
     sign_profile_to_sig_path(
         &ro_vendor.join("desktop-gaming.toml"),
         &priv_key,
-        &cfg.signatures_dir.join("desktop-gaming.toml.sig"),
+        &detached_sig_target(&ro_vendor.join("desktop-gaming.toml"), &ro_vendor, &cfg.signatures_dir),
     )
     .unwrap();
 
@@ -1865,4 +1884,41 @@ fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
 
     // Restore permissions so TempDir cleanup succeeds
     fs::set_permissions(&ro_vendor, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+
+#[tokio::test]
+async fn firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.has_remote_ssh_session = true;
+    }
+
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+
+    // Inject failure when restoring the initial default zone during rollback
+    {
+        let mut st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "drop");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        st.fail_fw_set_default_zone = Some("FedoraWorkstation".to_string());
+    }
+
+    let rb_err = mgr.rollback(Some(&tx.transaction_id)).await.unwrap_err();
+    assert!(
+        rb_err.to_string().contains("RECOVERY_REQUIRED"),
+        "expected RECOVERY_REQUIRED error, got: {rb_err}"
+    );
+
+    let st = host.inner.lock().unwrap();
+    assert_eq!(st.fw_default_zone, "drop");
+    assert!(
+        st.fw_runtime_zones["drop"].contains("ssh"),
+        "ssh must remain allowed in active 'drop' zone when restoring previous zone fails"
+    );
 }
