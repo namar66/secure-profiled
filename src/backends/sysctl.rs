@@ -33,7 +33,10 @@ impl SysctlBackend {
     /// persisted as a permanent boot-time lock.
     fn render_effective(profile: &Profile, paths: &SystemPaths) -> String {
         let mut lines = vec![
-            format!("# Managed by secure-profiled (profile: {})", profile.meta.name),
+            format!(
+                "# Managed by secure-profiled (profile: {})",
+                profile.meta.name
+            ),
             "# Do not edit manually; changes will be overwritten.".to_string(),
             String::new(),
         ];
@@ -83,14 +86,18 @@ impl SysctlBackend {
                 if path.extension().and_then(|s| s.to_str()) != Some("conf") {
                     continue;
                 }
-                let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string)
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
                 else {
                     continue;
                 };
                 if effective.contains_key(&name) {
                     continue;
                 }
-                let masked = fs::canonicalize(&path).is_ok_and(|real| real == Path::new("/dev/null"))
+                let masked = fs::canonicalize(&path)
+                    .is_ok_and(|real| real == Path::new("/dev/null"))
                     || fs::metadata(&path).is_ok_and(|m| m.len() == 0);
                 effective.insert(name, if masked { None } else { Some(path) });
             }
@@ -182,7 +189,10 @@ impl SubsystemBackend for SysctlBackend {
                             s.file, s.value
                         ))
                     } else if val_ok && actual != rule.target_string() {
-                        Some(format!("Host value ({}) satisfies rule ({})", actual, expected))
+                        Some(format!(
+                            "Host value ({}) satisfies rule ({})",
+                            actual, expected
+                        ))
                     } else {
                         None
                     };

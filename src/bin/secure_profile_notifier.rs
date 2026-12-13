@@ -73,7 +73,10 @@ async fn send_desktop_notification(
     };
     let mut hints = HashMap::new();
     hints.insert("urgency", Value::from(if critical { 2u8 } else { 1u8 }));
-    hints.insert("desktop-entry", Value::from("io.github.namar66.SecureProfile1"));
+    hints.insert(
+        "desktop-entry",
+        Value::from("io.github.namar66.SecureProfile1"),
+    );
     if let Err(e) = proxy
         .notify(
             "Security Profiles",

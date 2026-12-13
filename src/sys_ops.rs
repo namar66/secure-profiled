@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,10 +117,14 @@ pub trait SystemOps: Send + Sync {
     /// Vendor `sysctl.d` directories (lowest precedence, after `/etc` and `/run`).
     /// Part of the host abstraction so audits are hermetic under test doubles.
     fn vendor_sysctl_dirs(&self) -> Vec<PathBuf> {
-        ["/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d"]
-            .iter()
-            .map(PathBuf::from)
-            .collect()
+        [
+            "/usr/local/lib/sysctl.d",
+            "/usr/lib/sysctl.d",
+            "/lib/sysctl.d",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect()
     }
 
     // Systemd & SELinux
@@ -131,7 +135,11 @@ pub trait SystemOps: Send + Sync {
     async fn analyze_unit_security_score(&self, _unit: &str) -> Result<Option<f64>> {
         Ok(None)
     }
-    async fn query_unit_properties(&self, unit: &str, props: &[&str]) -> Result<HashMap<String, String>>;
+    async fn query_unit_properties(
+        &self,
+        unit: &str,
+        props: &[&str],
+    ) -> Result<HashMap<String, String>>;
     async fn run_probe_command(&self, cmd: &str) -> Result<()>;
 
     // systemd-resolved D-Bus properties
@@ -180,8 +188,14 @@ impl SystemOps for LiveSystemOps {
         if !proc_path.exists() {
             bail!("Sysctl key '{}' does not exist in /proc/sys", key);
         }
-        fs::write(&proc_path, format!("{}\n", value))
-            .with_context(|| format!("Failed writing {}={} to {}", key, value, proc_path.display()))?;
+        fs::write(&proc_path, format!("{}\n", value)).with_context(|| {
+            format!(
+                "Failed writing {}={} to {}",
+                key,
+                value,
+                proc_path.display()
+            )
+        })?;
         let verify = self.read_proc_sys(key).unwrap_or_default();
         if verify != value {
             bail!(
@@ -217,17 +231,15 @@ impl SystemOps for LiveSystemOps {
             .spawn()
             .with_context(|| format!("Failed spawning systemctl for {}", label))?;
 
-        let status = tokio::time::timeout(
-            Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            child.wait(),
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "Timed out after {}s waiting for systemctl {}",
-                SYSTEMCTL_TIMEOUT_SECS, label
-            )
-        })??;
+        let status =
+            tokio::time::timeout(Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS), child.wait())
+                .await
+                .with_context(|| {
+                    format!(
+                        "Timed out after {}s waiting for systemctl {}",
+                        SYSTEMCTL_TIMEOUT_SECS, label
+                    )
+                })??;
 
         if !status.success() {
             bail!("systemctl {} exited with status {}", label, status);
@@ -239,7 +251,12 @@ impl SystemOps for LiveSystemOps {
         if !Path::new("/sys/fs/selinux/enforce").exists() {
             return;
         }
-        match Command::new("restorecon").arg("-F").arg(path).status().await {
+        match Command::new("restorecon")
+            .arg("-F")
+            .arg(path)
+            .status()
+            .await
+        {
             Ok(status) if !status.success() => {
                 warn!(
                     "restorecon -F {} exited with non-zero status {}",
@@ -316,10 +333,11 @@ impl SystemOps for LiveSystemOps {
         }
         cmd.arg(unit);
 
-        let output = tokio::time::timeout(Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS), cmd.output())
-            .await
-            .with_context(|| format!("Timed out querying properties for '{}'", unit))?
-            .with_context(|| format!("Failed spawning systemctl show for '{}'", unit))?;
+        let output =
+            tokio::time::timeout(Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS), cmd.output())
+                .await
+                .with_context(|| format!("Timed out querying properties for '{}'", unit))?
+                .with_context(|| format!("Failed spawning systemctl show for '{}'", unit))?;
         if !output.status.success() {
             bail!(
                 "systemctl show {} exited with status {}",
@@ -550,7 +568,9 @@ impl SystemOps for LiveSystemOps {
             // restart firewalld.service so zones are reloaded cleanly before retrying.
             if first_err.to_string().contains("INVALID_ZONE") {
                 warn!("firewalld reported INVALID_ZONE while setting '{}'; restarting firewalld.service", zone);
-                self.run_systemctl(&["restart", "firewalld.service"]).await.ok();
+                self.run_systemctl(&["restart", "firewalld.service"])
+                    .await
+                    .ok();
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
             if proxy.set_default_zone(zone).await.is_err() {
@@ -673,8 +693,7 @@ fn decode_proc_net_addr(hex: &str, is_v6: bool) -> (String, bool) {
         }
         if ok {
             let ip = std::net::Ipv6Addr::from(octets);
-            let is_lo = ip.is_loopback()
-                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
+            let is_lo = ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
             return (ip.to_string(), is_lo);
         }
     }
@@ -758,7 +777,6 @@ fn is_ephemeral_udp_client_proc(comm: &str) -> bool {
             | "thunderbird"
     )
 }
-
 
 #[cfg(test)]
 mod ipv6_mapped_loopback_tests {

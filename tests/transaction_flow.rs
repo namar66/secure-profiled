@@ -50,8 +50,12 @@ async fn test_two_phase_apply_switch_and_rollback_preserves_etc() {
         .await
         .unwrap();
 
-    let run_pending = cfg.run_root.join("sysctl.d/85-secure-profiled-pending.conf");
-    let etc_managed = cfg.etc_root.join("sysctl.d/80-secure-profiled-managed.conf");
+    let run_pending = cfg
+        .run_root
+        .join("sysctl.d/85-secure-profiled-pending.conf");
+    let etc_managed = cfg
+        .etc_root
+        .join("sysctl.d/80-secure-profiled-managed.conf");
     assert!(run_pending.exists());
     assert!(!etc_managed.exists());
 
@@ -79,7 +83,10 @@ async fn test_two_phase_apply_switch_and_rollback_preserves_etc() {
 
     mgr.rollback(Some(&tx2.transaction_id)).await.unwrap();
     assert!(!run_pending.exists());
-    assert_eq!(fs::read_to_string(&etc_managed).unwrap(), gaming_etc_content);
+    assert_eq!(
+        fs::read_to_string(&etc_managed).unwrap(),
+        gaming_etc_content
+    );
     assert!(cups_dropin.exists());
 
     let (_server2, server_toml2, server_sha2) = loader.load_resolved("server-hardened").unwrap();
@@ -128,11 +135,13 @@ targets_remove = ["chronyd.service"]
         .hardening
         .targets
         .contains(&"chronyd.service".to_string()));
-    assert!(!toml_str.contains(
-        "targets = [\"nginx.service\", \"postgresql.service\", \"chronyd.service\"]"
-    ));
+    assert!(!toml_str
+        .contains("targets = [\"nginx.service\", \"postgresql.service\", \"chronyd.service\"]"));
 
-    let tx = mgr.begin_apply(&prof, &toml_str, sha, Some(30)).await.unwrap();
+    let tx = mgr
+        .begin_apply(&prof, &toml_str, sha, Some(30))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
 
     let chrony_dropin = cfg

@@ -25,7 +25,10 @@ impl ResolvedBackend {
 
     fn render(profile: &Profile) -> String {
         let mut lines = vec![
-            format!("# Managed by secure-profiled (profile: {})", profile.meta.name),
+            format!(
+                "# Managed by secure-profiled (profile: {})",
+                profile.meta.name
+            ),
             "[Resolve]".to_string(),
         ];
         if let Some(v) = &profile.network.resolved.dnssec {
@@ -48,8 +51,11 @@ impl ResolvedBackend {
     }
 
     fn mark_dirty(paths: &SystemPaths) -> Result<()> {
-        atomic_write_synced(&Self::dirty_marker_path(paths), "1
-")
+        atomic_write_synced(
+            &Self::dirty_marker_path(paths),
+            "1
+",
+        )
     }
 
     fn is_dirty(paths: &SystemPaths) -> bool {
@@ -206,9 +212,15 @@ impl SubsystemBackend for ResolvedBackend {
             let live = paths.ops.resolved_live_properties().await;
             let checks = [
                 ("DNSSEC", profile.network.resolved.dnssec.as_deref()),
-                ("DNSOverTLS", profile.network.resolved.dns_over_tls.as_deref()),
+                (
+                    "DNSOverTLS",
+                    profile.network.resolved.dns_over_tls.as_deref(),
+                ),
                 ("LLMNR", profile.network.resolved.llmnr.as_deref()),
-                ("MulticastDNS", profile.network.resolved.multicast_dns.as_deref()),
+                (
+                    "MulticastDNS",
+                    profile.network.resolved.multicast_dns.as_deref(),
+                ),
             ];
             for (key, exp_opt) in checks {
                 let Some(exp) = exp_opt else {
@@ -230,7 +242,10 @@ impl SubsystemBackend for ResolvedBackend {
                         note: if ok {
                             None
                         } else {
-                            Some("Live D-Bus property overridden by higher-priority drop-in".to_string())
+                            Some(
+                                "Live D-Bus property overridden by higher-priority drop-in"
+                                    .to_string(),
+                            )
                         },
                     });
                 }
@@ -286,7 +301,10 @@ impl SubsystemBackend for ResolvedBackend {
             if etc_file.exists() {
                 Self::mark_dirty(paths)?;
                 fs::remove_file(&etc_file).with_context(|| {
-                    format!("Failed removing stale managed drop-in {}", etc_file.display())
+                    format!(
+                        "Failed removing stale managed drop-in {}",
+                        etc_file.display()
+                    )
                 })?;
                 if let Some(parent) = etc_file.parent() {
                     fs::remove_dir(parent).ok();
@@ -343,7 +361,10 @@ impl SubsystemBackend for ResolvedBackend {
             }
             if etc_file.exists() {
                 fs::remove_file(&etc_file).with_context(|| {
-                    format!("Failed removing stale managed drop-in {}", etc_file.display())
+                    format!(
+                        "Failed removing stale managed drop-in {}",
+                        etc_file.display()
+                    )
                 })?;
                 if let Some(parent) = etc_file.parent() {
                     fs::remove_dir(parent).ok();

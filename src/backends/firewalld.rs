@@ -129,6 +129,21 @@ impl FirewalldBackend {
         protected
     }
 
+    async fn is_management_channel_actively_connected(paths: &SystemPaths, svc: &str) -> bool {
+        if paths.dry_run_mode {
+            return false;
+        }
+        match svc {
+            "ssh" => paths.ops.has_active_remote_ssh_session().await,
+            "cockpit" => {
+                paths.ops.is_unit_active("cockpit.socket").await
+                    || paths.ops.is_unit_active("cockpit.service").await
+                    || paths.ops.is_tcp_port_listening(9090).await
+            }
+            _ => false,
+        }
+    }
+
     /// Computes the effective list of firewalld services to open in the target zone:
     /// explicit `open_services` plus any auto-preserved management services (`ssh`, `cockpit`).
     async fn effective_open_services(
@@ -599,7 +614,8 @@ impl SubsystemBackend for FirewalldBackend {
         if snap_file.exists() {
             let snap: FirewallSnapshot = serde_json::from_str(&fs::read_to_string(&snap_file)?)?;
             let prev_zone = &snap.previous_manifest.managed_zone;
-            if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty() {
+            if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty()
+            {
                 if prev_zone == zone {
                     for old_svc in &snap.previous_manifest.owned_permanent_services {
                         if !to_persist.contains(old_svc) && perm_services.contains(old_svc) {
@@ -791,6 +807,7 @@ impl SubsystemBackend for FirewalldBackend {
         }
 
         // 3. Revert any runtime services owned (or write-ahead pending) in the target zone
+        let mut preserved_in_same_zone: Vec<String> = Vec::new();
         let mut rt_to_revert = current_manifest.owned_runtime_services.clone();
         if let Some(ref pend_rt) = current_manifest.pending_runtime_add {
             if !rt_to_revert.contains(pend_rt) {
@@ -805,15 +822,22 @@ impl SubsystemBackend for FirewalldBackend {
             {
                 Ok(cur_rt) => {
                     for svc in &rt_to_revert {
-                        if !zone_restored
-                            && current_manifest.managed_zone != snap.previous_zone
-                            && matches!(svc.as_str(), "ssh" | "cockpit")
-                        {
-                            warn!(
-                                "Preserving runtime management service '{}' in active zone '{}' because restoring default zone '{}' failed",
-                                svc, current_manifest.managed_zone, snap.previous_zone
-                            );
-                            continue;
+                        if matches!(svc.as_str(), "ssh" | "cockpit") {
+                            let zone_still_active_on_failure = !zone_restored
+                                && current_manifest.managed_zone != snap.previous_zone;
+                            let same_zone_live_session = current_manifest.managed_zone
+                                == snap.previous_zone
+                                && Self::is_management_channel_actively_connected(paths, svc).await;
+                            if zone_still_active_on_failure || same_zone_live_session {
+                                warn!(
+                                    "Preserving runtime management service '{}' in active zone '{}' during rollback to avoid severing active session",
+                                    svc, current_manifest.managed_zone
+                                );
+                                if same_zone_live_session {
+                                    preserved_in_same_zone.push(svc.clone());
+                                }
+                                continue;
+                            }
                         }
                         if !snap.target_zone_preexisting_services.contains(svc)
                             && cur_rt.contains(svc)
@@ -966,6 +990,14 @@ impl SubsystemBackend for FirewalldBackend {
         let mut clean_prev_manifest = snap.previous_manifest;
         clean_prev_manifest.pending_runtime_add = None;
         clean_prev_manifest.pending_permanent_add = None;
+        if !preserved_in_same_zone.is_empty() {
+            clean_prev_manifest.managed_zone = snap.previous_zone.clone();
+            for svc in preserved_in_same_zone {
+                if !clean_prev_manifest.owned_runtime_services.contains(&svc) {
+                    clean_prev_manifest.owned_runtime_services.push(svc);
+                }
+            }
+        }
         Self::save_manifest(paths, &clean_prev_manifest)?;
         Ok(BackendOutcome::default())
     }

@@ -4,10 +4,12 @@ use clap_complete::{generate, Shell};
 use secure_profiled::advisor::{
     analyze_unit, suggest_profile, AdvisorRole, AdvisorStrictness, ProbeOutcome, UnitProbeOptions,
 };
+use secure_profiled::audit_log::{parse_since_duration, AuditActor, AuditLogEntry, AuditLogger};
 use secure_profiled::backends::{AuditItem, AuditStatus, DiffItem, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
-use secure_profiled::posture::{evaluate_posture_report, PostureItem, PostureReport, PostureStatus};
-use secure_profiled::audit_log::{parse_since_duration, AuditActor, AuditLogEntry, AuditLogger};
+use secure_profiled::posture::{
+    evaluate_posture_report, PostureItem, PostureReport, PostureStatus,
+};
 use secure_profiled::signing::{
     detached_sig_target, generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
 };
@@ -32,7 +34,11 @@ trait SecureProfileManager {
     fn apply_profile(&self, profile_name: &str, timeout_secs: u64) -> zbus::Result<String>;
     fn confirm(&self, expected_tx_id: &str) -> zbus::Result<String>;
     fn rollback(&self, expected_tx_id: &str) -> zbus::Result<String>;
-    fn generate_keypair(&self, private_key_path: &str, public_key_path: &str) -> zbus::Result<String>;
+    fn generate_keypair(
+        &self,
+        private_key_path: &str,
+        public_key_path: &str,
+    ) -> zbus::Result<String>;
     fn sign_profile(&self, profile_or_path: &str, private_key_path: &str) -> zbus::Result<String>;
 }
 
@@ -63,7 +69,11 @@ struct Cli {
     session_bus: bool,
 
     /// Vendor/system read-only profile directory
-    #[arg(long, global = true, default_value = "/usr/lib/secure-profiled/profiles")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "/usr/lib/secure-profiled/profiles"
+    )]
     profiles_dir: PathBuf,
 
     /// Administrator profile and overrides.d directory
@@ -75,11 +85,19 @@ struct Cli {
     signatures_dir: PathBuf,
 
     /// Administrator trusted public keys directory (*.pub)
-    #[arg(long, global = true, default_value = "/etc/secure-profiled/trusted-keys.d")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "/etc/secure-profiled/trusted-keys.d"
+    )]
     trusted_keys_dir: PathBuf,
 
     /// Vendor read-only trusted public keys directory (*.pub)
-    #[arg(long, global = true, default_value = "/usr/share/secure-profiled/trusted-keys.d")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "/usr/share/secure-profiled/trusted-keys.d"
+    )]
     vendor_trusted_keys_dir: PathBuf,
 
     /// Detached Ed25519 signature policy (off, warn, enforce)
@@ -201,7 +219,10 @@ enum Commands {
         #[arg(long, default_value = "/etc/secure-profiled/signing.key")]
         private_key: PathBuf,
         /// Output path for the trusted public key (.pub)
-        #[arg(long, default_value = "/etc/secure-profiled/trusted-keys.d/local-admin.pub")]
+        #[arg(
+            long,
+            default_value = "/etc/secure-profiled/trusted-keys.d/local-admin.pub"
+        )]
         public_key: PathBuf,
     },
     /// Sign a profile TOML file with an Ed25519 private key, writing a detached .toml.sig
@@ -384,7 +405,11 @@ async fn main() -> Result<()> {
         if *json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
-            let est_tag = if report.exposure_is_estimated { " [estimated]" } else { "" };
+            let est_tag = if report.exposure_is_estimated {
+                " [estimated]"
+            } else {
+                ""
+            };
             println!(
                 "Unit Security Analysis: {} (exposure: {:.1}/10.0{}, strictness: {:?}, probe: {}, leave_untouched: {})",
                 report.unit,
@@ -481,7 +506,10 @@ async fn main() -> Result<()> {
             resolved.meta.name, sha256
         );
         println!("  - sysctl keys: {}", resolved.kernel.sysctl.len());
-        println!("  - target units: {:?}", resolved.services.hardening.targets);
+        println!(
+            "  - target units: {:?}",
+            resolved.services.hardening.targets
+        );
         return Ok(());
     }
 
@@ -547,7 +575,9 @@ async fn main() -> Result<()> {
         Commands::Apply { profile, timeout } => {
             let status_raw = proxy.get_status().await?;
             let daemon_state: ActiveState = serde_json::from_str(&status_raw)?;
-            let daemon_pol = daemon_state.signature_policy.unwrap_or(SignaturePolicy::Off);
+            let daemon_pol = daemon_state
+                .signature_policy
+                .unwrap_or(SignaturePolicy::Off);
             let pol_rank = |p: SignaturePolicy| match p {
                 SignaturePolicy::Off => 0,
                 SignaturePolicy::Warn => 1,
@@ -561,7 +591,10 @@ async fn main() -> Result<()> {
                 );
             }
             let tx_id = proxy.apply_profile(&profile, timeout.unwrap_or(0)).await?;
-            println!("Applied runtime profile '{}' (transaction: {})", profile, tx_id);
+            println!(
+                "Applied runtime profile '{}' (transaction: {})",
+                profile, tx_id
+            );
             println!(
                 "Run 'secureprofilectl confirm' before the rollback timer expires to persist to /etc."
             );
@@ -574,7 +607,16 @@ async fn main() -> Result<()> {
             let tx_id = proxy.rollback(&transaction).await?;
             println!("Rolled back transaction: {}", tx_id);
         }
-        Commands::Lint { .. } | Commands::Doctor { .. } | Commands::SupportBundle { .. } | Commands::Posture { .. } | Commands::Keygen { .. } | Commands::Sign { .. } | Commands::Verify { .. } | Commands::AnalyzeUnit { .. } | Commands::SuggestProfile { .. } | Commands::Completions { .. } => {
+        Commands::Lint { .. }
+        | Commands::Doctor { .. }
+        | Commands::SupportBundle { .. }
+        | Commands::Posture { .. }
+        | Commands::Keygen { .. }
+        | Commands::Sign { .. }
+        | Commands::Verify { .. }
+        | Commands::AnalyzeUnit { .. }
+        | Commands::SuggestProfile { .. }
+        | Commands::Completions { .. } => {
             unreachable!()
         }
     }
@@ -627,7 +669,11 @@ async fn run_doctor(cfg: &AppConfig, offline: bool, as_json: bool) -> Result<()>
     );
     println!(
         "Polkit            : {} [{}] ({})",
-        if caps.polkit.available { "OK" } else { "MISSING" },
+        if caps.polkit.available {
+            "OK"
+        } else {
+            "MISSING"
+        },
         caps.polkit.active_state,
         caps.polkit.detail
     );
@@ -685,7 +731,9 @@ async fn run_doctor(cfg: &AppConfig, offline: bool, as_json: bool) -> Result<()>
     Ok(())
 }
 
-async fn query_daemon_active_profile(session_bus: bool) -> std::result::Result<Option<String>, String> {
+async fn query_daemon_active_profile(
+    session_bus: bool,
+) -> std::result::Result<Option<String>, String> {
     let conn = if session_bus {
         Connection::session().await
     } else {
@@ -750,7 +798,9 @@ async fn run_posture(
 
     let mut report = evaluate_posture_report(&paths, active_profile.as_ref()).await?;
     if only_vulnerable {
-        report.items.retain(|i| i.status == PostureStatus::Vulnerable);
+        report
+            .items
+            .retain(|i| i.status == PostureStatus::Vulnerable);
     }
 
     print_posture(&report, as_json, color.enabled())
@@ -777,11 +827,7 @@ fn score_color<'a>(score: u8, green: &'a str, yellow: &'a str, red: &'a str) -> 
     }
 }
 
-fn print_posture(
-    report: &PostureReport,
-    as_json: bool,
-    use_color: bool,
-) -> Result<()> {
+fn print_posture(report: &PostureReport, as_json: bool, use_color: bool) -> Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(report)?);
         return Ok(());
@@ -789,13 +835,7 @@ fn print_posture(
 
     let (bold, dim, green, cyan, red, yellow, reset) = if use_color {
         (
-            "[1m",
-            "[2m",
-            "[1;32m",
-            "[1;36m",
-            "[1;31m",
-            "[33m",
-            "[0m",
+            "[1m", "[2m", "[1;32m", "[1;36m", "[1;31m", "[33m", "[0m",
         )
     } else {
         ("", "", "", "", "", "", "")
@@ -831,8 +871,7 @@ fn print_posture(
             println!();
         }
         let (tag, title) = subsystem_heading(sub);
-        let sub_items: Vec<&PostureItem> =
-            items.iter().filter(|i| &i.subsystem == sub).collect();
+        let sub_items: Vec<&PostureItem> = items.iter().filter(|i| &i.subsystem == sub).collect();
         let sub_vuln = sub_items
             .iter()
             .filter(|i| i.status == PostureStatus::Vulnerable)
@@ -843,10 +882,7 @@ fn print_posture(
         } else {
             format!("{} (ok){}", green, reset)
         };
-        println!(
-            "{}▸ [{}] {}{}{}",
-            bold, tag, title, reset, count_hint
-        );
+        println!("{}▸ [{}] {}{}{}", bold, tag, title, reset, count_hint);
         println!(
             "{}  ----------------------------------------------------------------------{}",
             dim, reset
@@ -861,14 +897,7 @@ fn print_posture(
             };
             println!(
                 "  [{}{}{}] {} = '{}'{} (baseline: {}){}",
-                badge_color,
-                badge_text,
-                reset,
-                item.key,
-                item.actual,
-                dim,
-                item.recommended,
-                reset
+                badge_color, badge_text, reset, item.key, item.actual, dim, item.recommended, reset
             );
             if item.status != PostureStatus::Secured {
                 println!("               {}-> {}{}", dim, item.detail, reset);
@@ -955,7 +984,10 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             let pending = mgr
                 .begin_apply_with_actor(&prof, &canonical, sha256, timeout, &actor)
                 .await?;
-            println!("Applied offline runtime profile '{}' (tx: {})", profile, pending.transaction_id);
+            println!(
+                "Applied offline runtime profile '{}' (tx: {})",
+                profile, pending.transaction_id
+            );
         }
         Commands::Confirm { transaction } => {
             let expected = if transaction.is_empty() {
@@ -982,7 +1014,16 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             let tx_id = mgr.rollback_with_actor(expected, &actor).await?;
             println!("Rolled back offline transaction: {}", tx_id);
         }
-        Commands::Lint { .. } | Commands::Doctor { .. } | Commands::SupportBundle { .. } | Commands::Posture { .. } | Commands::Keygen { .. } | Commands::Sign { .. } | Commands::Verify { .. } | Commands::AnalyzeUnit { .. } | Commands::SuggestProfile { .. } | Commands::Completions { .. } => {
+        Commands::Lint { .. }
+        | Commands::Doctor { .. }
+        | Commands::SupportBundle { .. }
+        | Commands::Posture { .. }
+        | Commands::Keygen { .. }
+        | Commands::Sign { .. }
+        | Commands::Verify { .. }
+        | Commands::AnalyzeUnit { .. }
+        | Commands::SuggestProfile { .. }
+        | Commands::Completions { .. } => {
             unreachable!()
         }
     }
@@ -1014,8 +1055,14 @@ fn print_diff(profile: &str, raw_json: &str, as_json: bool) -> Result<()> {
 
 fn print_audit(raw_json: &str, as_json: bool, quiet: bool) -> Result<()> {
     let items: Vec<AuditItem> = serde_json::from_str(raw_json)?;
-    let drift_count = items.iter().filter(|i| i.status == AuditStatus::Drift).count();
-    let pass_count = items.iter().filter(|i| i.status == AuditStatus::Pass).count();
+    let drift_count = items
+        .iter()
+        .filter(|i| i.status == AuditStatus::Drift)
+        .count();
+    let pass_count = items
+        .iter()
+        .filter(|i| i.status == AuditStatus::Pass)
+        .count();
 
     if as_json {
         println!("{}", raw_json);
@@ -1174,13 +1221,7 @@ fn print_history(entries: &[AuditLogEntry], as_json: bool) -> Result<()> {
         let detail_col = e.detail.as_deref().unwrap_or("-");
         println!(
             "{:<22} {:<14} {:<12} {:<15} {:<20} {:<10} {}",
-            e.timestamp_iso,
-            user_col,
-            e.source,
-            e.action,
-            e.profile,
-            e.outcome,
-            detail_col
+            e.timestamp_iso, user_col, e.source, e.action, e.profile, e.outcome, detail_col
         );
     }
     Ok(())
@@ -1212,9 +1253,8 @@ async fn run_support_bundle(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let ts_tag = secure_profiled::audit_log::format_epoch_iso8601(now).replace(':', "");
-    let out_path = output_opt.unwrap_or_else(|| {
-        PathBuf::from(format!("secure-profiled-support-{}.tar.gz", ts_tag))
-    });
+    let out_path = output_opt
+        .unwrap_or_else(|| PathBuf::from(format!("secure-profiled-support-{}.tar.gz", ts_tag)));
 
     // Atomically create a 0700 staging directory via `mkdtemp` (RAII auto-cleaned on drop)
     let stage_temp = tempfile::Builder::new()
@@ -1302,7 +1342,10 @@ async fn run_support_bundle(
         .as_deref()
         .and_then(|name| loader.load_resolved(name).ok());
     if let Some((ref prof, ref canonical, _)) = active_prof {
-        write_private_file(&bundle_dir.join("active-profile.toml"), canonical.as_bytes())?;
+        write_private_file(
+            &bundle_dir.join("active-profile.toml"),
+            canonical.as_bytes(),
+        )?;
         if let Ok(audit_items) = mgr.audit(prof).await {
             write_private_file(
                 &bundle_dir.join("audit.json"),
@@ -1332,7 +1375,10 @@ async fn run_support_bundle(
         .output()
     {
         if j_out.status.success() {
-            write_private_file(&bundle_dir.join("journal-secure-profiled.txt"), &j_out.stdout)?;
+            write_private_file(
+                &bundle_dir.join("journal-secure-profiled.txt"),
+                &j_out.stdout,
+            )?;
         }
     }
 
@@ -1340,7 +1386,10 @@ async fn run_support_bundle(
     for entry in std::fs::read_dir(&bundle_dir)? {
         let name = entry?.file_name().to_string_lossy().to_string();
         if name.ends_with(".key") || name.ends_with(".pem") || name.contains("trusted-keys") {
-            bail!("Refusing to pack sensitive key material '{}' into support bundle", name);
+            bail!(
+                "Refusing to pack sensitive key material '{}' into support bundle",
+                name
+            );
         }
     }
 
@@ -1349,7 +1398,6 @@ async fn run_support_bundle(
     println!("Created support bundle: {}", out_path.display());
     Ok(())
 }
-
 
 fn pack_support_bundle_archive(
     stage_parent: &std::path::Path,
@@ -1397,18 +1445,25 @@ fn pack_support_bundle_archive(
         .as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o600))?;
 
+    let tar_stdout = tmp_archive
+        .as_file()
+        .try_clone()
+        .with_context(|| "Failed duplicating temporary archive file descriptor")?;
     let tar_status = Command::new("tar")
-        .arg("--force-local")
-        .arg("-czf")
-        .arg(tmp_archive.path())
+        .arg("-cz")
         .arg("-C")
         .arg(stage_parent)
         .arg("secure-profiled-support")
+        .stdout(std::process::Stdio::from(tar_stdout))
         .status()
         .with_context(|| "Failed spawning `tar` to build support bundle")?;
     if !tar_status.success() {
-        bail!("`tar -czf` exited with status {}", tar_status);
+        bail!("`tar -cz` exited with status {}", tar_status);
     }
+    tmp_archive
+        .as_file()
+        .sync_all()
+        .with_context(|| "Failed flushing temporary support bundle archive")?;
 
     // Re-check right before rename so a symlink swapped in during `tar` is never followed/replaced
     if let Ok(meta) = std::fs::symlink_metadata(out_path) {
@@ -1432,7 +1487,7 @@ fn pack_support_bundle_archive(
 #[cfg(test)]
 mod support_bundle_tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
     fn support_bundle_refuses_symlink_output_and_preserves_target() {
@@ -1452,6 +1507,15 @@ mod support_bundle_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("symlink"), "unexpected error: {err}");
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "DO NOT OVERWRITE");
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "DO NOT OVERWRITE"
+        );
+
+        let valid_out = tmp.path().join("valid-bundle.tar.gz");
+        pack_support_bundle_archive(&stage, &valid_out).unwrap();
+        let meta = std::fs::metadata(&valid_out).unwrap();
+        assert!(meta.len() > 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }

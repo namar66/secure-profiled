@@ -43,9 +43,7 @@ async fn capabilities_probe_inspects_kernel_and_profiles() {
     assert_eq!(caps.firewalld.active_state, "dry-run");
     assert_eq!(caps.resolved.active_state, "dry-run");
     assert_eq!(caps.polkit.active_state, "dry-run");
-    assert!(
-        !caps.sysctl.supported_keys.is_empty() || !caps.sysctl.unsupported_keys.is_empty()
-    );
+    assert!(!caps.sysctl.supported_keys.is_empty() || !caps.sysctl.unsupported_keys.is_empty());
 }
 
 #[tokio::test]

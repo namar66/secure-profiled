@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.1.0
-Release:        0.33.rc18%{?dist}
+Release:        1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -133,6 +133,38 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.desktop
 
 %changelog
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-1
+- Release 1.1.0.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.39.rc24
+- Handle Cockpit Limited Access mode gracefully by waiting on D-Bus proxy
+  introspection (`manager.wait()`) and reacting to `cockpit.permission` changes.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.38.rc23
+- Hash only dependency sections of `Cargo.toml` (with a `.sha256` sidecar) in
+  `scripts/build-rpm.sh` so `--reuse-vendor` reuses the vendor tarball across RC
+  version bumps.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.37.rc22
+- Reset `firewalld-owned.json` before the disconnected-session rollback assertion
+  in `firewalld_rollback_preserves_active_ssh_and_cockpit_in_same_default_zone`.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.36.rc21
+- Format Rust sources (`cargo fmt --check`).
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.35.rc20
+- Import `std::os::unix::fs::PermissionsExt` in `support_bundle_tests`.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.34.rc19
+- Request D-Bus well-known name via `Connection::request_name()` only after
+  `conn_cell.set()` completes (N-9 / DBUS-01).
+- Preserve active SSH/Cockpit management channels during same-zone
+  `FirewalldBackend::rollback()` (FW-06).
+- Stream `tar -cz` stdout directly into the `0600` temporary file descriptor
+  in `pack_support_bundle_archive()` (SB-03).
+- Embed and verify `vendor.sha256` when `--reuse-vendor` is passed to
+  `scripts/build-rpm.sh` (N-11).
+
 * Sun Dec 13 2026 Martin (namar66) - 1.1.0-0.33.rc18
 - Add `scripts/build-rpm.sh` helper supporting `-bb`, `-bs`, and `-ba`.
 

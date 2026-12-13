@@ -178,8 +178,12 @@ fn validate_critical_units_guard(profile: &Profile) -> Result<()> {
 /// * `ProtectHome` hides `/home` from sshd, so `~/.ssh/authorized_keys` and home directories vanish.
 fn validate_sshd_lockout_guard(profile: &Profile) -> Result<()> {
     const SSH_ALIAS_UNITS: [&str; 2] = ["sshd.service", "ssh.service"];
-    const SSH_EXPLICIT_UNITS: [&str; 4] =
-        ["sshd.service", "ssh.service", "sshd@.service", "ssh@.service"];
+    const SSH_EXPLICIT_UNITS: [&str; 4] = [
+        "sshd.service",
+        "ssh.service",
+        "sshd@.service",
+        "ssh@.service",
+    ];
     let mut ssh_units: Vec<&str> = Vec::new();
     for target in &profile.services.hardening.targets {
         match target.as_str() {
@@ -353,7 +357,10 @@ pub fn validate_toml_directive_value(directive: &str, val: &toml::Value) -> Resu
             }
             for item in arr {
                 let Some(s) = item.as_str() else {
-                    bail!("Array elements for directive '{}' must be strings", directive);
+                    bail!(
+                        "Array elements for directive '{}' must be strings",
+                        directive
+                    );
                 };
                 validate_scalar_string(directive, s)?;
                 if !PATH_DIRECTIVES.contains(&directive) && s.chars().any(char::is_whitespace) {

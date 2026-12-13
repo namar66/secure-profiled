@@ -364,12 +364,13 @@ pub async fn evaluate_posture_report(
 
         if let Some(prof) = active_profile {
             if is_expected_by_profile(prof, ctrl.subsystem, ctrl.key, &actual) {
-                let rationale = lookup_rationale(prof, ctrl.subsystem, ctrl.key).unwrap_or_else(|| {
-                    format!(
-                        "Intentionally configured by active profile '{}' ({}).",
-                        prof.meta.name, ctrl.risk_description
-                    )
-                });
+                let rationale =
+                    lookup_rationale(prof, ctrl.subsystem, ctrl.key).unwrap_or_else(|| {
+                        format!(
+                            "Intentionally configured by active profile '{}' ({}).",
+                            prof.meta.name, ctrl.risk_description
+                        )
+                    });
                 report.push(PostureItem {
                     subsystem: ctrl.subsystem.to_string(),
                     key: ctrl.key.to_string(),
@@ -479,8 +480,9 @@ fn evaluate_listening_ports(
                 actual,
                 recommended: "loopback-only or closed".to_string(),
                 active_profile: profile_name.clone(),
-                detail: "Bound exclusively to loopback interface; unreachable from external networks."
-                    .to_string(),
+                detail:
+                    "Bound exclusively to loopback interface; unreachable from external networks."
+                        .to_string(),
             });
             continue;
         }
@@ -527,7 +529,9 @@ fn evaluate_listening_ports(
         }
 
         let fw_note = match (fw_zone, mapped_svc) {
-            (Some(z @ ("drop" | "block")), Some(svc)) if !fw_runtime_svcs.iter().any(|s| s == svc) => {
+            (Some(z @ ("drop" | "block")), Some(svc))
+                if !fw_runtime_svcs.iter().any(|s| s == svc) =>
+            {
                 format!(
                     "Exposed on non-loopback address (blocked externally by firewalld zone '{}', but binds all interfaces).",
                     z
@@ -724,7 +728,11 @@ fn read_resolved_config_hierarchy(paths: &SystemPaths) -> HashMap<String, String
             if path.extension().and_then(|s| s.to_str()) != Some("conf") {
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            let Some(name) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
                 continue;
             };
             if effective.contains_key(&name) {

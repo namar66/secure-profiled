@@ -127,7 +127,8 @@ impl FakeHost {
             .insert("DNSSEC".to_string(), "allow-downgrade".to_string());
         st.resolved_props
             .insert("DNSOverTLS".to_string(), "no".to_string());
-        st.resolved_props.insert("LLMNR".to_string(), "yes".to_string());
+        st.resolved_props
+            .insert("LLMNR".to_string(), "yes".to_string());
         st.resolved_props
             .insert("MulticastDNS".to_string(), "yes".to_string());
 
@@ -197,7 +198,8 @@ impl SystemOps for FakeHost {
                 .insert("DNSSEC".to_string(), "allow-downgrade".to_string());
             st.resolved_props
                 .insert("DNSOverTLS".to_string(), "no".to_string());
-            st.resolved_props.insert("LLMNR".to_string(), "yes".to_string());
+            st.resolved_props
+                .insert("LLMNR".to_string(), "yes".to_string());
             st.resolved_props
                 .insert("MulticastDNS".to_string(), "yes".to_string());
             for root_dir in [&st.etc_root.clone(), &st.run_root.clone()] {
@@ -270,9 +272,10 @@ impl SystemOps for FakeHost {
         // If a probe drop-in has ProtectSystem=strict and the unit is marked incompatible,
         // report ActiveState=failed so the advisor falls back to ProtectSystem="full".
         if st.fail_unit_on_strict_protect_system.contains(unit) {
-            let probe = st
-                .run_root
-                .join(format!("systemd/system/{}.d/90-secure-profiled-probe.conf", unit));
+            let probe = st.run_root.join(format!(
+                "systemd/system/{}.d/90-secure-profiled-probe.conf",
+                unit
+            ));
             if let Ok(content) = fs::read_to_string(&probe) {
                 if content.contains("ProtectSystem=strict") {
                     out.insert("ActiveState".to_string(), "failed".to_string());
@@ -440,7 +443,10 @@ impl SystemOps for FakeHost {
     async fn firewalld_remove_permanent_service(&self, zone: &str, service: &str) -> Result<()> {
         let mut st = self.inner.lock().unwrap();
         if st.fail_fw_remove_permanent.as_deref() == Some(service) {
-            bail!("simulated firewalld permanent remove failure for '{}'", service);
+            bail!(
+                "simulated firewalld permanent remove failure for '{}'",
+                service
+            );
         }
         if let Some(svcs) = st.fw_permanent_zones.get_mut(zone) {
             svcs.remove(service);
@@ -487,8 +493,10 @@ async fn ipv6_disabled_and_locked_bpf_are_handled_cleanly_in_live_mode() {
         // Simulate ipv6.disable=1 (no net.ipv6.* keys in /proc/sys)
         st.proc_sys.retain(|k, _| !k.starts_with("net.ipv6."));
         // Simulate kernel.unprivileged_bpf_disabled already locked to 1
-        st.proc_sys
-            .insert("kernel.unprivileged_bpf_disabled".to_string(), "1".to_string());
+        st.proc_sys.insert(
+            "kernel.unprivileged_bpf_disabled".to_string(),
+            "1".to_string(),
+        );
         st.locked_sysctl
             .insert("kernel.unprivileged_bpf_disabled".to_string());
     }
@@ -508,15 +516,21 @@ async fn ipv6_disabled_and_locked_bpf_are_handled_cleanly_in_live_mode() {
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
     let (gaming, toml_str, sha) = loader.load_resolved("desktop-gaming").unwrap();
 
-    let tx = mgr.begin_apply(&gaming, &toml_str, sha, Some(30)).await.unwrap();
+    let tx = mgr
+        .begin_apply(&gaming, &toml_str, sha, Some(30))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
 
     // Verify rendered /etc/sysctl.d/80-secure-profiled-managed.conf:
     // 1. Missing IPv6 keys must not be emitted.
     // 2. Higher distro default user.max_user_namespaces=62887 (>= 15000) must not be downgraded.
     // 3. One-way locked BPF=1 must persist target=2 (never permanent boot-time lock=1).
-    let managed = fs::read_to_string(cfg.etc_root.join("sysctl.d/80-secure-profiled-managed.conf"))
-        .unwrap();
+    let managed = fs::read_to_string(
+        cfg.etc_root
+            .join("sysctl.d/80-secure-profiled-managed.conf"),
+    )
+    .unwrap();
     assert!(!managed.contains("net.ipv6."));
     assert!(managed.contains("user.max_user_namespaces = 62887"));
     assert!(managed.contains("kernel.unprivileged_bpf_disabled = 2"));
@@ -524,7 +538,10 @@ async fn ipv6_disabled_and_locked_bpf_are_handled_cleanly_in_live_mode() {
     // Audit must pass with 0 drift (unsupported IPv6 keys are marked Unsupported, not Drift).
     let audit = mgr.audit(&gaming).await.unwrap();
     assert_eq!(
-        audit.iter().filter(|i| i.status == AuditStatus::Drift).count(),
+        audit
+            .iter()
+            .filter(|i| i.status == AuditStatus::Drift)
+            .count(),
         0
     );
 }
@@ -537,13 +554,13 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
 
     // 1. Apply and confirm desktop-gaming (zone = home, open_services = ["steam-streaming"])
     let (gaming, g_toml, g_sha) = loader.load_resolved("desktop-gaming").unwrap();
-    let tx1 = mgr.begin_apply(&gaming, &g_toml, g_sha, Some(30)).await.unwrap();
+    let tx1 = mgr
+        .begin_apply(&gaming, &g_toml, g_sha, Some(30))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
 
-    assert_eq!(
-        host.inner.lock().unwrap().fw_default_zone,
-        "home"
-    );
+    assert_eq!(host.inner.lock().unwrap().fw_default_zone, "home");
     assert!(host.inner.lock().unwrap().fw_permanent_zones["home"].contains("steam-streaming"));
 
     // 2. Switch to server-hardened (zone = drop, open_services = ["ssh"]) and confirm:
@@ -551,7 +568,10 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
     //    - `steam-streaming` must be removed from permanent zone `home`.
     host.inner.lock().unwrap().fw_events.clear();
     let (server, s_toml, s_sha) = loader.load_resolved("server-hardened").unwrap();
-    let tx2 = mgr.begin_apply(&server, &s_toml, s_sha, Some(60)).await.unwrap();
+    let tx2 = mgr
+        .begin_apply(&server, &s_toml, s_sha, Some(60))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
 
     {
@@ -601,7 +621,10 @@ async fn resolved_audit_and_posture_reflect_live_dbus_overrides() {
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
 
     let (server, s_toml, s_sha) = loader.load_resolved("server-hardened").unwrap();
-    let tx = mgr.begin_apply(&server, &s_toml, s_sha, Some(60)).await.unwrap();
+    let tx = mgr
+        .begin_apply(&server, &s_toml, s_sha, Some(60))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
 
     // Simulate systemd-resolved picking up the configured values
@@ -700,7 +723,12 @@ verify_dns_host = "fedoraproject.org"
         .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf")
         .exists());
     assert_eq!(
-        host.inner.lock().unwrap().resolved_props.get("DNSSEC").map(String::as_str),
+        host.inner
+            .lock()
+            .unwrap()
+            .resolved_props
+            .get("DNSSEC")
+            .map(String::as_str),
         Some("allow-downgrade")
     );
 
@@ -753,7 +781,10 @@ open_services = []
     assert!(prof.network.firewall.preserve_cockpit);
 
     // 1. Apply runtime first (before confirm) and verify rollback restores everything cleanly
-    let tx_rb = mgr.begin_apply(&prof, &toml_str, sha.clone(), Some(30)).await.unwrap();
+    let tx_rb = mgr
+        .begin_apply(&prof, &toml_str, sha.clone(), Some(30))
+        .await
+        .unwrap();
     {
         let st = host.inner.lock().unwrap();
         assert_eq!(st.fw_default_zone, "drop");
@@ -785,7 +816,10 @@ open_services = []
     }
 
     // 2. Apply and confirm -> both `ssh` and `cockpit` must be persisted permanently in `drop`
-    let tx_ok = mgr.begin_apply(&prof, &toml_str, sha, Some(30)).await.unwrap();
+    let tx_ok = mgr
+        .begin_apply(&prof, &toml_str, sha, Some(30))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx_ok.transaction_id)).await.unwrap();
     {
         let st = host.inner.lock().unwrap();
@@ -794,7 +828,10 @@ open_services = []
     }
     let audit = mgr.audit(&prof).await.unwrap();
     assert_eq!(
-        audit.iter().filter(|i| i.status == AuditStatus::Drift).count(),
+        audit
+            .iter()
+            .filter(|i| i.status == AuditStatus::Drift)
+            .count(),
         0
     );
 
@@ -815,7 +852,10 @@ preserve_cockpit = false
     )
     .unwrap();
     let (prof2, toml2, sha2) = loader.load_resolved("lockdown-no-cockpit").unwrap();
-    let tx2 = mgr.begin_apply(&prof2, &toml2, sha2, Some(30)).await.unwrap();
+    let tx2 = mgr
+        .begin_apply(&prof2, &toml2, sha2, Some(30))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
     {
         let st = host.inner.lock().unwrap();
@@ -842,7 +882,10 @@ async fn audit_with_sysctl_files(vendor: &[(&str, &str)], etc: &[(&str, &str)]) 
     let loader = build_loader(&cfg);
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
     let (profile, toml_str, sha) = loader.load_resolved("desktop-gaming").unwrap();
-    let tx = mgr.begin_apply(&profile, &toml_str, sha, Some(30)).await.unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml_str, sha, Some(30))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
 
     for (name, content) in vendor {
@@ -869,26 +912,47 @@ fn symlinks_item(items: &[AuditItem]) -> &AuditItem {
 
 #[tokio::test]
 async fn later_sysctl_file_with_compliant_value_is_not_drift() {
-    let items = audit_with_sysctl_files(&[("99-same.conf", "fs.protected_symlinks = 1\n")], &[]).await;
+    let items =
+        audit_with_sysctl_files(&[("99-same.conf", "fs.protected_symlinks = 1\n")], &[]).await;
     let item = symlinks_item(&items);
-    assert_eq!(item.status, AuditStatus::Pass, "same value cannot downgrade the rule: {:?}", item);
+    assert_eq!(
+        item.status,
+        AuditStatus::Pass,
+        "same value cannot downgrade the rule: {:?}",
+        item
+    );
 }
 
 #[tokio::test]
 async fn later_sysctl_file_with_conflicting_value_is_drift() {
-    for line in ["fs.protected_symlinks = 0\n", "-fs.protected_symlinks=0\n", "fs/protected_symlinks = 0\n"] {
+    for line in [
+        "fs.protected_symlinks = 0\n",
+        "-fs.protected_symlinks=0\n",
+        "fs/protected_symlinks = 0\n",
+    ] {
         let items = audit_with_sysctl_files(&[("99-weak.conf", line)], &[]).await;
         let item = symlinks_item(&items);
-        assert_eq!(item.status, AuditStatus::Drift, "line {:?}: {:?}", line, item);
+        assert_eq!(
+            item.status,
+            AuditStatus::Drift,
+            "line {:?}: {:?}",
+            line,
+            item
+        );
         let note = item.note.clone().unwrap_or_default();
-        assert!(note.contains("99-weak.conf") && note.contains("sets 0"), "note: {}", note);
+        assert!(
+            note.contains("99-weak.conf") && note.contains("sets 0"),
+            "note: {}",
+            note
+        );
     }
 }
 
 #[tokio::test]
 async fn sysctl_files_ordered_before_ours_or_masked_do_not_shadow() {
     // 50-* is applied before our 80-* drop-in, so ours wins.
-    let items = audit_with_sysctl_files(&[("50-early.conf", "fs.protected_symlinks = 0\n")], &[]).await;
+    let items =
+        audit_with_sysctl_files(&[("50-early.conf", "fs.protected_symlinks = 0\n")], &[]).await;
     assert_eq!(symlinks_item(&items).status, AuditStatus::Pass);
 
     // A same-named file in /etc masked with /dev/null hides the vendor file entirely.
@@ -902,7 +966,10 @@ async fn sysctl_files_ordered_before_ours_or_masked_do_not_shadow() {
     // A same-named /etc file replaces (not merges with) the vendor file.
     let items = audit_with_sysctl_files(
         &[("99-weak.conf", "fs.protected_symlinks = 0\n")],
-        &[("99-weak.conf", "# nothing relevant here\nkernel.sysrq = 16\n")],
+        &[(
+            "99-weak.conf",
+            "# nothing relevant here\nkernel.sysrq = 16\n",
+        )],
     )
     .await;
     assert_eq!(symlinks_item(&items).status, AuditStatus::Pass);
@@ -911,18 +978,32 @@ async fn sysctl_files_ordered_before_ours_or_masked_do_not_shadow() {
 #[tokio::test]
 async fn last_writer_wins_across_sysctl_files() {
     let items = audit_with_sysctl_files(
-        &[("95-a.conf", "fs.protected_symlinks = 0\n"), ("99-b.conf", "fs.protected_symlinks = 1\n")],
+        &[
+            ("95-a.conf", "fs.protected_symlinks = 0\n"),
+            ("99-b.conf", "fs.protected_symlinks = 1\n"),
+        ],
         &[],
     )
     .await;
-    assert_eq!(symlinks_item(&items).status, AuditStatus::Pass, "99-b restores a compliant value");
+    assert_eq!(
+        symlinks_item(&items).status,
+        AuditStatus::Pass,
+        "99-b restores a compliant value"
+    );
 
     let items = audit_with_sysctl_files(
-        &[("95-a.conf", "fs.protected_symlinks = 1\n"), ("99-b.conf", "fs.protected_symlinks = 0\n")],
+        &[
+            ("95-a.conf", "fs.protected_symlinks = 1\n"),
+            ("99-b.conf", "fs.protected_symlinks = 0\n"),
+        ],
         &[],
     )
     .await;
-    assert_eq!(symlinks_item(&items).status, AuditStatus::Drift, "99-b weakens the value last");
+    assert_eq!(
+        symlinks_item(&items).status,
+        AuditStatus::Drift,
+        "99-b weakens the value last"
+    );
 }
 
 #[tokio::test]
@@ -938,15 +1019,22 @@ async fn posture_evaluates_listening_ports_and_weighted_scores() {
     let loader = build_loader(&cfg);
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
     let (server, s_toml, s_sha) = loader.load_resolved("server-hardened").unwrap();
-    let tx = mgr.begin_apply(&server, &s_toml, s_sha, Some(60)).await.unwrap();
+    let tx = mgr
+        .begin_apply(&server, &s_toml, s_sha, Some(60))
+        .await
+        .unwrap();
     mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
 
     {
         let mut st = host.inner.lock().unwrap();
-        st.resolved_props.insert("DNSSEC".to_string(), "yes".to_string());
-        st.resolved_props.insert("DNSOverTLS".to_string(), "yes".to_string());
-        st.resolved_props.insert("LLMNR".to_string(), "no".to_string());
-        st.resolved_props.insert("MulticastDNS".to_string(), "no".to_string());
+        st.resolved_props
+            .insert("DNSSEC".to_string(), "yes".to_string());
+        st.resolved_props
+            .insert("DNSOverTLS".to_string(), "yes".to_string());
+        st.resolved_props
+            .insert("LLMNR".to_string(), "no".to_string());
+        st.resolved_props
+            .insert("MulticastDNS".to_string(), "no".to_string());
     }
 
     let paths = SystemPaths {
@@ -957,7 +1045,9 @@ async fn posture_evaluates_listening_ports_and_weighted_scores() {
         ops: Arc::new(host.clone()),
     };
 
-    let rep1 = evaluate_posture_report(&paths, Some(&server)).await.unwrap();
+    let rep1 = evaluate_posture_report(&paths, Some(&server))
+        .await
+        .unwrap();
     let p_lo = rep1
         .items
         .iter()
@@ -983,7 +1073,9 @@ async fn posture_evaluates_listening_ports_and_weighted_scores() {
 
     // Close the unexpected external port 8080 -> profile_score reaches 100/100!
     host.inner.lock().unwrap().listening_ports.remove(&8080);
-    let rep2 = evaluate_posture_report(&paths, Some(&server)).await.unwrap();
+    let rep2 = evaluate_posture_report(&paths, Some(&server))
+        .await
+        .unwrap();
     assert_eq!(rep2.summary.vulnerable, 0);
     assert_eq!(rep2.summary.profile_score, Some(100));
 }
@@ -997,8 +1089,14 @@ fn host_with_ssh_already_in_drop() -> (TempDir, secure_profiled::AppConfig, Fake
     let (tmp, cfg, host) = setup_host_env();
     {
         let mut st = host.inner.lock().unwrap();
-        st.fw_runtime_zones.get_mut("drop").unwrap().insert("ssh".to_string());
-        st.fw_permanent_zones.get_mut("drop").unwrap().insert("ssh".to_string());
+        st.fw_runtime_zones
+            .get_mut("drop")
+            .unwrap()
+            .insert("ssh".to_string());
+        st.fw_permanent_zones
+            .get_mut("drop")
+            .unwrap()
+            .insert("ssh".to_string());
     }
     (tmp, cfg, host)
 }
@@ -1039,7 +1137,6 @@ async fn failed_confirm_does_not_leave_ssh_disabled_in_the_zone() {
         st.fw_events
     );
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // advisor: systemd-analyze security parsing, SSH lockout safety, and live --probe fallback
@@ -1097,7 +1194,10 @@ async fn advisor_analyzes_unit_and_falls_back_on_strict_protect_system_probe() {
         .suggestions
         .iter()
         .any(|s| matches!(s.directive.as_str(), "NoNewPrivileges" | "ProtectHome")));
-    assert!(ssh_rep.suggestions.iter().any(|s| s.directive == "PrivateTmp"));
+    assert!(ssh_rep
+        .suggestions
+        .iter()
+        .any(|s| s.directive == "PrivateTmp"));
 
     // 2. Live probe on nginx.service: ProtectSystem="strict" fails -> automatically falls back to "full"
     let nginx_rep = analyze_unit(
@@ -1132,7 +1232,6 @@ async fn advisor_analyzes_unit_and_falls_back_on_strict_protect_system_probe() {
     assert!(prof_rep.rendered_profile_toml.contains("\"http\""));
     assert!(prof_rep.rendered_profile_toml.contains("\"ssh\""));
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // firewalld permanent ownership & rollback on failed confirm
@@ -1191,7 +1290,6 @@ async fn rollback_reverts_permanent_firewalld_services() {
     assert!(st.fw_permanent_zones["drop"].contains("ssh"));
     assert!(!st.fw_permanent_zones["home"].contains("steam-streaming"));
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // critical recovery units & vendor ProtectSystem=strict exceptions
@@ -1289,9 +1387,10 @@ async fn critical_recovery_units_and_vendor_strict_chronyd_are_guarded() {
         .any(|w| w.contains("ProtectSystem=strict")));
     // With 1/5 unhardened controls, estimated exposure is ~2.0 (<= 3.0) -> recommend leaving untouched
     assert!(rep.recommend_leave_untouched);
-    assert!(rep.rendered_toml_override.contains("leave this vendor unit unmodified"));
+    assert!(rep
+        .rendered_toml_override
+        .contains("leave this vendor unit unmodified"));
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // fail-closed firewalld rollback, posture live-firewall check, and last_transaction
@@ -1370,7 +1469,9 @@ async fn posture_marks_profile_port_vulnerable_when_missing_from_live_firewalld(
         ops: Arc::new(host),
     };
 
-    let rep = evaluate_posture_report(&paths, Some(&gaming)).await.unwrap();
+    let rep = evaluate_posture_report(&paths, Some(&gaming))
+        .await
+        .unwrap();
     let kde = rep
         .items
         .iter()
@@ -1382,7 +1483,6 @@ async fn posture_marks_profile_port_vulnerable_when_missing_from_live_firewalld(
         "port permitted in profile but absent from live firewalld must not be EXPECTED"
     );
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // structured audit journal (`history`) & support-bundle verification
@@ -1446,7 +1546,6 @@ async fn audit_journal_records_apply_confirm_rollback_and_filters_by_since() {
     assert_eq!(entries[3].outcome, "success");
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // v1.1.0-rc.1 P0 regression tests: transaction phase guards, firewalld rollback order,
 // write-ahead manifest, idempotent units/resolved rollback, and empty resolved transition
@@ -1507,7 +1606,8 @@ async fn corrupted_firewalld_manifest_fails_closed() {
         .await
         .expect_err("corrupted firewalld-owned.json must fail closed");
     assert!(
-        err.to_string().contains("Corrupted firewalld ownership manifest"),
+        err.to_string()
+            .contains("Corrupted firewalld ownership manifest"),
         "unexpected error: {}",
         err
     );
@@ -1542,7 +1642,10 @@ rollback_timeout = 30
     let (no_res, t2, s2) = loader.load_resolved("no-resolved").unwrap();
 
     // Verify R-01: runtime apply immediately removes stale /etc drop-in and rollback restores it
-    let tx_rb = mgr.begin_apply(&no_res, &t2, s2.clone(), Some(30)).await.unwrap();
+    let tx_rb = mgr
+        .begin_apply(&no_res, &t2, s2.clone(), Some(30))
+        .await
+        .unwrap();
     assert!(
         !managed_resolved.exists(),
         "stale 80-secure-profiled-managed.conf must be removed immediately during runtime apply"
@@ -1587,10 +1690,7 @@ async fn firewalld_rollback_restores_default_zone_before_removing_services() {
         .iter()
         .position(|e| e == "set_default_zone:FedoraWorkstation")
         .expect("default zone must be restored");
-    if let Some(rem_idx) = events
-        .iter()
-        .position(|e| e == "remove_runtime:drop:ssh")
-    {
+    if let Some(rem_idx) = events.iter().position(|e| e == "remove_runtime:drop:ssh") {
         assert!(
             zone_idx < rem_idx,
             "default zone must be restored BEFORE removing ssh from drop: {:?}",
@@ -1598,7 +1698,6 @@ async fn firewalld_rollback_restores_default_zone_before_removing_services() {
         );
     }
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // v1.1.0-rc.3 P1/P2 regression tests: parent meta.name enforcement, manually opened firewall
@@ -1680,7 +1779,6 @@ async fn posture_marks_manually_opened_firewall_port_vulnerable_when_not_in_prof
     assert_eq!(http_item.status, PostureStatus::Vulnerable);
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // v1.1.0-rc.5 regression tests: idempotent retry after failed rollback reload,
 // advisor --probe failure recovery, concurrent audit.jsonl rotation, and live unit property drift
@@ -1724,7 +1822,9 @@ async fn units_and_resolved_rollback_retry_is_idempotent_after_failed_reload() {
 
     let calls = host.inner.lock().unwrap().systemctl_calls.clone();
     assert!(
-        calls.iter().any(|c| c == &vec!["daemon-reload".to_string()]),
+        calls
+            .iter()
+            .any(|c| c == &vec!["daemon-reload".to_string()]),
         "retry must still run daemon-reload: {:?}",
         calls
     );
@@ -1754,7 +1854,14 @@ async fn concurrent_audit_log_rotation_preserves_all_entries() {
     let big_detail = "x".repeat(4000);
     for _ in 0..520 {
         seed_logger
-            .try_append(&actor, "audit", "base", None, "success", Some(big_detail.clone()))
+            .try_append(
+                &actor,
+                "audit",
+                "base",
+                None,
+                "success",
+                Some(big_detail.clone()),
+            )
             .unwrap();
     }
 
@@ -1769,8 +1876,15 @@ async fn concurrent_audit_log_rotation_preserves_all_entries() {
             source: "dbus".to_string(),
         };
         for i in 0..25 {
-            l.try_append(&a, "apply", "base", None, "success", Some(format!("w1-{}", i)))
-                .unwrap();
+            l.try_append(
+                &a,
+                "apply",
+                "base",
+                None,
+                "success",
+                Some(format!("w1-{}", i)),
+            )
+            .unwrap();
         }
     });
     let t2 = tokio::spawn(async move {
@@ -1781,8 +1895,15 @@ async fn concurrent_audit_log_rotation_preserves_all_entries() {
             source: "offline-cli".to_string(),
         };
         for i in 0..25 {
-            l.try_append(&a, "confirm", "base", None, "success", Some(format!("w2-{}", i)))
-                .unwrap();
+            l.try_append(
+                &a,
+                "confirm",
+                "base",
+                None,
+                "success",
+                Some(format!("w2-{}", i)),
+            )
+            .unwrap();
         }
     });
     t1.await.unwrap();
@@ -1826,7 +1947,6 @@ async fn units_audit_detects_live_property_override_by_higher_priority_dropin() 
     assert_eq!(drift_item.actual, "no");
 }
 
-
 #[test]
 fn ipv4_mapped_ipv6_loopback_addr_is_classified_as_loopback() {
     let addr: std::net::Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
@@ -1834,7 +1954,6 @@ fn ipv4_mapped_ipv6_loopback_addr_is_classified_as_loopback() {
     let ext: std::net::Ipv6Addr = "::ffff:192.0.2.10".parse().unwrap();
     assert!(!ext.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
 }
-
 
 #[test]
 fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
@@ -1847,7 +1966,11 @@ fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
     // Simulate a read-only /usr/lib/secure-profiled/profiles directory
     let ro_vendor = tmp.path().join("ro-usr-profiles");
     fs::create_dir_all(&ro_vendor).unwrap();
-    fs::copy(cfg.profiles_dir.join("base.toml"), ro_vendor.join("base.toml")).unwrap();
+    fs::copy(
+        cfg.profiles_dir.join("base.toml"),
+        ro_vendor.join("base.toml"),
+    )
+    .unwrap();
     fs::copy(
         cfg.profiles_dir.join("desktop-gaming.toml"),
         ro_vendor.join("desktop-gaming.toml"),
@@ -1867,13 +1990,21 @@ fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
     sign_profile_to_sig_path(
         &ro_vendor.join("base.toml"),
         &priv_key,
-        &detached_sig_target(&ro_vendor.join("base.toml"), &ro_vendor, &cfg.signatures_dir),
+        &detached_sig_target(
+            &ro_vendor.join("base.toml"),
+            &ro_vendor,
+            &cfg.signatures_dir,
+        ),
     )
     .unwrap();
     sign_profile_to_sig_path(
         &ro_vendor.join("desktop-gaming.toml"),
         &priv_key,
-        &detached_sig_target(&ro_vendor.join("desktop-gaming.toml"), &ro_vendor, &cfg.signatures_dir),
+        &detached_sig_target(
+            &ro_vendor.join("desktop-gaming.toml"),
+            &ro_vendor,
+            &cfg.signatures_dir,
+        ),
     )
     .unwrap();
 
@@ -1885,7 +2016,6 @@ fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
     // Restore permissions so TempDir cleanup succeeds
     fs::set_permissions(&ro_vendor, fs::Permissions::from_mode(0o755)).unwrap();
 }
-
 
 #[tokio::test]
 async fn firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails() {
@@ -1921,4 +2051,96 @@ async fn firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails() {
         st.fw_runtime_zones["drop"].contains("ssh"),
         "ssh must remain allowed in active 'drop' zone when restoring previous zone fails"
     );
+}
+
+#[tokio::test]
+async fn firewalld_rollback_preserves_active_ssh_and_cockpit_in_same_default_zone() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        // Initial default zone is `FedoraWorkstation` without `ssh` or `cockpit`
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"));
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
+        st.has_remote_ssh_session = true;
+        st.active_units.insert("cockpit.socket".to_string());
+        st.listening_ports.insert(9090);
+    }
+
+    // Target profile keeps the SAME default zone (`FedoraWorkstation`) without listing ssh/cockpit
+    fs::write(
+        cfg.etc_profiles_dir.join("same-zone-mgmt.toml"),
+        r#"
+[meta]
+name = "same-zone-mgmt"
+inherits = "base"
+
+[network.firewall]
+required = true
+default_zone = "FedoraWorkstation"
+open_services = ["mdns"]
+"#,
+    )
+    .unwrap();
+
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, toml_str, sha) = loader.load_resolved("same-zone-mgmt").unwrap();
+
+    let tx1 = mgr
+        .begin_apply(&prof, &toml_str, sha.clone(), Some(30))
+        .await
+        .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"));
+        assert!(st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
+        assert!(st.fw_runtime_zones["FedoraWorkstation"].contains("mdns"));
+    }
+
+    // Roll back while remote SSH & Cockpit are still active -> ssh & cockpit stay open, mdns removed
+    mgr.rollback(Some(&tx1.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert!(
+            st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"),
+            "active remote SSH session must not be severed on same-zone rollback"
+        );
+        assert!(
+            st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"),
+            "active Cockpit console must not be severed on same-zone rollback"
+        );
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("mdns"));
+    }
+
+    // Simulate a clean host state where SSH & Cockpit sessions are no longer active
+    // (even if sshd.service remains enabled so apply temporarily opens ssh):
+    // rolling back in the same zone removes ssh & cockpit cleanly.
+    fs::remove_file(cfg.state_dir.join("firewalld-owned.json")).ok();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fw_runtime_zones
+            .get_mut("FedoraWorkstation")
+            .unwrap()
+            .clear();
+        st.has_remote_ssh_session = false;
+        st.active_units.insert("sshd.service".to_string());
+        st.active_units.remove("cockpit.socket");
+        st.listening_ports.remove(&9090);
+    }
+    let tx2 = mgr
+        .begin_apply(&prof, &toml_str, sha, Some(30))
+        .await
+        .unwrap();
+    assert!(
+        host.inner.lock().unwrap().fw_runtime_zones["FedoraWorkstation"].contains("ssh"),
+        "apply should temporarily open ssh while sshd.service is active"
+    );
+    mgr.rollback(Some(&tx2.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"));
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
+    }
 }

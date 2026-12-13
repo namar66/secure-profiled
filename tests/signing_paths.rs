@@ -54,7 +54,6 @@ fn rejects_non_toml_and_directories() {
     assert!(canonical_toml_within(&root.join("sub.toml"), &[root.as_path()]).is_err());
 }
 
-
 // ---- N-8: signatures are keyed by location, not by bare file name ----
 
 use secure_profiled::signing::{detached_sig_target, located_sig_name, resolve_detached_sig_file};
@@ -94,8 +93,14 @@ fn vendor_files_sign_into_signatures_dir_and_local_files_next_to_themselves() {
     // A vendor signature must never be picked up for the local copy.
     fs::create_dir_all(&sigs).unwrap();
     fs::write(&tv, "{}").unwrap();
-    assert_eq!(resolve_detached_sig_file(&v, std::slice::from_ref(&sigs)), tv);
-    assert_eq!(resolve_detached_sig_file(&e, std::slice::from_ref(&sigs)), etc.join("p.toml.sig"));
+    assert_eq!(
+        resolve_detached_sig_file(&v, std::slice::from_ref(&sigs)),
+        tv
+    );
+    assert_eq!(
+        resolve_detached_sig_file(&e, std::slice::from_ref(&sigs)),
+        etc.join("p.toml.sig")
+    );
 }
 
 #[test]

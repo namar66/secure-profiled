@@ -235,7 +235,11 @@ async fn probe_service(
     let default_zone = if query_zone && available {
         if let Some(c) = conn {
             if let Ok(proxy) = ProbeFirewallDProxy::new(c).await {
-                proxy.get_default_zone().await.ok().map(|z| z.trim().to_string())
+                proxy
+                    .get_default_zone()
+                    .await
+                    .ok()
+                    .map(|z| z.trim().to_string())
             } else {
                 None
             }
@@ -274,9 +278,13 @@ fn probe_selinux() -> SelinuxCapability {
         Err(_) if Path::new("/sys/fs/selinux").exists() => "permissive".to_string(),
         Err(_) => "disabled".to_string(),
     };
-    let restorecon_available = ["/usr/sbin/restorecon", "/sbin/restorecon", "/usr/bin/restorecon"]
-        .iter()
-        .any(|p| Path::new(p).exists())
+    let restorecon_available = [
+        "/usr/sbin/restorecon",
+        "/sbin/restorecon",
+        "/usr/bin/restorecon",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists())
         || std::env::var_os("PATH").is_some_and(|paths| {
             std::env::split_paths(&paths).any(|dir| dir.join("restorecon").exists())
         });

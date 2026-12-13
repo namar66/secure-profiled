@@ -43,7 +43,11 @@ fn meta_name_with_control_characters_is_rejected() {
 #[test]
 fn meta_name_must_match_file_name() {
     let (_tmp, cfg) = env();
-    fs::write(cfg.etc_profiles_dir.join("one.toml"), "[meta]\nname = \"two\"\n").unwrap();
+    fs::write(
+        cfg.etc_profiles_dir.join("one.toml"),
+        "[meta]\nname = \"two\"\n",
+    )
+    .unwrap();
     assert!(build_loader(&cfg).load_resolved("one").is_err());
 
     fs::write(
@@ -70,13 +74,20 @@ fn profile_hash_is_deterministic() {
     let hashes: HashSet<String> = (0..20)
         .map(|_| loader.load_resolved("desktop-gaming").unwrap().2)
         .collect();
-    assert_eq!(hashes.len(), 1, "canonical TOML must not depend on HashMap order");
+    assert_eq!(
+        hashes.len(),
+        1,
+        "canonical TOML must not depend on HashMap order"
+    );
 }
 
 #[test]
 fn irreversible_sysctl_table_matches_kernel_semantics() {
     let bpf = "kernel.unprivileged_bpf_disabled";
-    assert!(is_irreversible_sysctl(bpf, "0", "1"), "writing 1 locks the knob");
+    assert!(
+        is_irreversible_sysctl(bpf, "0", "1"),
+        "writing 1 locks the knob"
+    );
     assert!(is_irreversible_sysctl(bpf, "2", "1"));
     assert!(!is_irreversible_sysctl(bpf, "0", "2"), "2 stays changeable");
     assert!(!is_irreversible_sysctl(bpf, "2", "0"));
@@ -86,7 +97,11 @@ fn irreversible_sysctl_table_matches_kernel_semantics() {
     assert!(is_irreversible_sysctl(ptrace, "1", "3"));
     assert!(!is_irreversible_sysctl(ptrace, "1", "2"));
 
-    assert!(is_irreversible_sysctl("kernel.kexec_load_disabled", "0", "1"));
+    assert!(is_irreversible_sysctl(
+        "kernel.kexec_load_disabled",
+        "0",
+        "1"
+    ));
     assert!(is_irreversible_sysctl("kernel.modules_disabled", "0", "1"));
 }
 
@@ -96,9 +111,16 @@ fn base_profile_accepts_locked_and_default_bpf_values() {
     let (p, _, _) = build_loader(&cfg).load_resolved("base").unwrap();
     let rule = &p.kernel.sysctl["kernel.unprivileged_bpf_disabled"];
     assert!(rule.is_compliant("2"));
-    assert!(rule.is_compliant("1"), "1 is stricter than 2 and must not count as drift");
+    assert!(
+        rule.is_compliant("1"),
+        "1 is stricter than 2 and must not count as drift"
+    );
     assert!(!rule.is_compliant("0"));
-    assert_eq!(rule.target_string(), "2", "never write the one-way value by default");
+    assert_eq!(
+        rule.target_string(),
+        "2",
+        "never write the one-way value by default"
+    );
 }
 
 #[test]
@@ -112,7 +134,10 @@ fn child_sysctl_rule_replaces_parent_rule_instead_of_mixing_shapes() {
     let (p, _, _) = build_loader(&cfg).load_resolved("strict-bpf").unwrap();
     let rule = &p.kernel.sysctl["kernel.unprivileged_bpf_disabled"];
     assert!(rule.is_compliant("0"));
-    assert!(!rule.is_compliant("2"), "child's max rule must win over the parent's rule");
+    assert!(
+        !rule.is_compliant("2"),
+        "child's max rule must win over the parent's rule"
+    );
 }
 
 #[test]
@@ -144,7 +169,10 @@ fn cis_benchmark_profiles_resolve_and_validate_cleanly() {
     }
 
     let (srv_l2, _, _) = loader.load_resolved("cis-server-l2").unwrap();
-    assert_eq!(srv_l2.network.firewall.default_zone.as_deref(), Some("drop"));
+    assert_eq!(
+        srv_l2.network.firewall.default_zone.as_deref(),
+        Some("drop")
+    );
     assert_eq!(srv_l2.network.resolved.dns_over_tls.as_deref(), Some("yes"));
     assert_eq!(
         srv_l2.kernel.sysctl["net.ipv4.conf.all.log_martians"].target_string(),
@@ -190,12 +218,18 @@ fn ed25519_profile_signing_and_enforce_policy_verification() {
 
     // Tampering with signed profile content must immediately fail SHA-256 / signature check
     use std::io::Write;
-    fs::OpenOptions::new().append(true).open(&cis_copy).unwrap().write_all(b"
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&cis_copy)
+        .unwrap()
+        .write_all(
+            b"
 # tampered
-").unwrap();
+",
+        )
+        .unwrap();
     assert!(loader.load_resolved("cis-server-l1").is_err());
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // Signing hardening
@@ -207,9 +241,15 @@ fn keygen_refuses_to_overwrite_existing_keys() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new().unwrap();
-    let (key, publ) = (tmp.path().join("signing.key"), tmp.path().join("local-admin.pub"));
+    let (key, publ) = (
+        tmp.path().join("signing.key"),
+        tmp.path().join("local-admin.pub"),
+    );
     generate_keypair(&key, &publ).unwrap();
-    assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let (key_before, pub_before) = (fs::read(&key).unwrap(), fs::read(&publ).unwrap());
 
     // A second run must not silently replace the only trusted key (that would invalidate every
@@ -261,7 +301,10 @@ fn enforce_rejects_unsigned_dropins_and_untrusted_keys() {
 
     // Signed only by a key that is not trusted.
     sign_profile_file(&base, &rogue_priv).unwrap();
-    assert!(build_loader(&cfg).load_resolved("base").is_err(), "untrusted signer accepted");
+    assert!(
+        build_loader(&cfg).load_resolved("base").is_err(),
+        "untrusted signer accepted"
+    );
 
     sign_profile_file(&base, &trusted_priv).unwrap();
     assert!(build_loader(&cfg).load_resolved("base").is_ok());
@@ -271,7 +314,10 @@ fn enforce_rejects_unsigned_dropins_and_untrusted_keys() {
     fs::create_dir_all(&dropin_dir).unwrap();
     let dropin = dropin_dir.join("10-local.toml");
     fs::write(&dropin, "[kernel.sysctl]\n\"kernel.kptr_restrict\" = 2\n").unwrap();
-    assert!(build_loader(&cfg).load_resolved("base").is_err(), "unsigned drop-in accepted");
+    assert!(
+        build_loader(&cfg).load_resolved("base").is_err(),
+        "unsigned drop-in accepted"
+    );
     sign_profile_file(&dropin, &trusted_priv).unwrap();
     assert!(build_loader(&cfg).load_resolved("base").is_ok());
 }
@@ -349,8 +395,13 @@ fn every_bundled_profile_loads() {
     let (_tmp, cfg) = env();
     let loader = build_loader(&cfg);
     let names = loader.list_profiles().unwrap();
-    assert!(names.iter().any(|n| n == "cis-server-l1"), "profiles: {names:?}");
+    assert!(
+        names.iter().any(|n| n == "cis-server-l1"),
+        "profiles: {names:?}"
+    );
     for name in names {
-        loader.load_resolved(&name).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        loader
+            .load_resolved(&name)
+            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
     }
 }

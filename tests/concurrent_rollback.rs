@@ -1,7 +1,9 @@
 //! A rollback that finishes while `apply_runtime` is still running (e.g. the watchdog timer)
 //! must not leave late-applied changes behind.
 use async_trait::async_trait;
-use secure_profiled::backends::{AuditItem, BackendOutcome, DiffItem, SubsystemBackend, SystemPaths};
+use secure_profiled::backends::{
+    AuditItem, BackendOutcome, DiffItem, SubsystemBackend, SystemPaths,
+};
 use secure_profiled::profile::Profile;
 use secure_profiled::transaction::TransactionManager;
 use secure_profiled::{build_loader, AppConfig};
@@ -16,26 +18,68 @@ struct Marker(PathBuf);
 
 #[async_trait]
 impl SubsystemBackend for Slow {
-    fn name(&self) -> &'static str { "slow" }
-    async fn diff(&self, _: &Profile, _: &SystemPaths) -> anyhow::Result<Vec<DiffItem>> { Ok(vec![]) }
-    async fn audit(&self, _: &Profile, _: &SystemPaths) -> anyhow::Result<Vec<AuditItem>> { Ok(vec![]) }
-    async fn capture_snapshot(&self, _: &Profile, _: &SystemPaths, _: &Path) -> anyhow::Result<()> { Ok(()) }
-    async fn persist_confirmed(&self, _: &Profile, _: &SystemPaths, _: &Path) -> anyhow::Result<BackendOutcome> { Ok(BackendOutcome::default()) }
-    async fn apply_runtime(&self, _: &Profile, _: &SystemPaths, _: u64) -> anyhow::Result<BackendOutcome> {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+    async fn diff(&self, _: &Profile, _: &SystemPaths) -> anyhow::Result<Vec<DiffItem>> {
+        Ok(vec![])
+    }
+    async fn audit(&self, _: &Profile, _: &SystemPaths) -> anyhow::Result<Vec<AuditItem>> {
+        Ok(vec![])
+    }
+    async fn capture_snapshot(&self, _: &Profile, _: &SystemPaths, _: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn persist_confirmed(
+        &self,
+        _: &Profile,
+        _: &SystemPaths,
+        _: &Path,
+    ) -> anyhow::Result<BackendOutcome> {
+        Ok(BackendOutcome::default())
+    }
+    async fn apply_runtime(
+        &self,
+        _: &Profile,
+        _: &SystemPaths,
+        _: u64,
+    ) -> anyhow::Result<BackendOutcome> {
         tokio::time::sleep(Duration::from_millis(self.0)).await;
         Ok(BackendOutcome::default())
     }
-    async fn rollback(&self, _: &SystemPaths, _: &Path) -> anyhow::Result<BackendOutcome> { Ok(BackendOutcome::default()) }
+    async fn rollback(&self, _: &SystemPaths, _: &Path) -> anyhow::Result<BackendOutcome> {
+        Ok(BackendOutcome::default())
+    }
 }
 
 #[async_trait]
 impl SubsystemBackend for Marker {
-    fn name(&self) -> &'static str { "marker" }
-    async fn diff(&self, _: &Profile, _: &SystemPaths) -> anyhow::Result<Vec<DiffItem>> { Ok(vec![]) }
-    async fn audit(&self, _: &Profile, _: &SystemPaths) -> anyhow::Result<Vec<AuditItem>> { Ok(vec![]) }
-    async fn capture_snapshot(&self, _: &Profile, _: &SystemPaths, _: &Path) -> anyhow::Result<()> { Ok(()) }
-    async fn persist_confirmed(&self, _: &Profile, _: &SystemPaths, _: &Path) -> anyhow::Result<BackendOutcome> { Ok(BackendOutcome::default()) }
-    async fn apply_runtime(&self, _: &Profile, _: &SystemPaths, _: u64) -> anyhow::Result<BackendOutcome> {
+    fn name(&self) -> &'static str {
+        "marker"
+    }
+    async fn diff(&self, _: &Profile, _: &SystemPaths) -> anyhow::Result<Vec<DiffItem>> {
+        Ok(vec![])
+    }
+    async fn audit(&self, _: &Profile, _: &SystemPaths) -> anyhow::Result<Vec<AuditItem>> {
+        Ok(vec![])
+    }
+    async fn capture_snapshot(&self, _: &Profile, _: &SystemPaths, _: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn persist_confirmed(
+        &self,
+        _: &Profile,
+        _: &SystemPaths,
+        _: &Path,
+    ) -> anyhow::Result<BackendOutcome> {
+        Ok(BackendOutcome::default())
+    }
+    async fn apply_runtime(
+        &self,
+        _: &Profile,
+        _: &SystemPaths,
+        _: u64,
+    ) -> anyhow::Result<BackendOutcome> {
         fs::write(&self.0, "applied")?;
         Ok(BackendOutcome::default())
     }
@@ -86,6 +130,9 @@ async fn rollback_during_apply_reverts_late_changes() {
     let st = mgr.load_state().unwrap();
     assert!(rb.is_ok(), "watchdog rollback should succeed: {:?}", rb);
     assert!(ap.is_err(), "the interrupted apply must report failure");
-    assert!(!marker.exists(), "runtime change was applied AFTER the rollback and nothing tracks it any more");
+    assert!(
+        !marker.exists(),
+        "runtime change was applied AFTER the rollback and nothing tracks it any more"
+    );
     assert!(st.pending_transaction.is_none());
 }

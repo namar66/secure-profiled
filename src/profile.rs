@@ -104,10 +104,16 @@ pub enum SysctlRule {
     ExactInt(i64),
     ExactBool(bool),
     ExactStr(String),
-    Min { min: i64 },
-    Max { max: i64 },
+    Min {
+        min: i64,
+    },
+    Max {
+        max: i64,
+    },
     /// Any listed value is compliant; the first one is written when a change is needed.
-    OneOf { one_of: Vec<i64> },
+    OneOf {
+        one_of: Vec<i64>,
+    },
 }
 
 impl SysctlRule {
@@ -211,12 +217,7 @@ impl ProfileLoader {
         trusted_key_dirs: Vec<PathBuf>,
         signature_policy: SignaturePolicy,
     ) -> Self {
-        Self::with_signing_and_sig_dirs(
-            search_dirs,
-            trusted_key_dirs,
-            Vec::new(),
-            signature_policy,
-        )
+        Self::with_signing_and_sig_dirs(search_dirs, trusted_key_dirs, Vec::new(), signature_policy)
     }
 
     pub fn with_signing_and_sig_dirs(
@@ -481,7 +482,11 @@ pub fn unit_file_exists(unit: &str, etc_root: &Path) -> bool {
     search_bases.iter().any(|b| b.join(unit).exists())
 }
 
-pub fn resolve_installed_units(target: &str, etc_root: &Path, check_host_units: bool) -> Vec<String> {
+pub fn resolve_installed_units(
+    target: &str,
+    etc_root: &Path,
+    check_host_units: bool,
+) -> Vec<String> {
     let candidates: Vec<String> = if target.starts_with('@') {
         let list: &[&str] = match target {
             "@ssh-server" => &["sshd.service", "ssh.service"],

@@ -70,10 +70,7 @@ pub fn build_tx_manager(cfg: &AppConfig) -> TransactionManager {
     build_tx_manager_with_ops(cfg, Arc::new(LiveSystemOps))
 }
 
-pub fn build_tx_manager_with_ops(
-    cfg: &AppConfig,
-    ops: Arc<dyn SystemOps>,
-) -> TransactionManager {
+pub fn build_tx_manager_with_ops(cfg: &AppConfig, ops: Arc<dyn SystemOps>) -> TransactionManager {
     let paths = SystemPaths {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),

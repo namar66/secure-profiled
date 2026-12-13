@@ -111,8 +111,12 @@ impl TransactionManager {
     }
 
     fn ensure_state_dirs(&self) -> Result<()> {
-        fs::create_dir_all(self.state_dir.join("snapshots"))
-            .with_context(|| format!("Failed creating state directory {}", self.state_dir.display()))?;
+        fs::create_dir_all(self.state_dir.join("snapshots")).with_context(|| {
+            format!(
+                "Failed creating state directory {}",
+                self.state_dir.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -251,7 +255,10 @@ impl TransactionManager {
     }
 
     fn resolve_ctl_binary() -> String {
-        for sys_path in ["/usr/local/bin/secureprofilectl", "/usr/bin/secureprofilectl"] {
+        for sys_path in [
+            "/usr/local/bin/secureprofilectl",
+            "/usr/bin/secureprofilectl",
+        ] {
             if Path::new(sys_path).exists() {
                 return sys_path.to_string();
             }
@@ -375,7 +382,8 @@ impl TransactionManager {
 
     async fn disarm_external_watchdog(&self, tx_id: &str) {
         self.stop_watchdog_unit(tx_id, "").await;
-        self.stop_watchdog_unit(tx_id, WATCHDOG_CONFIRM_SUFFIX).await;
+        self.stop_watchdog_unit(tx_id, WATCHDOG_CONFIRM_SUFFIX)
+            .await;
     }
 
     pub fn audit_logger(&self) -> AuditLogger {
@@ -634,13 +642,9 @@ impl TransactionManager {
             let _lock = self.acquire_lock().await?;
             let mut state = self.load_and_reconcile_locked()?;
             if state.recovery_required
-                || state
-                    .pending_transaction
-                    .as_ref()
-                    .map(|p| {
-                        p.transaction_id == tx_id && p.phase != TransactionPhase::RecoveryRequired
-                    })
-                    != Some(true)
+                || state.pending_transaction.as_ref().map(|p| {
+                    p.transaction_id == tx_id && p.phase != TransactionPhase::RecoveryRequired
+                }) != Some(true)
             {
                 return Err(self
                     .revert_after_concurrent_rollback_unlocked(&tx_id, &profile.meta.name, actor)
@@ -718,7 +722,10 @@ impl TransactionManager {
             pending
         };
 
-        let snap_dir = self.state_dir.join("snapshots").join(&pending.transaction_id);
+        let snap_dir = self
+            .state_dir
+            .join("snapshots")
+            .join(&pending.transaction_id);
         let frozen_raw = fs::read_to_string(snap_dir.join("resolved-profile.toml"))
             .with_context(|| "Missing frozen profile snapshot for pending transaction")?;
         let frozen_profile: Profile = toml::from_str(&frozen_raw)?;
@@ -777,14 +784,10 @@ impl TransactionManager {
             let _lock = self.acquire_lock().await?;
             let mut state = self.load_and_reconcile_locked()?;
             if state.recovery_required
-                || state
-                    .pending_transaction
-                    .as_ref()
-                    .map(|p| {
-                        p.transaction_id == pending.transaction_id
-                            && p.phase == TransactionPhase::RuntimeApplied
-                    })
-                    != Some(true)
+                || state.pending_transaction.as_ref().map(|p| {
+                    p.transaction_id == pending.transaction_id
+                        && p.phase == TransactionPhase::RuntimeApplied
+                }) != Some(true)
             {
                 return Err(self
                     .revert_after_concurrent_rollback_unlocked(
@@ -857,7 +860,9 @@ impl TransactionManager {
                 .await
                 .with_context(|| "Health check failed while inspecting default route")?;
             if !has_route {
-                bail!("Health check failed: no active IPv4/IPv6 default route after applying profile");
+                bail!(
+                    "Health check failed: no active IPv4/IPv6 default route after applying profile"
+                );
             }
         }
         if let Some(host) = &profile.checks.verify_dns_host {
@@ -980,7 +985,10 @@ impl TransactionManager {
             pending.transaction_id, pending.target_profile
         );
 
-        let snap_dir = self.state_dir.join("snapshots").join(&pending.transaction_id);
+        let snap_dir = self
+            .state_dir
+            .join("snapshots")
+            .join(&pending.transaction_id);
         let mut errors = Vec::new();
         let mut reboot_reasons = Vec::new();
 
@@ -1057,7 +1065,6 @@ impl TransactionManager {
     }
 }
 
-
 #[cfg(test)]
 mod watchdog_name_tests {
     use super::*;
@@ -1066,7 +1073,10 @@ mod watchdog_name_tests {
     fn rearmed_timer_uses_a_distinct_unit_name() {
         let (t0, s0) = TransactionManager::watchdog_unit_names("abc", "");
         let (t1, s1) = TransactionManager::watchdog_unit_names("abc", WATCHDOG_CONFIRM_SUFFIX);
-        assert_ne!(t0, t1, "systemd rejects a second transient unit with the same name");
+        assert_ne!(
+            t0, t1,
+            "systemd rejects a second transient unit with the same name"
+        );
         assert_ne!(s0, s1);
         assert_eq!(t0, "secure-profile-rollback-abc.timer");
         assert_eq!(t1, "secure-profile-rollback-abc-confirm.timer");

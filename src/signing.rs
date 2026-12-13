@@ -122,10 +122,14 @@ pub fn generate_keypair(priv_out: &Path, pub_out: &Path) -> Result<String> {
         .create_new(true)
         .mode(0o644)
         .open(pub_out)
-        .and_then(|mut f| f.write_all(pub_content.as_bytes()).and_then(|()| f.sync_all()));
+        .and_then(|mut f| {
+            f.write_all(pub_content.as_bytes())
+                .and_then(|()| f.sync_all())
+        });
     if let Err(e) = pub_result {
         fs::remove_file(priv_out).ok();
-        return Err(e).with_context(|| format!("Failed writing public key to {}", pub_out.display()));
+        return Err(e)
+            .with_context(|| format!("Failed writing public key to {}", pub_out.display()));
     }
 
     Ok(fp)
@@ -151,9 +155,9 @@ pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
         .find(|l| !l.is_empty() && !l.starts_with('#'))
         .ok_or_else(|| anyhow::anyhow!("Empty private key file {}", priv_path.display()))?;
     let bytes = decode_hex(hex_str)?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ed25519 private key must be exactly 32 bytes (64 hex chars)"))?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        anyhow::anyhow!("Ed25519 private key must be exactly 32 bytes (64 hex chars)")
+    })?;
     Ok(SigningKey::from_bytes(&arr))
 }
 
@@ -185,7 +189,10 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
                 continue;
             };
             let Ok(bytes) = decode_hex(hex_str) else {
-                warn!("Skipping public key {} with invalid hex encoding", path.display());
+                warn!(
+                    "Skipping public key {} with invalid hex encoding",
+                    path.display()
+                );
                 continue;
             };
             let Ok(arr) = <[u8; 32]>::try_from(bytes) else {
@@ -196,7 +203,10 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
                 continue;
             };
             let Ok(vk) = VerifyingKey::from_bytes(&arr) else {
-                warn!("Skipping public key {}: invalid Ed25519 curve point", path.display());
+                warn!(
+                    "Skipping public key {}: invalid Ed25519 curve point",
+                    path.display()
+                );
                 continue;
             };
             keys.push(TrustedKey {
@@ -237,8 +247,11 @@ pub fn sign_profile_to_sig_path(
         signature_hex: encode_hex(&sig.to_bytes()),
     };
 
-    crate::backends::atomic_write_synced(sig_file, &(serde_json::to_string_pretty(&detached)? + "\n"))
-        .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
+    crate::backends::atomic_write_synced(
+        sig_file,
+        &(serde_json::to_string_pretty(&detached)? + "\n"),
+    )
+    .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
     Ok(sig_file.to_path_buf())
 }
 
@@ -293,12 +306,9 @@ pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> Path
     sig_path_for(toml_path)
 }
 
-pub fn verify_file_signature(
-    toml_path: &Path,
-    trusted_keys: &[TrustedKey],
-) -> Result<String> {
-    let payload = fs::read(toml_path)
-        .with_context(|| format!("Failed reading {}", toml_path.display()))?;
+pub fn verify_file_signature(toml_path: &Path, trusted_keys: &[TrustedKey]) -> Result<String> {
+    let payload =
+        fs::read(toml_path).with_context(|| format!("Failed reading {}", toml_path.display()))?;
     verify_payload_signature(toml_path, &payload, trusted_keys)
 }
 
@@ -349,9 +359,9 @@ pub fn verify_payload_signature_with_dirs(
     }
 
     let sig_bytes = decode_hex(&detached.signature_hex)?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid Ed25519 signature length in {}", sig_file.display()))?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        anyhow::anyhow!("Invalid Ed25519 signature length in {}", sig_file.display())
+    })?;
     let sig = Signature::from_bytes(&sig_arr);
 
     for tk in trusted_keys {
@@ -486,7 +496,6 @@ fn hex_val(b: u8) -> Result<u8> {
         _ => bail!("Invalid hex character '{}'", b as char),
     }
 }
-
 
 /// Resolves `path` (following `..` and symlinks) and verifies that the real location is a
 /// regular `*.toml` file inside one of `roots` (also resolved). A purely lexical

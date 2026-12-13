@@ -2,6 +2,54 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.1.0` (2026-12-13)
+
+Final `1.1.0` release consolidating all features and hardening from `1.1.0-alpha.1` through `1.1.0-rc.24`:
+
+- **Service Sandbox Advisor (`analyze-unit` & `suggest-profile`):**
+  - Parses `systemd-analyze security` (including real overall exposure scores), protects critical recovery/infrastructure units and SSH sessions, supports live `/run` sandbox probing (`--probe`) with automatic `ProtectSystem="strict"` → `"full"` fallback, and generates host-tailored profiles.
+- **Structured Audit Journal (`history`) & Diagnostic Support Bundles (`support-bundle`):**
+  - Append-only `flock`-synchronized JSONL audit journal (`/var/lib/secure-profiled/audit.jsonl` with 2 MiB rotation) recording Unix UID, username, source, action, profile, transaction ID, and outcome.
+  - Symlink-safe, `0600` file-descriptor-streamed `.tar.gz` support bundle export (`secureprofilectl support-bundle`) with private-key denylist verification.
+- **Transaction & Firewalld Hardening:**
+  - Strict `RuntimeApplied` phase enforcement in `confirm`, concurrent rollback detection, persistent `last_transaction` outcome/reason tracking (`secureprofilectl recovery-status`), and distinct `-confirm` transient watchdog timer names.
+  - Fail-closed `FirewalldBackend` snapshot/rollback ordering (restoring `previous_zone` first, preserving active SSH/Cockpit sessions across both zone switches and same-zone rollbacks, and verifying live runtime + permanent state post-rollback).
+  - Immediate runtime removal of stale `systemd-resolved` drop-ins when transitioning to profiles without `[network.resolved]` settings.
+- **Location-Bound Vendor Signatures & Modular Packaging:**
+  - Stores detached `.toml.sig` signatures for immutable `/usr/lib` vendor profiles in `/etc/secure-profiled/signatures/` keyed by canonical parent directory hash (`located_sig_name`).
+  - Eliminates D-Bus cold-start activation races via `serve_at()` before `request_name()`, handles Cockpit *Limited Access* mode cleanly via `manager.wait()`, splits RPM packaging into `secure-profiled`, `secure-profiled-cockpit`, and `secure-profiled-notifier`, and adds `scripts/build-rpm.sh`.
+
+## `1.1.0-rc.24` (2026-12-13)
+
+- Awaited `manager.wait()` and checked `cockpit.permission({ admin: true })` in `cockpit/secure-profiled.js` so opening Cockpit in Limited Access mode displays a clear administrative unlock prompt instead of `manager.ListProfiles is not a function`, and automatically refreshes once admin privileges are granted.
+
+## `1.1.0-rc.23` (2026-12-13)
+
+- Hash only dependency sections of `Cargo.toml` (plus a `.sha256` sidecar) in `scripts/build-rpm.sh` so `--reuse-vendor` reuses `secure-profiled-1.1.0-vendor.tar.xz` across RC version bumps and `Cargo.lock` creation.
+
+## `1.1.0-rc.22` (2026-12-13)
+
+- Reset `firewalld-owned.json` alongside `fw_runtime_zones` before the disconnected-session rollback assertion in `firewalld_rollback_preserves_active_ssh_and_cockpit_in_same_default_zone` (`tests/fake_host_scenarios.rs`).
+
+## `1.1.0-rc.21` (2026-12-13)
+
+- Formatted the entire Rust codebase to pass `cargo fmt --check`.
+
+## `1.1.0-rc.20` (2026-12-13)
+
+- Imported `std::os::unix::fs::PermissionsExt` in `support_bundle_tests` (`src/bin/secureprofilectl.rs` — `E0599`).
+
+## `1.1.0-rc.19` (2026-12-13)
+
+- **D-Bus Cold-Start Activation Ordering (`src/main.rs`, `tests/startup_order.rs` — N-9 / DBUS-01):**
+  - Built the D-Bus connection with `serve_at()` first, populated `conn_cell`, and only then called `conn.request_name("io.github.namar66.SecureProfile1")` so queued activation messages can never arrive before `bus_conn()` is initialized.
+- **Same-Zone Active SSH/Cockpit Rollback Protection (`src/backends/firewalld.rs`, `tests/fake_host_scenarios.rs` — FW-06):**
+  - Preserved runtime `ssh` and `cockpit` services during `FirewalldBackend::rollback()` when rolling back within the same default zone while a remote SSH session or Cockpit console is actively connected, and cleaned them up once the session disconnects.
+- **File-Descriptor Support Bundle Packing (`src/bin/secureprofilectl.rs` — SB-03):**
+  - Streamed `tar -cz` directly into the open `0600` temporary file descriptor (`Stdio::from(...)`) instead of passing the temporary path to `tar -czf`.
+- **Vendor Archive Hash Verification (`scripts/build-rpm.sh` — N-11):**
+  - Embedded `vendor.sha256` inside `secure-profiled-<ver>-vendor.tar.xz` and validated it whenever `--reuse-vendor` is used.
+
 ## `1.1.0-rc.18` (2026-12-13)
 
 - Added `scripts/build-rpm.sh` supporting `-bb`, `-bs`, and `-ba` (plus `--topdir` and `--reuse-vendor`) to automate source archive creation, Cargo crate vendoring, and `rpmbuild` execution.

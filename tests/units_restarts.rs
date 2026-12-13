@@ -3,7 +3,9 @@
 
 use async_trait::async_trait;
 use secure_profiled::backends::units::SystemdUnitsBackend;
-use secure_profiled::backends::{AuditItem, BackendOutcome, DiffItem, SubsystemBackend, SystemPaths};
+use secure_profiled::backends::{
+    AuditItem, BackendOutcome, DiffItem, SubsystemBackend, SystemPaths,
+};
 use secure_profiled::profile::Profile;
 use secure_profiled::transaction::TransactionManager;
 use secure_profiled::{build_loader, AppConfig};
@@ -79,7 +81,11 @@ fn host() -> Host {
     }
     let log = root.join("systemctl.log");
     fs::write(&log, "").unwrap();
-    Host { _tmp: tmp, cfg, log }
+    Host {
+        _tmp: tmp,
+        cfg,
+        log,
+    }
 }
 
 impl Host {
@@ -92,7 +98,11 @@ impl Host {
         )
     }
     fn calls(&self) -> Vec<String> {
-        fs::read_to_string(&self.log).unwrap().lines().map(String::from).collect()
+        fs::read_to_string(&self.log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
     }
     fn restarts(&self, unit: &str) -> usize {
         let needle = format!("try-restart {}", unit);
@@ -107,13 +117,26 @@ impl Host {
 async fn service_restarts_are_limited_to_what_changed() {
     let bin = TempDir::new().unwrap();
     let script = bin.path().join("systemctl");
-    fs::write(&script, "#!/bin/sh\necho \"$@\" >> \"$FAKE_SYSTEMCTL_LOG\"\nexit 0\n").unwrap();
+    fs::write(
+        &script,
+        "#!/bin/sh\necho \"$@\" >> \"$FAKE_SYSTEMCTL_LOG\"\nexit 0\n",
+    )
+    .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var("PATH", format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap()));
+    std::env::set_var(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap()
+        ),
+    );
 
     let h = host();
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
-    let (p, toml, sha) = build_loader(&h.cfg).load_resolved("server-hardened").unwrap();
+    let (p, toml, sha) = build_loader(&h.cfg)
+        .load_resolved("server-hardened")
+        .unwrap();
     let mgr = h.manager(vec![Box::new(FailingApply), Box::new(SystemdUnitsBackend)]);
     assert!(mgr.begin_apply(&p, &toml, sha, Some(30)).await.is_err());
     assert!(
@@ -124,21 +147,45 @@ async fn service_restarts_are_limited_to_what_changed() {
 
     let h = host();
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
-    let (p, toml, sha) = build_loader(&h.cfg).load_resolved("server-hardened").unwrap();
+    let (p, toml, sha) = build_loader(&h.cfg)
+        .load_resolved("server-hardened")
+        .unwrap();
     let mgr = h.manager(vec![Box::new(SystemdUnitsBackend)]);
     let tx = mgr.begin_apply(&p, &toml, sha, Some(30)).await.unwrap();
     assert_eq!(h.restarts("nginx.service"), 1);
     mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
-    assert_eq!(h.restarts("nginx.service"), 1, "confirm must not restart nginx again");
-    assert!(h.cfg.etc_root.join("systemd/system/nginx.service.d/80-secure-profiled-managed.conf").exists());
-    assert!(!h.cfg.run_root.join("systemd/system/nginx.service.d/85-secure-profiled-pending.conf").exists());
+    assert_eq!(
+        h.restarts("nginx.service"),
+        1,
+        "confirm must not restart nginx again"
+    );
+    assert!(h
+        .cfg
+        .etc_root
+        .join("systemd/system/nginx.service.d/80-secure-profiled-managed.conf")
+        .exists());
+    assert!(!h
+        .cfg
+        .run_root
+        .join("systemd/system/nginx.service.d/85-secure-profiled-pending.conf")
+        .exists());
 
     let h = host();
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
-    let (p, toml, sha) = build_loader(&h.cfg).load_resolved("server-hardened").unwrap();
+    let (p, toml, sha) = build_loader(&h.cfg)
+        .load_resolved("server-hardened")
+        .unwrap();
     let mgr = h.manager(vec![Box::new(SystemdUnitsBackend)]);
     let tx = mgr.begin_apply(&p, &toml, sha, Some(30)).await.unwrap();
     mgr.rollback(Some(&tx.transaction_id)).await.unwrap();
-    assert_eq!(h.restarts("nginx.service"), 2, "apply + rollback each restart nginx once");
-    assert!(!h.cfg.run_root.join("systemd/system/nginx.service.d/85-secure-profiled-pending.conf").exists());
+    assert_eq!(
+        h.restarts("nginx.service"),
+        2,
+        "apply + rollback each restart nginx once"
+    );
+    assert!(!h
+        .cfg
+        .run_root
+        .join("systemd/system/nginx.service.d/85-secure-profiled-pending.conf")
+        .exists());
 }

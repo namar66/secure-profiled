@@ -261,17 +261,20 @@ fn map_security_entry(
         "SystemCallArchitectures" => Some((
             "SystemCallArchitectures",
             toml::Value::String("native".to_string()),
-            "Restricts syscalls to the host native ABI (blocks 32-bit/compat syscall surface)".to_string(),
+            "Restricts syscalls to the host native ABI (blocks 32-bit/compat syscall surface)"
+                .to_string(),
         )),
         "NoNewPrivileges" => Some((
             "NoNewPrivileges",
             toml::Value::Boolean(true),
-            "Prevents privilege elevation via setuid/setgid binaries or file capabilities".to_string(),
+            "Prevents privilege elevation via setuid/setgid binaries or file capabilities"
+                .to_string(),
         )),
         "ProtectSystem" if strictness == AdvisorStrictness::Strict => Some((
             "ProtectSystem",
             toml::Value::String("strict".to_string()),
-            "Mounts the entire OS hierarchy read-only except explicit state/runtime directories".to_string(),
+            "Mounts the entire OS hierarchy read-only except explicit state/runtime directories"
+                .to_string(),
         )),
         "ProtectSystem" if strictness == AdvisorStrictness::Balanced => Some((
             "ProtectSystem",
@@ -302,7 +305,8 @@ fn map_security_entry(
         "UMask" => Some((
             "UMask",
             toml::Value::String("0027".to_string()),
-            "Restricts default file creation permissions so new files are not world-readable".to_string(),
+            "Restricts default file creation permissions so new files are not world-readable"
+                .to_string(),
         )),
         name if (name == "RestrictNamespaces" || name.starts_with("RestrictNamespaces=~"))
             && strictness == AdvisorStrictness::Strict =>
@@ -389,10 +393,12 @@ fn render_unit_override_toml(
                 "# {} already has a strong vendor security posture (exposure {:.1}/10.0).",
                 unit, overall_exposure
             ),
-            "# Recommendation: leave this vendor unit unmodified without a profile override.".to_string(),
+            "# Recommendation: leave this vendor unit unmodified without a profile override."
+                .to_string(),
         ];
         if !suggestions.is_empty() {
-            lines.push("# Optional directives if further restriction is still desired:".to_string());
+            lines
+                .push("# Optional directives if further restriction is still desired:".to_string());
             lines.push("# [services.hardening]".to_string());
             lines.push(format!("# targets = [\"{}\"]", unit));
             lines.push(format!("# [services.overrides.\"{}\"]", unit));
@@ -533,12 +539,7 @@ async fn apply_and_test_probe_set(
         .run_systemctl(&["reset-failed", "--quiet", unit])
         .await
         .ok();
-    if paths
-        .ops
-        .run_systemctl(&["restart", unit])
-        .await
-        .is_err()
-    {
+    if paths.ops.run_systemctl(&["restart", unit]).await.is_err() {
         return Ok(false);
     }
     if settle_millis > 0 {
@@ -566,7 +567,12 @@ async fn cleanup_probe_dropin(paths: &SystemPaths, unit: &str) -> Result<()> {
         .ops
         .run_systemctl(&["daemon-reload"])
         .await
-        .with_context(|| format!("Failed running systemctl daemon-reload after probing '{}'", unit))?;
+        .with_context(|| {
+            format!(
+                "Failed running systemctl daemon-reload after probing '{}'",
+                unit
+            )
+        })?;
     paths
         .ops
         .run_systemctl(&["reset-failed", "--quiet", unit])
@@ -588,7 +594,10 @@ pub async fn analyze_unit(
 ) -> Result<UnitAdviceReport> {
     validate_unit_name(unit)?;
     if unit.starts_with('@') {
-        bail!("Pass a concrete systemd unit name (e.g. 'nginx.service'), not alias '{}'", unit);
+        bail!(
+            "Pass a concrete systemd unit name (e.g. 'nginx.service'), not alias '{}'",
+            unit
+        );
     }
     if is_protected_system_unit(unit) {
         bail!(
@@ -863,7 +872,10 @@ pub async fn suggest_profile(
         }
         if let Some(svc) = map_port_to_fw_service(&l.protocol, l.port) {
             if role == AdvisorRole::Server
-                && matches!(svc, "postgresql" | "mysql" | "kdeconnect" | "steam-streaming")
+                && matches!(
+                    svc,
+                    "postgresql" | "mysql" | "kdeconnect" | "steam-streaming"
+                )
             {
                 warnings.push(format!(
                     "External listener {}/{} ({}) detected: not auto-opening '{}' in server profile; bind to 127.0.0.1 or add to open_services manually if intentional.",
@@ -901,7 +913,11 @@ pub async fn suggest_profile(
     ));
 
     // 2. DNS / systemd-resolved suggestions based on live resolution probe
-    let dns_works = paths.ops.resolve_dns_host("fedoraproject.org").await.is_ok();
+    let dns_works = paths
+        .ops
+        .resolve_dns_host("fedoraproject.org")
+        .await
+        .is_ok();
     let (dnssec, dns_over_tls, multicast_dns) = match role {
         AdvisorRole::Server => {
             if dns_works {
@@ -949,10 +965,7 @@ pub async fn suggest_profile(
             add_if_supported("kernel.yama.ptrace_scope", SysctlRule::ExactInt(2));
             add_if_supported("kernel.kexec_load_disabled", SysctlRule::ExactInt(1));
             add_if_supported("kernel.sysrq", SysctlRule::ExactInt(0));
-            add_if_supported(
-                "user.max_user_namespaces",
-                SysctlRule::Max { max: 64 },
-            );
+            add_if_supported("user.max_user_namespaces", SysctlRule::Max { max: 64 });
             rationale.insert(
                 "user.max_user_namespaces".to_string(),
                 "Caps user namespaces at 64 so systemd PrivateUsers=yes system daemons keep working"
@@ -963,19 +976,11 @@ pub async fn suggest_profile(
             add_if_supported("kernel.yama.ptrace_scope", SysctlRule::ExactInt(1));
             add_if_supported(
                 "kernel.kexec_load_disabled",
-                SysctlRule::OneOf {
-                    one_of: vec![0, 1],
-                },
+                SysctlRule::OneOf { one_of: vec![0, 1] },
             );
             add_if_supported("kernel.sysrq", SysctlRule::ExactInt(176));
-            add_if_supported(
-                "user.max_user_namespaces",
-                SysctlRule::Min { min: 15000 },
-            );
-            add_if_supported(
-                "vm.max_map_count",
-                SysctlRule::Min { min: 2147483642 },
-            );
+            add_if_supported("user.max_user_namespaces", SysctlRule::Min { min: 15000 });
+            add_if_supported("vm.max_map_count", SysctlRule::Min { min: 2147483642 });
             add_if_supported("net.ipv4.conf.all.rp_filter", SysctlRule::ExactInt(2));
             add_if_supported("net.ipv4.conf.default.rp_filter", SysctlRule::ExactInt(2));
             add_if_supported("net.ipv6.conf.all.accept_ra", SysctlRule::ExactInt(1));
@@ -1021,10 +1026,26 @@ pub async fn suggest_profile(
 
     let (res_dnssec, res_dot, res_llmnr, res_mdns) = if let Some(ref parent) = parent_prof {
         (
-            if parent.network.resolved.dnssec == dnssec { None } else { dnssec },
-            if parent.network.resolved.dns_over_tls == dns_over_tls { None } else { dns_over_tls },
-            if parent.network.resolved.llmnr.as_deref() == Some("no") { None } else { Some("no".to_string()) },
-            if parent.network.resolved.multicast_dns == multicast_dns { None } else { multicast_dns },
+            if parent.network.resolved.dnssec == dnssec {
+                None
+            } else {
+                dnssec
+            },
+            if parent.network.resolved.dns_over_tls == dns_over_tls {
+                None
+            } else {
+                dns_over_tls
+            },
+            if parent.network.resolved.llmnr.as_deref() == Some("no") {
+                None
+            } else {
+                Some("no".to_string())
+            },
+            if parent.network.resolved.multicast_dns == multicast_dns {
+                None
+            } else {
+                multicast_dns
+            },
         )
     } else {
         (dnssec, dns_over_tls, Some("no".to_string()), multicast_dns)

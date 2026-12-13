@@ -55,7 +55,12 @@ pub struct SystemPaths {
 }
 
 impl SystemPaths {
-    pub fn live(state_dir: PathBuf, run_root: PathBuf, etc_root: PathBuf, dry_run_mode: bool) -> Self {
+    pub fn live(
+        state_dir: PathBuf,
+        run_root: PathBuf,
+        etc_root: PathBuf,
+        dry_run_mode: bool,
+    ) -> Self {
         Self {
             state_dir,
             run_root,
@@ -98,9 +103,9 @@ pub fn atomic_write_synced(target: &Path, content: &str) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Target path {} has no parent directory", target.display()))?;
+    let parent = target.parent().ok_or_else(|| {
+        anyhow::anyhow!("Target path {} has no parent directory", target.display())
+    })?;
     fs::create_dir_all(parent)?;
 
     let fname = target

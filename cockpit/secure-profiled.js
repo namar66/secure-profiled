@@ -5,9 +5,9 @@
   const OBJ_PATH = "/io/github/namar66/SecureProfile1";
   const IFACE = "io.github.namar66.SecureProfile1.Manager";
 
-  const dbus = cockpit.dbus(BUS_NAME, { superuser: "try" });
-  const manager = dbus.proxy(IFACE, OBJ_PATH);
-
+  let dbus = null;
+  let manager = null;
+  let listenersBound = false;
   let latestPosture = null;
   let currentPendingTxId = "";
 
@@ -34,7 +34,12 @@
 
   function handleActionError(prefix, err) {
     const raw = (err && (err.message || err.toString())) || String(err);
-    if (raw.indexOf("Not authorized by Polkit") !== -1 || raw.indexOf("AccessDenied") !== -1) {
+    if (
+      adminPerm.allowed === false ||
+      raw.indexOf("Not authorized by Polkit") !== -1 ||
+      raw.indexOf("AccessDenied") !== -1 ||
+      raw.indexOf("is not a function") !== -1
+    ) {
       showBanner(
         prefix + ": Cockpit is in Limited Access mode. Click 'Enable Administrative Access' (or toggle Limited Access in the top bar) and retry.",
         false,
@@ -45,6 +50,40 @@
     }
   }
 
+  function resetClient() {
+    if (dbus) {
+      try {
+        dbus.close();
+      } catch (_e) {
+        // ignore close errors on reconnect
+      }
+    }
+    dbus = cockpit.dbus(BUS_NAME, { superuser: "try" });
+    manager = dbus.proxy(IFACE, OBJ_PATH);
+    listenersBound = false;
+  }
+
+  async function ensureManagerReady() {
+    if (!manager) {
+      resetClient();
+    }
+    await manager.wait();
+    if (!listenersBound) {
+      manager.addEventListener("DriftDetected", (_ev, profileName, count) => {
+        showBanner("Drift detected on active profile '" + profileName + "' (" + count + " control(s)).", false, false);
+        refreshAll();
+      });
+      manager.addEventListener("TransactionEvent", () => {
+        refreshAll();
+      });
+      listenersBound = true;
+    }
+    if (typeof manager.ListProfiles !== "function") {
+      throw new Error("D-Bus proxy not initialized in Limited Access mode");
+    }
+    return manager;
+  }
+
   document.getElementById("btn-unlock-admin").addEventListener("click", () => {
     if (adminPerm && typeof adminPerm.trigger === "function") {
       adminPerm.trigger();
@@ -52,6 +91,14 @@
       showBanner("Click 'Limited access' in Cockpit's top navigation bar to authenticate as administrator.", true, false);
     }
   });
+
+  if (adminPerm && typeof adminPerm.addEventListener === "function") {
+    adminPerm.addEventListener("changed", () => {
+      clearBanner();
+      resetClient();
+      refreshAll();
+    });
+  }
 
   function renderPostureTable() {
     const tbody = document.getElementById("posture-tbody");
@@ -93,11 +140,22 @@
   }
 
   async function refreshAll() {
+    if (adminPerm && adminPerm.allowed === false) {
+      document.getElementById("active-profile-name").textContent = "<locked — Limited Access>";
+      showBanner(
+        "Cockpit is currently in Limited Access mode. Click 'Enable Administrative Access' (or switch to Administrative Access in the top bar) to inspect and manage security profiles.",
+        true,
+        true
+      );
+      return;
+    }
+
     try {
+      const proxy = await ensureManagerReady();
       const [profiles, statusRaw, postureRaw] = await Promise.all([
-        manager.ListProfiles(),
-        manager.GetStatus(),
-        manager.GetPosture()
+        proxy.ListProfiles(),
+        proxy.GetStatus(),
+        proxy.GetPosture()
       ]);
 
       const status = JSON.parse(statusRaw);
@@ -153,12 +211,13 @@
 
       renderPostureTable();
     } catch (err) {
-      showBanner("Failed communicating with secure-profiled: " + (err.message || err), false);
+      handleActionError("Failed communicating with secure-profiled", err);
     }
   }
 
   document.getElementById("btn-refresh").addEventListener("click", () => {
     clearBanner();
+    resetClient();
     refreshAll();
   });
 
@@ -167,15 +226,16 @@
   document.getElementById("btn-drift-check").addEventListener("click", async () => {
     clearBanner();
     try {
-      const drifted = await manager.TriggerDriftCheck();
+      const proxy = await ensureManagerReady();
+      const drifted = await proxy.TriggerDriftCheck();
       if (drifted > 0) {
-        showBanner("Runtime configuration drift detected against active profile!", false);
+        showBanner("Runtime configuration drift detected against active profile!", false, false);
       } else {
-        showBanner("Runtime audit passed: 0 drift detected.", true);
+        showBanner("Runtime audit passed: 0 drift detected.", true, false);
       }
       await refreshAll();
     } catch (err) {
-      showBanner("Drift check failed: " + (err.message || err), false);
+      handleActionError("Drift check failed", err);
     }
   });
 
@@ -183,7 +243,8 @@
     clearBanner();
     const target = document.getElementById("profile-select").value;
     try {
-      const diffRaw = await manager.Diff(target);
+      const proxy = await ensureManagerReady();
+      const diffRaw = await proxy.Diff(target);
       const items = JSON.parse(diffRaw);
       const box = document.getElementById("diff-container");
       const tbody = document.getElementById("diff-tbody");
@@ -209,7 +270,7 @@
         tbody.appendChild(tr);
       }
     } catch (err) {
-      showBanner("Diff failed: " + (err.message || err), false);
+      handleActionError("Diff failed", err);
     }
   });
 
@@ -218,8 +279,9 @@
     const target = document.getElementById("profile-select").value;
     const timeout = parseInt(document.getElementById("timeout-input").value, 10) || 30;
     try {
-      const txId = await manager.ApplyProfile(target, timeout);
-      showBanner("Applied runtime profile '" + target + "' (tx: " + txId + "). Confirm before timer expires.", true);
+      const proxy = await ensureManagerReady();
+      const txId = await proxy.ApplyProfile(target, timeout);
+      showBanner("Applied runtime profile '" + target + "' (tx: " + txId + "). Confirm before timer expires.", true, false);
       await refreshAll();
     } catch (err) {
       handleActionError("Apply failed", err);
@@ -229,8 +291,9 @@
   document.getElementById("btn-confirm").addEventListener("click", async () => {
     clearBanner();
     try {
-      const active = await manager.Confirm(currentPendingTxId);
-      showBanner("Confirmed and persisted profile '" + active + "' to /etc.", true);
+      const proxy = await ensureManagerReady();
+      const active = await proxy.Confirm(currentPendingTxId);
+      showBanner("Confirmed and persisted profile '" + active + "' to /etc.", true, false);
       await refreshAll();
     } catch (err) {
       handleActionError("Confirm failed", err);
@@ -240,22 +303,15 @@
   document.getElementById("btn-rollback").addEventListener("click", async () => {
     clearBanner();
     try {
-      const txId = await manager.Rollback(currentPendingTxId);
-      showBanner("Rolled back transaction " + txId + ".", true);
+      const proxy = await ensureManagerReady();
+      const txId = await proxy.Rollback(currentPendingTxId);
+      showBanner("Rolled back transaction " + txId + ".", true, false);
       await refreshAll();
     } catch (err) {
       handleActionError("Rollback failed", err);
     }
   });
 
-  manager.addEventListener("DriftDetected", (_ev, profileName, count) => {
-    showBanner("Drift detected on active profile '" + profileName + "' (" + count + " control(s)).", false);
-    refreshAll();
-  });
-
-  manager.addEventListener("TransactionEvent", () => {
-    refreshAll();
-  });
-
+  resetClient();
   refreshAll();
 })();

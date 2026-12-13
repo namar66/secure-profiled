@@ -30,7 +30,10 @@ impl SystemdUnitsBackend {
         }
 
         let mut lines = vec![
-            format!("# Managed by secure-profiled (profile: {})", profile.meta.name),
+            format!(
+                "# Managed by secure-profiled (profile: {})",
+                profile.meta.name
+            ),
             "[Service]".to_string(),
         ];
         for (key, val) in &directives {
@@ -163,10 +166,7 @@ impl SystemdUnitsBackend {
                 .ok();
             // Use `try-restart` (not `try-reload-or-restart`): sandboxing directives only take
             // effect across a fresh `exec()`, whereas `reload` merely sends SIGHUP.
-            paths
-                .ops
-                .run_systemctl(&["try-restart", unit])
-                .await?;
+            paths.ops.run_systemctl(&["try-restart", unit]).await?;
         }
         Ok(())
     }
@@ -264,11 +264,16 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 if let Some(ov) = profile.services.overrides.get(unit) {
                     effective.extend(ov.clone());
                 }
-                let tracked_keys: Vec<&str> = ["ProtectSystem", "NoNewPrivileges", "ProtectHome", "PrivateTmp"]
-                    .iter()
-                    .copied()
-                    .filter(|k| effective.contains_key(*k))
-                    .collect();
+                let tracked_keys: Vec<&str> = [
+                    "ProtectSystem",
+                    "NoNewPrivileges",
+                    "ProtectHome",
+                    "PrivateTmp",
+                ]
+                .iter()
+                .copied()
+                .filter(|k| effective.contains_key(*k))
+                .collect();
                 if tracked_keys.is_empty() {
                     continue;
                 }
@@ -282,11 +287,13 @@ impl SubsystemBackend for SystemdUnitsBackend {
                         }
                         let exp_str = match &effective[k] {
                             toml::Value::Boolean(b) => if *b { "yes" } else { "no" }.to_string(),
-                            toml::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                                "true" | "1" | "on" | "yes" => "yes".to_string(),
-                                "false" | "0" | "off" | "no" => "no".to_string(),
-                                _ => s.clone(),
-                            },
+                            toml::Value::String(s) => {
+                                match s.trim().to_ascii_lowercase().as_str() {
+                                    "true" | "1" | "on" | "yes" => "yes".to_string(),
+                                    "false" | "0" | "off" | "no" => "no".to_string(),
+                                    _ => s.clone(),
+                                }
+                            }
                             other => other.to_string(),
                         };
                         let live_lower = live_val.trim().to_ascii_lowercase();
@@ -446,9 +453,8 @@ impl SubsystemBackend for SystemdUnitsBackend {
             return Ok(BackendOutcome::default());
         }
         let snap: UnitsSnapshot = serde_json::from_str(&fs::read_to_string(manifest_path)?)?;
-        let mut units_to_reload: BTreeSet<String> = Self::load_dirty_units(paths)
-            .into_iter()
-            .collect();
+        let mut units_to_reload: BTreeSet<String> =
+            Self::load_dirty_units(paths).into_iter().collect();
 
         for unit in &snap.new_units {
             let run_dropin = paths
