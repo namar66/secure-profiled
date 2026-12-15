@@ -19,6 +19,9 @@ fn env() -> (TempDir, AppConfig) {
         trusted_keys_dir: root.join("trusted-keys.d"),
         vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
         signature_policy: secure_profiled::signing::SignaturePolicy::Off,
+        facts_export: true,
+        facts_mode: 0o644,
+        facts_group: None,
         state_dir: root.join("state"),
         run_root: root.join("run"),
         etc_root: root.join("etc"),
@@ -395,13 +398,58 @@ fn every_bundled_profile_loads() {
     let (_tmp, cfg) = env();
     let loader = build_loader(&cfg);
     let names = loader.list_profiles().unwrap();
-    assert!(
-        names.iter().any(|n| n == "cis-server-l1"),
-        "profiles: {names:?}"
-    );
+    for expected in [
+        "base",
+        "cis-server-l1",
+        "cis-server-l2",
+        "cis-workstation-l1",
+        "container-host",
+        "desktop-gaming",
+        "developer-workstation",
+        "laptop-mobile",
+        "server-hardened",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing curated profile '{expected}' in {names:?}"
+        );
+    }
     for name in names {
         loader
             .load_resolved(&name)
             .unwrap_or_else(|e| panic!("{name}: {e:#}"));
     }
+
+    let (laptop, _, _) = loader.load_resolved("laptop-mobile").unwrap();
+    assert_eq!(
+        laptop.network.firewall.default_zone.as_deref(),
+        Some("public")
+    );
+    assert!(laptop.network.firewall.open_services.is_empty());
+    assert_eq!(laptop.network.resolved.multicast_dns.as_deref(), Some("no"));
+    assert_eq!(
+        laptop.kernel.sysctl["net.ipv4.conf.all.rp_filter"].target_string(),
+        "2"
+    );
+
+    let (dev_ws, _, _) = loader.load_resolved("developer-workstation").unwrap();
+    assert_eq!(
+        dev_ws.kernel.sysctl["kernel.yama.ptrace_scope"].target_string(),
+        "1"
+    );
+    assert_eq!(
+        dev_ws.kernel.sysctl["user.max_user_namespaces"].target_string(),
+        "15000"
+    );
+
+    let (cnt_host, _, _) = loader.load_resolved("container-host").unwrap();
+    assert_eq!(
+        cnt_host.network.firewall.default_zone.as_deref(),
+        Some("drop")
+    );
+    assert_eq!(
+        cnt_host.kernel.sysctl["user.max_user_namespaces"].target_string(),
+        "28672"
+    );
+    assert!(cnt_host.meta.check_secure_boot);
 }

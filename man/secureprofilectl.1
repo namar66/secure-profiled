@@ -1,4 +1,4 @@
-.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.2.0-alpha.1" "User Commands"
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.2.1" "User Commands"
 .SH NAME
 secureprofilectl \- declarative security profile CLI for secure-profiled
 .SH SYNOPSIS
@@ -24,8 +24,8 @@ Validate profile inheritance, overrides, schema, and security allowlists offline
 .B diff \fIPROFILE\fR [\fB--json\fR]
 Preview changes required to transition the host to \fIPROFILE\fR.
 .TP
-.B apply \fIPROFILE\fR [\fB--timeout\fR \fISECONDS\fR]
-Apply \fIPROFILE\fR to the live runtime state and arm a transient \fBsystemd\fR dead-man-switch rollback timer.
+.B apply \fIPROFILE\fR [\fB--timeout\fR \fISECONDS\fR] [\fB--auto-confirm\fR]
+Apply \fIPROFILE\fR to the live runtime state and arm a transient \fBsystemd\fR dead-man-switch rollback timer (with \fB--auto-confirm\fR, skip if already compliant or immediately persist to \fI/etc\fR once health checks pass).
 .TP
 .B confirm \fR[\fB--transaction\fR \fIUUID\fR]
 Persist the pending runtime profile permanently into \fI/etc\fR and disarm the rollback timer.
@@ -45,11 +45,17 @@ Display recovery status and details/reason of the most recent transaction or rol
 .B history R[B--sinceR IDURATIONR] [B--jsonR]
 Display structured audit log entries (timestamp, Unix UID, username, source, action, profile, outcome).
 .TP
+.B export-facts \fR[\fB--output\fR \fIPATH\fR] [\fB--stdout\fR] [\fB--if-enabled\fR]
+Export flat JSON host security facts (default \fI/run/secure-profiled/facts.json\fR) for FleetDM / \fBosquery\fR ingestion (respecting \fB--facts-mode\fR, \fB--facts-group\fR, and \fB--facts-export\fR).
+.TP
 .B support-bundle R[B--outputR IPATHR]
 Generate a compressed I.tar.gzR diagnostic archive containing BdoctorR, BstatusR, BpostureR, BauditR, 30-day BhistoryR, active profile, and BjournalctlR logs.
 .TP
 .B analyze-unit IUNITR [B--strictnessR Ibalanced|strictR] [B--probeR] [B--test-cmdR ICMDR] [B--jsonR]
 Inspect Bsystemd-analyze securityR for IUNITR, optionally probe sandboxing directives in I/runR, and output TOML overrides.
+.TP
+.B wizard \fR[\fB--name\fR \fINAME\fR] [\fB--role\fR \fIserver|workstation\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--probe-units\fR] [\fB--sign\fR] [\fB--non-interactive\fR]
+Interactive step-by-step wizard to scan host capabilities, probe service sandboxing directives, save a custom profile to \fI/etc/secure-profiled/profiles/\fR, and optionally sign it.
 .TP
 .B suggest-profile INAMER [B--roleR Iserver|workstationR] [B--inheritsR IPROFILER] [B--outR IPATHR] [B--jsonR]
 Generate a tailored profile template from live listening ports, DNS connectivity, and kernel capabilities.

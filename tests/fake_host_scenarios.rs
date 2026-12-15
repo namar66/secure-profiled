@@ -86,6 +86,7 @@ impl FakeHost {
         let mut st = FakeHostState {
             fw_default_zone: "FedoraWorkstation".to_string(),
             has_default_route: true,
+            secure_boot: Some(true),
             ..Default::default()
         };
         st.active_units.insert("firewalld.service".to_string());
@@ -158,6 +159,14 @@ impl SystemOps for FakeHost {
 
     fn tpm_present(&self) -> bool {
         self.inner.lock().unwrap().tpm_present
+    }
+
+    fn tpm_version(&self) -> Option<String> {
+        if self.inner.lock().unwrap().tpm_present {
+            Some("2.0".to_string())
+        } else {
+            None
+        }
     }
 
     fn kernel_lockdown_mode(&self) -> Option<String> {
@@ -503,6 +512,9 @@ fn setup_host_env() -> (TempDir, AppConfig, FakeHost) {
         trusted_keys_dir: root.join("trusted-keys.d"),
         vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
         signature_policy: secure_profiled::signing::SignaturePolicy::Off,
+        facts_export: true,
+        facts_mode: 0o644,
+        facts_group: None,
         state_dir: root.join("state"),
         run_root: root.join("run"),
         etc_root: root.join("etc"),
@@ -2182,8 +2194,9 @@ open_services = ["mdns"]
 }
 
 #[tokio::test]
-async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doctor_posture_and_audit() {
-    let (_tmp, cfg, host) = setup_fake_env();
+async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doctor_posture_and_audit(
+) {
+    let (_tmp, cfg, host) = setup_host_env();
     {
         let mut st = host.inner.lock().unwrap();
         st.secure_boot = Some(false);
@@ -2196,7 +2209,7 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
         );
         st.cpu_vulnerabilities.insert(
             "spectre_v2".to_string(),
-            "Vulnerable: Retpoline without IBPB".to_string(),
+            "Mitigation: PTE Inversion; VMX: conditional cache flushes, SMT vulnerable".to_string(),
         );
         st.cpu_vulnerabilities
             .insert("meltdown".to_string(), "Not affected".to_string());
@@ -2218,7 +2231,7 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
     assert!(caps
         .warnings
         .iter()
-        .any(|w| w.contains("permissive mode (enforcing=0)")));
+        .any(|w| w.contains("non-enforcing permissive mode")));
 
     // 2. posture flags secure_boot, kernel_lockdown, cmdline_hardening, cpu_mitigations, and iommu as VULNERABLE
     let loader = build_loader(&cfg);
@@ -2231,7 +2244,9 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
         dry_run_mode: false,
         ops: Arc::new(host.clone()),
     };
-    let report = evaluate_posture_report(&paths, Some(&cis_l1)).await.unwrap();
+    let report = evaluate_posture_report(&paths, Some(&cis_l1))
+        .await
+        .unwrap();
     for key in [
         "secure_boot",
         "kernel_lockdown",
@@ -2244,7 +2259,12 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
             .iter()
             .find(|i| i.key == key)
             .unwrap_or_else(|| panic!("missing posture item '{}'", key));
-        assert_eq!(item.status, PostureStatus::Vulnerable, "key '{}' should be VULNERABLE", key);
+        assert_eq!(
+            item.status,
+            PostureStatus::Vulnerable,
+            "key '{}' should be VULNERABLE",
+            key
+        );
     }
 
     // 3. audit reports firmware-passive/secure_boot DRIFT when cis-server-l1 is active and Secure Boot is off
@@ -2264,7 +2284,9 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
     // 4. Switching to desktop-gaming documents Secure Boot trade-off -> posture marks secure_boot EXPECTED
     let (gaming, _, _) = loader.load_resolved("desktop-gaming").unwrap();
     assert!(!gaming.meta.check_secure_boot);
-    let gaming_report = evaluate_posture_report(&paths, Some(&gaming)).await.unwrap();
+    let gaming_report = evaluate_posture_report(&paths, Some(&gaming))
+        .await
+        .unwrap();
     let gaming_sb = gaming_report
         .items
         .iter()
@@ -2278,11 +2300,16 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
         st.secure_boot = Some(true);
         st.lockdown_mode = Some("integrity".to_string());
         st.iommu_enabled = Some(true);
-        st.kernel_cmdline = Some("BOOT_IMAGE=/vmlinuz-7.3 ro root=UUID=1234 rhgb quiet".to_string());
-        st.cpu_vulnerabilities
-            .insert("spectre_v2".to_string(), "Mitigation: Enhanced IBRS".to_string());
+        st.kernel_cmdline =
+            Some("BOOT_IMAGE=/vmlinuz-7.3 ro root=UUID=1234 rhgb quiet".to_string());
+        st.cpu_vulnerabilities.insert(
+            "spectre_v2".to_string(),
+            "Mitigation: Enhanced IBRS".to_string(),
+        );
     }
-    let clean_report = evaluate_posture_report(&paths, Some(&cis_l1)).await.unwrap();
+    let clean_report = evaluate_posture_report(&paths, Some(&cis_l1))
+        .await
+        .unwrap();
     for key in [
         "secure_boot",
         "kernel_lockdown",
@@ -2291,7 +2318,12 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
         "iommu",
     ] {
         let item = clean_report.items.iter().find(|i| i.key == key).unwrap();
-        assert_eq!(item.status, PostureStatus::Secured, "key '{}' should be SECURED", key);
+        assert_eq!(
+            item.status,
+            PostureStatus::Secured,
+            "key '{}' should be SECURED",
+            key
+        );
     }
     let clean_audit = mgr.audit(&cis_l1).await.unwrap();
     let sb_pass = clean_audit
@@ -2299,4 +2331,737 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
         .find(|i| i.subsystem == "firmware-passive" && i.key == "secure_boot")
         .unwrap();
     assert_eq!(sb_pass.status, AuditStatus::Pass);
+}
+
+#[tokio::test]
+async fn wizard_builds_probes_and_saves_tailored_server_and_workstation_profiles() {
+    use secure_profiled::advisor::{
+        build_wizard_profile, AdvisorRole, AdvisorStrictness, WizardSpec,
+    };
+
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.secure_boot = Some(true);
+        st.active_units.insert("nginx.service".to_string());
+        st.listening_ports.insert(22);
+        st.listening_ports.insert(443);
+        st.unit_security_json.insert(
+            "nginx.service".to_string(),
+            r#"[
+                {"name":"ProtectSystem=","exposure":0.4,"set":false},
+                {"name":"PrivateTmp=","exposure":0.2,"set":false},
+                {"name":"NoNewPrivileges=","exposure":0.2,"set":false}
+            ]"#
+            .to_string(),
+        );
+        let mut nginx_props = BTreeMap::new();
+        nginx_props.insert("ActiveState".to_string(), "active".to_string());
+        nginx_props.insert("SubState".to_string(), "running".to_string());
+        nginx_props.insert("Result".to_string(), "success".to_string());
+        nginx_props.insert("NRestarts".to_string(), "0".to_string());
+        nginx_props.insert("Type".to_string(), "forking".to_string());
+        st.unit_properties
+            .insert("nginx.service".to_string(), nginx_props);
+        st.fail_unit_on_strict_protect_system
+            .insert("nginx.service".to_string());
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+
+    let spec = WizardSpec {
+        name: "my-web-server".to_string(),
+        description: Some("Custom hardened web server".to_string()),
+        role: AdvisorRole::Server,
+        inherits: "cis-server-l1".to_string(),
+        firewall_zone: Some("drop".to_string()),
+        open_services: Some(vec!["ssh".to_string(), "https".to_string()]),
+        dnssec: None,
+        dns_over_tls: None,
+        multicast_dns: None,
+        containers_or_flatpak: Some(true),
+        check_secure_boot: Some(true),
+        harden_units: vec!["nginx.service".to_string()],
+        unit_strictness: AdvisorStrictness::Strict,
+        probe_units: true,
+        test_cmd: None,
+    };
+
+    let report = build_wizard_profile(&cfg, &paths, &spec).await.unwrap();
+    assert_eq!(report.name, "my-web-server");
+    assert_eq!(report.unit_reports.len(), 1);
+    assert!(report.unit_reports[0].probe_executed);
+
+    // Save to etc_profiles_dir and verify ProfileLoader resolves & validates it cleanly
+    let saved_path = cfg.etc_profiles_dir.join("my-web-server.toml");
+    fs::write(&saved_path, &report.rendered_profile_toml).unwrap();
+
+    let loader = build_loader(&cfg);
+    let (resolved, _, _) = loader.load_resolved("my-web-server").unwrap();
+    assert_eq!(resolved.meta.name, "my-web-server");
+    assert!(resolved.meta.check_secure_boot);
+    assert!(resolved
+        .network
+        .firewall
+        .open_services
+        .contains(&"https".to_string()));
+    assert!(resolved
+        .services
+        .hardening
+        .targets
+        .contains(&"nginx.service".to_string()));
+    let nginx_ov = resolved.services.overrides.get("nginx.service").unwrap();
+    assert_eq!(
+        nginx_ov.get("ProtectSystem").and_then(|v| v.as_str()),
+        Some("full"),
+        "wizard --probe-units must fall back from ProtectSystem=strict to full"
+    );
+}
+
+#[tokio::test]
+async fn exports_fleetdm_facts_json_and_supports_idempotent_auto_confirm() {
+    use secure_profiled::audit_log::AuditActor;
+    use secure_profiled::facts::{
+        default_facts_path, export_host_facts_file_with_paths, HostSecurityFacts,
+    };
+
+    let (tmp, cfg, host) = setup_host_env();
+    let loader = build_loader(&cfg);
+    let (prof, canonical, sha256) = loader.load_resolved("laptop-mobile").unwrap();
+
+    // Populate all sysctl keys referenced by `laptop-mobile` on FakeHost so none are `Unsupported`
+    {
+        let mut st = host.inner.lock().unwrap();
+        for k in prof.kernel.sysctl.keys() {
+            st.proc_sys
+                .entry(k.clone())
+                .or_insert_with(|| "0".to_string());
+        }
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+
+    // First apply + confirm
+    let actor = AuditActor::current_process("test");
+    let pending = mgr
+        .begin_apply_with_actor(&prof, &canonical, sha256.clone(), Some(30), &actor)
+        .await
+        .unwrap();
+    mgr.confirm_with_actor(Some(&pending.transaction_id), &actor)
+        .await
+        .unwrap();
+
+    let facts_path = default_facts_path(&cfg.run_root);
+    let facts = export_host_facts_file_with_paths(&cfg, &mgr, &paths, &facts_path)
+        .await
+        .unwrap();
+
+    assert_eq!(facts.schema_version, 1);
+    assert_eq!(facts.active_profile.as_deref(), Some("laptop-mobile"));
+    assert_eq!(facts.audit_compliant, Some(true));
+    assert_eq!(facts.audit_drifted, 0);
+    assert_eq!(facts.audit_unsupported, 0);
+    assert_eq!(facts.secure_boot_enabled, Some(true));
+    assert!(facts.profile_score.is_some());
+
+    // Verify file is written with 0644 permissions so non-root osquery/FleetDM agents can read it
+    let meta = std::fs::metadata(&facts_path).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+
+    let parsed: HostSecurityFacts =
+        serde_json::from_str(&std::fs::read_to_string(&facts_path).unwrap()).unwrap();
+    assert_eq!(parsed.active_profile.as_deref(), Some("laptop-mobile"));
+
+    // Idempotent check: system already matches `laptop-mobile` with 0 drift -> no-op
+    let state_before = mgr.load_state().unwrap();
+    assert_eq!(
+        state_before.active_profile.as_deref(),
+        Some("laptop-mobile")
+    );
+    assert!(state_before.pending_transaction.is_none());
+    let audit_items = mgr.audit(&prof).await.unwrap();
+    assert!(audit_items
+        .iter()
+        .all(|i| i.status != secure_profiled::backends::AuditStatus::Drift));
+
+    // Introduce runtime drift and verify re-apply + auto-confirm remediates it
+    host.inner
+        .lock()
+        .unwrap()
+        .proc_sys
+        .insert("kernel.kptr_restrict".to_string(), "0".to_string());
+    let drifted_facts = export_host_facts_file_with_paths(&cfg, &mgr, &paths, &facts_path)
+        .await
+        .unwrap();
+    assert_eq!(drifted_facts.audit_compliant, Some(false));
+    assert_eq!(drifted_facts.audit_drifted, 1);
+
+    let pending2 = mgr
+        .begin_apply_with_actor(&prof, &canonical, sha256, Some(30), &actor)
+        .await
+        .unwrap();
+    mgr.confirm_with_actor(Some(&pending2.transaction_id), &actor)
+        .await
+        .unwrap();
+    let healed_facts = export_host_facts_file_with_paths(&cfg, &mgr, &paths, &facts_path)
+        .await
+        .unwrap();
+    assert_eq!(healed_facts.audit_compliant, Some(true));
+    assert_eq!(healed_facts.audit_drifted, 0);
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn facts_reports_state_corruption_and_unsupported_audit_controls_accurately() {
+    use secure_profiled::audit_log::AuditActor;
+    use secure_profiled::facts::{
+        collect_host_facts_with_paths, default_facts_path, export_host_facts_file_with_paths,
+    };
+
+    let (tmp, cfg, host) = setup_host_env();
+    // Simulate a kernel that lacks `net.core.bpf_jit_harden`
+    host.inner
+        .lock()
+        .unwrap()
+        .proc_sys
+        .remove("net.core.bpf_jit_harden");
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+    let loader = build_loader(&cfg);
+    let (prof, canonical, sha256) = loader.load_resolved("cis-server-l1").unwrap();
+
+    let actor = AuditActor::current_process("test");
+    let pending = mgr
+        .begin_apply_with_actor(&prof, &canonical, sha256, Some(30), &actor)
+        .await
+        .unwrap();
+    mgr.confirm_with_actor(Some(&pending.transaction_id), &actor)
+        .await
+        .unwrap();
+
+    let facts_path = default_facts_path(&cfg.run_root);
+    let facts = export_host_facts_file_with_paths(&cfg, &mgr, &paths, &facts_path)
+        .await
+        .unwrap();
+    assert_eq!(facts.audit_drifted, 0);
+    assert!(facts.audit_unsupported >= 1);
+    assert!(facts
+        .audit_unsupported_keys
+        .iter()
+        .any(|k| k == "sysctl:net.core.bpf_jit_harden"));
+    assert_eq!(facts.audit_compliant, Some(false));
+
+    // Corrupt `state.json` and verify `collect_host_facts_with_paths` surfaces `state_error` instead of silent clean status
+    std::fs::write(cfg.state_dir.join("state.json"), "{corrupted-json").unwrap();
+    let corrupt_facts = collect_host_facts_with_paths(&cfg, &mgr, &paths)
+        .await
+        .unwrap();
+    assert!(corrupt_facts.state_error.is_some());
+    assert_eq!(corrupt_facts.audit_compliant, None);
+    drop(tmp);
+}
+
+#[test]
+fn iommu_passthrough_and_candidate_profile_validation_behave_securely() {
+    use secure_profiled::capabilities::cmdline_has_iommu_passthrough;
+
+    assert!(cmdline_has_iommu_passthrough(
+        "BOOT_IMAGE=/vmlinuz ro iommu=pt quiet"
+    ));
+    assert!(!cmdline_has_iommu_passthrough(
+        "BOOT_IMAGE=/vmlinuz ro intel_iommu=on quiet"
+    ));
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    let loader = build_loader(&cfg);
+    let bad_toml = r#"
+[meta]
+name = "broken-child"
+inherits = "nonexistent-parent"
+"#;
+    assert!(loader
+        .validate_candidate_profile("broken-child", bad_toml)
+        .is_err());
+}
+
+#[tokio::test]
+async fn dbus_wizard_and_save_custom_profile_enforce_authorization_and_fail_closed() {
+    use secure_profiled::advisor::{AdvisorRole, AdvisorStrictness, WizardSpec};
+    use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+    use tokio::sync::RwLock;
+
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "SuggestWizardProfile")
+        .unwrap()
+        .build(&("{}",))
+        .unwrap();
+    let hdr = msg.header();
+
+    // 1. Enforcing Polkit mode (`session_bus = false`):
+    //    `GetCapabilities`, `SuggestWizardProfile` with `probe_units: true`, and
+    //    `SaveCustomProfile` must all enter the Polkit authorization gate (failing closed
+    //    when D-Bus bus connection / Polkit authority is unavailable).
+    let (_tmp1, cfg1, host1) = setup_host_env();
+    let cell1 = Arc::new(std::sync::OnceLock::new());
+    let svc1 = SecureProfileService::new(
+        cell1,
+        false,
+        cfg1.clone(),
+        build_loader(&cfg1),
+        Arc::new(RwLock::new(build_tx_manager_with_ops(
+            &cfg1,
+            Arc::new(host1),
+        ))),
+    );
+
+    let cap_res = svc1.get_capabilities(hdr.clone()).await;
+    assert!(
+        cap_res.is_err(),
+        "GetCapabilities must enforce POLKIT_ACTION_READ"
+    );
+
+    let probe_spec = WizardSpec {
+        name: "unauth-probe".to_string(),
+        role: AdvisorRole::Server,
+        inherits: "base".to_string(),
+        probe_units: true,
+        ..Default::default()
+    };
+    let probe_res = svc1
+        .suggest_wizard_profile(hdr.clone(), serde_json::to_string(&probe_spec).unwrap())
+        .await;
+    assert!(
+        probe_res.is_err(),
+        "SuggestWizardProfile with probe_units=true must require POLKIT_ACTION_APPLY"
+    );
+
+    // 2. Dry-run / authorized D-Bus mode (`session_bus = true`):
+    //    - `test_cmd` must still be rejected with `InvalidArgs`
+    //    - `SaveCustomProfile` must fail closed on corrupted `state.json`
+    //    - `SaveCustomProfile` must refuse overwriting active/pending profiles
+    //    - `SaveCustomProfile` must accept a valid child profile using `targets_remove`
+    let (_tmp2, cfg2, host2) = setup_host_env();
+    let cell2 = Arc::new(std::sync::OnceLock::new());
+    let mgr2 = Arc::new(RwLock::new(build_tx_manager_with_ops(
+        &cfg2,
+        Arc::new(host2),
+    )));
+    let svc2 = SecureProfileService::new(cell2, true, cfg2.clone(), build_loader(&cfg2), mgr2);
+
+    let rce_spec = WizardSpec {
+        name: "rce-attempt".to_string(),
+        role: AdvisorRole::Server,
+        inherits: "base".to_string(),
+        probe_units: true,
+        test_cmd: Some("touch /tmp/pwned".to_string()),
+        unit_strictness: AdvisorStrictness::Balanced,
+        ..Default::default()
+    };
+    let rce_res = svc2
+        .suggest_wizard_profile(hdr.clone(), serde_json::to_string(&rce_spec).unwrap())
+        .await;
+    assert!(
+        rce_res
+            .unwrap_err()
+            .to_string()
+            .contains("test_cmd is not accepted over D-Bus"),
+        "test_cmd must be rejected over D-Bus"
+    );
+
+    let child_toml = r#"
+[meta]
+name = "custom-child"
+description = "Child profile removing bluetooth from inherited targets"
+inherits = "cis-workstation-l1"
+
+[services.hardening]
+targets_remove = ["bluetooth.service"]
+"#;
+
+    // Corrupt state.json -> SaveCustomProfile must fail closed
+    fs::create_dir_all(&cfg2.state_dir).unwrap();
+    fs::write(cfg2.state_dir.join("state.json"), "{broken").unwrap();
+    let corrupt_save = svc2
+        .save_custom_profile(
+            hdr.clone(),
+            "custom-child".to_string(),
+            child_toml.to_string(),
+            false,
+        )
+        .await;
+    assert!(
+        corrupt_save.is_err(),
+        "SaveCustomProfile must fail closed when state.json is corrupted"
+    );
+    fs::remove_file(cfg2.state_dir.join("state.json")).unwrap();
+
+    // Valid save succeeds and resolves cleanly
+    let saved_path = svc2
+        .save_custom_profile(
+            hdr.clone(),
+            "custom-child".to_string(),
+            child_toml.to_string(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(Path::new(&saved_path).exists());
+
+    // Apply `custom-child` -> attempting to overwrite while pending must fail closed
+    let _tx_id = svc2
+        .apply_profile(hdr.clone(), "custom-child".to_string(), 30)
+        .await
+        .unwrap();
+    let overwrite_pending = svc2
+        .save_custom_profile(
+            hdr,
+            "custom-child".to_string(),
+            child_toml.to_string(),
+            false,
+        )
+        .await;
+    assert!(
+        overwrite_pending.is_err(),
+        "SaveCustomProfile must refuse overwriting a pending profile"
+    );
+}
+
+#[test]
+fn cli_apply_auto_confirm_is_idempotent_and_remediates_drift() {
+    use secure_profiled::facts::{default_facts_path, HostSecurityFacts};
+    use std::process::Command;
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "cli-auto-test"
+description = "Offline CLI --auto-confirm verification profile"
+rollback_timeout = 30
+
+[network.resolved]
+dnssec = "allow-downgrade"
+dns_over_tls = "opportunistic"
+llmnr = "no"
+multicast_dns = "no"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("cli-auto-test.toml"), prof_toml).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_secureprofilectl");
+    let base_args = [
+        "--offline",
+        "--no-watchdog",
+        "--profiles-dir",
+        cfg.profiles_dir.to_str().unwrap(),
+        "--etc-profiles-dir",
+        cfg.etc_profiles_dir.to_str().unwrap(),
+        "--state-dir",
+        cfg.state_dir.to_str().unwrap(),
+        "--run-root",
+        cfg.run_root.to_str().unwrap(),
+        "--etc-root",
+        cfg.etc_root.to_str().unwrap(),
+    ];
+
+    // 1. First invocation: applies and confirms `cli-auto-test`
+    let out1 = Command::new(bin)
+        .args(base_args)
+        .args(["apply", "cli-auto-test", "--auto-confirm"])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "first apply --auto-confirm failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(stdout1.contains("Applied and auto-confirmed offline profile 'cli-auto-test'"));
+
+    let managed_resolved = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
+    assert!(managed_resolved.exists());
+
+    // 2. Second invocation: system already matches with 0 drift -> idempotent no-op
+    let out2 = Command::new(bin)
+        .args(base_args)
+        .args(["apply", "cli-auto-test", "--auto-confirm"])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains("already active and compliant (0 drift); no changes applied"),
+        "expected idempotent no-op message, got: {}",
+        stdout2
+    );
+
+    // 3. Introduce drift in managed resolved drop-in -> third invocation remediates & re-confirms
+    fs::write(&managed_resolved, "[Resolve]\nDNSSEC=no\n").unwrap();
+    let out3 = Command::new(bin)
+        .args(base_args)
+        .args(["apply", "cli-auto-test", "--auto-confirm"])
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(stdout3.contains("Applied and auto-confirmed offline profile 'cli-auto-test'"));
+
+    let facts_raw = fs::read_to_string(default_facts_path(&cfg.run_root)).unwrap();
+    let facts: HostSecurityFacts = serde_json::from_str(&facts_raw).unwrap();
+    assert_eq!(facts.state_status, "ok");
+    assert_eq!(facts.active_profile.as_deref(), Some("cli-auto-test"));
+    assert_eq!(facts.audit_compliant, Some(true));
+}
+
+#[tokio::test]
+async fn facts_surfaces_missing_active_profile_and_empty_audit_accurately() {
+    use secure_profiled::audit_log::AuditActor;
+    use secure_profiled::facts::collect_host_facts_with_paths;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+
+    // Create a minimal profile with 0 enforceable controls (empty audit)
+    let empty_toml = r#"
+[meta]
+name = "empty-prof"
+description = "Profile with no controls"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("empty-prof.toml"), empty_toml).unwrap();
+    let loader = build_loader(&cfg);
+    let (prof, canonical, sha256) = loader.load_resolved("empty-prof").unwrap();
+    let actor = AuditActor::current_process("test");
+    let pending = mgr
+        .begin_apply_with_actor(&prof, &canonical, sha256, Some(30), &actor)
+        .await
+        .unwrap();
+    mgr.confirm_with_actor(Some(&pending.transaction_id), &actor)
+        .await
+        .unwrap();
+
+    let empty_facts = collect_host_facts_with_paths(&cfg, &mgr, &paths)
+        .await
+        .unwrap();
+    assert_eq!(empty_facts.state_status, "ok");
+    assert_eq!(empty_facts.audit_compliant, None);
+
+    // Delete the active profile file -> facts must report `state_status = "error"` and `audit_compliant = Some(false)`
+    fs::remove_file(cfg.etc_profiles_dir.join("empty-prof.toml")).unwrap();
+    let broken_facts = collect_host_facts_with_paths(&cfg, &mgr, &paths)
+        .await
+        .unwrap();
+    assert_eq!(broken_facts.state_status, "error");
+    assert!(broken_facts.state_error.is_some());
+    assert_eq!(broken_facts.audit_compliant, Some(false));
+}
+
+#[tokio::test]
+async fn save_custom_profile_blocks_vendor_shadowing_parent_overwrite_and_session_bus_etc_writes() {
+    use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+    use tokio::sync::RwLock;
+
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+        .unwrap()
+        .build(&("", "", false))
+        .unwrap();
+    let hdr = msg.header();
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let mgr = Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(host))));
+    let svc = SecureProfileService::new(cell, true, cfg.clone(), build_loader(&cfg), mgr);
+
+    // 1. Refuses shadowing a vendor profile name (`base`)
+    let shadow_toml = r#"
+[meta]
+name = "base"
+description = "Attempt to shadow vendor base profile"
+"#;
+    let shadow_res = svc
+        .save_custom_profile(
+            hdr.clone(),
+            "base".to_string(),
+            shadow_toml.to_string(),
+            false,
+        )
+        .await;
+    assert!(
+        shadow_res
+            .unwrap_err()
+            .to_string()
+            .contains("belongs to a vendor profile"),
+        "SaveCustomProfile must refuse shadowing vendor profiles"
+    );
+
+    // 2. Create custom parent + child in /etc, apply child, and verify overwriting the parent fails
+    let parent_toml = r#"
+[meta]
+name = "custom-parent"
+description = "Custom base layer"
+"#;
+    let child_toml = r#"
+[meta]
+name = "custom-leaf"
+description = "Custom leaf layer"
+inherits = "custom-parent"
+"#;
+    svc.save_custom_profile(
+        hdr.clone(),
+        "custom-parent".to_string(),
+        parent_toml.to_string(),
+        false,
+    )
+    .await
+    .unwrap();
+    svc.save_custom_profile(
+        hdr.clone(),
+        "custom-leaf".to_string(),
+        child_toml.to_string(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let _tx = svc
+        .apply_profile(hdr.clone(), "custom-leaf".to_string(), 30)
+        .await
+        .unwrap();
+    let overwrite_parent = svc
+        .save_custom_profile(
+            hdr.clone(),
+            "custom-parent".to_string(),
+            parent_toml.to_string(),
+            false,
+        )
+        .await;
+    assert!(
+        overwrite_parent
+            .unwrap_err()
+            .to_string()
+            .contains("active or pending profile or one of its parents"),
+        "SaveCustomProfile must refuse overwriting a parent in the pending inheritance chain"
+    );
+
+    // 3. Session-bus dry-run mode targeting real `/etc` must fail closed on persistent writes
+    let mut sys_etc_cfg = cfg.clone();
+    sys_etc_cfg.etc_root = PathBuf::from("/etc");
+    let sys_svc = SecureProfileService::new(
+        Arc::new(std::sync::OnceLock::new()),
+        true,
+        sys_etc_cfg.clone(),
+        build_loader(&sys_etc_cfg),
+        Arc::new(RwLock::new(secure_profiled::build_tx_manager(&sys_etc_cfg))),
+    );
+    let dry_save = sys_svc
+        .save_custom_profile(
+            hdr,
+            "should-not-write".to_string(),
+            r#"[meta]
+name = "should-not-write"
+description = "blocked"
+"#
+            .to_string(),
+            false,
+        )
+        .await;
+    assert!(
+        dry_save
+            .unwrap_err()
+            .to_string()
+            .contains("Refusing persistent /etc write in --session-bus dry-run mode"),
+        "session_bus dry-run mode must not write to real /etc"
+    );
+}
+
+#[tokio::test]
+async fn facts_export_respects_custom_mode_and_can_be_disabled() {
+    use secure_profiled::facts::{default_facts_path, export_host_facts_file_with_paths};
+    use secure_profiled::{parse_facts_mode, validate_facts_group_name};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    assert_eq!(parse_facts_mode("0644").unwrap(), 0o644);
+    assert_eq!(parse_facts_mode("640").unwrap(), 0o640);
+    assert_eq!(parse_facts_mode("0o600").unwrap(), 0o600);
+    assert!(parse_facts_mode("4755").is_err());
+    assert!(parse_facts_mode("0000").is_err());
+    assert!(parse_facts_mode("invalid").is_err());
+
+    assert!(validate_facts_group_name("osquery").is_ok());
+    assert!(validate_facts_group_name("wheel").is_ok());
+    assert!(validate_facts_group_name("-bad").is_err());
+    assert!(validate_facts_group_name("bad;group").is_err());
+
+    let (_tmp, mut cfg, host) = setup_host_env();
+    cfg.facts_mode = 0o640;
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, paths.ops.clone());
+    let facts_path = default_facts_path(&cfg.run_root);
+
+    export_host_facts_file_with_paths(&cfg, &mgr, &paths, &facts_path)
+        .await
+        .unwrap();
+    let mode = fs::metadata(&facts_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+
+    let bin = env!("CARGO_BIN_EXE_secureprofilectl");
+    let out = Command::new(bin)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            cfg.etc_profiles_dir.to_str().unwrap(),
+            "--state-dir",
+            cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            cfg.etc_root.to_str().unwrap(),
+            "export-facts",
+            "--if-enabled",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        !facts_path.exists(),
+        "stale facts.json must be removed when facts_export=false"
+    );
 }

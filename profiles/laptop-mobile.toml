@@ -1,0 +1,29 @@
+[meta]
+name = "laptop-mobile"
+description = "Hardened profile for laptops and mobile workstations on untrusted Wi-Fi and VPN networks"
+inherits = "cis-workstation-l1"
+rollback_timeout = 30
+check_selinux_enforcing = true
+check_secure_boot = true
+
+[network.firewall]
+default_zone = "public"
+open_services = []
+
+[network.resolved]
+dnssec = "allow-downgrade"
+dns_over_tls = "opportunistic"
+llmnr = "no"
+multicast_dns = "no"
+
+[kernel.sysctl]
+"kernel.kexec_load_disabled" = 1
+"user.max_user_namespaces" = { min = 15000 }
+"net.ipv4.conf.all.rp_filter" = 2
+"net.ipv4.conf.default.rp_filter" = 2
+
+[rationale]
+"user.max_user_namespaces" = "Required for Flatpak desktop sandboxes and rootless Podman/Toolbox containers"
+"net.ipv4.conf.all.rp_filter" = "Loose rp_filter (2) prevents asymmetric packet drops on WireGuard, OpenVPN, and mobile hotspot interfaces"
+"DNSOverTLS" = "Opportunistic DoT encrypts DNS on public Wi-Fi when supported while preserving captive portal logins"
+"default_zone" = "Zone 'public' blocks unsolicited inbound traffic on untrusted Wi-Fi networks"

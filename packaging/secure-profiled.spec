@@ -3,15 +3,15 @@
 %endif
 
 Name:           secure-profiled
-Version:        1.2.0
-Release:        0.1.alpha1%{?dist}
+Version:        1.2.1
+Release:        1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/namar66/secure-profiled
 Source0:        %{name}-v%{version}.tar.xz
 # Generate offline crate bundle with:
-#   cargo generate-lockfile && cargo vendor && tar -cJf secure-profiled-1.1.0-vendor.tar.xz vendor Cargo.lock
+#   cargo generate-lockfile && cargo vendor && tar -cJf secure-profiled-%{version}-vendor.tar.xz vendor Cargo.lock
 Source1:        %{name}-%{version}-vendor.tar.xz
 
 BuildRequires:  cargo
@@ -74,6 +74,7 @@ EOF
 install -d -m 0755 %{buildroot}%{_sysconfdir}/secure-profiled/profiles/overrides.d
 install -d -m 0755 %{buildroot}%{_sysconfdir}/secure-profiled/trusted-keys.d
 install -d -m 0755 %{buildroot}%{_sysconfdir}/secure-profiled/signatures
+install -d -m 0755 %{buildroot}%{_datadir}/secure-profiled/trusted-keys.d
 install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 
 %post
@@ -118,6 +119,8 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %dir %{_sysconfdir}/secure-profiled/profiles/overrides.d
 %dir %{_sysconfdir}/secure-profiled/trusted-keys.d
 %dir %{_sysconfdir}/secure-profiled/signatures
+%dir %{_datadir}/secure-profiled
+%dir %{_datadir}/secure-profiled/trusted-keys.d
 %dir %attr(0700,root,root) %{_sharedstatedir}/secure-profiled
 
 %files cockpit
@@ -133,6 +136,108 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.desktop
 
 %changelog
+* Tue Dec 15 2026 Martin (namar66) - 1.2.1-1
+- Release 1.2.1.
+- Consolidate D-Bus/Polkit security hardening, FleetDM/osquery host facts
+  export configuration (facts_export, facts_mode, facts_group), compile-time
+  signature_policy support, and systemd service sandboxing improvements.
+
+* Tue Dec 15 2026 Martin (namar66) - 1.2.1-0.9.rc9
+- Promote to 1.2.1-rc.9.
+- Add Meson build options and CLI flags for default signature_policy,
+  facts_export toggle, facts_mode permissions, and facts_group ownership.
+- Package /usr/share/secure-profiled/trusted-keys.d directory in RPM.
+
+* Tue Dec 15 2026 Martin (namar66) - 1.2.1-0.8.rc8
+- Promote to 1.2.1-rc.8.
+- Block vendor profile shadowing, parent inheritance overwrites, and
+  persistent /etc writes in --session-bus dry-run mode.
+- Harden systemd service units, rate-limit TriggerDriftCheck, and surface
+  audit_error / nullable state flags in HostSecurityFacts.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.1-0.7.rc7
+- Promote to 1.2.1-rc.7.
+- Fall back to AuditActor::current_process("session-bus") in
+  SecureProfileService::caller_actor() when session_bus=true has no attached
+  D-Bus connection.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.1-0.6.rc6
+- Promote to 1.2.1-rc.6.
+- Fix state_dir creation and offline --auto-confirm assertion in
+  tests/fake_host_scenarios.rs and format source.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.1-0.5.rc5
+- Enforce POLKIT_ACTION_READ on GetCapabilities, hold write lock and fail
+  closed on state errors in SaveCustomProfile, and prefer local .toml.sig
+  signatures over stale signatures_dir entries.
+- Add state_status to HostSecurityFacts, handle inactive systemd-resolved
+  and oneshot probes, and add D-Bus RPC and CLI --auto-confirm regression tests.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.1-0.4.rc4
+- Promote to 1.2.1-rc.4.
+- Format tests/fake_host_scenarios.rs and add permission hint to
+  secureprofilectl export-facts.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.1-0.3.rc3
+- Populate all laptop-mobile sysctl keys on FakeHost in
+  exports_fleetdm_facts_json_and_supports_idempotent_auto_confirm and verify
+  idempotent drift remediation.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.1-0.2.rc2
+- Use injected SystemOps via collect_host_facts_with_paths() in HostSecurityFacts
+  so FakeHost tests do not read real host EFI variables.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.1-0.1.rc1
+- Reject test_cmd over D-Bus and require .apply Polkit authorization for
+  live probe_units in SuggestWizardProfile.
+- Validate candidate profiles prior to disk write in SaveCustomProfile,
+  refresh facts.json on drift_cleared, and surface state_error/unsupported
+  controls accurately in HostSecurityFacts.
+- Detect compound CPU mitigation strings, TPM 1.2 vs 2.0, and iommu=pt.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.0-1
+- Release 1.2.0.
+- Add FleetDM/osquery JSON host facts export (`/run/secure-profiled/facts.json`,
+  `secureprofilectl export-facts`) and idempotent `apply --auto-confirm`.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.0-0.11.beta1
+- Promote to 1.2.0-beta.1 and format `tests/regressions.rs`.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.0-0.10.alpha10
+- Add curated `laptop-mobile`, `developer-workstation`, and
+  `container-host` security profiles.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.0-0.9.alpha9
+- Improve `secureprofilectl wizard` UX for inactive candidate services,
+  short unit names, and unprivileged `--offline` permission errors.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.0-0.8.alpha8
+- Place `run_wizard` helpers before `#[cfg(test)]` module in
+  `secureprofilectl.rs` (`clippy::items_after_test_module`).
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.0-0.7.alpha7
+- Derive `Default` on `AdvisorRole` and add `Commands::Wizard` match arms in
+  `secureprofilectl`.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.0-0.6.alpha6
+- Derive `Default` on `AdvisorStrictness` and format Rust sources.
+
+* Mon Dec 14 2026 Martin (namar66) - 1.2.0-0.5.alpha5
+- Add interactive and non-interactive `secureprofilectl wizard` command,
+  D-Bus `SuggestWizardProfile`/`SaveCustomProfile` methods, and Cockpit
+  Custom Profile Wizard UI.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.2.0-0.4.alpha4
+- Set `secure_boot: Some(true)` in `FakeHost::fedora_workstation()` default
+  fixture and align cmdline warning assertion in `tests/fake_host_scenarios.rs`.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.2.0-0.3.alpha3
+- Call `setup_host_env()` in `tests/fake_host_scenarios.rs` boot/firmware test.
+
+* Sun Dec 13 2026 Martin (namar66) - 1.2.0-0.2.alpha2
+- Populate `check_secure_boot` in `suggest_profile()`, fix `sys_ops` unit test
+  imports, and format Rust sources (`cargo fmt --check`).
+
 * Sun Dec 13 2026 Martin (namar66) - 1.2.0-0.1.alpha1
 - Add read-only UEFI Secure Boot, TPM 2.0, kernel lockdown, IOMMU, CPU
   mitigation, and /proc/cmdline security inspection in `doctor`, `posture`,

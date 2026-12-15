@@ -80,3 +80,6 @@ LockPersonality = true
 RestrictSUIDSGID = true
 SystemCallArchitectures = "native"
 SystemCallErrorNumber = "EPERM"
+
+[rationale]
+"DNSOverTLS" = "Opportunistic DoT encrypts DNS when supported by upstream resolvers without breaking internal DNS forwarders"

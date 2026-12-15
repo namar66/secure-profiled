@@ -226,6 +226,20 @@ pub fn resolve_uid_username(uid: u32) -> String {
             }
         }
     }
+    if let Ok(out) = std::process::Command::new("getent")
+        .args(["passwd", &uid.to_string()])
+        .output()
+    {
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout);
+            if let Some(name) = line.split(':').next() {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
     if let Ok(env_user) = std::env::var("SUDO_USER").or_else(|_| std::env::var("USER")) {
         if !env_user.trim().is_empty() && current_process_uid() == Some(uid) {
             return env_user;

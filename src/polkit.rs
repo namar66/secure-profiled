@@ -73,12 +73,20 @@ pub async fn resolve_bus_caller_actor(
     source: &str,
 ) -> crate::audit_log::AuditActor {
     let Some(bus_name) = sender else {
-        return crate::audit_log::AuditActor::current_process(source);
+        return crate::audit_log::AuditActor {
+            uid: u32::MAX,
+            user: "unknown".to_string(),
+            source: source.to_string(),
+        };
     };
     if let Ok(proxy) = DBusCallerInfoProxy::new(conn).await {
         if let Ok(uid) = proxy.get_connection_unix_user(bus_name).await {
             return crate::audit_log::AuditActor::from_uid(uid, source);
         }
     }
-    crate::audit_log::AuditActor::current_process(source)
+    crate::audit_log::AuditActor {
+        uid: u32::MAX,
+        user: "unknown".to_string(),
+        source: source.to_string(),
+    }
 }

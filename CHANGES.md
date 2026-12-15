@@ -2,6 +2,146 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.2.1` (2026-12-15)
+
+Final `1.2.1` security and hardening release consolidating all improvements from `1.2.1-rc.1` through `1.2.1-rc.9`:
+
+- **D-Bus, Polkit & Profile Integrity Hardening (`src/dbus_service.rs`, `src/profile.rs`, `src/signing.rs`, `src/polkit.rs`):**
+  - Enforced `POLKIT_ACTION_READ` on `GetCapabilities`, rejected `test_cmd` over D-Bus in `SuggestWizardProfile`, and required `POLKIT_ACTION_APPLY` (with interactive admin authentication) whenever live `probe_units` is requested.
+  - Hardened `SaveCustomProfile` to validate merged candidate profiles before disk write, cap payload size at 256 KiB, hold the transaction write lock across validation/write/signing, fail closed when `state.json` is unreadable, refuse shadowing vendor profiles in `/usr/lib` or overwriting ancestors in the active/pending inheritance chain, and clean up stale `.sig` files when saving unsigned.
+  - Blocked persistent `/etc` writes (`SaveCustomProfile`, `SignProfile`, `GenerateKeypair`) in `--session-bus` dry-run mode, preferred local `.toml.sig` signatures over stale `signatures_dir` entries, and rate-limited `TriggerDriftCheck` with a 15-second cooldown.
+- **FleetDM / `osquery` Facts Precision & Build-Time Configuration (`meson_options.txt`, `meson.build`, `src/lib.rs`, `src/facts.rs`, `src/main.rs`, `src/bin/secureprofilectl.rs`):**
+  - Added Meson build options and CLI flags for `signature_policy` (`off`/`warn`/`enforce`), `facts_export` (`true`/`false`), `facts_mode` (octal permissions, default `0644`), and `facts_group` (optional group owner), plus `--if-enabled` on `secureprofilectl export-facts`.
+  - Surfaced `state_status` (`ok`/`error`), `state_error`, `audit_error`, and `audit_unsupported` / `audit_unsupported_keys` explicitly in `HostSecurityFacts`, reported `recovery_required` / `pending_reboot` as `None` when `state.json` cannot be read, and refreshed `facts.json` on `drift_cleared`.
+- **Systemd Unit Hardening, Boot/Firmware Accuracy & Cockpit UI (`systemd/`, `src/capabilities.rs`, `src/posture.rs`, `src/advisor.rs`, `cockpit/`, `packaging/`):**
+  - Hardened `secure-profiled.service` and `secure-profile-audit.service` while preserving SELinux domain transitions (`restorecon`) and `firewalld` D-Bus calls, and packaged `/usr/share/secure-profiled/trusted-keys.d` in RPM.
+  - Improved CPU compound mitigation parsing, TPM 1.2 vs. 2.0 detection, `iommu=pt` passthrough warnings, inactive `systemd-resolved` handling, `oneshot` service probe evaluation, and Cockpit action button double-click guards with live watchdog countdown.
+
+## `1.2.1-rc.9` (2026-12-15)
+
+- **Build-Time & Runtime Policy / Facts Configuration (`meson_options.txt`, `meson.build`, `src/lib.rs`, `src/facts.rs`, `src/main.rs`, `src/bin/secureprofilectl.rs`):**
+  - Added Meson build options `signature_policy` (`off`/`warn`/`enforce`), `facts_export` (`true`/`false`), `facts_mode` (octal permissions, default `0644`), and `facts_group` (optional group owner) alongside matching CLI flags on `secure-profiled` and `secureprofilectl`.
+  - Added `--if-enabled` to `secureprofilectl export-facts` (used by `secure-profile-audit.service`) so disabling `facts_export` skips export and removes any stale `facts.json`.
+  - Packaged `/usr/share/secure-profiled/trusted-keys.d` in `packaging/secure-profiled.spec` for distribution vendor public keys.
+
+## `1.2.1-rc.8` (2026-12-15)
+
+- **Vendor Shadowing, Inheritance Overwrite & Session-Bus Dry-Run Guard (`src/dbus_service.rs`, `src/profile.rs`):**
+  - Added `ProfileLoader::inheritance_chain()` and updated `SaveCustomProfile` to refuse shadowing vendor profiles in `profiles_dir` as well as overwriting any ancestor in the active or pending profile's inheritance chain.
+  - Added `ensure_persistent_mutation_allowed()` so `--session-bus` dry-run mode refuses persistent writes to `/etc` across `SaveCustomProfile`, `SignProfile`, and `GenerateKeypair`.
+  - Added a 15-second cooldown to `TriggerDriftCheck` so unprivileged `.read` callers cannot spam repeated full audits.
+- **Systemd Unit Hardening & FleetDM Facts Precision (`systemd/`, `src/facts.rs`):**
+  - Hardened `secure-profiled.service` (`PrivateDevices`, `ProtectClock`, `ProtectHostname`, `ProtectProc=invisible`, `RestrictNamespaces`, `RuntimeDirectory=secure-profiled`, keeping SELinux domain transitions functional) and `secure-profile-audit.service`.
+  - Added `audit_error` to `HostSecurityFacts` and reported `recovery_required` / `pending_reboot` as `None` when `state.json` cannot be read.
+
+## `1.2.1-rc.7` (2026-12-14)
+
+- Added `SecureProfileService::caller_actor()` in `src/dbus_service.rs` so dry-run / `session_bus` unit tests without an attached D-Bus broker resolve `AuditActor::current_process("session-bus")` instead of failing on uninitialized `conn_cell`, while system-bus calls remain strictly fail-closed.
+
+## `1.2.1-rc.6` (2026-12-14)
+
+- Fixed `tests/fake_host_scenarios.rs` test setup (`fs::create_dir_all(&cfg2.state_dir)` before writing corrupted `state.json` and matching offline CLI `--auto-confirm` output) and formatted `SecureProfileService::new` (`cargo fmt --check`).
+
+## `1.2.1-rc.5` (2026-12-14)
+
+- **D-Bus Authorization, Fail-Closed `SaveCustomProfile`, & Signature Precedence (`src/dbus_service.rs`, `src/signing.rs`):**
+  - Extracted `SecureProfileService` into `src/dbus_service.rs`, enforced `POLKIT_ACTION_READ` on `GetCapabilities`, and added `zbus` P2P RPC regression tests.
+  - Hardened `SaveCustomProfile` to fail closed if `state.json` cannot be loaded, hold the transaction write lock across validation/write/signing, validate merged inheritance prior to disk write, and remove stale `.sig` files when saving unsigned.
+  - Updated `resolve_detached_sig_file()` to check local `.toml.sig` files before `signatures_dir` so re-signed local profiles are never shadowed by stale entries.
+  - Ordered `confirm` and `rollback` to clear drift state and emit D-Bus signals only after the transaction succeeds.
+- **FleetDM Facts, Posture, Advisor, & Cockpit UI Polish (`src/facts.rs`, `src/posture.rs`, `src/advisor.rs`, `src/audit_log.rs`, `cockpit/`):**
+  - Added `state_status` (`ok`/`error`) to `HostSecurityFacts`, surfaced missing/invalid active profile load errors as `state_error` with `audit_compliant = false`, and returned `audit_compliant = None` when an audit has 0 controls.
+  - Handled inactive `systemd-resolved.service` (`Unsupported` instead of false `Vulnerable`), `oneshot` unit probe completion (`inactive`/`dead` + `success`), `getent passwd` username resolution, and Cockpit action button double-click guards with live watchdog countdown.
+
+## `1.2.1-rc.4` (2026-12-14)
+
+Release candidate `1.2.1-rc.4` consolidating all security hardening and FleetDM/osquery improvements from `1.2.1-rc.1` through `1.2.1-rc.3`:
+
+- Hardened D-Bus `SuggestWizardProfile` (blocking `test_cmd` over D-Bus and requiring `.apply` Polkit authorization for live `probe_units`) and `SaveCustomProfile` (pre-write candidate validation, 256 KiB limit, active/pending overwrite protection, `cfg.etc_root` support).
+- Added actionable permission error guidance to `secureprofilectl export-facts` when invoked without root privileges, refreshed `/run/secure-profiled/facts.json` on `drift_cleared`, and surfaced `state_error` and `audit_unsupported` explicitly in `HostSecurityFacts`.
+- Improved boot/firmware posture accuracy (compound CPU mitigation strings, TPM 1.2 vs. 2.0 detection via `tpm_version_major`, and `iommu=pt` passthrough detection) and formatted Rust sources (`cargo fmt --check`).
+
+## `1.2.1-rc.3` (2026-12-14)
+
+- Seeded all `laptop-mobile` sysctl keys in `FakeHost` during `exports_fleetdm_facts_json_and_supports_idempotent_auto_confirm` and expanded the test to verify idempotent no-op detection and drift remediation.
+
+## `1.2.1-rc.2` (2026-12-14)
+
+- Added `collect_host_facts_with_paths()` and `export_host_facts_file_with_paths()` in `src/facts.rs` so `HostSecurityFacts` probes `SystemOps` hermetic host fixtures rather than reading real `/sys/firmware/efi` during `FakeHost` unit tests.
+
+## `1.2.1-rc.1` (2026-12-14)
+
+- **D-Bus Wizard Authorization & Custom Profile Hardening (`src/main.rs`, `src/profile.rs`, `src/polkit.rs`):**
+  - Rejected `test_cmd` over D-Bus in `SuggestWizardProfile` (`InvalidArgs`) and required `POLKIT_ACTION_APPLY` (with interactive admin prompt) whenever `probe_units` is enabled so `POLKIT_ACTION_READ` remains strictly read-only.
+  - Validated candidate profile TOML and inheritance chains via `ProfileLoader::validate_candidate_profile()` before writing to disk in `SaveCustomProfile`, enforced a 256 KiB size cap, blocked overwriting active/pending profiles, and respected `cfg.etc_root`.
+  - Recorded `unknown` instead of `root` in `resolve_bus_caller_actor()` if caller Unix UID resolution fails.
+- **FleetDM Facts & Drift Refresh (`src/facts.rs`, `src/main.rs`):**
+  - Refreshed `/run/secure-profiled/facts.json` immediately when `drift_cleared` is emitted.
+  - Added `state_error` and separated `audit_unsupported` / `audit_unsupported_keys` from `audit_passed` so corrupted `state.json` or unsupported kernel controls never falsely report `audit_compliant = true`.
+- **Boot, Firmware & Cockpit UI Polish (`src/sys_ops.rs`, `src/capabilities.rs`, `src/posture.rs`, `cockpit/secure-profiled.js`):**
+  - Detected compound CPU vulnerability statuses (e.g. `Mitigation: ...; SMT vulnerable`), distinguished TPM 2.0 vs. TPM 1.2 via `tpm_version_major`, flagged `iommu=pt` passthrough mode, and moved wizard handlers to top-level scope in `cockpit/secure-profiled.js`.
+
+## `1.2.0` (2026-12-14)
+
+Final `1.2.0` release completing all v1.2 milestones:
+
+- **FleetDM / `osquery` Facts Export & Idempotent `--auto-confirm` (`src/facts.rs`, `src/bin/secureprofilectl.rs`, `src/main.rs`, `systemd/`):**
+  - Added `HostSecurityFacts` and `secureprofilectl export-facts [--output <path>] [--stdout]` writing world-readable (`0644`) JSON facts to `/run/secure-profiled/facts.json` (also refreshed automatically by `secure-profiled` on startup, `confirm`, `rollback`, drift checks, and `secure-profile-audit.service`).
+  - Added `--auto-confirm` to `secureprofilectl apply` for idempotent configuration management (no-op exit 0 when already active with 0 drift; otherwise applies runtime state, verifies `[checks]`, and confirms immediately).
+- **Boot, Firmware & Kernel Cmdline Posture (`src/sys_ops.rs`, `src/capabilities.rs`, `src/posture.rs`, `src/transaction.rs`):**
+  - Added read-only inspection of UEFI Secure Boot, TPM 2.0, Linux Kernel Lockdown, IOMMU DMA groups, CPU vulnerability mitigations, and insecure `/proc/cmdline` flags in `doctor`, `posture`, and passive profile `audit` (`check_secure_boot = true`).
+- **Interactive & Cockpit Profile Creation Wizard (`src/advisor.rs`, `src/bin/secureprofilectl.rs`, `src/main.rs`, `cockpit/`):**
+  - Added `secureprofilectl wizard` (interactive and `--non-interactive`) with live `/run` service sandbox probing and a **Custom Profile Wizard** card in the Cockpit web console.
+- **Expanded Curated Profile Library (`profiles/`):**
+  - Added `laptop-mobile`, `developer-workstation`, and `container-host` profiles.
+
+## `1.2.0-beta.1` (2026-12-14)
+
+- Consolidated v1.2 features (UEFI Secure Boot / TPM 2.0 / lockdown / IOMMU / CPU mitigation inspection, interactive & Cockpit profile creation `wizard`, and `laptop-mobile` / `developer-workstation` / `container-host` profiles) and formatted `tests/regressions.rs` (`cargo fmt --check`).
+
+## `1.2.0-alpha.10` (2026-12-14)
+
+- **Expanded Curated Profile Library (`profiles/`):**
+  - Added `laptop-mobile` (inherits `cis-workstation-l1`, disables mDNS responder on untrusted Wi-Fi, enables loose `rp_filter = 2` for VPNs/tethering and user namespaces for Flatpak/Podman).
+  - Added `developer-workstation` (inherits `cis-workstation-l1`, enables child-process `ptrace`, `perf` (`kptr_restrict = 1`), rootless containers/Flatpak, `vm.max_map_count >= 1048576`, and SysRq `176`).
+  - Added `container-host` (inherits `cis-server-l1`, retains `drop` firewall zone, SELinux enforcing, and Secure Boot audit while configuring `user.max_user_namespaces >= 28672` and `rp_filter = 2` for rootless Podman/OCI workloads).
+
+## `1.2.0-alpha.9` (2026-12-14)
+
+- **Wizard UX & Inactive Unit Fallback (`src/advisor.rs`, `src/bin/secureprofilectl.rs`):**
+  - Separated active vs. inactive candidate units in `secureprofilectl wizard`, defaulted step 9 to active services only, normalized bare service names (`cups` -> `cups.service`), fell back to static analysis with a warning when `--probe-units` encounters an inactive unit, and added actionable `--offline` permission error hints.
+
+## `1.2.0-alpha.8` (2026-12-14)
+
+- Moved wizard helper definitions before `#[cfg(test)] mod support_bundle_tests` in `src/bin/secureprofilectl.rs` (`clippy::items_after_test_module`).
+
+## `1.2.0-alpha.7` (2026-12-14)
+
+- Derived `Default` directly on `AdvisorRole` (`src/advisor.rs`, `clippy::derivable-impls`) and added `Commands::Wizard { .. }` arms in `src/bin/secureprofilectl.rs`.
+
+## `1.2.0-alpha.6` (2026-12-14)
+
+- Derived `Default` on `AdvisorStrictness` (`src/advisor.rs`) and formatted Rust sources (`cargo fmt --check`).
+
+## `1.2.0-alpha.5` (2026-12-14)
+
+- **Interactive Profile Creation Wizard (`src/advisor.rs`, `src/bin/secureprofilectl.rs`, `src/main.rs`, `cockpit/`):**
+  - Added `WizardSpec` and `build_wizard_profile()` combining live host capability/socket detection, inheritance deduplication, container/Flatpak sysctl presets, `check_secure_boot` selection, and live `/run` service sandbox probing (`ProtectSystem="strict"` -> `"full"` fallback).
+  - Added `secureprofilectl wizard` supporting both interactive terminal prompts and `--non-interactive` flags with atomic `/etc/secure-profiled/profiles/<name>.toml` output and optional Ed25519 signing.
+  - Added D-Bus methods `SuggestWizardProfile` and `SaveCustomProfile` plus a **Custom Profile Wizard** builder card in the Cockpit web console.
+
+## `1.2.0-alpha.4` (2026-12-13)
+
+- Defaulted `FakeHost::fedora_workstation()` to `secure_boot: Some(true)` and aligned the `enforcing=0` warning assertion in `tests/fake_host_scenarios.rs`.
+
+## `1.2.0-alpha.3` (2026-12-13)
+
+- Called `setup_host_env()` in `boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doctor_posture_and_audit` (`tests/fake_host_scenarios.rs`).
+
+## `1.2.0-alpha.2` (2026-12-13)
+
+- Populated `MetaConfig::check_secure_boot` in `suggest_profile()` (`src/advisor.rs`), imported `parse_secure_boot_efivar_bytes` and `parse_lockdown_mode` in `src/sys_ops.rs` unit tests, and formatted sources (`cargo fmt --check`).
+
 ## `1.2.0-alpha.1` (2026-12-13)
 
 - **Boot, Firmware & Kernel Cmdline Posture (`src/sys_ops.rs`, `src/capabilities.rs`, `src/posture.rs`, `src/transaction.rs`):**

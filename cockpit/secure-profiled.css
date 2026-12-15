@@ -124,7 +124,7 @@ h3 {
   margin-bottom: 0.25rem;
 }
 
-select, input[type="number"] {
+select, input[type="number"], input[type="text"] {
   width: 100%;
   padding: 0.45rem 0.6rem;
   border: 1px solid #8a8d90;

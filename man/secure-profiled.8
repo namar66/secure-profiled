@@ -1,4 +1,4 @@
-.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.2.0-alpha.1" "System Administration"
+.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.2.1" "System Administration"
 .SH NAME
 secure-profiled \- declarative security profile orchestrator D-Bus daemon
 .SH SYNOPSIS
@@ -13,7 +13,16 @@ is a system D-Bus service (\fIio.github.namar66.SecureProfile1\fR) managing tran
 Interval for periodic background drift monitoring (default: 300; 0 disables).
 .TP
 .B --signature-policy \fIoff|warn|enforce\fR
-Detached Ed25519 profile signature verification policy (default: off).
+Detached Ed25519 profile signature verification policy (default: compile-time option, usually off).
+.TP
+.B --facts-export \fItrue|false\fR
+Enable or disable automatic export of \fI/run/secure-profiled/facts.json\fR (default: true).
+.TP
+.B --facts-mode \fIMODE\fR
+Octal file permissions for exported \fIfacts.json\fR (e.g. 0644, 0640, 0600; default: 0644).
+.TP
+.B --facts-group \fIGROUP\fR
+Optional group owner for exported \fIfacts.json\fR (e.g. osquery).
 .TP
 .B --session-bus
 Run on the session bus in non-destructive dry-run mode for testing.

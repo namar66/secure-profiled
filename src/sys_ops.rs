@@ -162,7 +162,10 @@ pub trait SystemOps: Send + Sync {
         None
     }
     fn tpm_present(&self) -> bool {
-        false
+        self.tpm_version().is_some()
+    }
+    fn tpm_version(&self) -> Option<String> {
+        None
     }
     fn kernel_lockdown_mode(&self) -> Option<String> {
         None
@@ -600,6 +603,25 @@ impl SystemOps for LiveSystemOps {
             .any(|p| Path::new(p).exists())
     }
 
+    fn tpm_version(&self) -> Option<String> {
+        if !self.tpm_present() {
+            return None;
+        }
+        if let Ok(major) = fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major") {
+            let trimmed = major.trim();
+            if trimmed == "2" {
+                return Some("2.0".to_string());
+            }
+            if trimmed == "1" {
+                return Some("1.2".to_string());
+            }
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        Some("unknown".to_string())
+    }
+
     fn kernel_lockdown_mode(&self) -> Option<String> {
         let raw = fs::read_to_string("/sys/kernel/security/lockdown").ok()?;
         parse_lockdown_mode(&raw)
@@ -880,7 +902,6 @@ fn is_ephemeral_udp_client_proc(comm: &str) -> bool {
     )
 }
 
-
 pub fn parse_secure_boot_efivar_bytes(bytes: &[u8]) -> Option<bool> {
     // EFI variable payload in efivarfs starts with 4-byte attributes followed by 1-byte value
     if bytes.len() < 5 {
@@ -902,7 +923,7 @@ pub fn parse_lockdown_mode(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod ipv6_mapped_loopback_tests {
-    use super::decode_proc_net_addr;
+    use super::{decode_proc_net_addr, parse_lockdown_mode, parse_secure_boot_efivar_bytes};
     use std::net::Ipv6Addr;
 
     fn encode_proc_v6(ip: Ipv6Addr) -> String {
@@ -933,7 +954,10 @@ mod ipv6_mapped_loopback_tests {
     fn parses_efivar_secure_boot_and_lockdown_modes() {
         // 4 bytes EFI attributes (0x00000006 LE) + 1 byte payload (1 = enabled, 0 = disabled)
         assert_eq!(parse_secure_boot_efivar_bytes(&[6, 0, 0, 0, 1]), Some(true));
-        assert_eq!(parse_secure_boot_efivar_bytes(&[6, 0, 0, 0, 0]), Some(false));
+        assert_eq!(
+            parse_secure_boot_efivar_bytes(&[6, 0, 0, 0, 0]),
+            Some(false)
+        );
         assert_eq!(parse_secure_boot_efivar_bytes(&[6, 0, 0]), None);
 
         assert_eq!(

@@ -1,7 +1,7 @@
 project(
   'secure-profiled',
   'rust',
-  version: '1.2.0-alpha.1',
+  version: '1.2.1',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
 )
@@ -30,6 +30,29 @@ fish_comp_dir = datadir / 'fish/vendor_completions.d'
 man1_dir = datadir / 'man/man1'
 man8_dir = datadir / 'man/man8'
 
+default_sig_policy = get_option('signature_policy')
+default_facts_export = get_option('facts_export') ? 'true' : 'false'
+default_facts_mode = get_option('facts_mode')
+default_facts_group = get_option('facts_group')
+
+sh = find_program('sh', required: true)
+mode_check = run_command(
+  sh, '-c',
+  'printf "%s" "$1" | grep -Eq "^0?[0-7]{3}$"',
+  'sh', default_facts_mode,
+  check: false,
+)
+if mode_check.returncode() != 0
+  error('Invalid facts_mode "' + default_facts_mode + '": expected 3-digit octal mode such as 0644, 0640, or 0600')
+endif
+
+cargo_build_env = {
+  'SECURE_PROFILED_DEFAULT_SIGNATURE_POLICY': default_sig_policy,
+  'SECURE_PROFILED_DEFAULT_FACTS_EXPORT': default_facts_export,
+  'SECURE_PROFILED_DEFAULT_FACTS_MODE': default_facts_mode,
+  'SECURE_PROFILED_DEFAULT_FACTS_GROUP': default_facts_group,
+}
+
 cargo_manifest = meson.project_source_root() / 'Cargo.toml'
 cargo_target_dir = meson.current_build_dir() / 'cargo-target'
 use_offline = get_option('offline') or fs.is_dir('vendor')
@@ -54,6 +77,7 @@ custom_target(
   output: ['secure-profiled', 'secureprofilectl', 'secure-profile-notifier', 'secureprofilectl.bash', '_secureprofilectl', 'secureprofilectl.fish'],
   build_by_default: true,
   console: true,
+  env: cargo_build_env,
   command: [
     'sh', '-c',
     'RUSTFLAGS="${RUSTFLAGS:-} $4" cargo build --release ' + cargo_extra_flags + ' --manifest-path "$1" --target-dir "$2" && '
@@ -89,12 +113,15 @@ if clippy.found()
   endif
   clippy_args += ['--', '-D', 'warnings']
 
-  test('cargo-clippy', cargo, args: clippy_args, timeout: 120)
+  test('cargo-clippy', cargo, args: clippy_args, env: cargo_build_env, timeout: 120)
 endif
 
 install_data(
   'profiles/base.toml',
   'profiles/desktop-gaming.toml',
+  'profiles/developer-workstation.toml',
+  'profiles/laptop-mobile.toml',
+  'profiles/container-host.toml',
   'profiles/server-hardened.toml',
   'profiles/cis-workstation-l1.toml',
   'profiles/cis-server-l1.toml',

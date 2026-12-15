@@ -92,6 +92,70 @@
     </div>
 
     <section class="card">
+      <div class="card-header">
+        <h2>Custom Profile Wizard</h2>
+        <span class="badge badge-EXPECTED">Interactive Builder</span>
+      </div>
+      <p class="subtitle" style="margin-bottom:0.85rem;">Scan host sockets, services, and kernel capabilities to generate, preview, and save a custom profile to <code>/etc/secure-profiled/profiles/</code>.</p>
+      <div class="grid-two">
+        <div>
+          <div class="form-row">
+            <label for="wiz-name">New Profile Name</label>
+            <input id="wiz-name" type="text" placeholder="my-custom-profile" value="custom-host">
+          </div>
+          <div class="form-row">
+            <label for="wiz-role">Host Role</label>
+            <select id="wiz-role">
+              <option value="workstation">Workstation / Desktop</option>
+              <option value="server">Server</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="wiz-inherits">Parent Profile (<code>inherits</code>)</label>
+            <select id="wiz-inherits"></select>
+          </div>
+        </div>
+        <div>
+          <div class="form-row">
+            <label for="wiz-zone">Firewall Default Zone (optional override)</label>
+            <input id="wiz-zone" type="text" placeholder="e.g. home, public, drop">
+          </div>
+          <div class="form-row">
+            <label for="wiz-services">Open Firewall Services (comma-separated)</label>
+            <input id="wiz-services" type="text" placeholder="e.g. ssh,mdns,kdeconnect">
+          </div>
+          <div class="form-row">
+            <label for="wiz-units">Systemd Services to Sandbox (comma-separated)</label>
+            <input id="wiz-units" type="text" placeholder="e.g. nginx.service,cups.service">
+          </div>
+        </div>
+      </div>
+      <div class="button-row" style="margin-bottom:0.75rem;">
+        <label class="checkbox-row">
+          <input id="wiz-containers" type="checkbox" checked>
+          Allow Podman / Flatpak / Steam user namespaces
+        </label>
+        <label class="checkbox-row" style="margin-left:1rem;">
+          <input id="wiz-secure-boot" type="checkbox">
+          Audit UEFI Secure Boot (<code>check_secure_boot</code>)
+        </label>
+        <label class="checkbox-row" style="margin-left:1rem;">
+          <input id="wiz-sign" type="checkbox">
+          Sign profile with <code>/etc/secure-profiled/signing.key</code>
+        </label>
+      </div>
+      <div class="button-row">
+        <button id="btn-wiz-preview" class="btn btn-secondary" type="button">Scan Host &amp; Preview TOML</button>
+        <button id="btn-wiz-save" class="btn btn-primary" type="button">Save Profile to /etc</button>
+      </div>
+      <div id="wiz-preview-box" class="diff-box hidden" style="margin-top:0.85rem;">
+        <h3>Generated Profile TOML</h3>
+        <div id="wiz-notes" class="counts-bar"></div>
+        <textarea id="wiz-toml-output" rows="14" style="width:100%;font-family:monospace;font-size:0.85rem;padding:0.6rem;border:1px solid #8a8d90;border-radius:4px;"></textarea>
+      </div>
+    </section>
+
+    <section class="card">
       <h2>Live System Posture Controls</h2>
       <div class="table-wrap">
         <table class="data-table">

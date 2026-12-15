@@ -1,6 +1,28 @@
 [Unit]
-Description=Periodic security profile compliance audit
+Description=Periodic security profile compliance audit and FleetDM facts export
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/secureprofilectl --offline audit --quiet
+ExecStartPost=-/usr/bin/secureprofilectl --offline export-facts --if-enabled
+StateDirectory=secure-profiled
+StateDirectoryMode=0700
+RuntimeDirectory=secure-profiled
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native

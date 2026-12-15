@@ -2,11 +2,15 @@ use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use secure_profiled::advisor::{
-    analyze_unit, suggest_profile, AdvisorRole, AdvisorStrictness, ProbeOutcome, UnitProbeOptions,
+    analyze_unit, build_wizard_profile, detect_installed_wizard_units, suggest_profile,
+    AdvisorRole, AdvisorStrictness, ProbeOutcome, UnitProbeOptions, WizardSpec,
 };
 use secure_profiled::audit_log::{parse_since_duration, AuditActor, AuditLogEntry, AuditLogger};
 use secure_profiled::backends::{AuditItem, AuditStatus, DiffItem, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
+use secure_profiled::facts::{
+    collect_host_facts, default_facts_path, export_host_facts_file, remove_stale_facts_file,
+};
 use secure_profiled::posture::{
     evaluate_posture_report, PostureItem, PostureReport, PostureStatus,
 };
@@ -14,7 +18,11 @@ use secure_profiled::signing::{
     detached_sig_target, generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
 };
 use secure_profiled::transaction::ActiveState;
-use secure_profiled::{build_loader, build_tx_manager, AppConfig};
+use secure_profiled::{
+    build_loader, build_tx_manager, default_facts_export, default_facts_group,
+    default_facts_mode_str, default_signature_policy, parse_facts_mode, validate_facts_group_name,
+    AppConfig,
+};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use zbus::{proxy, Connection};
@@ -40,6 +48,13 @@ trait SecureProfileManager {
         public_key_path: &str,
     ) -> zbus::Result<String>;
     fn sign_profile(&self, profile_or_path: &str, private_key_path: &str) -> zbus::Result<String>;
+    fn suggest_wizard_profile(&self, spec_json: &str) -> zbus::Result<String>;
+    fn save_custom_profile(
+        &self,
+        profile_name: &str,
+        toml_content: &str,
+        sign_after_save: bool,
+    ) -> zbus::Result<String>;
 }
 
 #[derive(Parser)]
@@ -101,8 +116,20 @@ struct Cli {
     vendor_trusted_keys_dir: PathBuf,
 
     /// Detached Ed25519 signature policy (off, warn, enforce)
-    #[arg(long, global = true, default_value = "off")]
+    #[arg(long, global = true, default_value_t = default_signature_policy())]
     signature_policy: SignaturePolicy,
+
+    /// Enable automatic export of /run/secure-profiled/facts.json (true/false)
+    #[arg(long, global = true, default_value_t = default_facts_export(), action = clap::ArgAction::Set)]
+    facts_export: bool,
+
+    /// Octal permissions for exported facts.json (e.g. 0644, 0640, 0600)
+    #[arg(long, global = true, default_value_t = default_facts_mode_str())]
+    facts_mode: String,
+
+    /// Optional group owner for exported facts.json (e.g. osquery)
+    #[arg(long, global = true)]
+    facts_group: Option<String>,
 
     /// Persistent transaction state and snapshot directory
     #[arg(long, global = true, default_value = "/var/lib/secure-profiled")]
@@ -195,11 +222,26 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
         color: ColorMode,
     },
+    /// Export static JSON security facts for FleetDM / osquery integration
+    ExportFacts {
+        /// Destination JSON path (default: /run/secure-profiled/facts.json)
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Print facts JSON to stdout instead of writing a file
+        #[arg(long)]
+        stdout: bool,
+        /// Skip writing when facts_export is disabled (used by systemd timer)
+        #[arg(long)]
+        if_enabled: bool,
+    },
     /// Apply a security profile (defaults to profile's rollback_timeout if --timeout is omitted)
     Apply {
         profile: String,
         #[arg(long)]
         timeout: Option<u64>,
+        /// Idempotent orchestrator mode: skip if already active with 0 drift, otherwise apply, run health checks, and confirm immediately
+        #[arg(long)]
+        auto_confirm: bool,
     },
     /// Confirm the currently pending profile transaction
     Confirm {
@@ -272,6 +314,57 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Interactive (or --non-interactive) step-by-step wizard to create, probe, save, and sign a custom profile
+    Wizard {
+        /// Profile name (prompted interactively if omitted)
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional profile description
+        #[arg(long)]
+        description: Option<String>,
+        /// Target host role (server, workstation)
+        #[arg(long, value_enum)]
+        role: Option<AdvisorRole>,
+        /// Parent profile to inherit from (e.g. base, cis-workstation-l1, cis-server-l1)
+        #[arg(long)]
+        inherits: Option<String>,
+        /// Override firewalld default_zone (e.g. drop, public, home)
+        #[arg(long)]
+        zone: Option<String>,
+        /// Comma-separated list of firewalld services to open (e.g. ssh,http,https)
+        #[arg(long)]
+        services: Option<String>,
+        /// Enable container/Podman/Flatpak user namespaces & loose rp_filter
+        #[arg(long)]
+        containers: Option<bool>,
+        /// Enable passive UEFI Secure Boot check ([meta] check_secure_boot)
+        #[arg(long)]
+        secure_boot: Option<bool>,
+        /// Comma-separated systemd service units to harden (e.g. nginx.service,cups.service)
+        #[arg(long)]
+        units: Option<String>,
+        /// Hardening strictness for selected units (balanced, strict)
+        #[arg(long, value_enum, default_value_t = AdvisorStrictness::Balanced)]
+        strictness: AdvisorStrictness,
+        /// Run live /run sandbox probing on selected units before saving
+        #[arg(long)]
+        probe_units: bool,
+        /// Optional health-check command to run when --probe-units is enabled
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// Sign the created profile with /etc/secure-profiled/signing.key after saving
+        #[arg(long)]
+        sign: bool,
+        /// Custom output file path (defaults to /etc/secure-profiled/profiles/<name>.toml)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Run without interactive stdin prompts using provided flags and host-detected defaults
+        #[arg(long)]
+        non_interactive: bool,
+        /// Output wizard report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate shell tab-completion scripts (bash, zsh, fish) with dynamic profile names
     Completions {
         /// Target shell (bash, zsh, fish)
@@ -283,6 +376,20 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let facts_mode = parse_facts_mode(&cli.facts_mode)?;
+    let facts_group = match cli.facts_group {
+        Some(g) => {
+            let trimmed = g.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                validate_facts_group_name(trimmed)?;
+                Some(trimmed.to_string())
+            }
+        }
+        None => default_facts_group(),
+    };
+
     let cfg = AppConfig {
         profiles_dir: cli.profiles_dir,
         etc_profiles_dir: cli.etc_profiles_dir,
@@ -290,6 +397,9 @@ async fn main() -> Result<()> {
         trusted_keys_dir: cli.trusted_keys_dir,
         vendor_trusted_keys_dir: cli.vendor_trusted_keys_dir,
         signature_policy: cli.signature_policy,
+        facts_export: cli.facts_export,
+        facts_mode,
+        facts_group,
         state_dir: cli.state_dir,
         run_root: cli.run_root,
         etc_root: cli.etc_root,
@@ -477,6 +587,50 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::Wizard {
+        name,
+        description,
+        role,
+        inherits,
+        zone,
+        services,
+        containers,
+        secure_boot,
+        units,
+        strictness,
+        probe_units,
+        test_cmd,
+        sign,
+        out,
+        non_interactive,
+        json,
+    } = &cli.command
+    {
+        return run_wizard(
+            &cfg,
+            cli.offline,
+            WizardCliArgs {
+                name: name.clone(),
+                description: description.clone(),
+                role: *role,
+                inherits: inherits.clone(),
+                zone: zone.clone(),
+                services: services.clone(),
+                containers: *containers,
+                secure_boot: *secure_boot,
+                units: units.clone(),
+                strictness: *strictness,
+                probe_units: *probe_units,
+                test_cmd: test_cmd.clone(),
+                sign: *sign,
+                out: out.clone(),
+                non_interactive: *non_interactive,
+                json: *json,
+            },
+        )
+        .await;
+    }
+
     if let Commands::Completions { shell } = &cli.command {
         print_completions(*shell);
         return Ok(());
@@ -519,6 +673,42 @@ async fn main() -> Result<()> {
 
     if let Commands::Doctor { json } = &cli.command {
         return run_doctor(&cfg, cli.offline, *json).await;
+    }
+
+    if let Commands::ExportFacts {
+        output,
+        stdout,
+        if_enabled,
+    } = &cli.command
+    {
+        let mgr = build_tx_manager(&cfg);
+        if *stdout {
+            let facts = collect_host_facts(&cfg, &mgr).await?;
+            println!("{}", serde_json::to_string_pretty(&facts)?);
+        } else {
+            let out_path = output
+                .clone()
+                .unwrap_or_else(|| default_facts_path(&cfg.run_root));
+            if *if_enabled && !cfg.facts_export {
+                remove_stale_facts_file(&out_path);
+                return Ok(());
+            }
+            if let Err(e) = export_host_facts_file(&cfg, &mgr, &out_path).await {
+                if e.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::PermissionDenied)
+                }) {
+                    bail!(
+                        "Permission denied writing {}: run with sudo ('sudo secureprofilectl export-facts'), pass '--stdout', or specify '--output <path>'",
+                        out_path.display()
+                    );
+                }
+                return Err(e);
+            }
+            println!("Exported host security facts to {}", out_path.display());
+        }
+        return Ok(());
     }
 
     if let Commands::Posture {
@@ -572,7 +762,11 @@ async fn main() -> Result<()> {
             let raw = proxy.audit().await?;
             print_audit(&raw, json, quiet)?;
         }
-        Commands::Apply { profile, timeout } => {
+        Commands::Apply {
+            profile,
+            timeout,
+            auto_confirm,
+        } => {
             let status_raw = proxy.get_status().await?;
             let daemon_state: ActiveState = serde_json::from_str(&status_raw)?;
             let daemon_pol = daemon_state
@@ -590,14 +784,39 @@ async fn main() -> Result<()> {
                     daemon_pol
                 );
             }
+            if auto_confirm
+                && daemon_state.pending_transaction.is_none()
+                && !daemon_state.recovery_required
+                && daemon_state.active_profile.as_deref() == Some(profile.as_str())
+            {
+                if let Ok(audit_raw) = proxy.audit().await {
+                    if let Ok(items) = serde_json::from_str::<Vec<AuditItem>>(&audit_raw) {
+                        if items.iter().all(|i| i.status != AuditStatus::Drift) {
+                            println!(
+                                "Profile '{}' is already active and compliant (0 drift); no changes applied.",
+                                profile
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let tx_id = proxy.apply_profile(&profile, timeout.unwrap_or(0)).await?;
-            println!(
-                "Applied runtime profile '{}' (transaction: {})",
-                profile, tx_id
-            );
-            println!(
-                "Run 'secureprofilectl confirm' before the rollback timer expires to persist to /etc."
-            );
+            if auto_confirm {
+                let active = proxy.confirm(&tx_id).await?;
+                println!(
+                    "Applied and auto-confirmed profile '{}' (transaction: {}) -> persisted to /etc.",
+                    active, tx_id
+                );
+            } else {
+                println!(
+                    "Applied runtime profile '{}' (transaction: {})",
+                    profile, tx_id
+                );
+                println!(
+                    "Run 'secureprofilectl confirm' before the rollback timer expires to persist to /etc."
+                );
+            }
         }
         Commands::Confirm { transaction } => {
             let active = proxy.confirm(&transaction).await?;
@@ -609,6 +828,7 @@ async fn main() -> Result<()> {
         }
         Commands::Lint { .. }
         | Commands::Doctor { .. }
+        | Commands::ExportFacts { .. }
         | Commands::SupportBundle { .. }
         | Commands::Posture { .. }
         | Commands::Keygen { .. }
@@ -616,6 +836,7 @@ async fn main() -> Result<()> {
         | Commands::Verify { .. }
         | Commands::AnalyzeUnit { .. }
         | Commands::SuggestProfile { .. }
+        | Commands::Wizard { .. }
         | Commands::Completions { .. } => {
             unreachable!()
         }
@@ -1013,16 +1234,60 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             let items = mgr.audit(&prof).await?;
             print_audit(&serde_json::to_string_pretty(&items)?, json, quiet)?;
         }
-        Commands::Apply { profile, timeout } => {
+        Commands::Apply {
+            profile,
+            timeout,
+            auto_confirm,
+        } => {
             let (prof, canonical, sha256) = loader.load_resolved(&profile)?;
+            if auto_confirm {
+                if let Ok(state) = mgr.load_state() {
+                    if state.pending_transaction.is_none()
+                        && !state.recovery_required
+                        && state.active_profile.as_deref() == Some(profile.as_str())
+                    {
+                        if let Ok(items) = mgr.audit(&prof).await {
+                            if items.iter().all(|i| i.status != AuditStatus::Drift) {
+                                let facts_out = default_facts_path(&cfg.run_root);
+                                if cfg.facts_export {
+                                    export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
+                                } else {
+                                    remove_stale_facts_file(&facts_out);
+                                }
+                                println!(
+                                    "Profile '{}' is already active and compliant (0 drift); no changes applied.",
+                                    profile
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
             let actor = AuditActor::current_process("offline-cli");
             let pending = mgr
                 .begin_apply_with_actor(&prof, &canonical, sha256, timeout, &actor)
                 .await?;
-            println!(
-                "Applied offline runtime profile '{}' (tx: {})",
-                profile, pending.transaction_id
-            );
+            if auto_confirm {
+                let active = mgr
+                    .confirm_with_actor(Some(&pending.transaction_id), &actor)
+                    .await?;
+                let facts_out = default_facts_path(&cfg.run_root);
+                if cfg.facts_export {
+                    export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
+                } else {
+                    remove_stale_facts_file(&facts_out);
+                }
+                println!(
+                    "Applied and auto-confirmed offline profile '{}' (tx: {}) -> persisted to /etc.",
+                    active, pending.transaction_id
+                );
+            } else {
+                println!(
+                    "Applied offline runtime profile '{}' (tx: {})",
+                    profile, pending.transaction_id
+                );
+            }
         }
         Commands::Confirm { transaction } => {
             let expected = if transaction.is_empty() {
@@ -1032,6 +1297,12 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             };
             let actor = AuditActor::current_process("offline-cli");
             let active = mgr.confirm_with_actor(expected, &actor).await?;
+            let facts_out = default_facts_path(&cfg.run_root);
+            if cfg.facts_export {
+                export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
+            } else {
+                remove_stale_facts_file(&facts_out);
+            }
             println!("Confirmed offline. Active profile: {}", active);
         }
         Commands::Rollback { transaction } => {
@@ -1047,10 +1318,17 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             };
             let actor = AuditActor::current_process(source);
             let tx_id = mgr.rollback_with_actor(expected, &actor).await?;
+            let facts_out = default_facts_path(&cfg.run_root);
+            if cfg.facts_export {
+                export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
+            } else {
+                remove_stale_facts_file(&facts_out);
+            }
             println!("Rolled back offline transaction: {}", tx_id);
         }
         Commands::Lint { .. }
         | Commands::Doctor { .. }
+        | Commands::ExportFacts { .. }
         | Commands::SupportBundle { .. }
         | Commands::Posture { .. }
         | Commands::Keygen { .. }
@@ -1058,6 +1336,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
         | Commands::Verify { .. }
         | Commands::AnalyzeUnit { .. }
         | Commands::SuggestProfile { .. }
+        | Commands::Wizard { .. }
         | Commands::Completions { .. } => {
             unreachable!()
         }
@@ -1516,6 +1795,425 @@ fn pack_support_bundle_archive(
             out_path.display()
         )
     })?;
+    Ok(())
+}
+
+struct WizardCliArgs {
+    name: Option<String>,
+    description: Option<String>,
+    role: Option<AdvisorRole>,
+    inherits: Option<String>,
+    zone: Option<String>,
+    services: Option<String>,
+    containers: Option<bool>,
+    secure_boot: Option<bool>,
+    units: Option<String>,
+    strictness: AdvisorStrictness,
+    probe_units: bool,
+    test_cmd: Option<String>,
+    sign: bool,
+    out: Option<PathBuf>,
+    non_interactive: bool,
+    json: bool,
+}
+
+fn prompt_line(prompt: &str, default_val: &str) -> Result<String> {
+    use std::io::Write;
+    if default_val.is_empty() {
+        eprint!("{}: ", prompt);
+    } else {
+        eprint!("{} [{}]: ", prompt, default_val);
+    }
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        Ok(default_val.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+    let hint = if default_yes { "Y/n" } else { "y/N" };
+    let ans = prompt_line(&format!("{} ({})", prompt, hint), "")?;
+    if ans.is_empty() {
+        return Ok(default_yes);
+    }
+    match ans.to_ascii_lowercase().as_str() {
+        "y" | "yes" | "1" | "true" => Ok(true),
+        "n" | "no" | "0" | "false" => Ok(false),
+        _ => Ok(default_yes),
+    }
+}
+
+async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Result<()> {
+    let paths = SystemPaths::live(
+        cfg.state_dir.clone(),
+        cfg.run_root.clone(),
+        cfg.etc_root.clone(),
+        cfg.dry_run_mode,
+    );
+    let loader = build_loader(cfg);
+    let available_profiles = loader.list_profiles().unwrap_or_default();
+    let caps = SystemCapabilities::probe(cfg).await;
+    let installed_units = detect_installed_wizard_units(&cfg.etc_root);
+
+    let detected_desktop = installed_units.iter().any(|u| {
+        matches!(
+            u.as_str(),
+            "cups.service" | "avahi-daemon.service" | "bluetooth.service"
+        )
+    });
+    let default_role = args.role.unwrap_or(if detected_desktop {
+        AdvisorRole::Workstation
+    } else {
+        AdvisorRole::Server
+    });
+
+    let interactive = !args.non_interactive && std::io::stdin().is_terminal();
+
+    if interactive {
+        eprintln!("=== secure-profiled Interactive Profile Creation Wizard ===");
+        eprintln!(
+            "Host scan: kernel {}, SELinux={}, SecureBoot={:?}, firewalld={}, resolved={}",
+            caps.kernel_release,
+            caps.selinux.status,
+            caps.boot.secure_boot,
+            caps.firewalld.available,
+            caps.resolved.available
+        );
+        if !available_profiles.is_empty() {
+            eprintln!(
+                "Available parent profiles: {}",
+                available_profiles.join(", ")
+            );
+        }
+        eprintln!();
+    }
+
+    let default_name = args.name.clone().unwrap_or_else(|| match default_role {
+        AdvisorRole::Server => "custom-server".to_string(),
+        AdvisorRole::Workstation => "custom-workstation".to_string(),
+    });
+    let profile_name = if interactive && args.name.is_none() {
+        prompt_line("1. Profile name ([a-zA-Z0-9_-])", &default_name)?
+    } else {
+        default_name
+    };
+    secure_profiled::profile::ProfileLoader::validate_profile_name(&profile_name)?;
+
+    let role = if interactive && args.role.is_none() {
+        let def_str = match default_role {
+            AdvisorRole::Server => "server",
+            AdvisorRole::Workstation => "workstation",
+        };
+        let ans = prompt_line("2. Target host role (server/workstation)", def_str)?;
+        match ans.trim().to_ascii_lowercase().as_str() {
+            "workstation" | "desktop" | "w" => AdvisorRole::Workstation,
+            _ => AdvisorRole::Server,
+        }
+    } else {
+        default_role
+    };
+
+    let default_inherits = args.inherits.clone().unwrap_or_else(|| match role {
+        AdvisorRole::Server => {
+            if available_profiles.iter().any(|p| p == "cis-server-l1") {
+                "cis-server-l1".to_string()
+            } else {
+                "base".to_string()
+            }
+        }
+        AdvisorRole::Workstation => {
+            if available_profiles.iter().any(|p| p == "cis-workstation-l1") {
+                "cis-workstation-l1".to_string()
+            } else {
+                "base".to_string()
+            }
+        }
+    });
+    let inherits = if interactive && args.inherits.is_none() {
+        prompt_line("3. Parent profile to inherit from", &default_inherits)?
+    } else {
+        default_inherits
+    };
+
+    let description = if interactive && args.description.is_none() {
+        let def_desc = format!("Custom {:?} profile created by wizard", role);
+        let ans = prompt_line("4. Description", &def_desc)?;
+        Some(ans)
+    } else {
+        args.description
+    };
+
+    // Baseline host suggestion for zone & open_services defaults
+    let baseline = suggest_profile(cfg, &paths, &profile_name, role, &inherits).await?;
+    let baseline_prof: secure_profiled::profile::Profile =
+        toml::from_str(&baseline.rendered_profile_toml)?;
+
+    let default_zone = args.zone.clone().unwrap_or_else(|| {
+        baseline_prof
+            .network
+            .firewall
+            .default_zone
+            .clone()
+            .unwrap_or_else(|| {
+                if role == AdvisorRole::Server {
+                    "drop".to_string()
+                } else {
+                    "public".to_string()
+                }
+            })
+    });
+    let firewall_zone = if interactive && args.zone.is_none() {
+        Some(prompt_line("5. Default firewalld zone", &default_zone)?)
+    } else {
+        args.zone
+    };
+
+    let default_svcs_csv = args
+        .services
+        .clone()
+        .unwrap_or_else(|| baseline_prof.network.firewall.open_services.join(","));
+    let services_csv = if interactive && args.services.is_none() {
+        prompt_line(
+            "6. Open firewalld services (comma-separated, empty for inherited)",
+            &default_svcs_csv,
+        )?
+    } else {
+        default_svcs_csv
+    };
+    let open_services: Option<Vec<String>> = if services_csv.trim().is_empty() {
+        Some(Vec::new())
+    } else {
+        Some(
+            services_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+    };
+
+    let default_containers = args.containers.unwrap_or(role == AdvisorRole::Workstation);
+    let containers_or_flatpak = if interactive && args.containers.is_none() {
+        Some(prompt_yes_no(
+            "7. Allow rootless containers (Podman/Docker), Flatpak, or Steam namespaces?",
+            default_containers,
+        )?)
+    } else {
+        args.containers
+    };
+
+    let default_sb = args
+        .secure_boot
+        .unwrap_or(role == AdvisorRole::Server && caps.boot.secure_boot == Some(true));
+    let check_secure_boot = if interactive && args.secure_boot.is_none() {
+        Some(prompt_yes_no(
+            "8. Audit UEFI Secure Boot enabled (check_secure_boot)?",
+            default_sb,
+        )?)
+    } else {
+        args.secure_boot
+    };
+
+    let normalize_unit_item = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.contains('.') || t.starts_with('@') {
+            t.to_string()
+        } else {
+            format!("{}.service", t)
+        }
+    };
+
+    let mut harden_units: Vec<String> = if let Some(u_csv) = &args.units {
+        u_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_unit_item)
+            .collect()
+    } else if interactive && !installed_units.is_empty() {
+        let mut active_candidates = Vec::new();
+        let mut inactive_candidates = Vec::new();
+        for u in &installed_units {
+            if paths.ops.is_unit_active(u).await {
+                active_candidates.push(u.clone());
+            } else {
+                inactive_candidates.push(u.clone());
+            }
+        }
+        if !active_candidates.is_empty() {
+            eprintln!(
+                "Detected active candidate services: {}",
+                active_candidates.join(", ")
+            );
+        }
+        if !inactive_candidates.is_empty() {
+            eprintln!(
+                "Detected inactive candidate services (static analysis only): {}",
+                inactive_candidates.join(", ")
+            );
+        }
+        let default_units = if active_candidates.is_empty() {
+            "none".to_string()
+        } else {
+            active_candidates.join(",")
+        };
+        let ans = prompt_line(
+            "9. Services to sandbox (comma-separated, or 'none')",
+            &default_units,
+        )?;
+        if ans.eq_ignore_ascii_case("none") || ans.trim().is_empty() {
+            Vec::new()
+        } else {
+            ans.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_unit_item)
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    harden_units.dedup();
+
+    let probe_units = if interactive && !harden_units.is_empty() && !args.probe_units {
+        prompt_yes_no(
+            "10. Run live /run sandbox probe on selected units to verify compatibility?",
+            !cfg.dry_run_mode,
+        )?
+    } else {
+        args.probe_units
+    };
+
+    let spec = WizardSpec {
+        name: profile_name.clone(),
+        description,
+        role,
+        inherits,
+        firewall_zone,
+        open_services,
+        dnssec: None,
+        dns_over_tls: None,
+        multicast_dns: None,
+        containers_or_flatpak,
+        check_secure_boot,
+        harden_units,
+        unit_strictness: args.strictness,
+        probe_units,
+        test_cmd: args.test_cmd,
+    };
+
+    let report = build_wizard_profile(cfg, &paths, &spec).await?;
+
+    let priv_key_path = PathBuf::from("/etc/secure-profiled/signing.key");
+    let key_accessible = if offline {
+        std::fs::File::open(&priv_key_path).is_ok()
+    } else {
+        priv_key_path.exists()
+    };
+    let should_sign = if args.sign {
+        true
+    } else if interactive && key_accessible {
+        prompt_yes_no(
+            "11. Sign generated profile with /etc/secure-profiled/signing.key?",
+            true,
+        )?
+    } else {
+        false
+    };
+
+    let target_path = args
+        .out
+        .unwrap_or_else(|| cfg.etc_profiles_dir.join(format!("{}.toml", profile_name)));
+
+    let saved_via_dbus = if !offline && target_path.parent() == Some(cfg.etc_profiles_dir.as_path())
+    {
+        let conn = if cfg.dry_run_mode {
+            Connection::session().await
+        } else {
+            Connection::system().await
+        };
+        if let Ok(c) = conn {
+            if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
+                match proxy
+                    .save_custom_profile(&profile_name, &report.rendered_profile_toml, should_sign)
+                    .await
+                {
+                    Ok(saved) => {
+                        if !args.json {
+                            eprintln!("Saved profile via daemon to {}", saved);
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Warning: D-Bus SaveCustomProfile failed ({}); falling back to direct file write.",
+                            e
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !saved_via_dbus {
+        if let Err(e) = secure_profiled::backends::atomic_write_synced(
+            &target_path,
+            &report.rendered_profile_toml,
+        ) {
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
+                    target_path.display()
+                )
+            });
+        }
+        if !cfg.dry_run_mode {
+            paths.ops.restorecon(&target_path).await;
+        }
+        let mut detail = format!("Saved {}", target_path.display());
+        if should_sign {
+            let target_sig =
+                detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
+            let sig_p = sign_profile_to_sig_path(&target_path, &priv_key_path, &target_sig)?;
+            detail.push_str(&format!(" (signed -> {})", sig_p.display()));
+        }
+        AuditLogger::new(cfg.state_dir.clone()).append(
+            &AuditActor::current_process("offline-cli"),
+            "wizard_save",
+            &profile_name,
+            None,
+            "success",
+            Some(detail),
+        );
+        if !args.json {
+            eprintln!("Saved profile to {}", target_path.display());
+        }
+    }
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for w in &report.warnings {
+            eprintln!("WARNING: {}", w);
+        }
+        for n in &report.notes {
+            eprintln!("INFO: {}", n);
+        }
+        println!("{}", report.rendered_profile_toml);
+    }
+
     Ok(())
 }
 

@@ -1,0 +1,773 @@
+use crate::advisor::{build_wizard_profile, WizardSpec};
+use crate::audit_log::AuditActor;
+use crate::backends::atomic_write_synced;
+use crate::backends::{AuditStatus, SystemPaths};
+use crate::capabilities::SystemCapabilities;
+use crate::facts::{default_facts_path, export_host_facts_file, remove_stale_facts_file};
+use crate::polkit::{check_bus_caller_authorized, resolve_bus_caller_actor};
+use crate::posture::evaluate_posture_report;
+use crate::profile::{Profile, ProfileLoader};
+use crate::signing::{
+    canonical_toml_within, detached_sig_target, generate_keypair, sig_path_for,
+    sign_profile_to_sig_path,
+};
+use crate::sys_ops::{LiveSystemOps, SystemOps};
+use crate::transaction::TransactionManager;
+use crate::AppConfig;
+use anyhow::Result;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{Mutex, RwLock};
+use tracing::warn;
+use zbus::message::Header;
+use zbus::object_server::SignalEmitter;
+use zbus::{fdo, interface, Connection};
+
+pub const OBJECT_PATH: &str = "/io/github/namar66/SecureProfile1";
+
+pub const POLKIT_ACTION_READ: &str = "io.github.namar66.SecureProfile1.read";
+pub const POLKIT_ACTION_APPLY: &str = "io.github.namar66.SecureProfile1.apply";
+pub const POLKIT_ACTION_CONFIRM: &str = "io.github.namar66.SecureProfile1.confirm";
+pub const POLKIT_ACTION_ROLLBACK: &str = "io.github.namar66.SecureProfile1.rollback";
+pub const POLKIT_ACTION_SIGN: &str = "io.github.namar66.SecureProfile1.sign";
+pub const POLKIT_ACTION_MANAGE_KEYS: &str = "io.github.namar66.SecureProfile1.manage-keys";
+
+const MANUAL_DRIFT_CHECK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub struct SecureProfileService {
+    conn: Arc<std::sync::OnceLock<Connection>>,
+    session_bus: bool,
+    cfg: AppConfig,
+    loader: ProfileLoader,
+    tx_manager: Arc<RwLock<TransactionManager>>,
+    last_drift_fingerprint: Arc<Mutex<Option<String>>>,
+    last_manual_drift_check: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+impl SecureProfileService {
+    pub fn new(
+        conn: Arc<std::sync::OnceLock<Connection>>,
+        session_bus: bool,
+        cfg: AppConfig,
+        loader: ProfileLoader,
+        tx_manager: Arc<RwLock<TransactionManager>>,
+    ) -> Self {
+        Self {
+            conn,
+            session_bus,
+            cfg,
+            loader,
+            tx_manager,
+            last_drift_fingerprint: Arc::new(Mutex::new(None)),
+            last_manual_drift_check: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn ensure_persistent_mutation_allowed(&self) -> Result<(), fdo::Error> {
+        if self.session_bus && self.cfg.etc_root == std::path::Path::new("/etc") {
+            return Err(fdo::Error::AccessDenied(
+                "Refusing persistent /etc write in --session-bus dry-run mode".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn sync_facts_file(&self) {
+        let facts_out = default_facts_path(&self.cfg.run_root);
+        if self.cfg.facts_export {
+            let mgr = self.tx_manager.read().await;
+            export_host_facts_file(&self.cfg, &mgr, &facts_out)
+                .await
+                .ok();
+        } else {
+            remove_stale_facts_file(&facts_out);
+        }
+    }
+
+    fn bus_conn(&self) -> Result<&Connection, fdo::Error> {
+        self.conn
+            .get()
+            .ok_or_else(|| fdo::Error::Failed("D-Bus connection not yet initialized".to_string()))
+    }
+
+    async fn caller_actor(&self, hdr: &Header<'_>) -> Result<AuditActor, fdo::Error> {
+        if let Some(conn) = self.conn.get() {
+            Ok(resolve_bus_caller_actor(conn, hdr.sender().map(|s| s.as_str()), "dbus").await)
+        } else if self.session_bus {
+            Ok(AuditActor::current_process("session-bus"))
+        } else {
+            Err(fdo::Error::Failed(
+                "D-Bus connection not yet initialized".to_string(),
+            ))
+        }
+    }
+
+    async fn emit_state_changed(&self) {
+        let Some(conn) = self.conn.get() else {
+            return;
+        };
+        if let Ok(iface_ref) = conn.object_server().interface::<_, Self>(OBJECT_PATH).await {
+            let emitter = iface_ref.signal_emitter();
+            let iface = iface_ref.get().await;
+            iface.active_profile_changed(emitter).await.ok();
+            iface.pending_transaction_id_changed(emitter).await.ok();
+        }
+    }
+
+    async fn emit_tx_event(&self, event: &str, profile_name: &str, tx_id: &str) {
+        let Some(conn) = self.conn.get() else {
+            return;
+        };
+        if let Ok(iface_ref) = conn.object_server().interface::<_, Self>(OBJECT_PATH).await {
+            let emitter = iface_ref.signal_emitter();
+            Self::transaction_event(emitter, event, profile_name, tx_id)
+                .await
+                .ok();
+        }
+    }
+
+    pub async fn check_runtime_drift_once(&self) -> Result<()> {
+        let (active_name, has_pending) = {
+            let mgr = self.tx_manager.read().await;
+            let st = mgr.load_state()?;
+            (st.active_profile, st.pending_transaction.is_some())
+        };
+        // Do not emit drift alerts while an unconfirmed runtime transaction is in progress
+        if has_pending {
+            return Ok(());
+        }
+        let Some(active) = active_name else {
+            return Ok(());
+        };
+        let (profile, _, _) = match self.loader.load_resolved(&active) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                self.sync_facts_file().await;
+                return Err(e);
+            }
+        };
+        let items = {
+            let mgr = self.tx_manager.read().await;
+            mgr.audit(&profile).await?
+        };
+        let drifted: Vec<_> = items
+            .into_iter()
+            .filter(|i| i.status == AuditStatus::Drift)
+            .collect();
+
+        if drifted.is_empty() {
+            let mut prev = self.last_drift_fingerprint.lock().await;
+            let was_drifted = prev.is_some();
+            if was_drifted {
+                *prev = None;
+            }
+            drop(prev);
+            if was_drifted {
+                self.emit_tx_event("drift_cleared", &active, "").await;
+                self.sync_facts_file().await;
+            }
+            return Ok(());
+        }
+
+        let mut keys: Vec<String> = drifted
+            .iter()
+            .map(|d| format!("{}:{}={}", d.subsystem, d.key, d.actual))
+            .collect();
+        keys.sort();
+        let fingerprint = format!("{}|{}", active, keys.join(";"));
+
+        let mut prev = self.last_drift_fingerprint.lock().await;
+        if prev.as_deref() == Some(fingerprint.as_str()) {
+            return Ok(());
+        }
+        *prev = Some(fingerprint);
+
+        let drift_count = u32::try_from(drifted.len()).unwrap_or(u32::MAX);
+        let summary_json = serde_json::to_string(&drifted)?;
+        self.tx_manager.write().await.audit_logger().append(
+            &AuditActor::system("drift-monitor"),
+            "drift_detected",
+            &active,
+            None,
+            "drift",
+            Some(format!(
+                "{} control(s) drifted: {}",
+                drift_count,
+                keys.join(", ")
+            )),
+        );
+        warn!(
+            profile = %active,
+            drift_count,
+            "Runtime configuration drift detected"
+        );
+        if let Some(conn) = self.conn.get() {
+            if let Ok(iface_ref) = conn.object_server().interface::<_, Self>(OBJECT_PATH).await {
+                let emitter = iface_ref.signal_emitter();
+                Self::drift_detected(emitter, &active, drift_count, &summary_json)
+                    .await
+                    .ok();
+            }
+        }
+        self.sync_facts_file().await;
+        Ok(())
+    }
+}
+
+#[interface(name = "io.github.namar66.SecureProfile1.Manager")]
+impl SecureProfileService {
+    #[zbus(property)]
+    async fn active_profile(&self) -> String {
+        let mgr = self.tx_manager.read().await;
+        mgr.load_state()
+            .ok()
+            .and_then(|s| s.active_profile)
+            .unwrap_or_default()
+    }
+
+    #[zbus(property)]
+    async fn pending_transaction_id(&self) -> String {
+        let mgr = self.tx_manager.read().await;
+        mgr.load_state()
+            .ok()
+            .and_then(|s| s.pending_transaction)
+            .map(|p| p.transaction_id)
+            .unwrap_or_default()
+    }
+
+    #[zbus(signal)]
+    async fn drift_detected(
+        emitter: &SignalEmitter<'_>,
+        profile_name: &str,
+        drift_count: u32,
+        drift_items_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn transaction_event(
+        emitter: &SignalEmitter<'_>,
+        event: &str,
+        profile_name: &str,
+        transaction_id: &str,
+    ) -> zbus::Result<()>;
+
+    pub async fn list_profiles(&self) -> fdo::Result<Vec<String>> {
+        self.loader
+            .list_profiles()
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn get_capabilities(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let caps = SystemCapabilities::probe(&self.cfg).await;
+        serde_json::to_string_pretty(&caps).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn get_status(&self) -> fdo::Result<String> {
+        let mgr = self.tx_manager.read().await;
+        let mut state = mgr
+            .load_state()
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        state.signature_policy = Some(self.cfg.signature_policy);
+        serde_json::to_string_pretty(&state).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn get_history(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        since_secs: u64,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let mgr = self.tx_manager.read().await;
+        let since_opt = if since_secs > 0 {
+            Some(since_secs)
+        } else {
+            None
+        };
+        let entries = mgr
+            .read_audit_history(since_opt)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string_pretty(&entries).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn get_posture(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let active_name = {
+            let mgr = self.tx_manager.read().await;
+            mgr.load_state().ok().and_then(|s| s.active_profile)
+        };
+        let active_profile = active_name
+            .as_deref()
+            .and_then(|name| self.loader.load_resolved(name).ok().map(|(p, _, _)| p));
+        let paths = SystemPaths::live(
+            self.cfg.state_dir.clone(),
+            self.cfg.run_root.clone(),
+            self.cfg.etc_root.clone(),
+            self.cfg.dry_run_mode,
+        );
+        let report = evaluate_posture_report(&paths, active_profile.as_ref())
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn diff(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let (profile, _, _) = self
+            .loader
+            .load_resolved(&profile_name)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let mgr = self.tx_manager.read().await;
+        let items = mgr
+            .diff(&profile)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string_pretty(&items).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn audit(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let mgr = self.tx_manager.read().await;
+        let state = mgr
+            .load_state()
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let Some(active) = state.active_profile else {
+            return Err(fdo::Error::Failed("No active profile to audit".to_string()));
+        };
+        let (profile, _, _) = self
+            .loader
+            .load_resolved(&active)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let items = mgr
+            .audit(&profile)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string_pretty(&items).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn trigger_drift_check(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<u32> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        {
+            let mut last = self.last_manual_drift_check.lock().await;
+            let now = std::time::Instant::now();
+            if let Some(prev) = *last {
+                if now.duration_since(prev) < MANUAL_DRIFT_CHECK_COOLDOWN {
+                    let has_drift = self.last_drift_fingerprint.lock().await.is_some();
+                    return Ok(u32::from(has_drift));
+                }
+            }
+            *last = Some(now);
+        }
+        self.check_runtime_drift_once()
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let has_drift = self.last_drift_fingerprint.lock().await.is_some();
+        Ok(u32::from(has_drift))
+    }
+
+    pub async fn generate_keypair(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        private_key_path: String,
+        public_key_path: String,
+    ) -> fdo::Result<String> {
+        self.ensure_persistent_mutation_allowed()?;
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_MANAGE_KEYS, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let default_priv_dir = self.cfg.etc_root.join("secure-profiled");
+        let priv_p = if private_key_path.is_empty() {
+            default_priv_dir.join("signing.key")
+        } else {
+            let p = PathBuf::from(private_key_path);
+            if p.parent() != Some(default_priv_dir.as_path()) {
+                return Err(fdo::Error::AccessDenied(format!(
+                    "Private key path over D-Bus must reside inside {}",
+                    default_priv_dir.display()
+                )));
+            }
+            p
+        };
+        let pub_p = if public_key_path.is_empty() {
+            self.cfg.trusted_keys_dir.join("local-admin.pub")
+        } else {
+            let p = PathBuf::from(public_key_path);
+            if p.parent() != Some(self.cfg.trusted_keys_dir.as_path()) {
+                return Err(fdo::Error::AccessDenied(format!(
+                    "Public key path over D-Bus must reside inside {}",
+                    self.cfg.trusted_keys_dir.display()
+                )));
+            }
+            p
+        };
+        let actor = self.caller_actor(&hdr).await?;
+        let fp =
+            generate_keypair(&priv_p, &pub_p).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        self.tx_manager.write().await.audit_logger().append(
+            &actor,
+            "keygen",
+            "<keys>",
+            None,
+            "success",
+            Some(format!("Generated keypair {}", fp)),
+        );
+        Ok(fp)
+    }
+
+    pub async fn sign_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_or_path: String,
+        private_key_path: String,
+    ) -> fdo::Result<String> {
+        self.ensure_persistent_mutation_allowed()?;
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_SIGN, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let candidate = PathBuf::from(&profile_or_path);
+        let toml_path = if candidate.is_absolute() && candidate.exists() {
+            let roots = [
+                self.cfg.etc_profiles_dir.as_path(),
+                self.cfg.profiles_dir.as_path(),
+            ];
+            canonical_toml_within(&candidate, &roots)
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?
+        } else {
+            self.loader
+                .find_profile_file_public(&profile_or_path)
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?
+        };
+        let default_priv_dir = self.cfg.etc_root.join("secure-profiled");
+        let priv_p = if private_key_path.is_empty() {
+            default_priv_dir.join("signing.key")
+        } else {
+            let p = PathBuf::from(private_key_path);
+            if p.parent() != Some(default_priv_dir.as_path()) {
+                return Err(fdo::Error::AccessDenied(format!(
+                    "Private key path over D-Bus must reside inside {}",
+                    default_priv_dir.display()
+                )));
+            }
+            p
+        };
+        let actor = self.caller_actor(&hdr).await?;
+        let target_sig =
+            detached_sig_target(&toml_path, &self.cfg.profiles_dir, &self.cfg.signatures_dir);
+        let sig_path = sign_profile_to_sig_path(&toml_path, &priv_p, &target_sig)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        self.tx_manager.write().await.audit_logger().append(
+            &actor,
+            "sign",
+            &profile_or_path,
+            None,
+            "success",
+            Some(format!("Signed -> {}", sig_path.display())),
+        );
+        Ok(sig_path.to_string_lossy().to_string())
+    }
+
+    pub async fn suggest_wizard_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        spec_json: String,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let spec: WizardSpec = serde_json::from_str(&spec_json)
+            .map_err(|e| fdo::Error::InvalidArgs(format!("Invalid wizard spec JSON: {}", e)))?;
+        if spec.test_cmd.is_some() {
+            return Err(fdo::Error::InvalidArgs(
+                "test_cmd is not accepted over D-Bus; use 'secureprofilectl --offline wizard'"
+                    .to_string(),
+            ));
+        }
+        if spec.probe_units && !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_APPLY, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let paths = SystemPaths::live(
+            self.cfg.state_dir.clone(),
+            self.cfg.run_root.clone(),
+            self.cfg.etc_root.clone(),
+            self.cfg.dry_run_mode,
+        );
+        let report = build_wizard_profile(&self.cfg, &paths, &spec)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn save_custom_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        toml_content: String,
+        sign_after_save: bool,
+    ) -> fdo::Result<String> {
+        self.ensure_persistent_mutation_allowed()?;
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_SIGN, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        if toml_content.len() > 256 * 1024 {
+            return Err(fdo::Error::InvalidArgs(
+                "Profile TOML exceeds maximum allowed size (256 KiB)".to_string(),
+            ));
+        }
+        ProfileLoader::validate_profile_name(&profile_name)
+            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        let parsed: Profile = toml::from_str(&toml_content)
+            .map_err(|e| fdo::Error::InvalidArgs(format!("Invalid profile TOML: {}", e)))?;
+        if parsed.meta.name != profile_name {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "Profile meta.name '{}' must match target profile name '{}'",
+                parsed.meta.name, profile_name
+            )));
+        }
+        // Validate the merged candidate profile (including inherited parent settings) before disk write
+        self.loader
+            .validate_candidate_profile(&profile_name, &toml_content)
+            .map_err(|e| {
+                fdo::Error::InvalidArgs(format!("Candidate profile failed validation: {}", e))
+            })?;
+
+        // A profile in /etc shadows a vendor profile of the same name. Refuse that so a
+        // `sign`-authorized caller cannot silently replace a curated baseline.
+        if self
+            .cfg
+            .profiles_dir
+            .join(format!("{}.toml", profile_name))
+            .exists()
+        {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
+                profile_name
+            )));
+        }
+
+        let actor = self.caller_actor(&hdr).await?;
+
+        let target_path = self
+            .cfg
+            .etc_profiles_dir
+            .join(format!("{}.toml", profile_name));
+        let mut signed_note = String::new();
+
+        {
+            let mgr = self.tx_manager.write().await;
+            let state = mgr.load_state().map_err(|e| {
+                fdo::Error::Failed(format!(
+                    "Refusing to save profile because transaction state cannot be verified: {}",
+                    e
+                ))
+            })?;
+            // Overwriting any layer of the active or pending profile's inheritance chain
+            // would change what is currently enforced, not just a stored file.
+            let mut protected: Vec<String> = Vec::new();
+            if let Some(active) = state.active_profile.as_deref() {
+                protected.extend(self.loader.inheritance_chain(active));
+            }
+            if let Some(pending) = state.pending_transaction.as_ref() {
+                protected.extend(self.loader.inheritance_chain(&pending.target_profile));
+            }
+            if protected.iter().any(|n| n == &profile_name) {
+                return Err(fdo::Error::Failed(format!(
+                    "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
+                    profile_name
+                )));
+            }
+
+            atomic_write_synced(&target_path, &toml_content)
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+
+            if !self.cfg.dry_run_mode {
+                LiveSystemOps.restorecon(&target_path).await;
+            }
+
+            if sign_after_save {
+                let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
+                let target_sig = detached_sig_target(
+                    &target_path,
+                    &self.cfg.profiles_dir,
+                    &self.cfg.signatures_dir,
+                );
+                let sig_path = sign_profile_to_sig_path(&target_path, &priv_p, &target_sig)
+                    .map_err(|e| {
+                        fdo::Error::Failed(format!("Profile saved, but signing failed: {}", e))
+                    })?;
+                signed_note = format!(" (signed -> {})", sig_path.display());
+            } else {
+                let stale_sig = sig_path_for(&target_path);
+                if stale_sig.exists() {
+                    std::fs::remove_file(&stale_sig).ok();
+                }
+            }
+
+            mgr.audit_logger().append(
+                &actor,
+                "wizard_save",
+                &profile_name,
+                None,
+                "success",
+                Some(format!("Saved {}{}", target_path.display(), signed_note)),
+            );
+        }
+
+        self.emit_tx_event("profile_saved", &profile_name, "").await;
+        Ok(target_path.to_string_lossy().to_string())
+    }
+
+    pub async fn apply_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        timeout_secs: u64,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_APPLY, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+
+        let (profile, canonical_toml, sha256) = self
+            .loader
+            .load_resolved(&profile_name)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+
+        let timeout_opt = if timeout_secs > 0 {
+            Some(timeout_secs)
+        } else {
+            None
+        };
+
+        let actor = self.caller_actor(&hdr).await?;
+        let result = {
+            let mgr = self.tx_manager.write().await;
+            mgr.begin_apply_with_actor(&profile, &canonical_toml, sha256, timeout_opt, &actor)
+                .await
+        };
+
+        self.emit_state_changed().await;
+
+        let pending = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        self.emit_tx_event("applied", &profile_name, &pending.transaction_id)
+            .await;
+        Ok(pending.transaction_id)
+    }
+
+    pub async fn confirm(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        expected_tx_id: String,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_CONFIRM, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+
+        let expected = if expected_tx_id.is_empty() {
+            None
+        } else {
+            Some(expected_tx_id.as_str())
+        };
+
+        let actor = self.caller_actor(&hdr).await?;
+        let result = {
+            let mgr = self.tx_manager.write().await;
+            mgr.confirm_with_actor(expected, &actor).await
+        };
+
+        let active = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        *self.last_drift_fingerprint.lock().await = None;
+        self.emit_state_changed().await;
+
+        self.sync_facts_file().await;
+        self.emit_tx_event("confirmed", &active, &expected_tx_id)
+            .await;
+        Ok(active)
+    }
+
+    pub async fn rollback(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        expected_tx_id: String,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_ROLLBACK, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+
+        let expected = if expected_tx_id.is_empty() {
+            None
+        } else {
+            Some(expected_tx_id.as_str())
+        };
+
+        let actor = self.caller_actor(&hdr).await?;
+        let result = {
+            let mgr = self.tx_manager.write().await;
+            mgr.rollback_with_actor(expected, &actor).await
+        };
+
+        let tx_id = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        *self.last_drift_fingerprint.lock().await = None;
+        self.emit_state_changed().await;
+
+        self.sync_facts_file().await;
+        self.emit_tx_event("rolled_back", "", &tx_id).await;
+        Ok(tx_id)
+    }
+}

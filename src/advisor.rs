@@ -17,18 +17,20 @@ use tracing::{info, warn};
 
 const PROBE_DROPIN_NAME: &str = "90-secure-profiled-probe.conf";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AdvisorStrictness {
     /// Low-risk sandboxing directives unlikely to break standard system daemons.
+    #[default]
     Balanced,
     /// Stricter sandboxing including ProtectSystem="strict", ProtectHome="yes", and PrivateDevices.
     Strict,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AdvisorRole {
+    #[default]
     Server,
     Workstation,
 }
@@ -493,7 +495,9 @@ async fn evaluate_unit_health(
     }
 
     let state_ok = if unit_type == "oneshot" {
-        active == "active" && matches!(sub, "exited" | "running") && result == "success"
+        ((active == "active" && matches!(sub, "exited" | "running"))
+            || (active == "inactive" && sub == "dead"))
+            && result == "success"
     } else {
         active == "active" && matches!(sub, "running" | "listening")
     };
@@ -722,6 +726,10 @@ pub async fn analyze_unit(
             impl Drop for ProbeDropinGuard {
                 fn drop(&mut self) {
                     if self.armed && self.probe_path.exists() {
+                        warn!(
+                            path = %self.probe_path.display(),
+                            "Removed leftover temporary probe drop-in during early exit; run 'systemctl daemon-reload' if needed"
+                        );
                         fs::remove_file(&self.probe_path).ok();
                         if let Some(parent) = self.probe_path.parent() {
                             fs::remove_dir(parent).ok();
@@ -1058,6 +1066,7 @@ pub async fn suggest_profile(
             inherits: Some(inherits.to_string()),
             rollback_timeout: if role == AdvisorRole::Server { 60 } else { 30 },
             check_selinux_enforcing: caps.selinux.status == "enforcing",
+            check_secure_boot: role == AdvisorRole::Server && caps.boot.secure_boot == Some(true),
         },
         network: NetworkConfig {
             firewall: FirewallConfig {
@@ -1100,6 +1109,291 @@ pub async fn suggest_profile(
         inherits: inherits.to_string(),
         warnings,
         notes,
+        rendered_profile_toml,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WizardSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub role: AdvisorRole,
+    pub inherits: String,
+    #[serde(default)]
+    pub firewall_zone: Option<String>,
+    #[serde(default)]
+    pub open_services: Option<Vec<String>>,
+    #[serde(default)]
+    pub dnssec: Option<String>,
+    #[serde(default)]
+    pub dns_over_tls: Option<String>,
+    #[serde(default)]
+    pub multicast_dns: Option<String>,
+    #[serde(default)]
+    pub containers_or_flatpak: Option<bool>,
+    #[serde(default)]
+    pub check_secure_boot: Option<bool>,
+    #[serde(default)]
+    pub harden_units: Vec<String>,
+    #[serde(default)]
+    pub unit_strictness: AdvisorStrictness,
+    #[serde(default)]
+    pub probe_units: bool,
+    #[serde(default)]
+    pub test_cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WizardBuildReport {
+    pub name: String,
+    pub role: AdvisorRole,
+    pub inherits: String,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+    pub unit_reports: Vec<UnitAdviceReport>,
+    pub rendered_profile_toml: String,
+}
+
+const CANDIDATE_WIZARD_UNITS: &[&str] = &[
+    "nginx.service",
+    "httpd.service",
+    "apache2.service",
+    "caddy.service",
+    "postgresql.service",
+    "mariadb.service",
+    "redis.service",
+    "valkey.service",
+    "cups.service",
+    "avahi-daemon.service",
+    "bluetooth.service",
+];
+
+pub fn detect_installed_wizard_units(etc_root: &std::path::Path) -> Vec<String> {
+    CANDIDATE_WIZARD_UNITS
+        .iter()
+        .filter(|u| crate::profile::unit_file_exists(u, etc_root))
+        .map(|u| (*u).to_string())
+        .collect()
+}
+
+pub async fn build_wizard_profile(
+    cfg: &AppConfig,
+    paths: &SystemPaths,
+    spec: &WizardSpec,
+) -> Result<WizardBuildReport> {
+    crate::profile::ProfileLoader::validate_profile_name(&spec.name)?;
+    let base_suggestion =
+        suggest_profile(cfg, paths, &spec.name, spec.role, &spec.inherits).await?;
+    let mut profile: Profile = toml::from_str(&base_suggestion.rendered_profile_toml)?;
+
+    let mut warnings = base_suggestion.warnings;
+    let mut notes = base_suggestion.notes;
+
+    if let Some(desc) = &spec.description {
+        let trimmed = desc.trim();
+        if !trimmed.is_empty() {
+            profile.meta.description = trimmed.to_string();
+        }
+    }
+
+    let parent_prof = build_loader(cfg)
+        .load_resolved(&spec.inherits)
+        .ok()
+        .map(|(p, _, _)| p);
+
+    if let Some(zone) = &spec.firewall_zone {
+        let z = zone.trim();
+        if !z.is_empty() {
+            if parent_prof
+                .as_ref()
+                .and_then(|p| p.network.firewall.default_zone.as_deref())
+                == Some(z)
+            {
+                profile.network.firewall.default_zone = None;
+            } else {
+                profile.network.firewall.default_zone = Some(z.to_string());
+            }
+        }
+    }
+
+    if let Some(svcs) = &spec.open_services {
+        let mut deduped: Vec<String> = Vec::new();
+        for s in svcs {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !deduped.contains(&trimmed.to_string()) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        profile.network.firewall.open_services = deduped;
+    }
+
+    if let Some(dnssec) = &spec.dnssec {
+        let v = dnssec.trim();
+        if !v.is_empty() {
+            profile.network.resolved.dnssec = Some(v.to_string());
+        }
+    }
+    if let Some(dot) = &spec.dns_over_tls {
+        let v = dot.trim();
+        if !v.is_empty() {
+            profile.network.resolved.dns_over_tls = Some(v.to_string());
+        }
+    }
+    if let Some(mdns) = &spec.multicast_dns {
+        let v = mdns.trim();
+        if !v.is_empty() {
+            profile.network.resolved.multicast_dns = Some(v.to_string());
+        }
+    }
+
+    if let Some(allow_containers) = spec.containers_or_flatpak {
+        if allow_containers {
+            profile.kernel.sysctl.insert(
+                "user.max_user_namespaces".to_string(),
+                SysctlRule::Min { min: 15000 },
+            );
+            profile.kernel.sysctl.insert(
+                "net.ipv4.conf.all.rp_filter".to_string(),
+                SysctlRule::ExactInt(2),
+            );
+            profile.kernel.sysctl.insert(
+                "net.ipv4.conf.default.rp_filter".to_string(),
+                SysctlRule::ExactInt(2),
+            );
+            profile.rationale.insert(
+                "user.max_user_namespaces".to_string(),
+                "Enabled by wizard for rootless containers (Podman/Docker), Flatpak, or Steam sandboxes"
+                    .to_string(),
+            );
+            profile.rationale.insert(
+                "net.ipv4.conf.all.rp_filter".to_string(),
+                "Loose rp_filter (2) avoids packet drops on container bridge and VPN interfaces"
+                    .to_string(),
+            );
+            notes.push("Configured user namespaces (>= 15000) and loose rp_filter (2) for containers/Flatpak.".to_string());
+        } else if spec.role == AdvisorRole::Server {
+            profile.kernel.sysctl.insert(
+                "user.max_user_namespaces".to_string(),
+                SysctlRule::Max { max: 64 },
+            );
+            profile.rationale.insert(
+                "user.max_user_namespaces".to_string(),
+                "Caps user namespaces at 64 so systemd PrivateUsers=yes system daemons keep working"
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Some(sb) = spec.check_secure_boot {
+        profile.meta.check_secure_boot = sb;
+    }
+
+    // Deduplicate sysctl and resolved fields against inherited parent profile
+    if let Some(ref parent) = parent_prof {
+        profile
+            .kernel
+            .sysctl
+            .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
+        profile
+            .rationale
+            .retain(|k, _| !k.contains('.') || profile.kernel.sysctl.contains_key(k));
+        if profile.network.resolved.dnssec == parent.network.resolved.dnssec {
+            profile.network.resolved.dnssec = None;
+        }
+        if profile.network.resolved.dns_over_tls == parent.network.resolved.dns_over_tls {
+            profile.network.resolved.dns_over_tls = None;
+        }
+        if profile.network.resolved.llmnr == parent.network.resolved.llmnr {
+            profile.network.resolved.llmnr = None;
+        }
+        if profile.network.resolved.multicast_dns == parent.network.resolved.multicast_dns {
+            profile.network.resolved.multicast_dns = None;
+        }
+    }
+
+    let mut unit_reports = Vec::new();
+
+    for raw_unit in &spec.harden_units {
+        let trimmed = raw_unit.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = if trimmed.contains('.') || trimmed.starts_with('@') {
+            trimmed.to_string()
+        } else {
+            format!("{}.service", trimmed)
+        };
+        let unit = normalized.as_str();
+
+        let mut unit_probe = spec.probe_units;
+        if unit_probe && !paths.dry_run_mode && !paths.ops.is_unit_active(unit).await {
+            warnings.push(format!(
+                "Skipping live --probe on '{}' because unit is inactive; using static systemd-analyze recommendations.",
+                unit
+            ));
+            unit_probe = false;
+        }
+        let probe_opts = UnitProbeOptions {
+            run_probe: unit_probe,
+            settle_millis: 1000,
+            test_cmd: spec.test_cmd.clone(),
+        };
+        let u_rep = analyze_unit(paths, unit, spec.unit_strictness, &probe_opts).await?;
+        warnings.extend(u_rep.warnings.clone());
+        if u_rep.recommend_leave_untouched {
+            notes.push(format!(
+                "Left '{}' untouched (already strongly sandboxed, exposure {:.1}/10.0).",
+                unit, u_rep.overall_exposure
+            ));
+            unit_reports.push(u_rep);
+            continue;
+        }
+
+        let mut accepted_directives = BTreeMap::new();
+        for s in &u_rep.suggestions {
+            if !matches!(s.probe_status, Some(ProbeOutcome::FailedReverted)) {
+                accepted_directives.insert(s.directive.clone(), s.suggested_value.clone());
+            }
+        }
+        if !accepted_directives.is_empty() {
+            if !profile
+                .services
+                .hardening
+                .targets
+                .contains(&unit.to_string())
+            {
+                profile.services.hardening.targets.push(unit.to_string());
+            }
+            profile
+                .services
+                .overrides
+                .insert(unit.to_string(), accepted_directives);
+            notes.push(format!(
+                "Added sandbox overrides for '{}' ({} directive(s), probe={}).",
+                unit,
+                profile
+                    .services
+                    .overrides
+                    .get(unit)
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                u_rep.probe_executed
+            ));
+        }
+        unit_reports.push(u_rep);
+    }
+
+    validate_profile(&profile)?;
+    let rendered_profile_toml = toml::to_string_pretty(&profile)?;
+
+    Ok(WizardBuildReport {
+        name: spec.name.clone(),
+        role: spec.role,
+        inherits: spec.inherits.clone(),
+        warnings,
+        notes,
+        unit_reports,
         rendered_profile_toml,
     })
 }

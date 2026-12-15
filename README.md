@@ -1,6 +1,6 @@
-# secure-profiled (v1.2.0-alpha.1)
+# secure-profiled (v1.2.1)
 
-Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
+Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), an interactive & Cockpit custom profile builder (`wizard`), FleetDM / `osquery` JSON host facts export (`export-facts`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `developer-workstation`, `laptop-mobile`, `container-host`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
 
 See [`CHANGES.md`](CHANGES.md) for the full release history.
 
@@ -9,16 +9,21 @@ See [`CHANGES.md`](CHANGES.md) for the full release history.
 - **Two-Phase Transactional Apply (`apply` → `confirm` / Dead-Man-Switch Rollback):**
   - Changes are first applied strictly to runtime state (`/proc/sys`, transient drop-ins in `/run`, runtime `firewalld` zones with anti-lockout `ssh` / `cockpit` preservation enabled *before* switching the default zone).
   - Simultaneously, `secure-profiled` arms an external transient `systemd` timer (`secure-profile-rollback-<tx>.timer`, `AccuracySec=100ms`). If the administrator does not run `secureprofilectl confirm` before the timeout expires (for example, after losing SSH connectivity), `systemd` triggers an offline rollback from the pre-apply snapshot.
+  - Supports `--auto-confirm` for idempotent configuration management (exits `0` without changes when the target profile is already active with zero drift).
 - **Active Post-Apply Connectivity & DNS Health Checks (`[checks]`):**
   - `verify_default_route = true` and `verify_dns_host = "..."` verify IPv4/IPv6 default routing and DNS resolution over `systemd-resolved` immediately after runtime apply, rolling back automatically on failure before confirmation.
 - **Preflight Diagnostics (`doctor`), Posture Scoring (`posture`), & Recovery Inspection (`recovery-status`):**
-  - `secureprofilectl doctor` inspects SELinux (`restorecon`), Polkit, `firewalld`, `systemd-resolved`, `/proc/sys` writability, unsupported kernel parameters (such as `ipv6.disable=1`), and one-way kernel locks (`kernel.unprivileged_bpf_disabled`, `kernel.kexec_load_disabled`, `kernel.modules_disabled`).
-  - `secureprofilectl posture` evaluates live sysctls, DNS settings, firewall zones, SELinux enforcement, and listening network sockets (`/proc/net/{tcp,tcp6,udp,udp6}`) against a strict baseline while distinguishing approved profile trade-offs (`EXPECTED`) from real exposure (`VULNERABLE`).
-- **Service Sandbox Advisor (`analyze-unit` & `suggest-profile`):**
-  - `secureprofilectl analyze-unit <unit>` parses `systemd-analyze security`, protects critical recovery/infrastructure units and SSH sessions, optionally probes directives in `/run` with automatic `ProtectSystem="strict"` → `"full"` fallback, and renders ready-to-use `[services.overrides]` TOML snippets.
+  - `secureprofilectl doctor` inspects UEFI Secure Boot, TPM 2.0, Linux Kernel Lockdown, IOMMU DMA groups, CPU vulnerability mitigations, `/proc/cmdline` security overrides, SELinux (`restorecon`), Polkit, `firewalld`, `systemd-resolved`, `/proc/sys` writability, unsupported kernel parameters (such as `ipv6.disable=1`), and one-way kernel locks (`kernel.unprivileged_bpf_disabled`, `kernel.kexec_load_disabled`, `kernel.modules_disabled`).
+  - `secureprofilectl posture` evaluates live sysctls, DNS settings, firewall zones, SELinux enforcement, boot/firmware posture, and listening network sockets (`/proc/net/{tcp,tcp6,udp,udp6}`) against a strict baseline while distinguishing approved profile trade-offs (`EXPECTED`) from real exposure (`VULNERABLE`).
+- **Interactive & Cockpit Custom Profile Wizard (`wizard`) + Service Sandbox Advisor (`analyze-unit`):**
+  - `secureprofilectl wizard` (interactive terminal prompts or `--non-interactive`) and the **Custom Profile Wizard** card in the Cockpit web console scan host sockets, capabilities, and installed services, optionally run live `/run` service sandbox probing (`--probe-units` with automatic `ProtectSystem="strict"` → `"full"` fallback), deduplicate inherited rules, save custom profiles to `/etc/secure-profiled/profiles/`, and optionally sign them.
+  - `secureprofilectl analyze-unit <unit>` parses `systemd-analyze security`, protects critical recovery/infrastructure units and SSH sessions, and renders ready-to-use `[services.overrides]` TOML snippets.
+- **FleetDM / `osquery` Security Facts Export (`export-facts`):**
+  - Exports a flat JSON snapshot (`/run/secure-profiled/facts.json`) covering active profile, signature policy, transaction/recovery/reboot state, audit compliance & drift keys, posture scores, and boot/firmware security flags.
+  - Automatically refreshed on daemon startup, `confirm`, `rollback`, runtime drift detection, and via `secure-profile-audit.timer`, with configurable permissions (`--facts-mode`, default `0644`), optional group ownership (`--facts-group`), or complete opt-out (`--facts-export false`).
 - **Audit Trail (`history`) & Diagnostics (`support-bundle`):**
-  - Every `apply`, `confirm`, `rollback`, `keygen`, `sign`, and runtime drift event is recorded in `/var/lib/secure-profiled/audit.jsonl` with Unix UID, username, source (`dbus`, `offline-cli`, `watchdog`, `drift-monitor`), and outcome.
-  - `secureprofilectl support-bundle` packages `doctor`, `status`, `audit`, `posture`, `history`, the active profile, and `journalctl` output into a single `.tar.gz` archive.
+  - Every `apply`, `confirm`, `rollback`, `keygen`, `sign`, `wizard_save`, and runtime drift event is recorded in `/var/lib/secure-profiled/audit.jsonl` with Unix UID, username, source (`dbus`, `offline-cli`, `watchdog`, `drift-monitor`), and outcome.
+  - `secureprofilectl support-bundle` packages `doctor`, `status`, `audit`, `posture`, `history`, the active profile, and `journalctl` output into a single `0600` `.tar.gz` archive.
 
 ---
 
@@ -32,23 +37,37 @@ secureprofilectl lint <profile>                # Offline schema, inheritance, an
 secureprofilectl keygen                        # Generate an Ed25519 signing keypair
 secureprofilectl sign <profile>                # Sign a profile TOML file (.toml.sig)
 secureprofilectl verify <profile>              # Verify signatures across the full inheritance chain
+secureprofilectl wizard [--non-interactive]    # Interactive or scripted custom profile builder
 secureprofilectl analyze-unit <unit> [--probe] # Suggest & test systemd sandbox directives
 secureprofilectl suggest-profile <name>        # Generate a host-tailored profile template
 secureprofilectl diff <profile>                # Preview changes required for <profile>
-secureprofilectl apply <profile> [--timeout 30]# Apply to runtime + arm rollback watchdog timer
+secureprofilectl apply <profile> [--timeout 30] [--auto-confirm] # Apply (+ optional idempotent confirm)
 secureprofilectl confirm                       # Persist confirmed profile permanently to /etc
 secureprofilectl rollback                      # Immediately revert pending transaction
 secureprofilectl audit [--quiet]               # Audit live system against confirmed active profile
 secureprofilectl status                        # Show active profile, pending tx, and reboot flags
 secureprofilectl recovery-status               # Show recovery status and last transaction outcome
 secureprofilectl history [--since 7d] [--json] # View structured audit log (who, when, what)
+secureprofilectl export-facts [--stdout]       # Export JSON facts (/run/secure-profiled/facts.json)
 secureprofilectl support-bundle                # Export diagnostic .tar.gz support archive
 secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 ```
 
 ---
 
-## Building, Testing & Installation (Fedora / RHEL / AlmaLinux)
+## Building, Meson Options & Installation (Fedora / RHEL / AlmaLinux)
+
+### Compile-Time Meson Options (`meson_options.txt`)
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `offline` | `false` | Build offline using vendored Cargo crates (`vendor/`) |
+| `signature_policy` | `off` | Default detached Ed25519 signature verification policy (`off`, `warn`, `enforce`) |
+| `facts_export` | `true` | Enable automatic export of `/run/secure-profiled/facts.json` (`true` / `false`) |
+| `facts_mode` | `0644` | Octal file permissions for `facts.json` (e.g. `0644`, `0640`, `0600`) |
+| `facts_group` | `""` | Optional group owner for `facts.json` (e.g. `osquery` or `wheel`) |
+
+All four policy/facts defaults can also be overridden at runtime via CLI flags (`--signature-policy`, `--facts-export`, `--facts-mode`, `--facts-group`) on both `secure-profiled` and `secureprofilectl`.
 
 ```bash
 # 1. Static analysis and full unit + FakeHost integration test suite
@@ -58,10 +77,18 @@ cargo test
 # 2. Optional rootless Podman + systemd End-to-End smoke test
 ./scripts/e2e-podman-smoke.sh
 
-# 3. Configure and build via Meson
+# 3. Configure and build via Meson (standard defaults)
 meson setup build --prefix=/usr
 meson compile -C build
 meson test -C build
+
+# Example A: Desktop workstation without FleetDM (restrict facts.json to root or disable export)
+meson setup build --prefix=/usr -Dfacts_mode=0640
+# or completely disabled:
+meson setup build --prefix=/usr -Dfacts_export=false
+
+# Example B: Distribution / fleet build with vendor signing enforced & osquery group-readable facts
+meson setup build --prefix=/usr -Dsignature_policy=enforce -Dfacts_mode=0640 -Dfacts_group=osquery
 
 # 4. Install to the system
 sudo meson install -C build
@@ -74,9 +101,14 @@ sudo systemctl enable --now secure-profiled.service
 
 ---
 
-## Production Profile Signing (`--signature-policy enforce`)
+## Profile Signing & Distribution Trust Model (`--signature-policy enforce`)
 
-For production deployments, generate an Ed25519 signing keypair, sign your active profile and its parent chain (`base.toml`, etc.), and run `secure-profiled` with `--signature-policy enforce`:
+`secure-profiled` verifies detached Ed25519 signatures (`.toml.sig`) across the entire inheritance tree (`target` profile, every `inherits` ancestor, and any `overrides.d/<profile>.d/*.toml` drop-ins) against trusted public keys in two directories:
+
+1. `/usr/share/secure-profiled/trusted-keys.d/*.pub` — Read-only distribution / vendor public keys shipped by RPM/OS images.
+2. `/etc/secure-profiled/trusted-keys.d/*.pub` — Local administrator public keys.
+
+### Local Administrator Workflow
 
 ```bash
 sudo secureprofilectl keygen
@@ -85,11 +117,18 @@ sudo secureprofilectl sign desktop-gaming
 secureprofilectl verify desktop-gaming
 ```
 
+### Distribution / Image-Builder Workflow
+
+Distributions shipping their own signed profiles inside an RPM or OSTree image can:
+1. Build with `-Dsignature_policy=enforce` so `enforce` is the compiled-in default.
+2. Ship their public signing key in `/usr/share/secure-profiled/trusted-keys.d/<vendor>.pub`.
+3. Install signed detached signatures alongside `/usr/lib/secure-profiled/profiles/*.toml` as `/usr/lib/secure-profiled/profiles/*.toml.sig` (while local administrators can still sign custom profiles in `/etc/secure-profiled/profiles/` using their own key in `/etc/secure-profiled/trusted-keys.d/`).
+
 ---
 
 ## Packaging & Removal Notes
 
-- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.1.0.tar.xz`, vendor crates (`secure-profiled-1.1.0-vendor.tar.xz`), and invoke `rpmbuild`:
+- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.2.1.tar.xz`, vendor crates (`secure-profiled-1.2.1-vendor.tar.xz`), and invoke `rpmbuild`:
   ```bash
   ./scripts/build-rpm.sh -bb   # build binary RPMs
   ./scripts/build-rpm.sh -bs   # build source RPM (.src.rpm)

@@ -15,7 +15,6 @@ set -euo pipefail
 OUT_DIR=""
 PROFILE=""
 TIMEOUT_SECS=60
-PHASE="all"
 
 usage() {
     cat << 'EOF'

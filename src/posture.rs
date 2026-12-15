@@ -307,6 +307,8 @@ pub async fn evaluate_posture_report(
     paths: &SystemPaths,
     active_profile: Option<&Profile>,
 ) -> Result<PostureReport> {
+    let resolved_active =
+        paths.dry_run_mode || paths.ops.is_unit_active("systemd-resolved.service").await;
     let resolved_map = read_resolved_effective(paths).await;
     let fw_zone = read_firewall_zone(paths).await;
     let fw_runtime_svcs = if let Some(ref z) = fw_zone {
@@ -325,10 +327,13 @@ pub async fn evaluate_posture_report(
     for ctrl in BASELINE_CONTROLS {
         let actual_opt = match ctrl.subsystem {
             "sysctl" => paths.ops.read_proc_sys(ctrl.key),
-            "resolved" => resolved_map
-                .get(ctrl.key)
-                .cloned()
-                .or_else(|| Some("<distro-default>".to_string())),
+            "resolved" => resolved_map.get(ctrl.key).cloned().or_else(|| {
+                if resolved_active {
+                    Some("<distro-default>".to_string())
+                } else {
+                    None
+                }
+            }),
             "firewalld" => fw_zone.clone(),
             "selinux" => read_selinux_enforce(),
             _ => None,
@@ -784,7 +789,10 @@ async fn read_firewall_zone(paths: &SystemPaths) -> Option<String> {
         .map(|z| z.trim().to_string())
 }
 
-fn evaluate_firmware_and_boot(paths: &SystemPaths, active_profile: Option<&Profile>) -> Vec<PostureItem> {
+fn evaluate_firmware_and_boot(
+    paths: &SystemPaths,
+    active_profile: Option<&Profile>,
+) -> Vec<PostureItem> {
     let profile_name = active_profile.map(|p| p.meta.name.clone());
     let mut items = Vec::new();
 
@@ -950,12 +958,13 @@ fn evaluate_firmware_and_boot(paths: &SystemPaths, active_profile: Option<&Profi
             actual: "<not available>".to_string(),
             recommended: "all mitigations active".to_string(),
             active_profile: profile_name.clone(),
-            detail: "/sys/devices/system/cpu/vulnerabilities is not exposed on this host.".to_string(),
+            detail: "/sys/devices/system/cpu/vulnerabilities is not exposed on this host."
+                .to_string(),
         });
     } else {
         let vulnerable: Vec<String> = vulns
             .iter()
-            .filter(|(_, v)| v.trim().to_ascii_lowercase().starts_with("vulnerable"))
+            .filter(|(_, v)| crate::capabilities::is_cpu_vulnerability_unmitigated(v))
             .map(|(k, v)| format!("{} ({})", k, v.trim()))
             .collect();
         if vulnerable.is_empty() {
@@ -984,7 +993,22 @@ fn evaluate_firmware_and_boot(paths: &SystemPaths, active_profile: Option<&Profi
     }
 
     // 5. IOMMU DMA isolation
+    let iommu_pt = paths
+        .ops
+        .kernel_cmdline()
+        .as_deref()
+        .is_some_and(crate::capabilities::cmdline_has_iommu_passthrough);
     match paths.ops.iommu_enabled() {
+        Some(true) if iommu_pt => items.push(PostureItem {
+            subsystem: "boot".to_string(),
+            key: "iommu".to_string(),
+            title: "IOMMU hardware DMA protection".to_string(),
+            status: PostureStatus::Vulnerable,
+            actual: "enabled (passthrough: iommu=pt)".to_string(),
+            recommended: "enabled (strict DMA translation)".to_string(),
+            active_profile: profile_name.clone(),
+            detail: "IOMMU is in passthrough mode (iommu=pt); devices bypass DMA translation unless explicitly bound to VFIO.".to_string(),
+        }),
         Some(true) => items.push(PostureItem {
             subsystem: "boot".to_string(),
             key: "iommu".to_string(),
@@ -992,7 +1016,7 @@ fn evaluate_firmware_and_boot(paths: &SystemPaths, active_profile: Option<&Profi
             status: PostureStatus::Secured,
             actual: "enabled".to_string(),
             recommended: "enabled".to_string(),
-            active_profile: profile_name,
+            active_profile: profile_name.clone(),
             detail: "IOMMU translation groups are active, isolating PCIe/Thunderbolt devices against DMA attacks.".to_string(),
         }),
         Some(false) => items.push(PostureItem {
@@ -1002,7 +1026,7 @@ fn evaluate_firmware_and_boot(paths: &SystemPaths, active_profile: Option<&Profi
             status: PostureStatus::Vulnerable,
             actual: "disabled".to_string(),
             recommended: "enabled".to_string(),
-            active_profile: profile_name,
+            active_profile: profile_name.clone(),
             detail: "No active IOMMU groups detected; enable VT-d / AMD-Vi in firmware or iommu=force on kernel cmdline.".to_string(),
         }),
         None => items.push(PostureItem {
@@ -1012,8 +1036,57 @@ fn evaluate_firmware_and_boot(paths: &SystemPaths, active_profile: Option<&Profi
             status: PostureStatus::Unsupported,
             actual: "<not available>".to_string(),
             recommended: "enabled".to_string(),
-            active_profile: profile_name,
+            active_profile: profile_name.clone(),
             detail: "/sys/kernel/iommu_groups is not exposed on this host.".to_string(),
+        }),
+    }
+
+    // 6. Trusted Platform Module (TPM 2.0)
+    match paths.ops.tpm_version().as_deref() {
+        Some("2.0") => items.push(PostureItem {
+            subsystem: "firmware".to_string(),
+            key: "tpm".to_string(),
+            title: "Trusted Platform Module (TPM)".to_string(),
+            status: PostureStatus::Secured,
+            actual: "TPM 2.0".to_string(),
+            recommended: "TPM 2.0".to_string(),
+            active_profile: profile_name,
+            detail:
+                "Hardware or firmware TPM 2.0 device is present for measured boot and key sealing."
+                    .to_string(),
+        }),
+        Some("1.2") => items.push(PostureItem {
+            subsystem: "firmware".to_string(),
+            key: "tpm".to_string(),
+            title: "Trusted Platform Module (TPM)".to_string(),
+            status: PostureStatus::Vulnerable,
+            actual: "TPM 1.2".to_string(),
+            recommended: "TPM 2.0".to_string(),
+            active_profile: profile_name,
+            detail:
+                "Legacy TPM 1.2 detected (relies on SHA-1); upgrade to TPM 2.0 where supported."
+                    .to_string(),
+        }),
+        Some(other) => items.push(PostureItem {
+            subsystem: "firmware".to_string(),
+            key: "tpm".to_string(),
+            title: "Trusted Platform Module (TPM)".to_string(),
+            status: PostureStatus::Unsupported,
+            actual: format!("TPM ({})", other),
+            recommended: "TPM 2.0".to_string(),
+            active_profile: profile_name,
+            detail: "TPM device detected, but major specification version could not be determined."
+                .to_string(),
+        }),
+        None => items.push(PostureItem {
+            subsystem: "firmware".to_string(),
+            key: "tpm".to_string(),
+            title: "Trusted Platform Module (TPM)".to_string(),
+            status: PostureStatus::Unsupported,
+            actual: "<not available>".to_string(),
+            recommended: "TPM 2.0".to_string(),
+            active_profile: profile_name,
+            detail: "No TPM device exposed on this host.".to_string(),
         }),
     }
 

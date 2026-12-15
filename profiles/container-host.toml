@@ -1,0 +1,31 @@
+[meta]
+name = "container-host"
+description = "Hardened server profile tailored for rootless Podman / OCI container and virtualization hosts"
+inherits = "cis-server-l1"
+rollback_timeout = 60
+check_selinux_enforcing = true
+check_secure_boot = true
+
+[network.firewall]
+required = true
+default_zone = "drop"
+open_services = ["ssh"]
+
+[network.resolved]
+required = true
+dnssec = "allow-downgrade"
+dns_over_tls = "opportunistic"
+llmnr = "no"
+multicast_dns = "no"
+
+[kernel.sysctl]
+"user.max_user_namespaces" = { min = 28672 }
+"net.ipv4.conf.all.rp_filter" = 2
+"net.ipv4.conf.default.rp_filter" = 2
+"vm.max_map_count" = { min = 262144 }
+
+[rationale]
+"user.max_user_namespaces" = "Required for rootless Podman/OCI user-namespace UID/GID mappings across multi-container workloads"
+"net.ipv4.conf.all.rp_filter" = "Loose rp_filter (2) prevents asymmetric packet drops on netavark/CNI container bridges, WireGuard, and VXLAN overlays"
+"DNSSEC" = "allow-downgrade prevents resolution failures when forwarding internal container or split-horizon DNS zones"
+"DNSOverTLS" = "Opportunistic DoT encrypts upstream DNS queries while remaining compatible with internal cluster resolvers"

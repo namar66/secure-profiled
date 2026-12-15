@@ -433,7 +433,10 @@ impl TransactionManager {
             let (ok, actual) = match self.paths.ops.secure_boot_enabled() {
                 Some(true) => (true, "enabled".to_string()),
                 Some(false) => (false, "disabled".to_string()),
-                None => (false, "unavailable (non-UEFI or efivars missing)".to_string()),
+                None => (
+                    false,
+                    "unavailable (non-UEFI or efivars missing)".to_string(),
+                ),
             };
             all.push(AuditItem {
                 subsystem: "firmware-passive".to_string(),

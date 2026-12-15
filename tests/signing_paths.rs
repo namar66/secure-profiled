@@ -116,3 +116,25 @@ fn symlinked_vendor_root_is_still_recognised_as_vendor() {
     assert!(detached_sig_target(&f, &link, &sigs).starts_with(&sigs));
     assert!(detached_sig_target(&link.join("p.toml"), &real, &sigs).starts_with(&sigs));
 }
+
+#[test]
+fn local_signature_takes_precedence_over_stale_signatures_dir_entry() {
+    let tmp = TempDir::new().unwrap();
+    let etc = tmp.path().join("etc");
+    let sigs = tmp.path().join("signatures");
+    fs::create_dir_all(&etc).unwrap();
+    fs::create_dir_all(&sigs).unwrap();
+
+    let local_toml = etc.join("custom.toml");
+    fs::write(&local_toml, "x=2").unwrap();
+
+    let stale_sig = sigs.join(located_sig_name(&local_toml).unwrap());
+    fs::write(&stale_sig, "stale").unwrap();
+    let fresh_local_sig = etc.join("custom.toml.sig");
+    fs::write(&fresh_local_sig, "fresh").unwrap();
+
+    assert_eq!(
+        resolve_detached_sig_file(&local_toml, std::slice::from_ref(&sigs)),
+        fresh_local_sig
+    );
+}

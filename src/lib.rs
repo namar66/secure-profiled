@@ -2,6 +2,8 @@ pub mod advisor;
 pub mod audit_log;
 pub mod backends;
 pub mod capabilities;
+pub mod dbus_service;
+pub mod facts;
 pub mod polkit;
 pub mod posture;
 pub mod profile;
@@ -18,8 +20,103 @@ use crate::profile::ProfileLoader;
 use crate::signing::SignaturePolicy;
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
+use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+pub fn default_signature_policy() -> SignaturePolicy {
+    match option_env!("SECURE_PROFILED_DEFAULT_SIGNATURE_POLICY") {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .parse::<SignaturePolicy>()
+            .expect("Invalid SECURE_PROFILED_DEFAULT_SIGNATURE_POLICY at build time"),
+        _ => SignaturePolicy::Off,
+    }
+}
+
+pub fn default_facts_export() -> bool {
+    match option_env!("SECURE_PROFILED_DEFAULT_FACTS_EXPORT") {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "" => true,
+            "false" | "0" | "no" => false,
+            other => panic!("Invalid SECURE_PROFILED_DEFAULT_FACTS_EXPORT '{}'", other),
+        },
+        None => true,
+    }
+}
+
+pub fn parse_facts_mode(raw: &str) -> Result<u32> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| ('0'..='7').contains(&c)) {
+        bail!(
+            "Invalid facts file mode '{}': expected octal permissions such as 0644, 0640, or 0600",
+            raw
+        );
+    }
+    let mode =
+        u32::from_str_radix(digits, 8).with_context(|| format!("Invalid octal mode '{}'", raw))?;
+    if mode > 0o777 {
+        bail!(
+            "Invalid facts file mode '{:04o}': special permission bits (setuid/setgid/sticky) are not allowed",
+            mode
+        );
+    }
+    if mode & 0o400 == 0 {
+        bail!(
+            "Invalid facts file mode '{:04o}': owner read bit must remain enabled",
+            mode
+        );
+    }
+    Ok(mode)
+}
+
+pub fn default_facts_mode() -> u32 {
+    match option_env!("SECURE_PROFILED_DEFAULT_FACTS_MODE") {
+        Some(raw) if !raw.trim().is_empty() => {
+            parse_facts_mode(raw).expect("Invalid SECURE_PROFILED_DEFAULT_FACTS_MODE at build time")
+        }
+        _ => 0o644,
+    }
+}
+
+pub fn default_facts_mode_str() -> String {
+    format!("{:04o}", default_facts_mode())
+}
+
+pub fn validate_facts_group_name(group: &str) -> Result<()> {
+    if group.is_empty()
+        || group.len() > 64
+        || group.starts_with('-')
+        || !group
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        bail!(
+            "Invalid group name '{}': only [a-zA-Z0-9_.-] characters are allowed",
+            group
+        );
+    }
+    Ok(())
+}
+
+pub fn default_facts_group() -> Option<String> {
+    match option_env!("SECURE_PROFILED_DEFAULT_FACTS_GROUP") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                validate_facts_group_name(trimmed)
+                    .expect("Invalid SECURE_PROFILED_DEFAULT_FACTS_GROUP at build time");
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -29,6 +126,9 @@ pub struct AppConfig {
     pub trusted_keys_dir: PathBuf,
     pub vendor_trusted_keys_dir: PathBuf,
     pub signature_policy: SignaturePolicy,
+    pub facts_export: bool,
+    pub facts_mode: u32,
+    pub facts_group: Option<String>,
     pub state_dir: PathBuf,
     pub run_root: PathBuf,
     pub etc_root: PathBuf,
@@ -44,7 +144,10 @@ impl Default for AppConfig {
             signatures_dir: PathBuf::from("/etc/secure-profiled/signatures"),
             trusted_keys_dir: PathBuf::from("/etc/secure-profiled/trusted-keys.d"),
             vendor_trusted_keys_dir: PathBuf::from("/usr/share/secure-profiled/trusted-keys.d"),
-            signature_policy: SignaturePolicy::Off,
+            signature_policy: default_signature_policy(),
+            facts_export: default_facts_export(),
+            facts_mode: default_facts_mode(),
+            facts_group: default_facts_group(),
             state_dir: PathBuf::from("/var/lib/secure-profiled"),
             run_root: PathBuf::from("/run"),
             etc_root: PathBuf::from("/etc"),

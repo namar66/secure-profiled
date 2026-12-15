@@ -38,6 +38,16 @@ impl std::str::FromStr for SignaturePolicy {
     }
 }
 
+impl std::fmt::Display for SignaturePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SignaturePolicy::Off => f.write_str("off"),
+            SignaturePolicy::Warn => f.write_str("warn"),
+            SignaturePolicy::Enforce => f.write_str("enforce"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetachedSignature {
     pub version: u32,
@@ -295,6 +305,10 @@ pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir:
 }
 
 pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> PathBuf {
+    let local = sig_path_for(toml_path);
+    if local.exists() {
+        return local;
+    }
     if let Some(name) = located_sig_name(toml_path) {
         for dir in sig_dirs {
             let candidate = dir.join(&name);
@@ -303,7 +317,7 @@ pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> Path
             }
         }
     }
-    sig_path_for(toml_path)
+    local
 }
 
 pub fn verify_file_signature(toml_path: &Path, trusted_keys: &[TrustedKey]) -> Result<String> {

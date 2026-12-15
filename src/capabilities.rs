@@ -64,12 +64,26 @@ pub struct BootFirmwareCapabilities {
     pub uefi: bool,
     pub secure_boot: Option<bool>,
     pub tpm_present: bool,
+    pub tpm_version: Option<String>,
     pub lockdown_mode: Option<String>,
     pub iommu_enabled: Option<bool>,
+    pub iommu_passthrough: bool,
     pub cmdline: Option<String>,
     pub cmdline_warnings: Vec<String>,
     pub cpu_vulnerabilities_total: usize,
     pub vulnerable_cpu_mitigations: Vec<String>,
+}
+
+pub fn is_cpu_vulnerability_unmitigated(status: &str) -> bool {
+    let lower = status.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with("not affected") {
+        return false;
+    }
+    lower.contains("vulnerable")
+}
+
+pub fn cmdline_has_iommu_passthrough(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|tok| tok == "iommu=pt")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,13 +455,20 @@ pub fn inspect_cmdline_security_flags(cmdline: &str) -> Vec<(&'static str, &'sta
     findings
 }
 
-fn probe_boot_firmware(ops: &dyn SystemOps, warnings: &mut Vec<String>) -> BootFirmwareCapabilities {
+fn probe_boot_firmware(
+    ops: &dyn SystemOps,
+    warnings: &mut Vec<String>,
+) -> BootFirmwareCapabilities {
     let secure_boot = ops.secure_boot_enabled();
     let uefi = ops.uefi_booted() || secure_boot.is_some();
-    let tpm_present = ops.tpm_present();
+    let tpm_version = ops.tpm_version();
+    let tpm_present = ops.tpm_present() || tpm_version.is_some();
     let lockdown_mode = ops.kernel_lockdown_mode();
     let iommu_enabled = ops.iommu_enabled();
     let cmdline = ops.kernel_cmdline();
+    let iommu_passthrough = cmdline
+        .as_deref()
+        .is_some_and(cmdline_has_iommu_passthrough);
 
     let mut cmdline_warnings = Vec::new();
     if let Some(ref cmd) = cmdline {
@@ -456,12 +477,18 @@ fn probe_boot_firmware(ops: &dyn SystemOps, warnings: &mut Vec<String>) -> BootF
             warnings.push(desc.to_string());
         }
     }
+    if iommu_enabled == Some(true) && iommu_passthrough {
+        warnings.push(
+            "Kernel cmdline sets iommu=pt (DMA passthrough enabled by default for devices)."
+                .to_string(),
+        );
+    }
 
     let vulns = ops.cpu_vulnerabilities();
     let cpu_vulnerabilities_total = vulns.len();
     let mut vulnerable_cpu_mitigations = Vec::new();
     for (name, status) in &vulns {
-        if status.trim().to_ascii_lowercase().starts_with("vulnerable") {
+        if is_cpu_vulnerability_unmitigated(status) {
             vulnerable_cpu_mitigations.push(format!("{}: {}", name, status.trim()));
         }
     }
@@ -477,8 +504,10 @@ fn probe_boot_firmware(ops: &dyn SystemOps, warnings: &mut Vec<String>) -> BootF
         uefi,
         secure_boot,
         tpm_present,
+        tpm_version,
         lockdown_mode,
         iommu_enabled,
+        iommu_passthrough,
         cmdline,
         cmdline_warnings,
         cpu_vulnerabilities_total,

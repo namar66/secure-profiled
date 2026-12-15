@@ -271,6 +271,79 @@ impl ProfileLoader {
         )
     }
 
+    pub fn validate_candidate_profile(&self, name: &str, raw_toml: &str) -> Result<()> {
+        Self::validate_profile_name(name)?;
+        let child_val: toml::Value = toml::from_str(raw_toml)
+            .with_context(|| format!("Failed to parse TOML for candidate profile '{}'", name))?;
+        let layer_meta_name = child_val
+            .get("meta")
+            .and_then(|m| m.get("name"))
+            .and_then(|n| n.as_str());
+        if layer_meta_name != Some(name) {
+            bail!(
+                "Profile meta.name '{}' must match target profile name '{}'",
+                layer_meta_name.unwrap_or("<missing>"),
+                name
+            );
+        }
+
+        let parent_name = child_val
+            .get("meta")
+            .and_then(|m| m.get("inherits"))
+            .and_then(|i| i.as_str())
+            .map(|s| s.to_string());
+
+        let merged_value = if let Some(parent) = parent_name {
+            let mut visited = vec![name.to_string()];
+            let mut loaded_files = Vec::new();
+            let mut base_val = self.load_ast_recursive(&parent, &mut visited, &mut loaded_files)?;
+            merge_toml_ast(&mut base_val, child_val);
+            base_val
+        } else {
+            child_val
+        };
+
+        let mut profile: Profile = merged_value
+            .try_into()
+            .with_context(|| format!("Failed to deserialize merged profile '{}'", name))?;
+        if !profile.services.hardening.targets_remove.is_empty() {
+            let remove_set = &profile.services.hardening.targets_remove;
+            profile
+                .services
+                .hardening
+                .targets
+                .retain(|t| !remove_set.contains(t));
+            profile.services.hardening.targets_remove.clear();
+        }
+        validate_profile(&profile)
+    }
+
+    /// Best-effort list of `name` followed by every profile it inherits from, resolved
+    /// through the search directories. Never fails: unreadable or missing layers simply
+    /// end the chain, and cycles are cut at the first repeated name.
+    pub fn inheritance_chain(&self, name: &str) -> Vec<String> {
+        let mut chain: Vec<String> = Vec::new();
+        let mut current = Some(name.to_string());
+        while let Some(n) = current.take() {
+            if chain.contains(&n) || Self::validate_profile_name(&n).is_err() {
+                break;
+            }
+            chain.push(n.clone());
+            current = self
+                .find_profile_file(&n)
+                .ok()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+                .and_then(|v| {
+                    v.get("meta")?
+                        .get("inherits")?
+                        .as_str()
+                        .map(|s| s.to_string())
+                });
+        }
+        chain
+    }
+
     pub fn validate_profile_name(name: &str) -> Result<()> {
         if name.is_empty()
             || !name
