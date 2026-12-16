@@ -6,6 +6,7 @@ use crate::capabilities::SystemCapabilities;
 use crate::facts::{default_facts_path, export_host_facts_file, remove_stale_facts_file};
 use crate::polkit::{check_bus_caller_authorized, resolve_bus_caller_actor};
 use crate::posture::evaluate_posture_report;
+use crate::repair::{run_repair, RepairOptions};
 use crate::profile::{Profile, ProfileLoader};
 use crate::signing::{
     canonical_toml_within, detached_sig_target, generate_keypair, sig_path_for,
@@ -33,6 +34,7 @@ pub const POLKIT_ACTION_SIGN: &str = "io.github.namar66.SecureProfile1.sign";
 pub const POLKIT_ACTION_MANAGE_KEYS: &str = "io.github.namar66.SecureProfile1.manage-keys";
 
 const MANUAL_DRIFT_CHECK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+const MANUAL_REPAIR_SCAN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub struct SecureProfileService {
     conn: Arc<std::sync::OnceLock<Connection>>,
@@ -42,6 +44,7 @@ pub struct SecureProfileService {
     tx_manager: Arc<RwLock<TransactionManager>>,
     last_drift_fingerprint: Arc<Mutex<Option<String>>>,
     last_manual_drift_check: Arc<Mutex<Option<std::time::Instant>>>,
+    last_repair_scan: Arc<Mutex<Option<(std::time::Instant, String)>>>,
 }
 
 impl SecureProfileService {
@@ -60,6 +63,7 @@ impl SecureProfileService {
             tx_manager,
             last_drift_fingerprint: Arc::new(Mutex::new(None)),
             last_manual_drift_check: Arc::new(Mutex::new(None)),
+            last_repair_scan: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -127,29 +131,25 @@ impl SecureProfileService {
     }
 
     pub async fn check_runtime_drift_once(&self) -> Result<()> {
-        let (active_name, has_pending) = {
-            let mgr = self.tx_manager.read().await;
-            let st = mgr.load_state()?;
-            (st.active_profile, st.pending_transaction.is_some())
-        };
+        let mgr = self.tx_manager.read().await;
+        let st = mgr.load_state()?;
         // Do not emit drift alerts while an unconfirmed runtime transaction is in progress
-        if has_pending {
+        if st.pending_transaction.is_some() {
             return Ok(());
         }
-        let Some(active) = active_name else {
+        let Some(active) = st.active_profile else {
             return Ok(());
         };
         let (profile, _, _) = match self.loader.load_resolved(&active) {
             Ok(loaded) => loaded,
             Err(e) => {
+                drop(mgr);
                 self.sync_facts_file().await;
                 return Err(e);
             }
         };
-        let items = {
-            let mgr = self.tx_manager.read().await;
-            mgr.audit(&profile).await?
-        };
+        let items = mgr.audit(&profile).await?;
+        drop(mgr);
         let drifted: Vec<_> = items
             .into_iter()
             .filter(|i| i.status == AuditStatus::Drift)
@@ -347,6 +347,37 @@ impl SecureProfileService {
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         serde_json::to_string_pretty(&items).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn repair_scan(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        {
+            let cache = self.last_repair_scan.lock().await;
+            if let Some((ts, ref cached_json)) = *cache {
+                if ts.elapsed() < MANUAL_REPAIR_SCAN_COOLDOWN {
+                    return Ok(cached_json.clone());
+                }
+            }
+        }
+        let mgr = self.tx_manager.read().await;
+        let paths = SystemPaths::live(
+            self.cfg.state_dir.clone(),
+            self.cfg.run_root.clone(),
+            self.cfg.etc_root.clone(),
+            self.cfg.dry_run_mode,
+        );
+        let report = run_repair(&self.cfg, &mgr, &paths, &RepairOptions::default())
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let rendered =
+            serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        *self.last_repair_scan.lock().await = Some((std::time::Instant::now(), rendered.clone()));
+        Ok(rendered)
     }
 
     pub async fn audit(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {

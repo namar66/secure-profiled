@@ -325,6 +325,7 @@ pub fn validate_unit_name(unit: &str) -> Result<()> {
         bail!("Unknown unit group alias '{}'", unit);
     }
     if unit.is_empty()
+        || unit == "."
         || unit.starts_with('-')
         || unit.contains('/')
         || unit.contains("..")

@@ -288,7 +288,7 @@
     }
   }));
 
-  document.getElementById("btn-preview-diff").addEventListener("click", async () => {
+  document.getElementById("btn-preview-diff").addEventListener("click", () => withButtonBusy("btn-preview-diff", async () => {
     clearBanner();
     const target = document.getElementById("profile-select").value;
     try {
@@ -321,7 +321,7 @@
     } catch (err) {
       handleActionError("Diff failed", err);
     }
-  });
+  }));
 
   document.getElementById("btn-apply").addEventListener("click", () => withButtonBusy("btn-apply", async () => {
     clearBanner();

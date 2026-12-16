@@ -86,6 +86,8 @@ pub struct PendingTransaction {
     pub target_sha256: String,
     pub timeout_secs: u64,
     pub phase: TransactionPhase,
+    #[serde(default)]
+    pub started_epoch_secs: u64,
 }
 
 pub struct TransactionManager {
@@ -487,6 +489,7 @@ impl TransactionManager {
             target_sha256: sha256,
             timeout_secs: timeout,
             phase: TransactionPhase::Snapshotted,
+            started_epoch_secs: Self::now_epoch_secs(),
         };
 
         {
@@ -674,6 +677,7 @@ impl TransactionManager {
                     .await);
             }
             pending.phase = TransactionPhase::RuntimeApplied;
+        pending.started_epoch_secs = Self::now_epoch_secs();
             state.pending_transaction = Some(pending.clone());
             Self::record_pending_reboot(&mut state, reboot_reasons);
             self.save_state(&state)?;

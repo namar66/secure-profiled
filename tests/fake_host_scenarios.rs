@@ -1614,6 +1614,7 @@ async fn confirm_rejects_snapshotted_transaction_before_runtime_applied() {
             target_sha256: "deadbeef".to_string(),
             timeout_secs: 30,
             phase: TransactionPhase::Snapshotted,
+            started_epoch_secs: 0,
         }),
         ..Default::default()
     };
@@ -2752,18 +2753,22 @@ fn cli_apply_auto_confirm_is_idempotent_and_remediates_drift() {
     use std::process::Command;
 
     let (_tmp, cfg, _host) = setup_host_env();
-    let prof_toml = r#"
+    let host_aslr = fs::read_to_string("/proc/sys/kernel/randomize_va_space")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(2);
+    let prof_toml = format!(
+        r#"
 [meta]
 name = "cli-auto-test"
 description = "Offline CLI --auto-confirm verification profile"
 rollback_timeout = 30
 
-[network.resolved]
-dnssec = "allow-downgrade"
-dns_over_tls = "opportunistic"
-llmnr = "no"
-multicast_dns = "no"
-"#;
+[kernel.sysctl]
+"kernel.randomize_va_space" = {}
+"#,
+        host_aslr
+    );
     fs::write(cfg.etc_profiles_dir.join("cli-auto-test.toml"), prof_toml).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_secureprofilectl");
@@ -2796,10 +2801,10 @@ multicast_dns = "no"
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     assert!(stdout1.contains("Applied and auto-confirmed offline profile 'cli-auto-test'"));
 
-    let managed_resolved = cfg
+    let managed_sysctl = cfg
         .etc_root
-        .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
-    assert!(managed_resolved.exists());
+        .join("sysctl.d/80-secure-profiled-managed.conf");
+    assert!(managed_sysctl.exists());
 
     // 2. Second invocation: system already matches with 0 drift -> idempotent no-op
     let out2 = Command::new(bin)
@@ -2815,8 +2820,9 @@ multicast_dns = "no"
         stdout2
     );
 
-    // 3. Introduce drift in managed resolved drop-in -> third invocation remediates & re-confirms
-    fs::write(&managed_resolved, "[Resolve]\nDNSSEC=no\n").unwrap();
+    // 3. Introduce conflicting sysctl drop-in drift -> third invocation re-applies & re-confirms
+    let conflicting_sysctl = cfg.etc_root.join("sysctl.d/99-drift.conf");
+    fs::write(&conflicting_sysctl, "kernel.randomize_va_space = 0\n").unwrap();
     let out3 = Command::new(bin)
         .args(base_args)
         .args(["apply", "cli-auto-test", "--auto-confirm"])
@@ -2825,6 +2831,20 @@ multicast_dns = "no"
     assert!(out3.status.success());
     let stdout3 = String::from_utf8_lossy(&out3.stdout);
     assert!(stdout3.contains("Applied and auto-confirmed offline profile 'cli-auto-test'"));
+
+    // While 99-drift.conf remains on disk, facts.json reports audit_compliant = Some(false)
+    let facts_drifted_raw = fs::read_to_string(default_facts_path(&cfg.run_root)).unwrap();
+    let facts_drifted: HostSecurityFacts = serde_json::from_str(&facts_drifted_raw).unwrap();
+    assert_eq!(facts_drifted.audit_compliant, Some(false));
+
+    // Remove the conflicting drop-in and refresh facts -> audit_compliant becomes Some(true)
+    fs::remove_file(&conflicting_sysctl).unwrap();
+    let out4 = Command::new(bin)
+        .args(base_args)
+        .args(["apply", "cli-auto-test", "--auto-confirm"])
+        .output()
+        .unwrap();
+    assert!(out4.status.success());
 
     let facts_raw = fs::read_to_string(default_facts_path(&cfg.run_root)).unwrap();
     let facts: HostSecurityFacts = serde_json::from_str(&facts_raw).unwrap();
@@ -3063,5 +3083,256 @@ async fn facts_export_respects_custom_mode_and_can_be_disabled() {
     assert!(
         !facts_path.exists(),
         "stale facts.json must be removed when facts_export=false"
+    );
+}
+
+#[tokio::test]
+async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recovery_mode() {
+    use secure_profiled::repair::{run_repair, CheckHealth, RepairOptions};
+    use std::process::Command;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, paths.ops.clone());
+
+    // Apply & confirm `laptop-mobile` cleanly first
+    let (prof, canonical, sha) = build_loader(&cfg).load_resolved("laptop-mobile").unwrap();
+    let pending = mgr.begin_apply(&prof, &canonical, sha, Some(30)).await.unwrap();
+    mgr.confirm(Some(&pending.transaction_id)).await.unwrap();
+
+    // Inject safe-to-clean orphans + remove firewalld-owned.json
+    fs::write(cfg.state_dir.join("state.json.tmp.99999"), "partial").unwrap();
+    fs::write(cfg.state_dir.join("resolved-dirty.flag"), "1").unwrap();
+    fs::write(
+        cfg.run_root
+            .join("systemd/system/secure-profile-rollback-orphan123.timer"),
+        "[Timer]\n",
+    )
+    .unwrap();
+    fs::remove_file(cfg.state_dir.join("firewalld-owned.json")).unwrap();
+
+    // 1. Default read-only scan reports findings without mutating
+    let scan = run_repair(&cfg, &mgr, &paths, &RepairOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(scan.state, CheckHealth::Ok);
+    assert_eq!(scan.firewalld_manifest, CheckHealth::Missing);
+    assert!(scan.repairable);
+    assert!(scan
+        .suggested_actions
+        .contains(&"sudo secureprofilectl --offline repair --fix-safe".to_string()));
+    assert!(scan
+        .suggested_actions
+        .contains(&"sudo secureprofilectl --offline repair --rebuild-firewalld-manifest".to_string()));
+    assert!(cfg.state_dir.join("state.json.tmp.99999").exists());
+
+    // 2. `--fix-safe` cleans stale tmp, dirty markers, and orphaned watchdog units
+    let after_safe = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!cfg.state_dir.join("state.json.tmp.99999").exists());
+    assert!(!cfg.state_dir.join("resolved-dirty.flag").exists());
+    assert!(!cfg
+        .run_root
+        .join("systemd/system/secure-profile-rollback-orphan123.timer")
+        .exists());
+    assert!(!after_safe.actions_taken.is_empty());
+
+    // 3. `--rebuild-firewalld-manifest` reconstructs firewalld-owned.json with reconstructed=true
+    let after_fw = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            rebuild_firewalld_manifest: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_fw.firewalld_manifest, CheckHealth::Ok);
+    let fw_raw = fs::read_to_string(cfg.state_dir.join("firewalld-owned.json")).unwrap();
+    let fw_json: serde_json::Value = serde_json::from_str(&fw_raw).unwrap();
+    assert_eq!(fw_json["reconstructed"], serde_json::json!(true));
+    assert_eq!(fw_json["managed_zone"], serde_json::json!("public"));
+
+    // 4. Corrupt state.json and rebuild it from /etc managed drop-ins via `--rebuild-state`
+    fs::write(cfg.state_dir.join("state.json"), "{corrupted-json").unwrap();
+    let corrupt_scan = run_repair(&cfg, &mgr, &paths, &RepairOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(corrupt_scan.state, CheckHealth::Error);
+
+    let rebuilt = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            rebuild_state: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rebuilt.state, CheckHealth::Ok);
+    assert_eq!(rebuilt.active_profile.as_deref(), Some("laptop-mobile"));
+
+    // 5. `--exit-recovery` clears recovery_required when live audit passes
+    let mut st = mgr.load_state().unwrap();
+    st.recovery_required = true;
+    st.recovery_reason = Some("Simulated manual recovery".to_string());
+    fs::write(
+        cfg.state_dir.join("state.json"),
+        serde_json::to_string_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    let exited = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            exit_recovery: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(exited.recovery_required, Some(false));
+    assert!(!exited.repairable);
+
+    // 6. CLI `secureprofilectl --offline repair --json` smoke check
+    let bin = env!("CARGO_BIN_EXE_secureprofilectl");
+    let out = Command::new(bin)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--profiles-dir",
+            cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            cfg.etc_profiles_dir.to_str().unwrap(),
+            "--state-dir",
+            cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            cfg.etc_root.to_str().unwrap(),
+            "repair",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let cli_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli_json["state"], serde_json::json!("ok"));
+    assert_eq!(cli_json["repairable"], serde_json::json!(false));
+}
+
+
+#[test]
+fn import_oscap_arf_parses_failed_rules_into_valid_profile() {
+    let (_dir, cfg, _host) = setup_host_env();
+    let arf_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<arf:asset-report-collection xmlns:arf="http://scap.nist.gov/schema/asset-reporting-format/1.1"
+    xmlns:xccdf="http://checklists.nist.gov/xccdf/1.2">
+  <arf:reports>
+    <arf:report id="xccdf1">
+      <arf:content>
+        <xccdf:TestResult id="xccdf_org.open-scap_testresult_default-profile">
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_kptr_restrict">
+            <xccdf:result>fail</xccdf:result>
+          </xccdf:rule-result>
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_fs_protected_fifos">
+            <xccdf:result>fail</xccdf:result>
+          </xccdf:rule-result>
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_set_firewalld_default_zone">
+            <xccdf:result>fail</xccdf:result>
+          </xccdf:rule-result>
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_configure_systemd_resolved_dnssec">
+            <xccdf:result>fail</xccdf:result>
+          </xccdf:rule-result>
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_selinux_state">
+            <xccdf:result>fail</xccdf:result>
+          </xccdf:rule-result>
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_sshd_set_idle_timeout">
+            <xccdf:result>fail</xccdf:result>
+          </xccdf:rule-result>
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_dmesg_restrict">
+            <xccdf:result>pass</xccdf:result>
+          </xccdf:rule-result>
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_grub2_password">
+            <xccdf:result>fail</xccdf:result>
+          </xccdf:rule-result>
+          <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_some_na_rule">
+            <xccdf:result>notapplicable</xccdf:result>
+          </xccdf:rule-result>
+        </xccdf:TestResult>
+      </arf:content>
+    </arf:report>
+  </arf:reports>
+</arf:asset-report-collection>"#;
+
+    let opts = secure_profiled::oscap::OscapImportOptions {
+        profile_name: "oscap-hardened".to_string(),
+        inherits: Some("base".to_string()),
+        include_passed: false,
+        deduplicate_inherited: true,
+        test_result_id: None,
+    };
+    let report =
+        secure_profiled::oscap::import_oscap_arf_str(&cfg, "arf.xml", arf_xml, &opts).unwrap();
+
+    assert_eq!(report.total_rule_results, 9);
+    assert_eq!(report.evaluated_failures, 7);
+    assert_eq!(report.evaluated_passes, 1);
+    assert_eq!(report.mapped_controls.len(), 6);
+    assert_eq!(report.unmapped_rules.len(), 1);
+    assert_eq!(
+        report.unmapped_rules[0].rule_id,
+        "xccdf_org.ssgproject.content_rule_grub2_password"
+    );
+
+    let parsed: secure_profiled::profile::Profile =
+        toml::from_str(&report.rendered_profile_toml).unwrap();
+    assert_eq!(parsed.meta.name, "oscap-hardened");
+    assert_eq!(parsed.meta.inherits.as_deref(), Some("base"));
+    assert!(parsed.meta.check_selinux_enforcing);
+    assert_eq!(
+        parsed.network.firewall.default_zone.as_deref(),
+        Some("drop")
+    );
+    assert_eq!(parsed.network.resolved.dnssec.as_deref(), Some("yes"));
+    assert!(parsed.kernel.sysctl.contains_key("kernel.kptr_restrict"));
+    assert!(parsed.kernel.sysctl.contains_key("fs.protected_fifos"));
+    // Passed rule `kernel.dmesg_restrict` must not be imported when include_passed=false
+    assert!(!parsed.kernel.sysctl.contains_key("kernel.dmesg_restrict"));
+    // SSH lockout guard must be present
+    assert!(parsed
+        .services
+        .hardening
+        .targets
+        .contains(&"@ssh-server".to_string()));
+    assert_eq!(
+        parsed
+            .services
+            .overrides
+            .get("sshd.service")
+            .and_then(|m| m.get("NoNewPrivileges"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
     );
 }

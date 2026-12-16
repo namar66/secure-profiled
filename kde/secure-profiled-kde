@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Native KDE Plasma / System Settings frontend for secure-profiled over system D-Bus."""
+
+import json
+import subprocess
+import sys
+from typing import Any
+
+BUS_NAME = "io.github.namar66.SecureProfile1"
+OBJ_PATH = "/io/github/namar66/SecureProfile1"
+IFACE = "io.github.namar66.SecureProfile1.Manager"
+
+
+def bus_call(method: str, *args: str) -> Any:
+    cmd = ["busctl", "--json=short", "call", BUS_NAME, OBJ_PATH, IFACE, method, *args]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"busctl {method} failed")
+    out = res.stdout.strip()
+    if not out:
+        return None
+    payload = json.loads(out)
+    data = payload.get("data", [])
+    return data[0] if len(data) == 1 else data
+
+
+def try_pyqt6() -> bool:
+    try:
+        from PyQt6.QtCore import Qt, QTimer
+        from PyQt6.QtGui import QColor, QFont, QIcon
+        from PyQt6.QtWidgets import (
+            QApplication,
+            QComboBox,
+            QFrame,
+            QHBoxLayout,
+            QHeaderView,
+            QLabel,
+            QMessageBox,
+            QPushButton,
+            QSpinBox,
+            QTableWidget,
+            QTableWidgetItem,
+            QTabWidget,
+            QTextEdit,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        return False
+
+    class SecureProfileKdeWindow(QWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowTitle("Security Profiles — KDE Plasma")
+            self.setWindowIcon(QIcon.fromTheme("security-high"))
+            self.resize(980, 680)
+            self.pending_tx_id = ""
+
+            root_layout = QVBoxLayout(self)
+
+            header = QHBoxLayout()
+            title = QLabel("Security Profiles")
+            f = QFont()
+            f.setPointSize(15)
+            f.setBold(True)
+            title.setFont(f)
+            header.addWidget(title)
+            header.addStretch()
+            btn_drift = QPushButton(QIcon.fromTheme("view-refresh"), "Check Drift")
+            btn_drift.clicked.connect(self.on_check_drift)
+            btn_refresh = QPushButton(QIcon.fromTheme("view-refresh"), "Refresh")
+            btn_refresh.clicked.connect(self.refresh_all)
+            header.addWidget(btn_drift)
+            header.addWidget(btn_refresh)
+            root_layout.addLayout(header)
+
+            # Pending transaction banner
+            self.tx_frame = QFrame()
+            self.tx_frame.setFrameShape(QFrame.Shape.StyledPanel)
+            self.tx_frame.setStyleSheet("background-color: #fff3cd; border: 1px solid #f0ab00; border-radius: 4px; padding: 6px;")
+            tx_layout = QHBoxLayout(self.tx_frame)
+            self.tx_label = QLabel("")
+            self.tx_label.setWordWrap(True)
+            btn_confirm = QPushButton(QIcon.fromTheme("dialog-ok-apply"), "Confirm && Persist")
+            btn_confirm.clicked.connect(self.on_confirm)
+            btn_rollback = QPushButton(QIcon.fromTheme("edit-undo"), "Roll Back")
+            btn_rollback.clicked.connect(self.on_rollback)
+            tx_layout.addWidget(self.tx_label, 1)
+            tx_layout.addWidget(btn_confirm)
+            tx_layout.addWidget(btn_rollback)
+            self.tx_frame.hide()
+            root_layout.addWidget(self.tx_frame)
+
+            # Active profile & switch bar
+            ctrl_row = QHBoxLayout()
+            self.status_label = QLabel("Active profile: loading…")
+            self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            ctrl_row.addWidget(self.status_label, 1)
+
+            ctrl_row.addWidget(QLabel("Target:"))
+            self.profile_combo = QComboBox()
+            ctrl_row.addWidget(self.profile_combo)
+
+            ctrl_row.addWidget(QLabel("Timeout (s):"))
+            self.timeout_spin = QSpinBox()
+            self.timeout_spin.setRange(5, 3600)
+            self.timeout_spin.setValue(30)
+            ctrl_row.addWidget(self.timeout_spin)
+
+            btn_diff = QPushButton("Preview Diff")
+            btn_diff.clicked.connect(self.on_diff)
+            btn_apply = QPushButton(QIcon.fromTheme("security-high"), "Apply Profile")
+            btn_apply.clicked.connect(self.on_apply)
+            ctrl_row.addWidget(btn_diff)
+            ctrl_row.addWidget(btn_apply)
+            root_layout.addLayout(ctrl_row)
+
+            self.tabs = QTabWidget()
+
+            # Tab 1: Posture
+            posture_tab = QWidget()
+            p_layout = QVBoxLayout(posture_tab)
+            self.score_label = QLabel("Baseline Score: -- | Profile Score: --")
+            p_layout.addWidget(self.score_label)
+            self.posture_table = QTableWidget(0, 5)
+            self.posture_table.setHorizontalHeaderLabels(["Status", "Subsystem", "Control", "Actual", "Recommended"])
+            self.posture_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            p_layout.addWidget(self.posture_table)
+            self.tabs.addTab(posture_tab, "Live Posture")
+
+            # Tab 2: Diff / Diagnostics
+            diag_tab = QWidget()
+            d_layout = QVBoxLayout(diag_tab)
+            self.diag_text = QTextEdit()
+            self.diag_text.setReadOnly(True)
+            d_layout.addWidget(self.diag_text)
+            self.tabs.addTab(diag_tab, "Diff & Repair Scan")
+
+            root_layout.addWidget(self.tabs, 1)
+
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(self.refresh_all)
+            self.timer.start(10000)
+            self.refresh_all()
+
+        def refresh_all(self) -> None:
+            try:
+                status = json.loads(bus_call("GetStatus"))
+                posture = json.loads(bus_call("GetPosture"))
+                raw_list = bus_call("ListProfiles")
+                profiles = list(raw_list) if isinstance(raw_list, list) else []
+            except Exception as exc:
+                self.status_label.setText(f"D-Bus error: {exc}")
+                return
+
+            active = status.get("active_profile") or "<none>"
+            rec = status.get("recovery_required", False)
+            reb = status.get("pending_reboot", False)
+            extra = []
+            if rec:
+                extra.append(f"RECOVERY REQUIRED: {status.get('recovery_reason', '')}")
+            if reb:
+                extra.append("Reboot pending")
+            suffix = f" ({'; '.join(extra)})" if extra else ""
+            self.status_label.setText(f"Active profile: {active}{suffix}")
+
+            prev = self.profile_combo.currentText()
+            self.profile_combo.clear()
+            self.profile_combo.addItems(profiles)
+            if prev in profiles:
+                self.profile_combo.setCurrentText(prev)
+            elif active in profiles:
+                self.profile_combo.setCurrentText(active)
+
+            ptx = status.get("pending_transaction")
+            if ptx:
+                self.pending_tx_id = ptx.get("transaction_id", "")
+                self.tx_label.setText(
+                    f"Pending profile '{ptx.get('target_profile')}' (tx {self.pending_tx_id}, timeout {ptx.get('timeout_secs')}s). Confirm to persist to /etc."
+                )
+                self.tx_frame.show()
+            else:
+                self.pending_tx_id = ""
+                self.tx_frame.hide()
+
+            summ = posture.get("summary", {})
+            b_sc = summ.get("baseline_score")
+            p_sc = summ.get("profile_score")
+            self.score_label.setText(
+                f"Baseline Score: {b_sc if b_sc is not None else 'N/A'}/100  |  "
+                f"Profile Score: {p_sc if p_sc is not None else 'N/A'}/100  |  "
+                f"Secured: {summ.get('secured', 0)}, Expected: {summ.get('expected', 0)}, Vulnerable: {summ.get('vulnerable', 0)}"
+            )
+
+            items = posture.get("items", [])
+            self.posture_table.setRowCount(len(items))
+            for row, item in enumerate(items):
+                st = item.get("status", "")
+                st_item = QTableWidgetItem(st)
+                if st == "VULNERABLE":
+                    st_item.setForeground(QColor("#a50e0e"))
+                elif st == "SECURED":
+                    st_item.setForeground(QColor("#137333"))
+                self.posture_table.setItem(row, 0, st_item)
+                self.posture_table.setItem(row, 1, QTableWidgetItem(item.get("subsystem", "")))
+                self.posture_table.setItem(row, 2, QTableWidgetItem(item.get("key", "")))
+                self.posture_table.setItem(row, 3, QTableWidgetItem(item.get("actual", "")))
+                self.posture_table.setItem(row, 4, QTableWidgetItem(item.get("recommended", "")))
+
+            try:
+                repair_raw = bus_call("RepairScan")
+                self.diag_text.setPlainText(repair_raw)
+            except Exception:
+                pass
+
+        def on_diff(self) -> None:
+            target = self.profile_combo.currentText()
+            if not target:
+                return
+            try:
+                diff_raw = bus_call("Diff", "s", target)
+                self.diag_text.setPlainText(diff_raw)
+                self.tabs.setCurrentIndex(1)
+            except Exception as exc:
+                QMessageBox.warning(self, "Diff Failed", str(exc))
+
+        def on_apply(self) -> None:
+            target = self.profile_combo.currentText()
+            if not target:
+                return
+            try:
+                bus_call("ApplyProfile", "st", target, str(self.timeout_spin.value()))
+                self.refresh_all()
+            except Exception as exc:
+                QMessageBox.critical(self, "Apply Failed", str(exc))
+
+        def on_confirm(self) -> None:
+            try:
+                bus_call("Confirm", "s", self.pending_tx_id)
+                self.refresh_all()
+            except Exception as exc:
+                QMessageBox.critical(self, "Confirm Failed", str(exc))
+
+        def on_rollback(self) -> None:
+            try:
+                bus_call("Rollback", "s", self.pending_tx_id)
+                self.refresh_all()
+            except Exception as exc:
+                QMessageBox.critical(self, "Rollback Failed", str(exc))
+
+        def on_check_drift(self) -> None:
+            try:
+                bus_call("TriggerDriftCheck")
+                self.refresh_all()
+            except Exception as exc:
+                QMessageBox.warning(self, "Drift Check Failed", str(exc))
+
+    app = QApplication(sys.argv)
+    win = SecureProfileKdeWindow()
+    win.show()
+    app.exec()
+    return True
+
+
+def main() -> None:
+    if try_pyqt6():
+        return
+    # Fallback when PyQt6 is not installed (e.g. minimal Kinoite base image):
+    # display interactive kdialog menu or launch Cockpit module in browser.
+    try:
+        status = json.loads(bus_call("GetStatus"))
+        active = status.get("active_profile") or "<none>"
+        rec = status.get("recovery_required", False)
+        summary = f"Active profile: {active}\nRecovery required: {rec}\n\nOpen full Cockpit web console?"
+        rc = subprocess.run(
+            ["kdialog", "--title", "Security Profiles", "--yesno", summary],
+            check=False,
+        ).returncode
+        if rc == 0:
+            subprocess.Popen(["xdg-open", "http://localhost:9090/secure-profiled"])
+        return
+    except Exception:
+        subprocess.Popen(["xdg-open", "http://localhost:9090/secure-profiled"])
+
+
+if __name__ == "__main__":
+    main()

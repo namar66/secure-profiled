@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Security Profiles (KDE)
+GenericName=KDE System Hardening Orchestrator
+Comment=Manage transactional security profiles, posture score, and drift in KDE Plasma
+Exec=secure-profiled-kde
+Icon=security-high
+Terminal=false
+Categories=Qt;KDE;System;Settings;Security;X-KDE-settings-security;
+X-KDE-Keywords=security,hardening,cis,firewall,sysctl,posture,selinux

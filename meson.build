@@ -1,7 +1,7 @@
 project(
   'secure-profiled',
   'rust',
-  version: '1.2.1',
+  version: '1.3.0-beta.2',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
 )
@@ -169,7 +169,14 @@ install_data(
 
 install_data(
   'desktop/io.github.namar66.SecureProfile1.desktop',
+  'kde/io.github.namar66.SecureProfile1.kde.desktop',
   install_dir: app_desktop_dir,
+)
+
+install_data(
+  'kde/secure-profiled-kde',
+  install_dir: bindir,
+  install_mode: 'rwxr-xr-x',
 )
 
 install_data(

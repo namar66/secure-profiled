@@ -1,4 +1,4 @@
-# secure-profiled (v1.2.1)
+# secure-profiled (v1.3.0-beta.2)
 
 Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), an interactive & Cockpit custom profile builder (`wizard`), FleetDM / `osquery` JSON host facts export (`export-facts`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `developer-workstation`, `laptop-mobile`, `container-host`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
 
@@ -39,6 +39,7 @@ secureprofilectl sign <profile>                # Sign a profile TOML file (.toml
 secureprofilectl verify <profile>              # Verify signatures across the full inheritance chain
 secureprofilectl wizard [--non-interactive]    # Interactive or scripted custom profile builder
 secureprofilectl analyze-unit <unit> [--probe] # Suggest & test systemd sandbox directives
+secureprofilectl import-oscap <arf.xml>        # Import OpenSCAP ARF/XCCDF XML results into TOML
 secureprofilectl suggest-profile <name>        # Generate a host-tailored profile template
 secureprofilectl diff <profile>                # Preview changes required for <profile>
 secureprofilectl apply <profile> [--timeout 30] [--auto-confirm] # Apply (+ optional idempotent confirm)
@@ -47,6 +48,7 @@ secureprofilectl rollback                      # Immediately revert pending tran
 secureprofilectl audit [--quiet]               # Audit live system against confirmed active profile
 secureprofilectl status                        # Show active profile, pending tx, and reboot flags
 secureprofilectl recovery-status               # Show recovery status and last transaction outcome
+secureprofilectl repair [--fix-safe] [--json]  # Diagnose state & safely repair orphaned artifacts
 secureprofilectl history [--since 7d] [--json] # View structured audit log (who, when, what)
 secureprofilectl export-facts [--stdout]       # Export JSON facts (/run/secure-profiled/facts.json)
 secureprofilectl support-bundle                # Export diagnostic .tar.gz support archive

@@ -1,3 +1,4 @@
+use secure_profiled::oscap::{import_oscap_arf_file, OscapImportOptions};
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
@@ -11,6 +12,7 @@ use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::facts::{
     collect_host_facts, default_facts_path, export_host_facts_file, remove_stale_facts_file,
 };
+use secure_profiled::repair::{run_repair, CheckHealth, RepairOptions, RepairReport};
 use secure_profiled::posture::{
     evaluate_posture_report, PostureItem, PostureReport, PostureStatus,
 };
@@ -38,6 +40,7 @@ trait SecureProfileManager {
     fn get_status(&self) -> zbus::Result<String>;
     fn get_history(&self, since_secs: u64) -> zbus::Result<String>;
     fn diff(&self, profile_name: &str) -> zbus::Result<String>;
+    fn repair_scan(&self) -> zbus::Result<String>;
     fn audit(&self) -> zbus::Result<String>;
     fn apply_profile(&self, profile_name: &str, timeout_secs: u64) -> zbus::Result<String>;
     fn confirm(&self, expected_tx_id: &str) -> zbus::Result<String>;
@@ -179,6 +182,24 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Diagnose state consistency and safely repair orphaned artifacts or state files
+    Repair {
+        /// Clean up safe artifacts (stale .tmp files, orphaned watchdogs/dirty markers, missing audit.jsonl)
+        #[arg(long)]
+        fix_safe: bool,
+        /// Reconstruct state.json from /etc managed drop-ins after verifying profile signatures
+        #[arg(long)]
+        rebuild_state: bool,
+        /// Reconstruct firewalld-owned.json manifest from active profile and live firewalld zone
+        #[arg(long)]
+        rebuild_firewalld_manifest: bool,
+        /// Clear recovery_required flag after verifying profile signatures and live audit compliance
+        #[arg(long)]
+        exit_recovery: bool,
+        /// Output structured JSON repair report
+        #[arg(long)]
+        json: bool,
+    },
     /// View structured audit history of profile operations (who, when, what changed)
     History {
         /// Filter entries to a recent time window (e.g. 30m, 24h, 7d, 2w)
@@ -294,6 +315,32 @@ enum Commands {
         #[arg(long)]
         test_cmd: Option<String>,
         /// Output report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import failed (or all) rules from an OpenSCAP ARF / XCCDF XML report into a TOML profile
+    ImportOscap {
+        /// Path to OpenSCAP ARF or XCCDF TestResult XML report
+        report: PathBuf,
+        /// Name for the generated profile
+        #[arg(long, default_value = "oscap-imported")]
+        name: String,
+        /// Parent profile to inherit from (use empty string for standalone)
+        #[arg(long, default_value = "base")]
+        inherits: String,
+        /// Include passed rules in addition to failed rules
+        #[arg(long)]
+        include_passed: bool,
+        /// Keep settings even if already defined by the parent profile
+        #[arg(long)]
+        no_dedup: bool,
+        /// Specific <TestResult id="..."> to import when the ARF report contains multiple runs
+        #[arg(long)]
+        test_result_id: Option<String>,
+        /// Optional output path to write the generated .toml profile
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Output structured JSON import report
         #[arg(long)]
         json: bool,
     },
@@ -551,6 +598,69 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::ImportOscap {
+        report,
+        name,
+        inherits,
+        include_passed,
+        no_dedup,
+        test_result_id,
+        out,
+        json,
+    } = &cli.command
+    {
+        let inherits_opt = if inherits.trim().is_empty() {
+            None
+        } else {
+            Some(inherits.trim().to_string())
+        };
+        let opts = OscapImportOptions {
+            profile_name: name.clone(),
+            inherits: inherits_opt,
+            include_passed: *include_passed,
+            deduplicate_inherited: !*no_dedup,
+            test_result_id: test_result_id.clone(),
+        };
+        let imp = import_oscap_arf_file(&cfg, report, &opts)?;
+        if let Some(out_path) = out {
+            secure_profiled::backends::atomic_write_synced(out_path, &imp.rendered_profile_toml)?;
+        }
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&imp)?);
+        } else {
+            println!(
+                "OpenSCAP Import Report: '{}' (source: {}, inherits: {})",
+                imp.profile_name,
+                imp.source_file,
+                imp.inherits.as_deref().unwrap_or("<none>")
+            );
+            println!(
+                "Results parsed : {} total ({} failed, {} passed) -> {} mapped, {} unmapped",
+                imp.total_rule_results,
+                imp.evaluated_failures,
+                imp.evaluated_passes,
+                imp.mapped_controls.len(),
+                imp.unmapped_rules.len()
+            );
+            if !imp.mapped_controls.is_empty() {
+                println!("Mapped controls:");
+                for m in &imp.mapped_controls {
+                    println!("  - [{}] {} -> {} ({})", m.oscap_result, m.rule_id, m.subsystem, m.setting);
+                }
+            }
+            for w in &imp.warnings {
+                eprintln!("Warning: {}", w);
+            }
+            if let Some(out_path) = out {
+                println!("Saved imported profile TOML to {}", out_path.display());
+            } else {
+                println!("--- Generated Profile TOML ---");
+                print!("{}", imp.rendered_profile_toml);
+            }
+        }
+        return Ok(());
+    }
+
     if let Commands::SuggestProfile {
         name,
         role,
@@ -711,6 +821,53 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::Repair {
+        fix_safe,
+        rebuild_state,
+        rebuild_firewalld_manifest,
+        exit_recovery,
+        json,
+    } = &cli.command
+    {
+        let opts = RepairOptions {
+            fix_safe: *fix_safe,
+            rebuild_state: *rebuild_state,
+            rebuild_firewalld_manifest: *rebuild_firewalld_manifest,
+            exit_recovery: *exit_recovery,
+        };
+        if opts.has_mutations() && !cli.offline && !cli.session_bus {
+            bail!(
+                "Mutating repair flags (--fix-safe, --rebuild-state, --rebuild-firewalld-manifest, --exit-recovery) must be run locally with root privileges via 'sudo secureprofilectl --offline repair ...'"
+            );
+        }
+        if !opts.has_mutations() && !cli.offline {
+            let conn_res = if cli.session_bus {
+                Connection::session().await
+            } else {
+                Connection::system().await
+            };
+            if let Ok(conn) = conn_res {
+                if let Ok(proxy) = SecureProfileManagerProxy::new(&conn).await {
+                    if let Ok(raw) = proxy.repair_scan().await {
+                        let report: RepairReport = serde_json::from_str(&raw)?;
+                        print_repair_report(&report, *json)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let mgr = build_tx_manager(&cfg);
+        let paths = SystemPaths::live(
+            cfg.state_dir.clone(),
+            cfg.run_root.clone(),
+            cfg.etc_root.clone(),
+            cfg.dry_run_mode,
+        );
+        let report = run_repair(&cfg, &mgr, &paths, &opts).await?;
+        print_repair_report(&report, *json)?;
+        return Ok(());
+    }
+
     if let Commands::Posture {
         json,
         only_vulnerable,
@@ -745,6 +902,7 @@ async fn main() -> Result<()> {
             let state: ActiveState = serde_json::from_str(&raw)?;
             print_recovery_status(&state, json)?;
         }
+        Commands::Repair { .. } => unreachable!(),
         Commands::History { since, json } => {
             let since_secs = match since {
                 Some(ref spec) => parse_since_duration(spec)?,
@@ -835,6 +993,7 @@ async fn main() -> Result<()> {
         | Commands::Sign { .. }
         | Commands::Verify { .. }
         | Commands::AnalyzeUnit { .. }
+        | Commands::ImportOscap { .. }
         | Commands::SuggestProfile { .. }
         | Commands::Wizard { .. }
         | Commands::Completions { .. } => {
@@ -1212,6 +1371,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             let state = mgr.load_state()?;
             print_recovery_status(&state, json)?;
         }
+        Commands::Repair { .. } => unreachable!(),
         Commands::History { since, json } => {
             let since_secs = match since {
                 Some(ref spec) => Some(parse_since_duration(spec)?),
@@ -1335,6 +1495,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
         | Commands::Sign { .. }
         | Commands::Verify { .. }
         | Commands::AnalyzeUnit { .. }
+        | Commands::ImportOscap { .. }
         | Commands::SuggestProfile { .. }
         | Commands::Wizard { .. }
         | Commands::Completions { .. } => {
@@ -1511,6 +1672,33 @@ fn print_recovery_status(state: &ActiveState, as_json: bool) -> Result<()> {
         }
         None => {
             println!("Last transaction : <none recorded>");
+        }
+    }
+    Ok(())
+}
+
+
+fn print_repair_report(report: &RepairReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+    for action in &report.actions_taken {
+        println!("[FIXED] {}", action);
+    }
+    for finding in &report.findings {
+        let tag = match finding.status {
+            CheckHealth::Ok => "[OK]",
+            CheckHealth::Warn | CheckHealth::Missing | CheckHealth::Orphaned => "[WARN]",
+            CheckHealth::Error => "[ERR]",
+        };
+        println!("{} {}", tag, finding.message);
+    }
+    if !report.suggested_actions.is_empty() {
+        println!();
+        println!("Suggested actions:");
+        for sug in &report.suggested_actions {
+            println!("  {}", sug);
         }
     }
     Ok(())
@@ -2109,7 +2297,7 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
 
     let report = build_wizard_profile(cfg, &paths, &spec).await?;
 
-    let priv_key_path = PathBuf::from("/etc/secure-profiled/signing.key");
+    let priv_key_path = cfg.etc_root.join("secure-profiled/signing.key");
     let key_accessible = if offline {
         std::fs::File::open(&priv_key_path).is_ok()
     } else {

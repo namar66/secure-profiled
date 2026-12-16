@@ -34,7 +34,16 @@ impl AuditActor {
     }
 
     pub fn current_process(source: &str) -> Self {
-        let uid = current_process_uid().unwrap_or(0);
+        let mut uid = current_process_uid().unwrap_or(0);
+        if uid == 0 {
+            if let Ok(sudo_uid_str) = std::env::var("SUDO_UID") {
+                if let Ok(sudo_uid) = sudo_uid_str.trim().parse::<u32>() {
+                    if sudo_uid > 0 {
+                        uid = sudo_uid;
+                    }
+                }
+            }
+        }
         let user = resolve_uid_username(uid);
         Self {
             uid,
@@ -184,22 +193,22 @@ impl AuditLogger {
 
 pub fn parse_since_duration(spec: &str) -> Result<u64> {
     let s = spec.trim();
-    if s.is_empty() {
+    let Some(unit_char) = s.chars().next_back() else {
         bail!("Duration specification must not be empty");
-    }
+    };
     if let Ok(secs) = s.parse::<u64>() {
         return Ok(secs);
     }
-    let (num_part, unit_char) = s.split_at(s.len() - 1);
+    let num_part = &s[..s.len() - unit_char.len_utf8()];
     let n: u64 = num_part
         .parse()
         .with_context(|| format!("Invalid duration '{}': expected e.g. 30m, 24h, 7d", spec))?;
     let mult = match unit_char {
-        "s" | "S" => 1,
-        "m" | "M" => 60,
-        "h" | "H" => 3600,
-        "d" | "D" => 86_400,
-        "w" | "W" => 604_800,
+        's' | 'S' => 1,
+        'm' | 'M' => 60,
+        'h' | 'H' => 3600,
+        'd' | 'D' => 86_400,
+        'w' | 'W' => 604_800,
         _ => bail!(
             "Unknown duration unit '{}' in '{}': supported units are s, m, h, d, w",
             unit_char,

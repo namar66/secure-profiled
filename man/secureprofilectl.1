@@ -1,4 +1,4 @@
-.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.2.1" "User Commands"
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.3.0-beta.2" "User Commands"
 .SH NAME
 secureprofilectl \- declarative security profile CLI for secure-profiled
 .SH SYNOPSIS
@@ -39,8 +39,11 @@ Audit live system configuration against the confirmed active profile (exits non-
 .B status
 Display active profile state, pending transactions, recovery flags, and reboot requirements.
 .TP
-.B recovery-status R[B--jsonR]
+.B recovery-status \fR[\fB--json\fR]
 Display recovery status and details/reason of the most recent transaction or rollback.
+.TP
+.B repair \fR[\fB--fix-safe\fR] [\fB--rebuild-state\fR] [\fB--rebuild-firewalld-manifest\fR] [\fB--exit-recovery\fR] [\fB--json\fR]
+Diagnose state, audit journal, signatures, and firewalld manifest consistency, and perform explicit safe recovery operations.
 .TP
 .B history R[B--sinceR IDURATIONR] [B--jsonR]
 Display structured audit log entries (timestamp, Unix UID, username, source, action, profile, outcome).
@@ -56,6 +59,9 @@ Inspect Bsystemd-analyze securityR for IUNITR, optionally probe sandboxing d
 .TP
 .B wizard \fR[\fB--name\fR \fINAME\fR] [\fB--role\fR \fIserver|workstation\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--probe-units\fR] [\fB--sign\fR] [\fB--non-interactive\fR]
 Interactive step-by-step wizard to scan host capabilities, probe service sandboxing directives, save a custom profile to \fI/etc/secure-profiled/profiles/\fR, and optionally sign it.
+.TP
+.B import-oscap \fIREPORT.XML\fR [\fB--name\fR \fINAME\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--include-passed\fR] [\fB--test-result-id\fR \fIID\fR] [\fB--out\fR \fIPATH\fR] [\fB--json\fR]
+Import failed (or all) XCCDF rules from an OpenSCAP ARF / TestResult XML report into a validated TOML security profile.
 .TP
 .B suggest-profile INAMER [B--roleR Iserver|workstationR] [B--inheritsR IPROFILER] [B--outR IPATHR] [B--jsonR]
 Generate a tailored profile template from live listening ports, DNS connectivity, and kernel capabilities.
