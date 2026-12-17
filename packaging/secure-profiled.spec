@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.3.0
-Release:        0.5.beta2%{?dist}
+Release:        0.7.rc1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -154,6 +154,18 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Thu Dec 17 2026 Martin (namar66) - 1.3.0-0.7.rc1
+- Promote to 1.3.0-rc.1.
+- KDE GUI audit fixes: unique derived profile names, include actual value on
+  Mark as Expected, escape inherits in description, signature_policy checkbox,
+  busctl -- separator and timeouts, separate Diff Preview / Repair Scan tabs,
+  and live watchdog countdown.
+
+* Thu Dec 17 2026 Martin (namar66) - 1.3.0-0.6.beta3
+- Fix dark-theme readability of pending transaction banner in KDE GUI.
+- Add Rationale/Risk column, tooltips, Admin Mode toggle, and right-click
+  context menu to edit/mark posture controls via derived custom profiles.
+
 * Wed Dec 16 2026 Martin (namar66) - 1.3.0-0.5.beta2
 - Fix UTF-8 duration parsing panic, fail-closed watchdog checks in repair,
   conservative firewalld manifest reconstruction, OpenSCAP XML/sysctl edge

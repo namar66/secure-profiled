@@ -14,7 +14,7 @@ loader.exec_module(kde_mod)
 
 class TestKdeFrontend(unittest.TestCase):
     @patch("subprocess.run")
-    def test_bus_call_unwraps_single_string_and_handles_empty_list(self, mock_run):
+    def test_bus_call_unwraps_single_string_and_uses_end_of_options_and_timeout(self, mock_run):
         mock_run.return_value = MagicMock(
             returncode=0,
             stdout='{"type":"s","data":["{\\"active_profile\\":\\"base\\"}"]}',
@@ -22,11 +22,15 @@ class TestKdeFrontend(unittest.TestCase):
         )
         res = kde_mod.bus_call("GetStatus")
         self.assertEqual(json.loads(res)["active_profile"], "base")
+        cmd = mock_run.call_args.args[0]
+        self.assertIn("--", cmd)
+        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 10)
 
         mock_run.return_value = MagicMock(
             returncode=0, stdout='{"type":"as","data":[]}', stderr=""
         )
-        self.assertEqual(kde_mod.bus_call("ListProfiles"), [])
+        self.assertEqual(kde_mod.bus_call("ListProfiles", timeout=5), [])
+        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 5)
 
     @patch("subprocess.run")
     def test_bus_call_raises_on_polkit_denial_and_returns_none_on_empty_stdout(self, mock_run):
@@ -58,6 +62,62 @@ class TestKdeFrontend(unittest.TestCase):
         mock_popen.assert_called_once_with(
             ["xdg-open", "http://localhost:9090/secure-profiled"]
         )
+
+    def test_suggest_custom_profile_name_avoids_overwriting_active_and_existing(self):
+        self.assertEqual(kde_mod.suggest_custom_profile_name("laptop-mobile"), "laptop-mobile-custom")
+        self.assertEqual(
+            kde_mod.suggest_custom_profile_name(
+                "laptop-mobile-custom",
+                existing_profiles=["laptop-mobile", "laptop-mobile-custom"],
+            ),
+            "laptop-mobile-custom-2",
+        )
+        self.assertEqual(
+            kde_mod.suggest_custom_profile_name(
+                "laptop-mobile-custom-2",
+                existing_profiles=["laptop-mobile", "laptop-mobile-custom", "laptop-mobile-custom-2"],
+            ),
+            "laptop-mobile-custom-3",
+        )
+        self.assertEqual(kde_mod.suggest_custom_profile_name("<none>"), "custom-host")
+
+    def test_build_derived_profile_toml_escapes_description_and_respects_timeout(self):
+        t_sysctl = kde_mod.build_derived_profile_toml(
+            name="laptop-mobile-custom",
+            inherits='laptop"quoted',
+            subsystem="sysctl",
+            key="kernel.kptr_restrict",
+            value="2",
+            rationale="Hardened kernel pointer hiding",
+            rollback_timeout=60,
+        )
+        self.assertIn('description = "Custom profile derived from laptop\\"quoted via KDE GUI"', t_sysctl)
+        self.assertIn('inherits = "laptop\\"quoted"', t_sysctl)
+        self.assertIn("rollback_timeout = 60", t_sysctl)
+        self.assertIn('"kernel.kptr_restrict" = 2', t_sysctl)
+        self.assertIn('"kernel.kptr_restrict" = "Hardened kernel pointer hiding"', t_sysctl)
+
+        t_res = kde_mod.build_derived_profile_toml(
+            name="laptop-mobile-custom",
+            inherits="laptop-mobile",
+            subsystem="resolved",
+            key="DNSSEC",
+            value="yes",
+        )
+        self.assertIn("[network.resolved]", t_res)
+        self.assertIn('dnssec = "yes"', t_res)
+
+        t_fw = kde_mod.build_derived_profile_toml(
+            name="laptop-mobile-custom",
+            inherits="laptop-mobile",
+            subsystem="firewalld",
+            key="default_zone",
+            value="drop",
+            rationale="Strict public Wi-Fi isolation",
+        )
+        self.assertIn("[network.firewall]", t_fw)
+        self.assertIn('default_zone = "drop"', t_fw)
+        self.assertIn('"firewalld.default_zone" = "Strict public Wi-Fi isolation"', t_fw)
 
 
 if __name__ == "__main__":

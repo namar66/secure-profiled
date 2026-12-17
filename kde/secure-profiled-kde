@@ -2,18 +2,33 @@
 """Native KDE Plasma / System Settings frontend for secure-profiled over system D-Bus."""
 
 import json
+import re
 import subprocess
 import sys
+import time
 from typing import Any
 
 BUS_NAME = "io.github.namar66.SecureProfile1"
 OBJ_PATH = "/io/github/namar66/SecureProfile1"
 IFACE = "io.github.namar66.SecureProfile1.Manager"
 
+ONE_WAY_SYSCTLS = {
+    "kernel.unprivileged_bpf_disabled",
+    "kernel.kexec_load_disabled",
+    "kernel.modules_disabled",
+    "kernel.yama.ptrace_scope",
+}
 
-def bus_call(method: str, *args: str) -> Any:
-    cmd = ["busctl", "--json=short", "call", BUS_NAME, OBJ_PATH, IFACE, method, *args]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+def bus_call(method: str, *args: str, timeout: int = 10) -> Any:
+    cmd = ["busctl", "--json=short", "call", BUS_NAME, OBJ_PATH, IFACE, method, "--", *args]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or f"busctl {method} failed")
     out = res.stdout.strip()
@@ -24,17 +39,119 @@ def bus_call(method: str, *args: str) -> Any:
     return data[0] if len(data) == 1 else data
 
 
+def _toml_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def suggest_custom_profile_name(
+    active_profile: str,
+    existing_profiles: list[str] | None = None,
+) -> str:
+    base = re.sub(r"[^a-zA-Z0-9_-]", "-", active_profile.strip())
+    if not base or base == "-none-":
+        candidate = "custom-host"
+        base_stem = "custom-host"
+    else:
+        base_stem = re.sub(r"-custom(-\d+)?$", "", base)
+        if not base_stem:
+            base_stem = "custom-host"
+            candidate = "custom-host"
+        else:
+            candidate = f"{base_stem}-custom"
+    if not existing_profiles:
+        return candidate
+    if candidate not in existing_profiles and candidate != active_profile:
+        return candidate
+
+    n = 2
+    while True:
+        numbered = f"{base_stem}-custom-{n}"
+        if numbered not in existing_profiles and numbered != active_profile:
+            return numbered
+        n += 1
+
+
+def build_derived_profile_toml(
+    name: str,
+    inherits: str,
+    subsystem: str,
+    key: str,
+    value: str | None = None,
+    rationale: str | None = None,
+    rollback_timeout: int = 30,
+) -> str:
+    """Build a valid minimal TOML profile inheriting from `inherits` with one override."""
+    safe_timeout = max(5, min(3600, int(rollback_timeout)))
+    safe_inherits = inherits.strip()
+    lines = [
+        "[meta]",
+        f'name = "{_toml_escape(name)}"',
+        f'description = "Custom profile derived from {_toml_escape(safe_inherits)} via KDE GUI"',
+    ]
+    if safe_inherits and safe_inherits not in ("<none>", name):
+        lines.append(f'inherits = "{_toml_escape(safe_inherits)}"')
+    lines.extend([
+        f"rollback_timeout = {safe_timeout}",
+        "",
+    ])
+
+    if value is not None:
+        v = value.strip()
+        if subsystem == "sysctl":
+            lines.append("[kernel.sysctl]")
+            if re.fullmatch(r"-?\d+", v):
+                lines.append(f'"{_toml_escape(key)}" = {v}')
+            else:
+                lines.append(f'"{_toml_escape(key)}" = "{_toml_escape(v)}"')
+            lines.append("")
+        elif subsystem == "resolved":
+            field_map = {
+                "DNSSEC": "dnssec",
+                "DNSOverTLS": "dns_over_tls",
+                "LLMNR": "llmnr",
+                "MulticastDNS": "multicast_dns",
+            }
+            field = field_map.get(key)
+            if field:
+                lines.append("[network.resolved]")
+                lines.append(f'{field} = "{_toml_escape(v)}"')
+                lines.append("")
+        elif subsystem == "firewalld" and key == "default_zone":
+            lines.append("[network.firewall]")
+            lines.append(f'default_zone = "{_toml_escape(v)}"')
+            lines.append("")
+
+    if rationale and rationale.strip():
+        rat_key = key if subsystem == "sysctl" else f"{subsystem}.{key}"
+        lines.append("[rationale]")
+        lines.append(f'"{_toml_escape(rat_key)}" = "{_toml_escape(rationale.strip())}"')
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _parse_recommended_sysctl(rec: str) -> str:
+    m = re.search(r"-?\d+", rec or "")
+    return m.group(0) if m else "1"
+
+
 def try_pyqt6() -> bool:
     try:
         from PyQt6.QtCore import Qt, QTimer
         from PyQt6.QtGui import QColor, QFont, QIcon
         from PyQt6.QtWidgets import (
             QApplication,
+            QCheckBox,
             QComboBox,
+            QDialog,
+            QDialogButtonBox,
+            QFormLayout,
             QFrame,
             QHBoxLayout,
             QHeaderView,
             QLabel,
+            QLineEdit,
+            QMenu,
             QMessageBox,
             QPushButton,
             QSpinBox,
@@ -48,13 +165,164 @@ def try_pyqt6() -> bool:
     except ImportError:
         return False
 
+    class EditPostureDialog(QDialog):
+        def __init__(
+            self,
+            parent: QWidget,
+            item: dict[str, Any],
+            active_profile: str,
+            existing_profiles: list[str],
+            signature_policy: str,
+            mode: str,
+        ) -> None:
+            super().__init__(parent)
+            self.item = item
+            self.mode = mode
+            subsystem = item.get("subsystem", "")
+            key = item.get("key", "")
+            rec = item.get("recommended", "")
+            actual = item.get("actual", "")
+
+            title_prefix = "Edit control" if mode == "edit" else "Mark as Expected"
+            self.setWindowTitle(f"{title_prefix}: {subsystem}.{key}")
+            self.setMinimumWidth(480)
+
+            layout = QVBoxLayout(self)
+            form = QFormLayout()
+
+            suggested = suggest_custom_profile_name(active_profile, existing_profiles)
+            self.profile_name_edit = QLineEdit(suggested)
+            form.addRow("Target custom profile:", self.profile_name_edit)
+
+            self.parent_label = QLabel(active_profile if active_profile != "<none>" else "<none>")
+            form.addRow("Inherits from:", self.parent_label)
+
+            form.addRow("Current / Recommended:", QLabel(f"{actual}  (baseline: {rec})"))
+
+            self.value_widget: QWidget | None = None
+            if mode == "edit":
+                if subsystem == "sysctl":
+                    spin = QSpinBox()
+                    spin.setRange(0, 2147483647)
+                    try:
+                        spin.setValue(int(_parse_recommended_sysctl(rec)))
+                    except ValueError:
+                        spin.setValue(1)
+                    self.value_widget = spin
+                    form.addRow("New sysctl value:", spin)
+                elif subsystem == "resolved":
+                    combo = QComboBox()
+                    if key in ("DNSSEC", "DNSOverTLS"):
+                        combo.addItems(["yes", "opportunistic", "allow-downgrade", "no"])
+                    else:
+                        combo.addItems(["no", "resolve", "yes"])
+                    if rec in [combo.itemText(i) for i in range(combo.count())]:
+                        combo.setCurrentText(rec)
+                    self.value_widget = combo
+                    form.addRow(f"New {key} value:", combo)
+                elif subsystem == "firewalld" and key == "default_zone":
+                    combo = QComboBox()
+                    combo.setEditable(True)
+                    combo.addItems(["drop", "block", "public", "home", "work", "internal"])
+                    if actual:
+                        combo.setCurrentText(actual)
+                    self.value_widget = combo
+                    form.addRow("New default_zone:", combo)
+
+            self.rationale_edit = QLineEdit()
+            self.rationale_edit.setPlaceholderText("Reason why this setting is intentional on this host")
+            form.addRow("Rationale (optional):", self.rationale_edit)
+
+            self.sign_checkbox = QCheckBox(
+                f"Sign profile after saving (current policy: {signature_policy})"
+            )
+            self.sign_checkbox.setChecked(signature_policy == "enforce")
+            form.addRow("", self.sign_checkbox)
+
+            layout.addLayout(form)
+
+            if mode == "expected" and subsystem in ("ports", "selinux"):
+                doc_lbl = QLabel(
+                    "Note: for this subsystem, adding [rationale] documents the exception; "
+                    "firewall/service state itself is not changed automatically."
+                )
+                doc_lbl.setWordWrap(True)
+                doc_lbl.setStyleSheet("color: #c97a00;")
+                layout.addWidget(doc_lbl)
+            elif mode == "expected" and subsystem == "boot" and key not in ("kernel_lockdown",):
+                doc_lbl = QLabel(
+                    "Note: boot/CPU mitigation controls are documented via [rationale] and cannot be toggled by the daemon."
+                )
+                doc_lbl.setWordWrap(True)
+                doc_lbl.setStyleSheet("color: #c97a00;")
+                layout.addWidget(doc_lbl)
+            elif mode == "expected" and subsystem in ("sysctl", "resolved", "firewalld"):
+                exp_lbl = QLabel(
+                    f"Current value '{actual}' will be written into the derived profile together with your rationale so posture marks it EXPECTED."
+                )
+                exp_lbl.setWordWrap(True)
+                exp_lbl.setStyleSheet("color: #1a73e8;")
+                layout.addWidget(exp_lbl)
+
+            if subsystem == "sysctl" and key in ONE_WAY_SYSCTLS:
+                warn_lbl = QLabel(
+                    "Note: this kernel parameter is a one-way lock until reboot."
+                )
+                warn_lbl.setWordWrap(True)
+                warn_lbl.setStyleSheet("color: #c97a00;")
+                layout.addWidget(warn_lbl)
+
+            hint = QLabel(
+                "Changes are saved into a new derived custom profile via D-Bus (Polkit .sign) and can then be applied safely with the rollback watchdog."
+            )
+            hint.setWordWrap(True)
+            hint.setStyleSheet("font-size: 11px; color: gray;")
+            layout.addWidget(hint)
+
+            buttons = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+            )
+            buttons.accepted.connect(self.accept)
+            buttons.rejected.connect(self.reject)
+            layout.addWidget(buttons)
+
+        def get_values(self) -> tuple[str, str | None, str, bool]:
+            val: str | None = None
+            if self.mode == "edit":
+                if isinstance(self.value_widget, QSpinBox):
+                    val = str(self.value_widget.value())
+                elif isinstance(self.value_widget, QComboBox):
+                    val = self.value_widget.currentText().strip()
+            else:
+                subsystem = self.item.get("subsystem", "")
+                key = self.item.get("key", "")
+                actual = str(self.item.get("actual", "")).strip()
+                if (
+                    subsystem in ("sysctl", "resolved")
+                    or (subsystem == "firewalld" and key == "default_zone")
+                ) and actual and not actual.startswith("<"):
+                    val = actual
+            return (
+                self.profile_name_edit.text().strip(),
+                val,
+                self.rationale_edit.text().strip(),
+                self.sign_checkbox.isChecked(),
+            )
+
     class SecureProfileKdeWindow(QWidget):
         def __init__(self) -> None:
             super().__init__()
             self.setWindowTitle("Security Profiles — KDE Plasma")
             self.setWindowIcon(QIcon.fromTheme("security-high"))
-            self.resize(980, 680)
+            self.resize(1100, 720)
             self.pending_tx_id = ""
+            self.pending_tx_target = ""
+            self.pending_tx_timeout = 30
+            self.pending_tx_started_secs = 0
+            self.active_profile_name = "<none>"
+            self.signature_policy = "off"
+            self.known_profiles: list[str] = []
+            self.posture_items: list[dict[str, Any]] = []
 
             root_layout = QVBoxLayout(self)
 
@@ -66,18 +334,27 @@ def try_pyqt6() -> bool:
             title.setFont(f)
             header.addWidget(title)
             header.addStretch()
+
+            self.admin_btn = QPushButton(QIcon.fromTheme("changes-allow"), "Admin Mode: OFF")
+            self.admin_btn.setCheckable(True)
+            self.admin_btn.toggled.connect(self.on_admin_toggled)
+            header.addWidget(self.admin_btn)
+
             btn_drift = QPushButton(QIcon.fromTheme("view-refresh"), "Check Drift")
             btn_drift.clicked.connect(self.on_check_drift)
             btn_refresh = QPushButton(QIcon.fromTheme("view-refresh"), "Refresh")
-            btn_refresh.clicked.connect(self.refresh_all)
+            btn_refresh.clicked.connect(lambda: self.refresh_all(refresh_repair=True))
             header.addWidget(btn_drift)
             header.addWidget(btn_refresh)
             root_layout.addLayout(header)
 
-            # Pending transaction banner
+            # Pending transaction banner (explicit dark text for readability on dark themes)
             self.tx_frame = QFrame()
             self.tx_frame.setFrameShape(QFrame.Shape.StyledPanel)
-            self.tx_frame.setStyleSheet("background-color: #fff3cd; border: 1px solid #f0ab00; border-radius: 4px; padding: 6px;")
+            self.tx_frame.setStyleSheet(
+                "QFrame { background-color: #fff3cd; border: 1px solid #f0ab00; border-radius: 4px; padding: 6px; }"
+                "QLabel { color: #3d2c00; border: none; background: transparent; }"
+            )
             tx_layout = QHBoxLayout(self.tx_frame)
             self.tx_label = QLabel("")
             self.tx_label.setWordWrap(True)
@@ -122,38 +399,208 @@ def try_pyqt6() -> bool:
             p_layout = QVBoxLayout(posture_tab)
             self.score_label = QLabel("Baseline Score: -- | Profile Score: --")
             p_layout.addWidget(self.score_label)
-            self.posture_table = QTableWidget(0, 5)
-            self.posture_table.setHorizontalHeaderLabels(["Status", "Subsystem", "Control", "Actual", "Recommended"])
-            self.posture_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            self.posture_table = QTableWidget(0, 6)
+            self.posture_table.setHorizontalHeaderLabels([
+                "Status",
+                "Subsystem",
+                "Control",
+                "Actual",
+                "Recommended",
+                "Rationale / Risk",
+            ])
+            self.posture_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            self.posture_table.horizontalHeader().setStretchLastSection(True)
+            self.posture_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.posture_table.customContextMenuRequested.connect(self.on_posture_context_menu)
+            self.posture_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+            self.posture_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
             p_layout.addWidget(self.posture_table)
             self.tabs.addTab(posture_tab, "Live Posture")
 
-            # Tab 2: Diff / Diagnostics
-            diag_tab = QWidget()
-            d_layout = QVBoxLayout(diag_tab)
-            self.diag_text = QTextEdit()
-            self.diag_text.setReadOnly(True)
-            d_layout.addWidget(self.diag_text)
-            self.tabs.addTab(diag_tab, "Diff & Repair Scan")
+            # Tab 2: Diff Preview (separate so periodic polling never wipes it)
+            diff_tab = QWidget()
+            diff_layout = QVBoxLayout(diff_tab)
+            self.diff_text = QTextEdit()
+            self.diff_text.setReadOnly(True)
+            self.diff_text.setPlaceholderText("Click 'Preview Diff' to compare the target profile against the live host.")
+            diff_layout.addWidget(self.diff_text)
+            self.tabs.addTab(diff_tab, "Diff Preview")
+
+            # Tab 3: Repair Scan
+            repair_tab = QWidget()
+            r_layout = QVBoxLayout(repair_tab)
+            self.repair_text = QTextEdit()
+            self.repair_text.setReadOnly(True)
+            r_layout.addWidget(self.repair_text)
+            self.tabs.addTab(repair_tab, "Repair Scan")
+            self.tabs.currentChanged.connect(self.on_tab_changed)
 
             root_layout.addWidget(self.tabs, 1)
 
             self.timer = QTimer(self)
-            self.timer.timeout.connect(self.refresh_all)
+            self.timer.timeout.connect(lambda: self.refresh_all(refresh_repair=False))
             self.timer.start(10000)
-            self.refresh_all()
 
-        def refresh_all(self) -> None:
+            self.countdown_timer = QTimer(self)
+            self.countdown_timer.timeout.connect(self.update_tx_banner_text)
+            self.countdown_timer.start(1000)
+
+            self.refresh_all(refresh_repair=True)
+
+        def on_tab_changed(self, index: int) -> None:
+            if index == 2:
+                self.refresh_repair_scan()
+
+        def on_admin_toggled(self, checked: bool) -> None:
+            self.admin_btn.setText("Admin Mode: ON" if checked else "Admin Mode: OFF")
+
+        def update_tx_banner_text(self) -> None:
+            if not self.pending_tx_id:
+                return
+            if self.pending_tx_started_secs > 0:
+                elapsed = max(0, int(time.time()) - self.pending_tx_started_secs)
+                remaining = max(0, self.pending_tx_timeout - elapsed)
+                tail = f"watchdog: {remaining}s remaining" if remaining > 0 else "rollback window elapsed"
+            else:
+                tail = f"timeout {self.pending_tx_timeout}s"
+            self.tx_label.setText(
+                f"Pending profile '{self.pending_tx_target}' (tx {self.pending_tx_id}, {tail}). "
+                "Confirm to persist to /etc."
+            )
+
+        def on_posture_context_menu(self, pos: Any) -> None:
+            row = self.posture_table.rowAt(pos.y())
+            if row < 0 or row >= len(self.posture_items):
+                return
+            item = self.posture_items[row]
+            subsystem = item.get("subsystem", "")
+            key = item.get("key", "")
+            menu = QMenu(self)
+
+            act_copy_key = menu.addAction(f"Copy control key ({key})")
+            act_copy_detail = menu.addAction("Copy diagnostic detail")
+
+            act_edit = None
+            act_expected = None
+            if self.admin_btn.isChecked():
+                menu.addSeparator()
+                if subsystem in ("sysctl", "resolved") or (
+                    subsystem == "firewalld" and key == "default_zone"
+                ):
+                    act_edit = menu.addAction(
+                        QIcon.fromTheme("document-edit"),
+                        "Edit / Fix in derived custom profile…",
+                    )
+                act_expected = menu.addAction(
+                    QIcon.fromTheme("dialog-information"),
+                    "Mark as Expected (+ rationale)…",
+                )
+            else:
+                menu.addSeparator()
+                hint_act = menu.addAction("Enable Admin Mode to edit controls")
+                hint_act.setEnabled(False)
+
+            chosen = menu.exec(self.posture_table.viewport().mapToGlobal(pos))
+            if chosen is None:
+                return
+            clipboard = QApplication.clipboard()
+            if chosen == act_copy_key and clipboard is not None:
+                clipboard.setText(f"{subsystem}.{key}")
+            elif chosen == act_copy_detail and clipboard is not None:
+                clipboard.setText(
+                    f"[{item.get('status', '')}] {subsystem}.{key}: "
+                    f"actual={item.get('actual', '')}, recommended={item.get('recommended', '')} — "
+                    f"{item.get('detail', '')}"
+                )
+            elif chosen == act_edit:
+                self.open_edit_dialog(item, mode="edit")
+            elif chosen == act_expected:
+                self.open_edit_dialog(item, mode="expected")
+
+        def open_edit_dialog(self, item: dict[str, Any], mode: str) -> None:
+            dlg = EditPostureDialog(
+                self,
+                item,
+                self.active_profile_name,
+                self.known_profiles,
+                self.signature_policy,
+                mode,
+            )
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            prof_name, new_val, rationale, sign_after = dlg.get_values()
+            if not prof_name:
+                QMessageBox.warning(self, "Invalid Profile Name", "Profile name must not be empty.")
+                return
+            if mode == "expected" and not rationale:
+                QMessageBox.warning(
+                    self,
+                    "Rationale Required",
+                    "Please enter a rationale explaining why this control is Expected.",
+                )
+                return
+
+            toml_text = build_derived_profile_toml(
+                name=prof_name,
+                inherits=self.active_profile_name,
+                subsystem=item.get("subsystem", ""),
+                key=item.get("key", ""),
+                value=new_val,
+                rationale=rationale or None,
+                rollback_timeout=self.timeout_spin.value(),
+            )
             try:
-                status = json.loads(bus_call("GetStatus"))
-                posture = json.loads(bus_call("GetPosture"))
-                raw_list = bus_call("ListProfiles")
+                saved_path = bus_call(
+                    "SaveCustomProfile",
+                    "ssb",
+                    prof_name,
+                    toml_text,
+                    "true" if sign_after else "false",
+                    timeout=120,
+                )
+            except Exception as exc:
+                QMessageBox.critical(self, "Save Custom Profile Failed", str(exc))
+                return
+
+            reply = QMessageBox.question(
+                self,
+                "Custom Profile Saved",
+                f"Saved '{prof_name}' to {saved_path}.\n\nApply it to runtime now (with rollback watchdog)?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                try:
+                    bus_call(
+                        "ApplyProfile",
+                        "st",
+                        prof_name,
+                        str(self.timeout_spin.value()),
+                        timeout=120,
+                    )
+                except Exception as exc:
+                    QMessageBox.critical(self, "Apply Failed", str(exc))
+            self.refresh_all(refresh_repair=True)
+
+        def refresh_repair_scan(self) -> None:
+            try:
+                repair_raw = bus_call("RepairScan", timeout=15)
+                self.repair_text.setPlainText(repair_raw)
+            except Exception as exc:
+                self.repair_text.setPlainText(f"RepairScan failed: {exc}")
+
+        def refresh_all(self, refresh_repair: bool = False) -> None:
+            try:
+                status = json.loads(bus_call("GetStatus", timeout=10))
+                posture = json.loads(bus_call("GetPosture", timeout=10))
+                raw_list = bus_call("ListProfiles", timeout=10)
                 profiles = list(raw_list) if isinstance(raw_list, list) else []
             except Exception as exc:
                 self.status_label.setText(f"D-Bus error: {exc}")
                 return
 
             active = status.get("active_profile") or "<none>"
+            self.active_profile_name = active
+            self.signature_policy = str(status.get("signature_policy") or "off")
             rec = status.get("recovery_required", False)
             reb = status.get("pending_reboot", False)
             extra = []
@@ -164,23 +611,29 @@ def try_pyqt6() -> bool:
             suffix = f" ({'; '.join(extra)})" if extra else ""
             self.status_label.setText(f"Active profile: {active}{suffix}")
 
-            prev = self.profile_combo.currentText()
-            self.profile_combo.clear()
-            self.profile_combo.addItems(profiles)
-            if prev in profiles:
-                self.profile_combo.setCurrentText(prev)
-            elif active in profiles:
-                self.profile_combo.setCurrentText(active)
+            # Only rebuild the combobox when the profile list actually changed so an open dropdown isn't destroyed.
+            if profiles != self.known_profiles:
+                prev = self.profile_combo.currentText()
+                self.known_profiles = profiles
+                self.profile_combo.clear()
+                self.profile_combo.addItems(profiles)
+                if prev in profiles:
+                    self.profile_combo.setCurrentText(prev)
+                elif active in profiles:
+                    self.profile_combo.setCurrentText(active)
 
             ptx = status.get("pending_transaction")
             if ptx:
-                self.pending_tx_id = ptx.get("transaction_id", "")
-                self.tx_label.setText(
-                    f"Pending profile '{ptx.get('target_profile')}' (tx {self.pending_tx_id}, timeout {ptx.get('timeout_secs')}s). Confirm to persist to /etc."
-                )
+                self.pending_tx_id = str(ptx.get("transaction_id", ""))
+                self.pending_tx_target = str(ptx.get("target_profile", ""))
+                self.pending_tx_timeout = int(ptx.get("timeout_secs", 30))
+                self.pending_tx_started_secs = int(ptx.get("started_epoch_secs", 0))
+                self.update_tx_banner_text()
                 self.tx_frame.show()
             else:
                 self.pending_tx_id = ""
+                self.pending_tx_target = ""
+                self.pending_tx_started_secs = 0
                 self.tx_frame.hide()
 
             summ = posture.get("summary", {})
@@ -193,33 +646,41 @@ def try_pyqt6() -> bool:
             )
 
             items = posture.get("items", [])
+            self.posture_items = items
             self.posture_table.setRowCount(len(items))
             for row, item in enumerate(items):
                 st = item.get("status", "")
+                detail = item.get("detail", "")
                 st_item = QTableWidgetItem(st)
                 if st == "VULNERABLE":
-                    st_item.setForeground(QColor("#a50e0e"))
+                    st_item.setForeground(QColor("#d93025"))
                 elif st == "SECURED":
-                    st_item.setForeground(QColor("#137333"))
-                self.posture_table.setItem(row, 0, st_item)
-                self.posture_table.setItem(row, 1, QTableWidgetItem(item.get("subsystem", "")))
-                self.posture_table.setItem(row, 2, QTableWidgetItem(item.get("key", "")))
-                self.posture_table.setItem(row, 3, QTableWidgetItem(item.get("actual", "")))
-                self.posture_table.setItem(row, 4, QTableWidgetItem(item.get("recommended", "")))
+                    st_item.setForeground(QColor("#1e8e3e"))
+                elif st == "EXPECTED":
+                    st_item.setForeground(QColor("#1a73e8"))
+                cells = [
+                    st_item,
+                    QTableWidgetItem(item.get("subsystem", "")),
+                    QTableWidgetItem(item.get("key", "")),
+                    QTableWidgetItem(item.get("actual", "")),
+                    QTableWidgetItem(item.get("recommended", "")),
+                    QTableWidgetItem(detail),
+                ]
+                for col, cell in enumerate(cells):
+                    if detail:
+                        cell.setToolTip(detail)
+                    self.posture_table.setItem(row, col, cell)
 
-            try:
-                repair_raw = bus_call("RepairScan")
-                self.diag_text.setPlainText(repair_raw)
-            except Exception:
-                pass
+            if refresh_repair:
+                self.refresh_repair_scan()
 
         def on_diff(self) -> None:
             target = self.profile_combo.currentText()
             if not target:
                 return
             try:
-                diff_raw = bus_call("Diff", "s", target)
-                self.diag_text.setPlainText(diff_raw)
+                diff_raw = bus_call("Diff", "s", target, timeout=15)
+                self.diff_text.setPlainText(diff_raw)
                 self.tabs.setCurrentIndex(1)
             except Exception as exc:
                 QMessageBox.warning(self, "Diff Failed", str(exc))
@@ -229,29 +690,29 @@ def try_pyqt6() -> bool:
             if not target:
                 return
             try:
-                bus_call("ApplyProfile", "st", target, str(self.timeout_spin.value()))
-                self.refresh_all()
+                bus_call("ApplyProfile", "st", target, str(self.timeout_spin.value()), timeout=120)
+                self.refresh_all(refresh_repair=False)
             except Exception as exc:
                 QMessageBox.critical(self, "Apply Failed", str(exc))
 
         def on_confirm(self) -> None:
             try:
-                bus_call("Confirm", "s", self.pending_tx_id)
-                self.refresh_all()
+                bus_call("Confirm", "s", self.pending_tx_id, timeout=120)
+                self.refresh_all(refresh_repair=True)
             except Exception as exc:
                 QMessageBox.critical(self, "Confirm Failed", str(exc))
 
         def on_rollback(self) -> None:
             try:
-                bus_call("Rollback", "s", self.pending_tx_id)
-                self.refresh_all()
+                bus_call("Rollback", "s", self.pending_tx_id, timeout=120)
+                self.refresh_all(refresh_repair=True)
             except Exception as exc:
                 QMessageBox.critical(self, "Rollback Failed", str(exc))
 
         def on_check_drift(self) -> None:
             try:
-                bus_call("TriggerDriftCheck")
-                self.refresh_all()
+                bus_call("TriggerDriftCheck", timeout=30)
+                self.refresh_all(refresh_repair=False)
             except Exception as exc:
                 QMessageBox.warning(self, "Drift Check Failed", str(exc))
 
@@ -265,10 +726,8 @@ def try_pyqt6() -> bool:
 def main() -> None:
     if try_pyqt6():
         return
-    # Fallback when PyQt6 is not installed (e.g. minimal Kinoite base image):
-    # display interactive kdialog menu or launch Cockpit module in browser.
     try:
-        status = json.loads(bus_call("GetStatus"))
+        status = json.loads(bus_call("GetStatus", timeout=10))
         active = status.get("active_profile") or "<none>"
         rec = status.get("recovery_required", False)
         summary = f"Active profile: {active}\nRecovery required: {rec}\n\nOpen full Cockpit web console?"

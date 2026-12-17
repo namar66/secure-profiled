@@ -2,6 +2,22 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.3.0-rc.1` (2026-12-17)
+
+- **KDE Plasma GUI Audit Fixes & Polish (`kde/secure-profiled-kde`, `tests/test_kde_frontend.py`):**
+  - Fixed repeated Admin Mode edits to generate unique non-colliding names (`<base>-custom-2`, `-3`, …) instead of attempting to overwrite the active profile or drop `inherits`.
+  - Fixed **Mark as Expected (+ rationale)…** to include the control's current `actual` value for `sysctl`, `resolved`, and `firewalld.default_zone` so posture transitions to `EXPECTED` instead of staying `VULNERABLE`, and added clear notes for documentation-only subsystems (`ports`, `selinux`, `boot`).
+  - Escaped `inherits` inside `description`, respected the selected `rollback_timeout` from the GUI spinner, and added a **Sign profile after saving** checkbox reflecting `signature_policy` from `GetStatus()`.
+  - Added `--` end-of-options separator and explicit `timeout` values to `busctl` calls in `bus_call()`.
+  - Split **Diff Preview** and **Repair Scan** into separate tabs, stopped 10s polling from rebuilding `profile_combo` when unchanged or overwriting diff output, moved `RepairScan` refreshes to manual refresh / tab switch, and added live 1s watchdog countdown updates in the pending transaction banner.
+
+## `1.3.0-beta.3` (2026-12-17)
+
+- **KDE Plasma GUI Usability & Safe Admin Editing (`kde/secure-profiled-kde`, `tests/test_kde_frontend.py`):**
+  - Fixed unreadable white-on-yellow pending transaction banner text under dark themes (Breeze Dark) by scoping `QFrame` and `QLabel` styles explicitly.
+  - Added a `Rationale / Risk` column and per-cell tooltips showing the `detail` explanation from `GetPosture`.
+  - Added an **Admin Mode** toggle and right-click context menu on posture rows to safely edit `sysctl`, `resolved`, and `firewalld` rules or mark controls as `Expected` with a `[rationale]` by saving a derived custom profile via D-Bus `SaveCustomProfile` (Polkit `.sign`) and offering transactional `ApplyProfile`.
+
 ## `1.3.0-beta.2` (2026-12-16)
 
 - **Audit Hardening & Bug Fixes across `repair`, `oscap`, `notifier`, and Cockpit (`src/repair.rs`, `src/oscap.rs`, `src/audit_log.rs`, `src/bin/secure_profile_notifier.rs`, `systemd/`):**
