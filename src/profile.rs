@@ -185,6 +185,10 @@ pub struct ServiceHardeningConfig {
     #[serde(default)]
     pub targets_remove: Vec<String>,
     #[serde(default)]
+    pub optional_targets: Vec<String>,
+    #[serde(default)]
+    pub optional_targets_remove: Vec<String>,
+    #[serde(default)]
     pub directives: BTreeMap<String, toml::Value>,
 }
 
@@ -293,7 +297,8 @@ impl ProfileLoader {
             .and_then(|i| i.as_str())
             .map(|s| s.to_string());
 
-        let merged_value = if let Some(parent) = parent_name {
+        let expected_inherits = parent_name.clone();
+        let mut merged_value = if let Some(parent) = parent_name {
             let mut visited = vec![name.to_string()];
             let mut loaded_files = Vec::new();
             let mut base_val = self.load_ast_recursive(&parent, &mut visited, &mut loaded_files)?;
@@ -303,18 +308,43 @@ impl ProfileLoader {
             child_val
         };
 
+        for dir in self.search_dirs.iter().rev() {
+            let override_dir = dir.join("overrides.d").join(format!("{}.d", name));
+            if override_dir.is_dir() {
+                let mut dropins: Vec<_> = fs::read_dir(&override_dir)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+                    .collect();
+                dropins.sort();
+                for dropin in dropins {
+                    let raw = fs::read_to_string(&dropin)
+                        .with_context(|| format!("Failed reading override {}", dropin.display()))?;
+                    let dropin_val: toml::Value = toml::from_str(&raw)
+                        .with_context(|| format!("Failed parsing override {}", dropin.display()))?;
+                    if let Some(ov_inh) = dropin_val
+                        .get("meta")
+                        .and_then(|m| m.get("inherits"))
+                        .and_then(|i| i.as_str())
+                    {
+                        if expected_inherits.as_deref() != Some(ov_inh) {
+                            bail!(
+                                "Override {} cannot alter meta.inherits (got '{}', profile declares {:?})",
+                                dropin.display(),
+                                ov_inh,
+                                expected_inherits
+                            );
+                        }
+                    }
+                    merge_toml_ast(&mut merged_value, dropin_val);
+                }
+            }
+        }
+
         let mut profile: Profile = merged_value
             .try_into()
             .with_context(|| format!("Failed to deserialize merged profile '{}'", name))?;
-        if !profile.services.hardening.targets_remove.is_empty() {
-            let remove_set = &profile.services.hardening.targets_remove;
-            profile
-                .services
-                .hardening
-                .targets
-                .retain(|t| !remove_set.contains(t));
-            profile.services.hardening.targets_remove.clear();
-        }
+        apply_target_removals(&mut profile.services.hardening);
         validate_profile(&profile)
     }
 
@@ -387,6 +417,11 @@ impl ProfileLoader {
         let mut visited = Vec::new();
         let mut loaded_files = Vec::new();
         let mut merged_value = self.load_ast_recursive(name, &mut visited, &mut loaded_files)?;
+        let declared_inherits = merged_value
+            .get("meta")
+            .and_then(|m| m.get("inherits"))
+            .and_then(|i| i.as_str())
+            .map(str::to_string);
 
         for dir in self.search_dirs.iter().rev() {
             let override_dir = dir.join("overrides.d").join(format!("{}.d", name));
@@ -404,6 +439,20 @@ impl ProfileLoader {
                     })?;
                     let dropin_val: toml::Value = toml::from_str(raw)
                         .with_context(|| format!("Failed parsing override {}", dropin.display()))?;
+                    if let Some(ov_inh) = dropin_val
+                        .get("meta")
+                        .and_then(|m| m.get("inherits"))
+                        .and_then(|i| i.as_str())
+                    {
+                        if declared_inherits.as_deref() != Some(ov_inh) {
+                            bail!(
+                                "Override {} cannot alter meta.inherits (got '{}', profile declares {:?})",
+                                dropin.display(),
+                                ov_inh,
+                                declared_inherits
+                            );
+                        }
+                    }
                     loaded_files.push((dropin, bytes));
                     merge_toml_ast(&mut merged_value, dropin_val);
                 }
@@ -430,15 +479,7 @@ impl ProfileLoader {
             );
         }
 
-        if !profile.services.hardening.targets_remove.is_empty() {
-            let remove_set = &profile.services.hardening.targets_remove;
-            profile
-                .services
-                .hardening
-                .targets
-                .retain(|t| !remove_set.contains(t));
-            profile.services.hardening.targets_remove.clear();
-        }
+        apply_target_removals(&mut profile.services.hardening);
 
         validate_profile(&profile)?;
 
@@ -526,7 +567,13 @@ fn merge_toml_ast(base: &mut toml::Value, child: toml::Value) {
                     }
                 }
                 if let Some(existing) = base_map.get_mut(&k) {
-                    if k == "targets" {
+                    if matches!(
+                        k.as_str(),
+                        "targets"
+                            | "optional_targets"
+                            | "targets_remove"
+                            | "optional_targets_remove"
+                    ) {
                         if let (toml::Value::Array(b_arr), toml::Value::Array(c_arr)) =
                             (&mut *existing, &v)
                         {
@@ -545,6 +592,24 @@ fn merge_toml_ast(base: &mut toml::Value, child: toml::Value) {
             }
         }
         (b, c) => *b = c,
+    }
+}
+
+fn apply_target_removals(hardening: &mut ServiceHardeningConfig) {
+    if !hardening.targets_remove.is_empty() {
+        let remove_set = &hardening.targets_remove;
+        hardening.targets.retain(|t| !remove_set.contains(t));
+        hardening
+            .optional_targets
+            .retain(|t| !remove_set.contains(t));
+        hardening.targets_remove.clear();
+    }
+    if !hardening.optional_targets_remove.is_empty() {
+        let remove_set = &hardening.optional_targets_remove;
+        hardening
+            .optional_targets
+            .retain(|t| !remove_set.contains(t));
+        hardening.optional_targets_remove.clear();
     }
 }
 

@@ -146,10 +146,15 @@ pub fn generate_keypair(priv_out: &Path, pub_out: &Path) -> Result<String> {
 }
 
 pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
-    let mode = fs::metadata(priv_path)
-        .with_context(|| format!("Failed reading signing key {}", priv_path.display()))?
-        .permissions()
-        .mode();
+    let sym_meta = fs::symlink_metadata(priv_path)
+        .with_context(|| format!("Failed inspecting signing key {}", priv_path.display()))?;
+    if sym_meta.file_type().is_symlink() {
+        bail!(
+            "Refusing to load signing key {} through a symlink",
+            priv_path.display()
+        );
+    }
+    let mode = sym_meta.permissions().mode();
     if mode & 0o077 != 0 {
         bail!(
             "Signing key {} has permissions {:04o}; it must not be accessible by group or others (chmod 600)",
@@ -352,6 +357,13 @@ pub fn verify_payload_signature_with_dirs(
     let detached: DetachedSignature = serde_json::from_str(&raw_sig)
         .with_context(|| format!("Malformed JSON in signature {}", sig_file.display()))?;
 
+    if detached.version != 1 {
+        bail!(
+            "Unsupported signature format version {} in {}",
+            detached.version,
+            sig_file.display()
+        );
+    }
     if detached.algorithm != "ed25519" {
         bail!(
             "Unsupported signature algorithm '{}' in {}",
@@ -380,6 +392,17 @@ pub fn verify_payload_signature_with_dirs(
 
     for tk in trusted_keys {
         if tk.verifying_key.verify_strict(payload, &sig).is_ok() {
+            let expected_pk_hex = encode_hex(tk.verifying_key.as_bytes());
+            if !detached.public_key_hex.is_empty()
+                && !detached
+                    .public_key_hex
+                    .eq_ignore_ascii_case(&expected_pk_hex)
+            {
+                bail!(
+                    "Signature metadata public_key_hex mismatch in {}",
+                    sig_file.display()
+                );
+            }
             return Ok(tk.key_id.clone());
         }
     }

@@ -2,7 +2,7 @@ use super::{
     atomic_write_synced, relabel_if_selinux, AuditItem, AuditStatus, BackendOutcome, DiffItem,
     SubsystemBackend, SystemPaths,
 };
-use crate::profile::{resolve_installed_units, Profile};
+use crate::profile::{resolve_installed_units, unit_file_exists, Profile};
 use crate::validation::is_additive_list_directive;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use tracing::warn;
 
 pub struct SystemdUnitsBackend;
 
@@ -20,6 +21,11 @@ const PENDING_NAME: &str = "85-secure-profiled-pending.conf";
 struct UnitsSnapshot {
     previous_units: Vec<String>,
     new_units: Vec<String>,
+}
+
+struct ResolvedUnitTargets {
+    configured: BTreeMap<String, String>,
+    missing_required: Vec<String>,
 }
 
 impl SystemdUnitsBackend {
@@ -63,16 +69,41 @@ impl SystemdUnitsBackend {
         lines.join("\n") + "\n"
     }
 
-    fn resolved_targets(profile: &Profile, paths: &SystemPaths) -> BTreeMap<String, String> {
-        let mut map = BTreeMap::new();
+    fn resolve_targets(profile: &Profile, paths: &SystemPaths) -> ResolvedUnitTargets {
+        let mut configured = BTreeMap::new();
+        let mut missing_set = BTreeSet::new();
         let check_host = !paths.dry_run_mode;
+
         for raw_target in &profile.services.hardening.targets {
-            for unit in resolve_installed_units(raw_target, &paths.etc_root, check_host) {
-                let content = Self::render_unit_dropin(profile, &unit);
-                map.insert(unit, content);
+            if raw_target.starts_with('@') {
+                for unit in resolve_installed_units(raw_target, &paths.etc_root, check_host) {
+                    let content = Self::render_unit_dropin(profile, &unit);
+                    configured.insert(unit, content);
+                }
+            } else if !check_host || unit_file_exists(raw_target, &paths.etc_root) {
+                let content = Self::render_unit_dropin(profile, raw_target);
+                configured.insert(raw_target.clone(), content);
+            } else {
+                missing_set.insert(raw_target.clone());
             }
         }
-        map
+
+        for raw_target in &profile.services.hardening.optional_targets {
+            for unit in resolve_installed_units(raw_target, &paths.etc_root, check_host) {
+                configured
+                    .entry(unit.clone())
+                    .or_insert_with(|| Self::render_unit_dropin(profile, &unit));
+            }
+        }
+
+        ResolvedUnitTargets {
+            configured,
+            missing_required: missing_set.into_iter().collect(),
+        }
+    }
+
+    fn resolved_targets(profile: &Profile, paths: &SystemPaths) -> BTreeMap<String, String> {
+        Self::resolve_targets(profile, paths).configured
     }
 
     fn find_existing_managed_units(etc_root: &Path) -> Vec<String> {
@@ -141,15 +172,6 @@ impl SystemdUnitsBackend {
         if units.is_empty() {
             return Ok(());
         }
-        if !paths.dry_run_mode {
-            for unit in units {
-                paths
-                    .ops
-                    .run_systemctl(&["reset-failed", "--quiet", unit])
-                    .await
-                    .ok();
-            }
-        }
         Self::daemon_reload(paths).await?;
         Self::restart_units(paths, units).await
     }
@@ -159,11 +181,26 @@ impl SystemdUnitsBackend {
             return Ok(());
         }
         for unit in units {
-            paths
+            // Skip unloaded units and only call `reset-failed` when the unit is actually in
+            // `failed` state so systemd does not log "Unit ... not loaded." warnings.
+            let mut is_failed = false;
+            if let Ok(props) = paths
                 .ops
-                .run_systemctl(&["reset-failed", "--quiet", unit])
+                .query_unit_properties(unit, &["LoadState", "ActiveState"])
                 .await
-                .ok();
+            {
+                if props.get("LoadState").map(String::as_str) == Some("not-found") {
+                    continue;
+                }
+                is_failed = props.get("ActiveState").map(String::as_str) == Some("failed");
+            }
+            if is_failed {
+                paths
+                    .ops
+                    .run_systemctl(&["reset-failed", "--quiet", unit])
+                    .await
+                    .ok();
+            }
             // Use `try-restart` (not `try-reload-or-restart`): sandboxing directives only take
             // effect across a fresh `exec()`, whereas `reload` merely sends SIGHUP.
             paths.ops.run_systemctl(&["try-restart", unit]).await?;
@@ -180,9 +217,10 @@ impl SubsystemBackend for SystemdUnitsBackend {
 
     async fn diff(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<DiffItem>> {
         let mut items = Vec::new();
-        let targets = Self::resolved_targets(profile, paths);
+        let resolved = Self::resolve_targets(profile, paths);
+        let targets = &resolved.configured;
 
-        for (unit, target_content) in &targets {
+        for (unit, target_content) in targets {
             let etc_dropin = paths
                 .etc_root
                 .join(format!("systemd/system/{}.d/{}", unit, MANAGED_NAME));
@@ -202,6 +240,19 @@ impl SubsystemBackend for SystemdUnitsBackend {
             }
         }
 
+        for missing in &resolved.missing_required {
+            items.push(DiffItem {
+                subsystem: "systemd-units".to_string(),
+                key: missing.clone(),
+                current: "<not installed>".to_string(),
+                target: format!(
+                    "hardening ({}, MISSING - audit will report unsupported)",
+                    profile.meta.name
+                ),
+                shadowed_by: None,
+            });
+        }
+
         for prev_unit in Self::find_existing_managed_units(&paths.etc_root) {
             if !targets.contains_key(&prev_unit) {
                 items.push(DiffItem {
@@ -219,8 +270,9 @@ impl SubsystemBackend for SystemdUnitsBackend {
 
     async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>> {
         let mut items = Vec::new();
-        let targets = Self::resolved_targets(profile, paths);
-        for (unit, expected) in &targets {
+        let resolved = Self::resolve_targets(profile, paths);
+        let targets = &resolved.configured;
+        for (unit, expected) in targets {
             let etc_dropin = paths
                 .etc_root
                 .join(format!("systemd/system/{}.d/{}", unit, MANAGED_NAME));
@@ -242,6 +294,20 @@ impl SubsystemBackend for SystemdUnitsBackend {
                     "missing or modified".to_string()
                 },
                 note: None,
+            });
+        }
+        for missing in &resolved.missing_required {
+            items.push(AuditItem {
+                subsystem: "systemd-units".to_string(),
+                key: missing.clone(),
+                status: AuditStatus::Unsupported,
+                compliant: false,
+                expected: "unit installed and hardened".to_string(),
+                actual: "<not installed>".to_string(),
+                note: Some(
+                    "Explicit target unit is not installed; move it to optional_targets if it is optional"
+                        .to_string(),
+                ),
             });
         }
         for existing_unit in Self::find_existing_managed_units(&paths.etc_root) {
@@ -277,45 +343,60 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 if tracked_keys.is_empty() {
                     continue;
                 }
-                if let Ok(live_props) = paths.ops.query_unit_properties(unit, &tracked_keys).await {
-                    for k in tracked_keys {
-                        let Some(live_val) = live_props.get(k) else {
-                            continue;
-                        };
-                        if live_val.is_empty() {
-                            continue;
-                        }
-                        let exp_str = match &effective[k] {
-                            toml::Value::Boolean(b) => if *b { "yes" } else { "no" }.to_string(),
-                            toml::Value::String(s) => {
-                                match s.trim().to_ascii_lowercase().as_str() {
-                                    "true" | "1" | "on" | "yes" => "yes".to_string(),
-                                    "false" | "0" | "off" | "no" => "no".to_string(),
-                                    _ => s.clone(),
-                                }
+                match paths.ops.query_unit_properties(unit, &tracked_keys).await {
+                    Ok(live_props) => {
+                        for k in tracked_keys {
+                            let Some(live_val) = live_props.get(k) else {
+                                continue;
+                            };
+                            if live_val.is_empty() {
+                                continue;
                             }
-                            other => other.to_string(),
-                        };
-                        let live_lower = live_val.trim().to_ascii_lowercase();
-                        let live_norm = match live_lower.as_str() {
-                            "true" | "1" | "on" | "yes" => "yes",
-                            "false" | "0" | "off" | "no" => "no",
-                            other => other,
-                        };
-                        if live_norm != exp_str.to_ascii_lowercase() {
-                            items.push(AuditItem {
-                                subsystem: "systemd-units".to_string(),
-                                key: format!("{}:{}", unit, k),
-                                status: AuditStatus::Drift,
-                                compliant: false,
-                                expected: exp_str,
-                                actual: live_val.clone(),
-                                note: Some(
-                                    "Effective systemd unit property overridden by a higher-priority drop-in"
-                                        .to_string(),
-                                ),
-                            });
+                            let exp_str = match &effective[k] {
+                                toml::Value::Boolean(b) => {
+                                    if *b { "yes" } else { "no" }.to_string()
+                                }
+                                toml::Value::String(s) => {
+                                    match s.trim().to_ascii_lowercase().as_str() {
+                                        "true" | "1" | "on" | "yes" => "yes".to_string(),
+                                        "false" | "0" | "off" | "no" => "no".to_string(),
+                                        _ => s.clone(),
+                                    }
+                                }
+                                other => other.to_string(),
+                            };
+                            let live_lower = live_val.trim().to_ascii_lowercase();
+                            let live_norm = match live_lower.as_str() {
+                                "true" | "1" | "on" | "yes" => "yes",
+                                "false" | "0" | "off" | "no" => "no",
+                                other => other,
+                            };
+                            if live_norm != exp_str.to_ascii_lowercase() {
+                                items.push(AuditItem {
+                                    subsystem: "systemd-units".to_string(),
+                                    key: format!("{}:{}", unit, k),
+                                    status: AuditStatus::Drift,
+                                    compliant: false,
+                                    expected: exp_str,
+                                    actual: live_val.clone(),
+                                    note: Some(
+                                        "Effective systemd unit property overridden by a higher-priority drop-in"
+                                            .to_string(),
+                                    ),
+                                });
+                            }
                         }
+                    }
+                    Err(e) => {
+                        items.push(AuditItem {
+                            subsystem: "systemd-units".to_string(),
+                            key: format!("{}:live-properties", unit),
+                            status: AuditStatus::Unsupported,
+                            compliant: false,
+                            expected: "queryable unit properties".to_string(),
+                            actual: "<systemctl show failed>".to_string(),
+                            note: Some(format!("Failed querying live systemd properties: {}", e)),
+                        });
                     }
                 }
             }
@@ -363,7 +444,14 @@ impl SubsystemBackend for SystemdUnitsBackend {
         paths: &SystemPaths,
         _timeout_secs: u64,
     ) -> Result<BackendOutcome> {
-        let targets = Self::resolved_targets(profile, paths);
+        let resolved = Self::resolve_targets(profile, paths);
+        if !resolved.missing_required.is_empty() {
+            warn!(
+                units = ?resolved.missing_required,
+                "Explicit hardening target unit(s) are not installed; audit will report Unsupported"
+            );
+        }
+        let targets = resolved.configured;
         let mut affected = Vec::new();
         for (unit, content) in targets {
             let etc_dropin = paths
@@ -372,11 +460,8 @@ impl SubsystemBackend for SystemdUnitsBackend {
             let run_dropin = paths
                 .run_root
                 .join(format!("systemd/system/{}.d/{}", unit, PENDING_NAME));
-            let already_active = fs::read_to_string(&run_dropin)
-                .or_else(|_| fs::read_to_string(&etc_dropin))
-                .ok()
-                .as_deref()
-                == Some(content.as_str());
+            let already_active = !run_dropin.exists()
+                && fs::read_to_string(&etc_dropin).ok().as_deref() == Some(content.as_str());
             Self::record_dirty_units(paths, std::slice::from_ref(&unit))?;
             atomic_write_synced(&run_dropin, &content)?;
             if !already_active {

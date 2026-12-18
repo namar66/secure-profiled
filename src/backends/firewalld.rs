@@ -6,6 +6,7 @@ use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -72,6 +73,57 @@ impl FirewalldBackend {
     fn save_manifest(paths: &SystemPaths, manifest: &FirewallManifest) -> Result<()> {
         let p = Self::manifest_path(paths);
         atomic_write_synced(&p, &serde_json::to_string_pretty(manifest)?)
+    }
+
+    /// Strictly parses and validates `firewalld-owned.json` using the exact backend schema.
+    /// Returns `Ok(warnings)` for valid manifests with non-fatal caveats (e.g. pending write-ahead
+    /// entries or duplicates), or `Err` when malformed or violating schema invariants.
+    pub fn validate_manifest_json(raw: &str) -> Result<Vec<String>> {
+        let manifest: FirewallManifest = serde_json::from_str(raw)
+            .with_context(|| "Manifest does not match FirewallManifest schema")?;
+        let mut warnings = Vec::new();
+
+        if !manifest.managed_zone.is_empty() {
+            crate::validation::validate_token(
+                &manifest.managed_zone,
+                "firewalld manifest managed_zone",
+            )?;
+        } else if !manifest.owned_runtime_services.is_empty()
+            || !manifest.owned_permanent_services.is_empty()
+            || !manifest.managed_services.is_empty()
+            || manifest.pending_runtime_add.is_some()
+            || manifest.pending_permanent_add.is_some()
+        {
+            bail!("Manifest has empty managed_zone alongside recorded services or pending entries");
+        }
+
+        for (label, list) in [
+            ("owned_runtime_services", &manifest.owned_runtime_services),
+            (
+                "owned_permanent_services",
+                &manifest.owned_permanent_services,
+            ),
+            ("managed_services", &manifest.managed_services),
+        ] {
+            let mut seen = BTreeSet::new();
+            for svc in list {
+                crate::validation::validate_token(svc, &format!("firewalld manifest {}", label))?;
+                if !seen.insert(svc.as_str()) {
+                    warnings.push(format!("duplicate service '{}' in {}", svc, label));
+                }
+            }
+        }
+
+        if let Some(ref svc) = manifest.pending_runtime_add {
+            crate::validation::validate_token(svc, "firewalld manifest pending_runtime_add")?;
+            warnings.push(format!("pending_runtime_add left set for '{}'", svc));
+        }
+        if let Some(ref svc) = manifest.pending_permanent_add {
+            crate::validation::validate_token(svc, "firewalld manifest pending_permanent_add")?;
+            warnings.push(format!("pending_permanent_add left set for '{}'", svc));
+        }
+
+        Ok(warnings)
     }
 
     async fn is_available(paths: &SystemPaths) -> bool {
@@ -171,6 +223,18 @@ impl SubsystemBackend for FirewalldBackend {
     async fn diff(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<DiffItem>> {
         let mut items = Vec::new();
         let Some(target_zone) = &profile.network.firewall.default_zone else {
+            if profile.network.firewall.required
+                && !paths.dry_run_mode
+                && !Self::is_available(paths).await
+            {
+                items.push(DiffItem {
+                    subsystem: "firewalld".to_string(),
+                    key: "service".to_string(),
+                    current: "<firewalld inactive>".to_string(),
+                    target: "active (REQUIRED - will fail)".to_string(),
+                    shadowed_by: None,
+                });
+            }
             return Ok(items);
         };
         if paths.dry_run_mode {
@@ -214,7 +278,12 @@ impl SubsystemBackend for FirewalldBackend {
             .ops
             .firewalld_runtime_services(target_zone)
             .await
-            .unwrap_or_default();
+            .with_context(|| {
+                format!(
+                    "Failed reading runtime services for firewalld zone '{}'",
+                    target_zone
+                )
+            })?;
         let (effective_svcs, protected) = Self::effective_open_services(profile, paths).await;
         for svc in &effective_svcs {
             if !active_svcs.contains(svc) {
@@ -238,6 +307,33 @@ impl SubsystemBackend for FirewalldBackend {
     async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>> {
         let mut items = Vec::new();
         let Some(expected_zone) = &profile.network.firewall.default_zone else {
+            if !paths.dry_run_mode && profile.network.firewall.required {
+                let active = Self::is_available(paths).await;
+                items.push(AuditItem {
+                    subsystem: "firewalld".to_string(),
+                    key: "service".to_string(),
+                    status: if active {
+                        AuditStatus::Pass
+                    } else {
+                        AuditStatus::Drift
+                    },
+                    compliant: active,
+                    expected: "active".to_string(),
+                    actual: if active {
+                        "active".to_string()
+                    } else {
+                        "<firewalld inactive>".to_string()
+                    },
+                    note: if active {
+                        None
+                    } else {
+                        Some(
+                            "firewalld.service is required by this profile but is not active"
+                                .to_string(),
+                        )
+                    },
+                });
+            }
             return Ok(items);
         };
         if paths.dry_run_mode {
@@ -286,7 +382,12 @@ impl SubsystemBackend for FirewalldBackend {
             .ops
             .firewalld_runtime_services(&actual_zone)
             .await
-            .unwrap_or_default();
+            .with_context(|| {
+                format!(
+                    "Failed reading runtime services for firewalld zone '{}'",
+                    actual_zone
+                )
+            })?;
         let (effective_svcs, protected) = Self::effective_open_services(profile, paths).await;
         for svc in &effective_svcs {
             let present = active_services.contains(svc);
@@ -325,6 +426,43 @@ impl SubsystemBackend for FirewalldBackend {
             return Ok(());
         }
         let Some(target_zone) = &profile.network.firewall.default_zone else {
+            if !Self::is_available(paths).await {
+                if profile.network.firewall.required {
+                    bail!(
+                        "Profile '{}' requires firewalld.service, which is not active",
+                        profile.meta.name
+                    );
+                }
+                return Ok(());
+            }
+            {
+                let previous_manifest = Self::load_manifest(paths)?;
+                if !previous_manifest.managed_zone.is_empty()
+                    && (!previous_manifest.owned_runtime_services.is_empty()
+                        || !previous_manifest.owned_permanent_services.is_empty())
+                {
+                    let previous_zone = paths
+                        .ops
+                        .firewalld_default_zone()
+                        .await
+                        .with_context(|| {
+                            "Failed reading current default firewalld zone for snapshot"
+                        })?
+                        .trim()
+                        .to_string();
+                    let snap = FirewallSnapshot {
+                        previous_zone,
+                        previous_manifest,
+                        target_zone: String::new(),
+                        target_zone_preexisting_services: Vec::new(),
+                        target_zone_preexisting_permanent_services: Vec::new(),
+                    };
+                    atomic_write_synced(
+                        &snap_dir.join("firewalld.json"),
+                        &serde_json::to_string_pretty(&snap)?,
+                    )?;
+                }
+            }
             return Ok(());
         };
         if !Self::is_available(paths).await {
@@ -389,6 +527,58 @@ impl SubsystemBackend for FirewalldBackend {
             return Ok(BackendOutcome::default());
         }
         let Some(zone) = &profile.network.firewall.default_zone else {
+            if !Self::is_available(paths).await {
+                if profile.network.firewall.required {
+                    bail!(
+                        "Profile '{}' requires firewalld.service, which is not active",
+                        profile.meta.name
+                    );
+                }
+                return Ok(BackendOutcome::default());
+            }
+            {
+                let mut prev_manifest = Self::load_manifest(paths)?;
+                if !prev_manifest.managed_zone.is_empty()
+                    && !prev_manifest.owned_runtime_services.is_empty()
+                {
+                    let protected =
+                        Self::detect_protected_management_services(profile, paths).await;
+                    let old_rt = paths
+                        .ops
+                        .firewalld_runtime_services(&prev_manifest.managed_zone)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed reading runtime services for previous managed zone '{}'",
+                                prev_manifest.managed_zone
+                            )
+                        })?;
+                    let old_owned = prev_manifest.owned_runtime_services.clone();
+                    for old_svc in &old_owned {
+                        let is_protected = protected.iter().any(|p| p.service == old_svc);
+                        if !is_protected && old_rt.contains(old_svc) {
+                            paths
+                                .ops
+                                .firewalld_remove_runtime_service(
+                                    &prev_manifest.managed_zone,
+                                    old_svc,
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "Failed removing stale runtime firewalld service '{}' from zone '{}'",
+                                        old_svc, prev_manifest.managed_zone
+                                    )
+                                })?;
+                            prev_manifest
+                                .owned_runtime_services
+                                .retain(|s| s != old_svc);
+                            prev_manifest.managed_services.retain(|s| s != old_svc);
+                            Self::save_manifest(paths, &prev_manifest)?;
+                        }
+                    }
+                }
+            }
             return Ok(BackendOutcome::default());
         };
         if !Self::is_available(paths).await {
@@ -546,6 +736,19 @@ impl SubsystemBackend for FirewalldBackend {
             .with_context(|| format!("Failed verifying runtime services for zone '{}'", zone))?;
         for svc in &effective_svcs {
             if !post_zone_svcs.contains(svc) {
+                // Record write-ahead intent and ownership if we had to re-create the service after
+                // a zone switch/reload so rollback and future profile switches stay accurate.
+                Self::save_manifest(
+                    paths,
+                    &FirewallManifest {
+                        managed_zone: zone.clone(),
+                        owned_runtime_services: newly_owned_runtime.clone(),
+                        owned_permanent_services: preserved_perm.clone(),
+                        managed_services: newly_managed.clone(),
+                        pending_runtime_add: Some(svc.clone()),
+                        pending_permanent_add: None,
+                    },
+                )?;
                 paths
                     .ops
                     .firewalld_add_runtime_service(zone, svc, 0)
@@ -556,6 +759,23 @@ impl SubsystemBackend for FirewalldBackend {
                             svc, zone
                         )
                     })?;
+                if !newly_owned_runtime.contains(svc) {
+                    newly_owned_runtime.push(svc.clone());
+                }
+                if !newly_managed.contains(svc) {
+                    newly_managed.push(svc.clone());
+                }
+                Self::save_manifest(
+                    paths,
+                    &FirewallManifest {
+                        managed_zone: zone.clone(),
+                        owned_runtime_services: newly_owned_runtime.clone(),
+                        owned_permanent_services: preserved_perm.clone(),
+                        managed_services: newly_managed.clone(),
+                        pending_runtime_add: None,
+                        pending_permanent_add: None,
+                    },
+                )?;
             }
         }
 
@@ -585,6 +805,63 @@ impl SubsystemBackend for FirewalldBackend {
             return Ok(BackendOutcome::default());
         }
         let Some(zone) = &profile.network.firewall.default_zone else {
+            if !Self::is_available(paths).await {
+                if profile.network.firewall.required {
+                    bail!(
+                        "Profile '{}' requires firewalld.service, which is not active",
+                        profile.meta.name
+                    );
+                }
+                return Ok(BackendOutcome::default());
+            }
+            {
+                let mut manifest = Self::load_manifest(paths)?;
+                if !manifest.managed_zone.is_empty() {
+                    let protected =
+                        Self::detect_protected_management_services(profile, paths).await;
+                    if !manifest.owned_permanent_services.is_empty() {
+                        let prev_perm = paths
+                            .ops
+                            .firewalld_permanent_services(&manifest.managed_zone)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed reading permanent services for previous zone '{}'",
+                                    manifest.managed_zone
+                                )
+                            })?;
+                        let old_perm = manifest.owned_permanent_services.clone();
+                        for old_svc in &old_perm {
+                            let is_protected = protected.iter().any(|p| p.service == old_svc);
+                            if !is_protected && prev_perm.contains(old_svc) {
+                                paths
+                                    .ops
+                                    .firewalld_remove_permanent_service(
+                                        &manifest.managed_zone,
+                                        old_svc,
+                                    )
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "Failed removing stale permanent service '{}' from previous zone '{}'",
+                                            old_svc, manifest.managed_zone
+                                        )
+                                    })?;
+                            }
+                            if !is_protected {
+                                manifest.owned_permanent_services.retain(|s| s != old_svc);
+                            }
+                        }
+                    }
+                    if manifest.owned_runtime_services.is_empty()
+                        && manifest.owned_permanent_services.is_empty()
+                    {
+                        manifest.managed_zone.clear();
+                        manifest.managed_services.clear();
+                    }
+                    Self::save_manifest(paths, &manifest)?;
+                }
+            }
             return Ok(BackendOutcome::default());
         };
         if !Self::is_available(paths).await {
@@ -814,7 +1091,10 @@ impl SubsystemBackend for FirewalldBackend {
                 rt_to_revert.push(pend_rt.clone());
             }
         }
-        if !current_manifest.managed_zone.is_empty() && !rt_to_revert.is_empty() {
+        if !snap.target_zone.is_empty()
+            && !current_manifest.managed_zone.is_empty()
+            && !rt_to_revert.is_empty()
+        {
             match paths
                 .ops
                 .firewalld_runtime_services(&current_manifest.managed_zone)
@@ -872,7 +1152,10 @@ impl SubsystemBackend for FirewalldBackend {
                 perm_to_revert.push(pend_perm.clone());
             }
         }
-        if !current_manifest.managed_zone.is_empty() && !perm_to_revert.is_empty() {
+        if !snap.target_zone.is_empty()
+            && !current_manifest.managed_zone.is_empty()
+            && !perm_to_revert.is_empty()
+        {
             match paths
                 .ops
                 .firewalld_permanent_services(&current_manifest.managed_zone)

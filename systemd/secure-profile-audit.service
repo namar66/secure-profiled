@@ -3,7 +3,8 @@ Description=Periodic security profile compliance audit and FleetDM facts export
 
 [Service]
 Type=oneshot
-ExecStart=-/usr/bin/secureprofilectl --offline audit --quiet
+ExecStart=/usr/bin/secureprofilectl --offline audit --quiet
+SuccessExitStatus=1
 ExecStartPost=-/usr/bin/secureprofilectl --offline export-facts --if-enabled
 StateDirectory=secure-profiled
 StateDirectoryMode=0700

@@ -22,7 +22,7 @@ fn setup_test_env() -> (TempDir, AppConfig) {
         vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
         signature_policy: secure_profiled::signing::SignaturePolicy::Off,
         facts_export: true,
-        facts_mode: 0o644,
+        facts_mode: 0o640,
         facts_group: None,
         state_dir: root.join("state"),
         run_root: root.join("run"),
@@ -125,7 +125,7 @@ name = "server-no-chrony"
 inherits = "server-hardened"
 
 [services.hardening]
-targets_remove = ["chronyd.service"]
+targets_remove = ["postgresql.service"]
 "#,
     )
     .unwrap();
@@ -133,13 +133,22 @@ targets_remove = ["chronyd.service"]
     let loader = build_loader(&cfg);
     let mgr = build_tx_manager(&cfg);
     let (prof, toml_str, sha) = loader.load_resolved("server-no-chrony").unwrap();
+    assert!(prof
+        .services
+        .hardening
+        .optional_targets
+        .contains(&"nginx.service".to_string()));
     assert!(!prof
         .services
         .hardening
-        .targets
-        .contains(&"chronyd.service".to_string()));
-    assert!(!toml_str
-        .contains("targets = [\"nginx.service\", \"postgresql.service\", \"chronyd.service\"]"));
+        .optional_targets
+        .contains(&"postgresql.service".to_string()));
+    assert!(
+        !toml_str
+            .lines()
+            .any(|l| l.starts_with("optional_targets =") && l.contains("postgresql.service")),
+        "canonical TOML optional_targets line must not contain postgresql.service:\n{toml_str}"
+    );
 
     let tx = mgr
         .begin_apply(&prof, &toml_str, sha, Some(30))
@@ -147,12 +156,19 @@ targets_remove = ["chronyd.service"]
         .unwrap();
     mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
 
-    let chrony_dropin = cfg
+    let nginx_dropin = cfg
         .etc_root
-        .join("systemd/system/chronyd.service.d/80-secure-profiled-managed.conf");
+        .join("systemd/system/nginx.service.d/80-secure-profiled-managed.conf");
+    let pg_dropin = cfg
+        .etc_root
+        .join("systemd/system/postgresql.service.d/80-secure-profiled-managed.conf");
     assert!(
-        !chrony_dropin.exists(),
-        "Removed target unit must not reappear after confirm"
+        nginx_dropin.exists(),
+        "Retained target unit must still get a drop-in"
+    );
+    assert!(
+        !pg_dropin.exists(),
+        "Removed target unit must not receive a drop-in after confirm"
     );
 }
 

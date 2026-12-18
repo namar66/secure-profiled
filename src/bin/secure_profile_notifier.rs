@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -68,6 +69,16 @@ trait StatusNotifierWatcher {
     fn register_status_notifier_item(&self, service: &str) -> zbus::Result<()>;
 }
 
+#[proxy(
+    interface = "org.freedesktop.DBus",
+    default_service = "org.freedesktop.DBus",
+    default_path = "/org/freedesktop/DBus"
+)]
+trait DBusNameWatcher {
+    #[zbus(signal)]
+    fn name_owner_changed(&self, name: &str, old_owner: &str, new_owner: &str) -> zbus::Result<()>;
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct DaemonStatusSnapshot {
     #[serde(default)]
@@ -89,8 +100,10 @@ struct TrayVisualState {
     title: String,
     subtitle: String,
     active_profile: String,
+    pending_profile: Option<String>,
     drifted_count: u32,
     pending_tx: bool,
+    pending_reboot: bool,
     recovery_required: bool,
 }
 
@@ -102,8 +115,10 @@ impl Default for TrayVisualState {
             title: "Security Profiles".to_string(),
             subtitle: "Initializing…".to_string(),
             active_profile: "<none>".to_string(),
+            pending_profile: None,
             drifted_count: 0,
             pending_tx: false,
+            pending_reboot: false,
             recovery_required: false,
         }
     }
@@ -116,15 +131,26 @@ impl TrayVisualState {
             self.icon_name = "security-low".to_string();
             self.subtitle = format!("RECOVERY REQUIRED ({})", self.active_profile);
         } else if self.pending_tx {
+            let target = self
+                .pending_profile
+                .as_deref()
+                .unwrap_or(&self.active_profile);
             self.status = "NeedsAttention".to_string();
             self.icon_name = "security-medium".to_string();
-            self.subtitle = format!("Pending confirmation ({})", self.active_profile);
+            self.subtitle = format!("Pending confirmation ({})", target);
         } else if self.drifted_count > 0 {
             self.status = "NeedsAttention".to_string();
             self.icon_name = "security-low".to_string();
             self.subtitle = format!(
                 "{} drifted control(s) on '{}'",
                 self.drifted_count, self.active_profile
+            );
+        } else if self.pending_reboot {
+            self.status = "Active".to_string();
+            self.icon_name = "security-medium".to_string();
+            self.subtitle = format!(
+                "Active profile: {} (reboot recommended)",
+                self.active_profile
             );
         } else {
             self.status = "Active".to_string();
@@ -207,29 +233,11 @@ impl TrayItemService {
     }
 
     async fn secondary_activate(&self, _x: i32, _y: i32) {
-        if let Ok(proxy) = SecureProfileEventsProxy::new(&self.sys_conn).await {
-            let drifted = proxy.trigger_drift_check().await.unwrap_or(0);
-            let st = self.state.read().await.clone();
-            let msg = if drifted > 0 {
-                format!(
-                    "Drift detected on profile '{}' ({}).",
-                    st.active_profile, st.subtitle
-                )
-            } else {
-                format!("Profile '{}' verified: 0 drift.", st.active_profile)
-            };
-            send_desktop_notification(
-                &self.session_conn,
-                "Security Profiles Drift Check",
-                &msg,
-                drifted > 0,
-            )
-            .await;
-        }
+        run_manual_drift_check_notification(&self.sys_conn, &self.session_conn, &self.state).await;
     }
 
     async fn context_menu(&self, _x: i32, _y: i32) {
-        open_kde_ui();
+        // Tray host renders the exported com.canonical.dbusmenu automatically.
     }
 
     async fn scroll(&self, _delta: i32, _orientation: &str) {}
@@ -239,6 +247,7 @@ type DbusMenuItem = (i32, HashMap<String, Value<'static>>, Vec<Value<'static>>);
 
 struct TrayMenuService {
     state: Arc<RwLock<TrayVisualState>>,
+    revision: Arc<AtomicU32>,
     sys_conn: Connection,
     session_conn: Connection,
 }
@@ -282,21 +291,18 @@ impl TrayMenuService {
         let header_label = format!("Profile: {}", st.active_profile);
         let status_label = format!("Status: {}", st.subtitle);
 
-        let make_item = |id: i32,
-                         label: String,
-                         icon: Option<&'static str>,
-                         enabled: bool|
-         -> Value<'static> {
-            let mut props: HashMap<String, Value<'static>> = HashMap::new();
-            props.insert("label".to_string(), Value::from(label));
-            props.insert("enabled".to_string(), Value::from(enabled));
-            props.insert("visible".to_string(), Value::from(true));
-            if let Some(ic) = icon {
-                props.insert("icon-name".to_string(), Value::from(ic));
-            }
-            let tuple: DbusMenuItem = (id, props, Vec::new());
-            Value::from(tuple)
-        };
+        let make_item =
+            |id: i32, label: String, icon: Option<&'static str>, enabled: bool| -> Value<'static> {
+                let mut props: HashMap<String, Value<'static>> = HashMap::new();
+                props.insert("label".to_string(), Value::from(label));
+                props.insert("enabled".to_string(), Value::from(enabled));
+                props.insert("visible".to_string(), Value::from(true));
+                if let Some(ic) = icon {
+                    props.insert("icon-name".to_string(), Value::from(ic));
+                }
+                let tuple: DbusMenuItem = (id, props, Vec::new());
+                Value::from(tuple)
+            };
 
         let children = if parent_id == 0 {
             vec![
@@ -308,12 +314,7 @@ impl TrayMenuService {
                     Some("preferences-system-security"),
                     true,
                 ),
-                make_item(
-                    4,
-                    "Check Drift Now".to_string(),
-                    Some("view-refresh"),
-                    true,
-                ),
+                make_item(4, "Check Drift Now".to_string(), Some("view-refresh"), true),
             ]
         } else {
             Vec::new()
@@ -321,7 +322,8 @@ impl TrayMenuService {
 
         let mut root_props = HashMap::new();
         root_props.insert("children-display".to_string(), Value::from("submenu"));
-        (1, (0, root_props, children))
+        let rev = self.revision.load(Ordering::Relaxed);
+        (rev, (0, root_props, children))
     }
 
     async fn event(&self, id: i32, event_id: &str, _data: Value<'_>, _timestamp: u32) {
@@ -331,22 +333,12 @@ impl TrayMenuService {
         match id {
             3 => open_kde_ui(),
             4 => {
-                if let Ok(proxy) = SecureProfileEventsProxy::new(&self.sys_conn).await {
-                    let drifted = proxy.trigger_drift_check().await.unwrap_or(0);
-                    let st = self.state.read().await.clone();
-                    let msg = if drifted > 0 {
-                        format!("Drift detected on '{}'.", st.active_profile)
-                    } else {
-                        format!("Active profile '{}' verified: 0 drift.", st.active_profile)
-                    };
-                    send_desktop_notification(
-                        &self.session_conn,
-                        "Security Profiles",
-                        &msg,
-                        drifted > 0,
-                    )
-                    .await;
-                }
+                run_manual_drift_check_notification(
+                    &self.sys_conn,
+                    &self.session_conn,
+                    &self.state,
+                )
+                .await;
             }
             _ => {}
         }
@@ -384,7 +376,7 @@ fn open_kde_ui() {
         }
     }
     let mut cmd = tokio::process::Command::new("xdg-open");
-    cmd.arg("http://localhost:9090/secure-profiled");
+    cmd.arg("https://localhost:9090/secure-profiled");
     let _ = spawn_and_reap(cmd);
 }
 
@@ -420,11 +412,16 @@ async fn send_desktop_notification(
         "desktop-entry",
         Value::from("io.github.namar66.SecureProfile1"),
     );
+    let icon = if critical {
+        "security-low"
+    } else {
+        "security-high"
+    };
     if let Err(e) = proxy
         .notify(
             "Security Profiles",
             0,
-            "security-high",
+            icon,
             summary,
             body,
             vec![],
@@ -437,7 +434,60 @@ async fn send_desktop_notification(
     }
 }
 
-async fn emit_tray_refresh(session_conn: &Connection, state: &TrayVisualState) {
+async fn run_manual_drift_check_notification(
+    sys_conn: &Connection,
+    session_conn: &Connection,
+    state: &Arc<RwLock<TrayVisualState>>,
+) {
+    let proxy = match SecureProfileEventsProxy::new(sys_conn).await {
+        Ok(p) => p,
+        Err(e) => {
+            send_desktop_notification(
+                session_conn,
+                "Security Profiles Drift Check Failed",
+                &format!("Could not connect to secure-profiled: {}", e),
+                true,
+            )
+            .await;
+            return;
+        }
+    };
+    match proxy.trigger_drift_check().await {
+        Ok(drifted) => {
+            let st = state.read().await.clone();
+            let msg = if drifted > 0 {
+                format!(
+                    "Drift detected on profile '{}' ({}).",
+                    st.active_profile, st.subtitle
+                )
+            } else {
+                format!("Profile '{}' verified: 0 drift.", st.active_profile)
+            };
+            send_desktop_notification(
+                session_conn,
+                "Security Profiles Drift Check",
+                &msg,
+                drifted > 0,
+            )
+            .await;
+        }
+        Err(e) => {
+            send_desktop_notification(
+                session_conn,
+                "Security Profiles Drift Check Failed",
+                &format!("Drift check returned an error: {}", e),
+                true,
+            )
+            .await;
+        }
+    }
+}
+
+async fn emit_tray_refresh(
+    session_conn: &Connection,
+    state: &TrayVisualState,
+    menu_revision: &AtomicU32,
+) {
     if let Ok(iface_ref) = session_conn
         .object_server()
         .interface::<_, TrayItemService>(SNI_OBJ_PATH)
@@ -455,8 +505,24 @@ async fn emit_tray_refresh(session_conn: &Connection, state: &TrayVisualState) {
         .interface::<_, TrayMenuService>(MENU_OBJ_PATH)
         .await
     {
+        let rev = menu_revision
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         let emitter = menu_ref.signal_emitter();
-        TrayMenuService::layout_updated(emitter, 2, 0).await.ok();
+        TrayMenuService::layout_updated(emitter, rev, 0).await.ok();
+    }
+}
+
+async fn register_tray_item(session_conn: &Connection) {
+    if let Some(unique_name) = session_conn.unique_name() {
+        let svc_name = unique_name.as_str().to_string();
+        if let Ok(watcher) = StatusNotifierWatcherProxy::new(session_conn).await {
+            if let Err(e) = watcher.register_status_notifier_item(&svc_name).await {
+                warn!("StatusNotifierWatcher registration skipped: {}", e);
+            } else {
+                info!("Registered StatusNotifierItem tray icon on {}", svc_name);
+            }
+        }
     }
 }
 
@@ -464,6 +530,8 @@ async fn sync_initial_status(
     proxy: &SecureProfileEventsProxy<'_>,
     state: &Arc<RwLock<TrayVisualState>>,
     session_conn: &Connection,
+    menu_revision: &AtomicU32,
+    notify_reboot: bool,
 ) {
     let Ok(raw) = proxy.get_status().await else {
         return;
@@ -474,11 +542,18 @@ async fn sync_initial_status(
     let mut st = state.write().await;
     st.active_profile = snap.active_profile.unwrap_or_else(|| "<none>".to_string());
     st.pending_tx = snap.pending_transaction.is_some();
+    st.pending_profile = snap
+        .pending_transaction
+        .as_ref()
+        .and_then(|v| v.get("target_profile"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    st.pending_reboot = snap.pending_reboot;
     st.recovery_required = snap.recovery_required;
     st.recompute();
     let cloned = st.clone();
     drop(st);
-    emit_tray_refresh(session_conn, &cloned).await;
+    emit_tray_refresh(session_conn, &cloned, menu_revision).await;
 
     if snap.recovery_required {
         send_desktop_notification(
@@ -490,7 +565,7 @@ async fn sync_initial_status(
             true,
         )
         .await;
-    } else if snap.pending_reboot {
+    } else if notify_reboot && snap.pending_reboot {
         send_desktop_notification(
             session_conn,
             "Reboot Recommended for Security Profile",
@@ -515,6 +590,7 @@ async fn main() -> Result<()> {
     };
     let session_conn = Connection::session().await?;
     let tray_state = Arc::new(RwLock::new(TrayVisualState::default()));
+    let menu_revision = Arc::new(AtomicU32::new(1));
 
     if !args.no_tray {
         let sni = TrayItemService {
@@ -524,34 +600,34 @@ async fn main() -> Result<()> {
         };
         let menu = TrayMenuService {
             state: tray_state.clone(),
+            revision: menu_revision.clone(),
             sys_conn: sys_conn.clone(),
             session_conn: session_conn.clone(),
         };
-        if session_conn.object_server().at(SNI_OBJ_PATH, sni).await.is_ok()
+        if session_conn
+            .object_server()
+            .at(SNI_OBJ_PATH, sni)
+            .await
+            .is_ok()
             && session_conn
                 .object_server()
                 .at(MENU_OBJ_PATH, menu)
                 .await
                 .is_ok()
         {
-            if let Some(unique_name) = session_conn.unique_name() {
-                let svc_name = unique_name.as_str().to_string();
-                if let Ok(watcher) = StatusNotifierWatcherProxy::new(&session_conn).await {
-                    if let Err(e) = watcher.register_status_notifier_item(&svc_name).await {
-                        warn!("StatusNotifierWatcher registration skipped: {}", e);
-                    } else {
-                        info!("Registered StatusNotifierItem tray icon on {}", svc_name);
-                    }
-                }
-            }
+            register_tray_item(&session_conn).await;
         }
     }
 
     let proxy = SecureProfileEventsProxy::new(&sys_conn).await?;
-    sync_initial_status(&proxy, &tray_state, &session_conn).await;
+    sync_initial_status(&proxy, &tray_state, &session_conn, &menu_revision, true).await;
 
     let mut drift_stream = proxy.receive_drift_detected().await?;
     let mut tx_stream = proxy.receive_transaction_event().await?;
+    let sys_dbus_watcher = DBusNameWatcherProxy::new(&sys_conn).await?;
+    let mut sys_owner_stream = sys_dbus_watcher.receive_name_owner_changed().await?;
+    let sess_dbus_watcher = DBusNameWatcherProxy::new(&session_conn).await?;
+    let mut sess_owner_stream = sess_dbus_watcher.receive_name_owner_changed().await?;
 
     info!("secure-profile-notifier listening for KDE Plasma / GNOME desktop notifications");
 
@@ -563,13 +639,14 @@ async fn main() -> Result<()> {
                     break;
                 };
                 if let Ok(body_args) = sig.args() {
-                    {
+                    let snapshot = {
                         let mut st = tray_state.write().await;
                         st.active_profile = body_args.profile_name.to_string();
                         st.drifted_count = body_args.drift_count;
                         st.recompute();
-                        emit_tray_refresh(&session_conn, &st).await;
-                    }
+                        st.clone()
+                    };
+                    emit_tray_refresh(&session_conn, &snapshot, &menu_revision).await;
                     let summary = format!(
                         "Security Drift Detected ({})",
                         body_args.profile_name
@@ -589,13 +666,14 @@ async fn main() -> Result<()> {
                 if let Ok(ev) = sig.args() {
                     match ev.event {
                         "applied" => {
-                            {
+                            let snapshot = {
                                 let mut st = tray_state.write().await;
-                                st.active_profile = ev.profile_name.to_string();
+                                st.pending_profile = Some(ev.profile_name.to_string());
                                 st.pending_tx = true;
                                 st.recompute();
-                                emit_tray_refresh(&session_conn, &st).await;
-                            }
+                                st.clone()
+                            };
+                            emit_tray_refresh(&session_conn, &snapshot, &menu_revision).await;
                             send_desktop_notification(
                                 &session_conn,
                                 "Pending Security Profile Confirmation",
@@ -607,15 +685,17 @@ async fn main() -> Result<()> {
                             ).await;
                         }
                         "confirmed" => {
-                            {
+                            let snapshot = {
                                 let mut st = tray_state.write().await;
                                 st.active_profile = ev.profile_name.to_string();
+                                st.pending_profile = None;
                                 st.pending_tx = false;
                                 st.drifted_count = 0;
                                 st.recovery_required = false;
                                 st.recompute();
-                                emit_tray_refresh(&session_conn, &st).await;
-                            }
+                                st.clone()
+                            };
+                            emit_tray_refresh(&session_conn, &snapshot, &menu_revision).await;
                             send_desktop_notification(
                                 &session_conn,
                                 "Security Profile Confirmed",
@@ -624,13 +704,15 @@ async fn main() -> Result<()> {
                             ).await;
                         }
                         "rolled_back" => {
-                            {
+                            let snapshot = {
                                 let mut st = tray_state.write().await;
+                                st.pending_profile = None;
                                 st.pending_tx = false;
                                 st.recompute();
-                                emit_tray_refresh(&session_conn, &st).await;
-                            }
-                            sync_initial_status(&proxy, &tray_state, &session_conn).await;
+                                st.clone()
+                            };
+                            emit_tray_refresh(&session_conn, &snapshot, &menu_revision).await;
+                            sync_initial_status(&proxy, &tray_state, &session_conn, &menu_revision, false).await;
                             send_desktop_notification(
                                 &session_conn,
                                 "Security Profile Rolled Back",
@@ -639,12 +721,45 @@ async fn main() -> Result<()> {
                             ).await;
                         }
                         "drift_cleared" => {
-                            let mut st = tray_state.write().await;
-                            st.drifted_count = 0;
-                            st.recompute();
-                            emit_tray_refresh(&session_conn, &st).await;
+                            let snapshot = {
+                                let mut st = tray_state.write().await;
+                                st.drifted_count = 0;
+                                st.recompute();
+                                st.clone()
+                            };
+                            emit_tray_refresh(&session_conn, &snapshot, &menu_revision).await;
                         }
                         _ => {}
+                    }
+                }
+            }
+            sys_owner_opt = sys_owner_stream.next() => {
+                let Some(sig) = sys_owner_opt else {
+                    warn!("System D-Bus NameOwnerChanged stream closed; exiting notifier");
+                    break;
+                };
+                if let Ok(owner_args) = sig.args() {
+                    if owner_args.name == "io.github.namar66.SecureProfile1"
+                        && !owner_args.new_owner.is_empty()
+                    {
+                        info!("secure-profiled restarted on system bus; re-syncing tray state");
+                        sync_initial_status(&proxy, &tray_state, &session_conn, &menu_revision, false).await;
+                    }
+                }
+            }
+            sess_owner_opt = sess_owner_stream.next() => {
+                let Some(sig) = sess_owner_opt else {
+                    warn!("Session D-Bus NameOwnerChanged stream closed; exiting notifier");
+                    break;
+                };
+                if !args.no_tray {
+                    if let Ok(owner_args) = sig.args() {
+                        if owner_args.name == "org.kde.StatusNotifierWatcher"
+                            && !owner_args.new_owner.is_empty()
+                        {
+                            info!("StatusNotifierWatcher appeared; re-registering tray icon");
+                            register_tray_item(&session_conn).await;
+                        }
                     }
                 }
             }

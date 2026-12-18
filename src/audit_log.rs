@@ -34,21 +34,29 @@ impl AuditActor {
     }
 
     pub fn current_process(source: &str) -> Self {
-        let mut uid = current_process_uid().unwrap_or(0);
-        if uid == 0 {
+        let uid = current_process_uid().unwrap_or(0);
+        let user = resolve_uid_username(uid);
+        let effective_source = if uid == 0 {
             if let Ok(sudo_uid_str) = std::env::var("SUDO_UID") {
                 if let Ok(sudo_uid) = sudo_uid_str.trim().parse::<u32>() {
                     if sudo_uid > 0 {
-                        uid = sudo_uid;
+                        format!("{}(via_sudo_uid={})", source, sudo_uid)
+                    } else {
+                        source.to_string()
                     }
+                } else {
+                    source.to_string()
                 }
+            } else {
+                source.to_string()
             }
-        }
-        let user = resolve_uid_username(uid);
+        } else {
+            source.to_string()
+        };
         Self {
             uid,
             user,
-            source: source.to_string(),
+            source: effective_source,
         }
     }
 }

@@ -8,8 +8,9 @@ use crate::sys_ops::{LiveSystemOps, SystemOps};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -100,6 +101,18 @@ pub trait SubsystemBackend: Send + Sync {
 }
 
 pub fn atomic_write_synced(target: &Path, content: &str) -> Result<()> {
+    atomic_write_synced_with_mode(target, content, None, None)
+}
+
+/// Atomically writes `content` to `target` via a `create_new` (`O_CREAT|O_EXCL`) temp file,
+/// applying optional `group` ownership and exact octal `mode` *before* renaming into place so
+/// restrictive permissions (e.g. `0600` or `0640`) never experience a world-readable race window.
+pub fn atomic_write_synced_with_mode(
+    target: &Path,
+    content: &str,
+    mode: Option<u32>,
+    group: Option<&str>,
+) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -114,11 +127,56 @@ pub fn atomic_write_synced(target: &Path, content: &str) -> Result<()> {
         .unwrap_or("file");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{}.tmp.{}.{}", fname, std::process::id(), seq));
+    let init_mode = mode.unwrap_or(0o644);
 
     let write_res = (|| -> Result<()> {
-        let mut file = File::create(&tmp)
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(init_mode)
+            .open(&tmp)
             .with_context(|| format!("Failed creating temp file {}", tmp.display()))?;
         file.write_all(content.as_bytes())?;
+        if let Some(grp) = group {
+            let chgrp_bin = ["/usr/bin/chgrp", "/bin/chgrp"]
+                .into_iter()
+                .find(|p| Path::new(p).exists())
+                .unwrap_or("chgrp");
+            match std::process::Command::new(chgrp_bin)
+                .arg("--")
+                .arg(grp)
+                .arg(&tmp)
+                .output()
+            {
+                Ok(out) if !out.status.success() => {
+                    tracing::warn!(
+                        group = %grp,
+                        path = %target.display(),
+                        stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                        "Failed setting group ownership on temp file before rename"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        group = %grp,
+                        path = %target.display(),
+                        "Failed invoking chgrp on temp file before rename: {}",
+                        e
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(exact_mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(exact_mode))
+                .with_context(|| {
+                    format!(
+                        "Failed setting permissions {:04o} on {}",
+                        exact_mode,
+                        tmp.display()
+                    )
+                })?;
+        }
         file.sync_all()?;
         Ok(())
     })();

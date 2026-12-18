@@ -10,10 +10,13 @@ use secure_profiled::{build_loader, AppConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
-struct Slow(u64);
+struct Slow {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
 struct Marker(PathBuf);
 
 #[async_trait]
@@ -44,7 +47,8 @@ impl SubsystemBackend for Slow {
         _: &SystemPaths,
         _: u64,
     ) -> anyhow::Result<BackendOutcome> {
-        tokio::time::sleep(Duration::from_millis(self.0)).await;
+        self.entered.notify_one();
+        self.release.notified().await;
         Ok(BackendOutcome::default())
     }
     async fn rollback(&self, _: &SystemPaths, _: &Path) -> anyhow::Result<BackendOutcome> {
@@ -101,7 +105,7 @@ async fn rollback_during_apply_reverts_late_changes() {
         vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
         signature_policy: secure_profiled::signing::SignaturePolicy::Off,
         facts_export: true,
-        facts_mode: 0o644,
+        facts_mode: 0o640,
         facts_group: None,
         state_dir: root.join("state"),
         run_root: root.join("run"),
@@ -117,17 +121,26 @@ async fn rollback_during_apply_reverts_late_changes() {
         cfg.etc_root.clone(),
         true,
     );
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let mgr = Arc::new(TransactionManager::new(
         cfg.state_dir.clone(),
         paths,
-        vec![Box::new(Slow(600)), Box::new(Marker(marker.clone()))],
+        vec![
+            Box::new(Slow {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            Box::new(Marker(marker.clone())),
+        ],
         false,
     ));
 
     let m2 = mgr.clone();
     let apply = tokio::spawn(async move { m2.begin_apply(&p, &toml, sha, Some(30)).await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    entered.notified().await;
     let rb = mgr.rollback(None).await;
+    release.notify_one();
     let ap = apply.await.unwrap();
 
     let st = mgr.load_state().unwrap();

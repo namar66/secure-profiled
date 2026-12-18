@@ -68,7 +68,7 @@ fn host() -> Host {
         vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
         signature_policy: secure_profiled::signing::SignaturePolicy::Off,
         facts_export: true,
-        facts_mode: 0o644,
+        facts_mode: 0o640,
         facts_group: None,
         state_dir: root.join("state"),
         run_root: root.join("run"),

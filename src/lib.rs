@@ -54,7 +54,7 @@ pub fn parse_facts_mode(raw: &str) -> Result<u32> {
         .unwrap_or(trimmed);
     if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| ('0'..='7').contains(&c)) {
         bail!(
-            "Invalid facts file mode '{}': expected octal permissions such as 0644, 0640, or 0600",
+            "Invalid facts file mode '{}': expected octal permissions such as 0640, 0600, or 0644",
             raw
         );
     }
@@ -80,7 +80,7 @@ pub fn default_facts_mode() -> u32 {
         Some(raw) if !raw.trim().is_empty() => {
             parse_facts_mode(raw).expect("Invalid SECURE_PROFILED_DEFAULT_FACTS_MODE at build time")
         }
-        _ => 0o644,
+        _ => 0o640,
     }
 }
 

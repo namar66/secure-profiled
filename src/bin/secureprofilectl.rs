@@ -1,4 +1,3 @@
-use secure_profiled::oscap::{import_oscap_arf_file, OscapImportOptions};
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
@@ -12,10 +11,11 @@ use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::facts::{
     collect_host_facts, default_facts_path, export_host_facts_file, remove_stale_facts_file,
 };
-use secure_profiled::repair::{run_repair, CheckHealth, RepairOptions, RepairReport};
+use secure_profiled::oscap::{import_oscap_arf_file, OscapImportOptions};
 use secure_profiled::posture::{
     evaluate_posture_report, PostureItem, PostureReport, PostureStatus,
 };
+use secure_profiled::repair::{run_repair, CheckHealth, RepairOptions, RepairReport};
 use secure_profiled::signing::{
     detached_sig_target, generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
 };
@@ -126,7 +126,7 @@ struct Cli {
     #[arg(long, global = true, default_value_t = default_facts_export(), action = clap::ArgAction::Set)]
     facts_export: bool,
 
-    /// Octal permissions for exported facts.json (e.g. 0644, 0640, 0600)
+    /// Octal permissions for exported facts.json (default: 0640; e.g. 0640, 0600, 0644)
     #[arg(long, global = true, default_value_t = default_facts_mode_str())]
     facts_mode: String,
 
@@ -196,6 +196,9 @@ enum Commands {
         /// Clear recovery_required flag after verifying profile signatures and live audit compliance
         #[arg(long)]
         exit_recovery: bool,
+        /// Allow --rebuild-state to overwrite an already valid state.json
+        #[arg(long)]
+        force: bool,
         /// Output structured JSON repair report
         #[arg(long)]
         json: bool,
@@ -497,7 +500,9 @@ async fn main() -> Result<()> {
     {
         if cli.offline {
             let candidate = PathBuf::from(profile);
-            let toml_path = if candidate.exists() {
+            let explicit_path =
+                (profile.contains('/') || profile.ends_with(".toml")) && candidate.is_file();
+            let toml_path = if explicit_path {
                 candidate
             } else {
                 let loader = build_loader(&cfg);
@@ -522,7 +527,9 @@ async fn main() -> Result<()> {
                 Connection::system().await?
             };
             let candidate = PathBuf::from(profile);
-            let target_arg = if candidate.exists() {
+            let explicit_path =
+                (profile.contains('/') || profile.ends_with(".toml")) && candidate.is_file();
+            let target_arg = if explicit_path {
                 std::fs::canonicalize(&candidate)
                     .unwrap_or(candidate)
                     .to_string_lossy()
@@ -623,6 +630,14 @@ async fn main() -> Result<()> {
         };
         let imp = import_oscap_arf_file(&cfg, report, &opts)?;
         if let Some(out_path) = out {
+            if let Ok(meta) = std::fs::symlink_metadata(out_path) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to write imported profile to symlink '{}'",
+                        out_path.display()
+                    );
+                }
+            }
             secure_profiled::backends::atomic_write_synced(out_path, &imp.rendered_profile_toml)?;
         }
         if *json {
@@ -645,7 +660,10 @@ async fn main() -> Result<()> {
             if !imp.mapped_controls.is_empty() {
                 println!("Mapped controls:");
                 for m in &imp.mapped_controls {
-                    println!("  - [{}] {} -> {} ({})", m.oscap_result, m.rule_id, m.subsystem, m.setting);
+                    println!(
+                        "  - [{}] {} -> {} ({})",
+                        m.oscap_result, m.rule_id, m.subsystem, m.setting
+                    );
                 }
             }
             for w in &imp.warnings {
@@ -677,10 +695,18 @@ async fn main() -> Result<()> {
         );
         let report = suggest_profile(&cfg, &paths, name, *role, inherits).await?;
         if let Some(out_path) = out {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)?;
+            if let Ok(meta) = std::fs::symlink_metadata(out_path) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to write suggested profile to symlink '{}'",
+                        out_path.display()
+                    );
+                }
             }
-            std::fs::write(out_path, &report.rendered_profile_toml)?;
+            secure_profiled::backends::atomic_write_synced(
+                out_path,
+                &report.rendered_profile_toml,
+            )?;
             eprintln!("Wrote suggested profile to {}", out_path.display());
         }
         if *json {
@@ -774,6 +800,12 @@ async fn main() -> Result<()> {
             "  - target units: {:?}",
             resolved.services.hardening.targets
         );
+        if !resolved.services.hardening.optional_targets.is_empty() {
+            println!(
+                "  - optional target units: {:?}",
+                resolved.services.hardening.optional_targets
+            );
+        }
         return Ok(());
     }
 
@@ -791,18 +823,20 @@ async fn main() -> Result<()> {
         if_enabled,
     } = &cli.command
     {
+        let out_path = output
+            .clone()
+            .unwrap_or_else(|| default_facts_path(&cfg.run_root));
+        if *if_enabled && !cfg.facts_export {
+            if !*stdout {
+                remove_stale_facts_file(&out_path);
+            }
+            return Ok(());
+        }
         let mgr = build_tx_manager(&cfg);
         if *stdout {
             let facts = collect_host_facts(&cfg, &mgr).await?;
             println!("{}", serde_json::to_string_pretty(&facts)?);
         } else {
-            let out_path = output
-                .clone()
-                .unwrap_or_else(|| default_facts_path(&cfg.run_root));
-            if *if_enabled && !cfg.facts_export {
-                remove_stale_facts_file(&out_path);
-                return Ok(());
-            }
             if let Err(e) = export_host_facts_file(&cfg, &mgr, &out_path).await {
                 if e.chain().any(|cause| {
                     cause
@@ -826,6 +860,7 @@ async fn main() -> Result<()> {
         rebuild_state,
         rebuild_firewalld_manifest,
         exit_recovery,
+        force,
         json,
     } = &cli.command
     {
@@ -834,8 +869,14 @@ async fn main() -> Result<()> {
             rebuild_state: *rebuild_state,
             rebuild_firewalld_manifest: *rebuild_firewalld_manifest,
             exit_recovery: *exit_recovery,
+            force: *force,
         };
-        if opts.has_mutations() && !cli.offline && !cli.session_bus {
+        if opts.has_mutations()
+            && !cli.offline
+            && !(cli.session_bus
+                && cfg.etc_root != std::path::Path::new("/etc")
+                && cfg.state_dir != std::path::Path::new("/var/lib/secure-profiled"))
+        {
             bail!(
                 "Mutating repair flags (--fix-safe, --rebuild-state, --rebuild-firewalld-manifest, --exit-recovery) must be run locally with root privileges via 'sudo secureprofilectl --offline repair ...'"
             );
@@ -848,10 +889,21 @@ async fn main() -> Result<()> {
             };
             if let Ok(conn) = conn_res {
                 if let Ok(proxy) = SecureProfileManagerProxy::new(&conn).await {
-                    if let Ok(raw) = proxy.repair_scan().await {
-                        let report: RepairReport = serde_json::from_str(&raw)?;
-                        print_repair_report(&report, *json)?;
-                        return Ok(());
+                    match proxy.repair_scan().await {
+                        Ok(raw) => {
+                            let report: RepairReport = serde_json::from_str(&raw)?;
+                            print_repair_report(&report, *json)?;
+                            return Ok(());
+                        }
+                        Err(e) if !is_dbus_unreachable_error(&e) => {
+                            return Err(e.into());
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "Warning: secure-profiled D-Bus daemon is unreachable ({}); running local repair scan.",
+                                e
+                            );
+                        }
                     }
                 }
             }
@@ -961,11 +1013,29 @@ async fn main() -> Result<()> {
             }
             let tx_id = proxy.apply_profile(&profile, timeout.unwrap_or(0)).await?;
             if auto_confirm {
-                let active = proxy.confirm(&tx_id).await?;
-                println!(
-                    "Applied and auto-confirmed profile '{}' (transaction: {}) -> persisted to /etc.",
-                    active, tx_id
-                );
+                match proxy.confirm(&tx_id).await {
+                    Ok(active) => {
+                        println!(
+                            "Applied and auto-confirmed profile '{}' (transaction: {}) -> persisted to /etc.",
+                            active, tx_id
+                        );
+                    }
+                    Err(confirm_err) => {
+                        if let Err(rb_err) = proxy.rollback(&tx_id).await {
+                            bail!(
+                                "Auto-confirm failed ({}) AND rollback of tx '{}' failed ({})",
+                                confirm_err,
+                                tx_id,
+                                rb_err
+                            );
+                        }
+                        bail!(
+                            "Auto-confirm failed ({}); rolled back tx '{}'",
+                            confirm_err,
+                            tx_id
+                        );
+                    }
+                }
             } else {
                 println!(
                     "Applied runtime profile '{}' (transaction: {})",
@@ -1017,7 +1087,16 @@ async fn run_doctor(cfg: &AppConfig, offline: bool, as_json: bool) -> Result<()>
             Ok(c) => match SecureProfileManagerProxy::new(&c).await {
                 Ok(proxy) => match proxy.get_capabilities().await {
                     Ok(raw) => serde_json::from_str::<SystemCapabilities>(&raw)?,
-                    Err(_) => SystemCapabilities::probe(cfg).await,
+                    Err(e) if !is_dbus_unreachable_error(&e) => {
+                        return Err(e.into());
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Warning: secure-profiled D-Bus daemon is unreachable ({}); running local capability probe.",
+                            e
+                        );
+                        SystemCapabilities::probe(cfg).await
+                    }
                 },
                 Err(_) => SystemCapabilities::probe(cfg).await,
             },
@@ -1429,12 +1508,39 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                 .begin_apply_with_actor(&prof, &canonical, sha256, timeout, &actor)
                 .await?;
             if auto_confirm {
-                let active = mgr
+                let active = match mgr
                     .confirm_with_actor(Some(&pending.transaction_id), &actor)
-                    .await?;
+                    .await
+                {
+                    Ok(name) => name,
+                    Err(confirm_err) => {
+                        if let Err(rb_err) = mgr
+                            .rollback_with_actor(Some(&pending.transaction_id), &actor)
+                            .await
+                        {
+                            bail!(
+                                "Auto-confirm failed ({}) AND rollback of tx '{}' failed ({})",
+                                confirm_err,
+                                pending.transaction_id,
+                                rb_err
+                            );
+                        }
+                        bail!(
+                            "Auto-confirm failed ({}); rolled back tx '{}'",
+                            confirm_err,
+                            pending.transaction_id
+                        );
+                    }
+                };
                 let facts_out = default_facts_path(&cfg.run_root);
                 if cfg.facts_export {
-                    export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
+                    if let Err(e) = export_host_facts_file(cfg, &mgr, &facts_out).await {
+                        eprintln!(
+                            "Warning: failed updating host facts at {}: {}",
+                            facts_out.display(),
+                            e
+                        );
+                    }
                 } else {
                     remove_stale_facts_file(&facts_out);
                 }
@@ -1621,7 +1727,7 @@ complete -F _secureprofilectl_dynamic_profiles -o nosort -o bashdefault -o defau
                    profiles=(${{(f)\"$(secureprofilectl list 2>/dev/null)\"}})\n  \
                    _describe 'profile' profiles\n\
                  }}\n\
-                 compdef '_arguments \"1:command:(list status recovery-status history support-bundle doctor diff audit posture apply confirm rollback lint keygen sign verify analyze-unit suggest-profile completions)\" \"2:profile:_secureprofilectl_profiles\"' secureprofilectl"
+                 compdef '_arguments \"1:command:(list status recovery-status repair history support-bundle doctor diff audit posture export-facts apply confirm rollback lint keygen sign verify analyze-unit import-oscap suggest-profile wizard completions)\" \"2:profile:_secureprofilectl_profiles\"' secureprofilectl"
             );
         }
         Shell::Fish => {
@@ -1677,6 +1783,16 @@ fn print_recovery_status(state: &ActiveState, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn is_dbus_unreachable_error(err: &zbus::Error) -> bool {
+    if matches!(err, zbus::Error::InputOutput(_)) {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("ServiceUnknown")
+        || msg.contains("NameHasNoOwner")
+        || msg.contains("NoServer")
+        || msg.contains("Connection refused")
+}
 
 fn print_repair_report(report: &RepairReport, json: bool) -> Result<()> {
     if json {
@@ -1796,6 +1912,9 @@ async fn run_support_bundle(
 
     // 2. Status & history
     let mgr = build_tx_manager(cfg);
+    let mut bundle_warnings: Vec<String> = Vec::new();
+    let mut dbus_history_saved = false;
+    let mut dbus_audit_saved = false;
     let state = if !offline {
         let conn = if cfg.dry_run_mode {
             Connection::session().await.ok()
@@ -1804,30 +1923,79 @@ async fn run_support_bundle(
         };
         if let Some(c) = conn {
             if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
-                if let Ok(raw) = proxy.get_status().await {
-                    serde_json::from_str::<ActiveState>(&raw).unwrap_or_default()
-                } else {
-                    mgr.load_state().unwrap_or_default()
+                if let Ok(raw_hist) = proxy.get_history(30 * 86_400).await {
+                    let text = if raw_hist.ends_with('\n') {
+                        raw_hist
+                    } else {
+                        format!("{}\n", raw_hist)
+                    };
+                    if write_private_file(&bundle_dir.join("history-30d.json"), text.as_bytes())
+                        .is_ok()
+                    {
+                        dbus_history_saved = true;
+                    }
+                }
+                if let Ok(raw_audit) = proxy.audit().await {
+                    let text = if raw_audit.ends_with('\n') {
+                        raw_audit
+                    } else {
+                        format!("{}\n", raw_audit)
+                    };
+                    if write_private_file(&bundle_dir.join("audit.json"), text.as_bytes()).is_ok() {
+                        dbus_audit_saved = true;
+                    }
+                }
+                match proxy.get_status().await {
+                    Ok(raw) => serde_json::from_str::<ActiveState>(&raw).with_context(|| {
+                        "Daemon returned malformed status JSON for support bundle"
+                    })?,
+                    Err(e) => {
+                        bundle_warnings.push(format!("D-Bus GetStatus failed: {}", e));
+                        match mgr.load_state() {
+                            Ok(st) => st,
+                            Err(le) => {
+                                bundle_warnings
+                                    .push(format!("Local state.json unreadable: {}", le));
+                                ActiveState::default()
+                            }
+                        }
+                    }
                 }
             } else {
-                mgr.load_state().unwrap_or_default()
+                bundle_warnings.push("Failed creating D-Bus proxy".to_string());
+                mgr.load_state().unwrap_or_else(|le| {
+                    bundle_warnings.push(format!("Local state.json unreadable: {}", le));
+                    ActiveState::default()
+                })
             }
         } else {
-            mgr.load_state().unwrap_or_default()
+            bundle_warnings.push("D-Bus daemon unreachable".to_string());
+            mgr.load_state().unwrap_or_else(|le| {
+                bundle_warnings.push(format!("Local state.json unreadable: {}", le));
+                ActiveState::default()
+            })
         }
     } else {
-        mgr.load_state().unwrap_or_default()
+        mgr.load_state().unwrap_or_else(|le| {
+            bundle_warnings.push(format!("Local state.json unreadable: {}", le));
+            ActiveState::default()
+        })
     };
     write_private_file(
         &bundle_dir.join("status.json"),
         (serde_json::to_string_pretty(&state)? + "\n").as_bytes(),
     )?;
 
-    if let Ok(entries) = mgr.read_audit_history(Some(30 * 86_400)) {
-        write_private_file(
-            &bundle_dir.join("history-30d.json"),
-            (serde_json::to_string_pretty(&entries)? + "\n").as_bytes(),
-        )?;
+    if !dbus_history_saved {
+        match mgr.read_audit_history(Some(30 * 86_400)) {
+            Ok(entries) => {
+                write_private_file(
+                    &bundle_dir.join("history-30d.json"),
+                    (serde_json::to_string_pretty(&entries)? + "\n").as_bytes(),
+                )?;
+            }
+            Err(e) => bundle_warnings.push(format!("Failed reading 30d audit history: {}", e)),
+        }
     }
 
     // 3. Capabilities (doctor)
@@ -1839,20 +2007,31 @@ async fn run_support_bundle(
 
     // 4. Active profile resolved TOML + audit + posture
     let loader = build_loader(cfg);
-    let active_prof = state
-        .active_profile
-        .as_deref()
-        .and_then(|name| loader.load_resolved(name).ok());
+    let active_prof = match state.active_profile.as_deref() {
+        Some(name) => match loader.load_resolved(name) {
+            Ok(loaded) => Some(loaded),
+            Err(e) => {
+                bundle_warnings.push(format!("Failed loading active profile '{}': {}", name, e));
+                None
+            }
+        },
+        None => None,
+    };
     if let Some((ref prof, ref canonical, _)) = active_prof {
         write_private_file(
             &bundle_dir.join("active-profile.toml"),
             canonical.as_bytes(),
         )?;
-        if let Ok(audit_items) = mgr.audit(prof).await {
-            write_private_file(
-                &bundle_dir.join("audit.json"),
-                (serde_json::to_string_pretty(&audit_items)? + "\n").as_bytes(),
-            )?;
+        if !dbus_audit_saved {
+            match mgr.audit(prof).await {
+                Ok(audit_items) => {
+                    write_private_file(
+                        &bundle_dir.join("audit.json"),
+                        (serde_json::to_string_pretty(&audit_items)? + "\n").as_bytes(),
+                    )?;
+                }
+                Err(e) => bundle_warnings.push(format!("Failed running audit: {}", e)),
+            }
         }
     }
 
@@ -1862,26 +2041,40 @@ async fn run_support_bundle(
         cfg.etc_root.clone(),
         cfg.dry_run_mode,
     );
-    if let Ok(posture) =
-        evaluate_posture_report(&paths, active_prof.as_ref().map(|(p, _, _)| p)).await
-    {
-        write_private_file(
-            &bundle_dir.join("posture.json"),
-            (serde_json::to_string_pretty(&posture)? + "\n").as_bytes(),
-        )?;
+    match evaluate_posture_report(&paths, active_prof.as_ref().map(|(p, _, _)| p)).await {
+        Ok(posture) => {
+            write_private_file(
+                &bundle_dir.join("posture.json"),
+                (serde_json::to_string_pretty(&posture)? + "\n").as_bytes(),
+            )?;
+        }
+        Err(e) => bundle_warnings.push(format!("Failed evaluating posture: {}", e)),
     }
 
     // 5. Read-only journal excerpt (best effort)
-    if let Ok(j_out) = Command::new("journalctl")
+    match Command::new("journalctl")
         .args(["-u", "secure-profiled.service", "-n", "200", "--no-pager"])
         .output()
     {
-        if j_out.status.success() {
+        Ok(j_out) if j_out.status.success() => {
             write_private_file(
                 &bundle_dir.join("journal-secure-profiled.txt"),
                 &j_out.stdout,
             )?;
         }
+        Ok(j_out) => {
+            bundle_warnings.push(format!("journalctl exited with status {}", j_out.status));
+        }
+        Err(e) => {
+            bundle_warnings.push(format!("Failed invoking journalctl: {}", e));
+        }
+    }
+
+    if !bundle_warnings.is_empty() {
+        write_private_file(
+            &bundle_dir.join("warnings.txt"),
+            (bundle_warnings.join("\n") + "\n").as_bytes(),
+        )?;
     }
 
     // Explicit denylist verification: never include private key material
@@ -2100,7 +2293,11 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
         let ans = prompt_line("2. Target host role (server/workstation)", def_str)?;
         match ans.trim().to_ascii_lowercase().as_str() {
             "workstation" | "desktop" | "w" => AdvisorRole::Workstation,
-            _ => AdvisorRole::Server,
+            "server" | "s" => AdvisorRole::Server,
+            other => bail!(
+                "Invalid role '{}': expected 'server' or 'workstation'",
+                other
+            ),
         }
     } else {
         default_role
@@ -2174,7 +2371,11 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
         default_svcs_csv
     };
     let open_services: Option<Vec<String>> = if services_csv.trim().is_empty() {
-        Some(Vec::new())
+        if interactive && args.services.is_none() {
+            None
+        } else {
+            Some(Vec::new())
+        }
     } else {
         Some(
             services_csv
@@ -2266,6 +2467,7 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
     } else {
         Vec::new()
     };
+    harden_units.sort();
     harden_units.dedup();
 
     let probe_units = if interactive && !harden_units.is_empty() && !args.probe_units {
@@ -2337,9 +2539,17 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
                         }
                         true
                     }
+                    Err(e) if !is_dbus_unreachable_error(&e) => {
+                        return Err(anyhow::Error::from(e)).with_context(|| {
+                            format!(
+                                "D-Bus SaveCustomProfile refused saving '{}'; not falling back to direct file write",
+                                profile_name
+                            )
+                        });
+                    }
                     Err(e) => {
                         eprintln!(
-                            "Warning: D-Bus SaveCustomProfile failed ({}); falling back to direct file write.",
+                            "Warning: secure-profiled D-Bus daemon is unreachable ({}); falling back to direct file write.",
                             e
                         );
                         false
@@ -2356,6 +2566,28 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
     };
 
     if !saved_via_dbus {
+        if report.rendered_profile_toml.len() > 256 * 1024 {
+            bail!("Generated profile TOML exceeds maximum allowed size (256 KiB)");
+        }
+        let writing_into_etc_profiles =
+            target_path.parent() == Some(cfg.etc_profiles_dir.as_path());
+        if writing_into_etc_profiles
+            && cfg
+                .profiles_dir
+                .join(format!("{}.toml", profile_name))
+                .exists()
+        {
+            bail!(
+                "Profile name '{}' belongs to a vendor profile and cannot be overridden",
+                profile_name
+            );
+        }
+        if should_sign {
+            secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
+                "Refusing to save profile with --sign because signing key cannot be loaded"
+            })?;
+        }
+        let previous_content = std::fs::read_to_string(&target_path).ok();
         if let Err(e) = secure_profiled::backends::atomic_write_synced(
             &target_path,
             &report.rendered_profile_toml,
@@ -2374,8 +2606,27 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
         if should_sign {
             let target_sig =
                 detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
-            let sig_p = sign_profile_to_sig_path(&target_path, &priv_key_path, &target_sig)?;
+            let sig_p = match sign_profile_to_sig_path(&target_path, &priv_key_path, &target_sig) {
+                Ok(p) => p,
+                Err(e) => {
+                    match previous_content {
+                        Some(prev) => {
+                            secure_profiled::backends::atomic_write_synced(&target_path, &prev)
+                                .ok();
+                        }
+                        None => {
+                            std::fs::remove_file(&target_path).ok();
+                        }
+                    }
+                    return Err(e).with_context(|| "Signing failed; reverted saved profile write");
+                }
+            };
             detail.push_str(&format!(" (signed -> {})", sig_p.display()));
+        } else {
+            let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
+            if stale_sig.exists() {
+                std::fs::remove_file(&stale_sig).ok();
+            }
         }
         AuditLogger::new(cfg.state_dir.clone()).append(
             &AuditActor::current_process("offline-cli"),

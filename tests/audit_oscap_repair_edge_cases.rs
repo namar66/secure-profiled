@@ -22,6 +22,9 @@ struct MockHostState {
     fw_zone: String,
     fw_runtime_svcs: Vec<String>,
     fw_permanent_svcs: Vec<String>,
+    fail_unit_query: bool,
+    fail_systemctl_stop: bool,
+    resolved_live: HashMap<String, String>,
 }
 
 #[derive(Clone, Default)]
@@ -33,7 +36,11 @@ impl MockSystemOps {
     fn new_clean() -> Self {
         let mut st = MockHostState {
             fw_zone: "public".to_string(),
-            fw_runtime_svcs: vec!["ssh".to_string(), "cockpit".to_string(), "dhcpv6-client".to_string()],
+            fw_runtime_svcs: vec![
+                "ssh".to_string(),
+                "cockpit".to_string(),
+                "dhcpv6-client".to_string(),
+            ],
             fw_permanent_svcs: vec!["ssh".to_string(), "dhcpv6-client".to_string()],
             ..Default::default()
         };
@@ -68,7 +75,10 @@ impl SystemOps for MockSystemOps {
             .iter()
             .any(|u| u == unit)
     }
-    async fn run_systemctl(&self, _args: &[&str]) -> Result<()> {
+    async fn run_systemctl(&self, args: &[&str]) -> Result<()> {
+        if args.first() == Some(&"stop") && self.state.lock().unwrap().fail_systemctl_stop {
+            anyhow::bail!("simulated systemctl stop failure");
+        }
         Ok(())
     }
     async fn restorecon(&self, _path: &Path) {}
@@ -80,13 +90,16 @@ impl SystemOps for MockSystemOps {
         _unit: &str,
         _props: &[&str],
     ) -> Result<HashMap<String, String>> {
+        if self.state.lock().unwrap().fail_unit_query {
+            anyhow::bail!("simulated systemctl show failure");
+        }
         Ok(HashMap::new())
     }
     async fn run_probe_command(&self, _cmd: &str) -> Result<()> {
         Ok(())
     }
     async fn resolved_live_properties(&self) -> HashMap<String, String> {
-        HashMap::new()
+        self.state.lock().unwrap().resolved_live.clone()
     }
     async fn has_default_route(&self) -> Result<bool> {
         Ok(true)
@@ -217,6 +230,9 @@ fn oscap_parser_handles_cdata_numeric_entities_multiple_results_and_sysctl_suffi
         <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_service_cups_disabled">
           <xccdf:result>fail</xccdf:result>
         </xccdf:rule-result>
+        <xccdf:rule-result idref="r_&#38;lt;_entity">
+          <xccdf:result>fail</xccdf:result>
+        </xccdf:rule-result>
       </xccdf:TestResult>
     </arf:asset-report-collection>"#;
 
@@ -234,15 +250,25 @@ fn oscap_parser_handles_cdata_numeric_entities_multiple_results_and_sysctl_suffi
     )
     .unwrap();
 
-    // Selected run-2 (not run-1's sysrq), mapped 3 sysctls, and kept service_cups_disabled unmapped
+    // Selected run-2 (not run-1's sysrq), mapped 3 sysctls, and kept cups + entity rule unmapped
     assert_eq!(rep.mapped_controls.len(), 3);
-    assert_eq!(rep.unmapped_rules.len(), 1);
+    assert_eq!(rep.unmapped_rules.len(), 2);
+    assert!(rep
+        .unmapped_rules
+        .iter()
+        .any(|r| r.rule_id == "r_&lt;_entity"));
+    assert!(rep
+        .rendered_profile_toml
+        .contains("\"kernel.kptr_restrict\" = 2"));
     assert!(rep
         .rendered_profile_toml
         .contains("\"net.ipv4.conf.all.rp_filter\" = 1"));
     assert!(rep
         .rendered_profile_toml
         .contains("\"fs.protected_symlinks\" = 1"));
+    assert!(rep
+        .rendered_profile_toml
+        .contains("verify_default_route = false"));
     assert!(!rep.rendered_profile_toml.contains("kernel.sysrq"));
 
     let unclosed = r#"<rule-result idref="r1"><result>fail</result>"#;
@@ -346,11 +372,480 @@ async fn dbus_service_repair_scan_and_drift_cooldown_work_with_mock_host() {
         .unwrap()
         .proc_sys
         .insert("kernel.kptr_restrict".to_string(), "1".to_string());
-    assert_eq!(svc.trigger_drift_check(hdr).await.unwrap(), 1);
+    assert_eq!(svc.trigger_drift_check(hdr.clone()).await.unwrap(), 1);
 
     svc.check_runtime_drift_once().await.unwrap();
+    // Verify ListProfiles and GetStatus work in session_bus mode and fail closed when enforcing Polkit
+    assert!(!svc.list_profiles(hdr.clone()).await.unwrap().is_empty());
+    let status_val: serde_json::Value =
+        serde_json::from_str(&svc.get_status(hdr.clone()).await.unwrap()).unwrap();
+    assert_eq!(status_val["active_profile"], serde_json::json!("base"));
+
+    let enforcing_svc = SecureProfileService::new(
+        Arc::new(OnceLock::new()),
+        false,
+        cfg.clone(),
+        build_loader(&cfg),
+        Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(mock)))),
+    );
+    assert!(enforcing_svc.list_profiles(hdr.clone()).await.is_err());
+    assert!(enforcing_svc.get_status(hdr).await.is_err());
     assert_eq!(
         serde_json::to_value(CheckHealth::Ok).unwrap(),
         serde_json::json!("ok")
     );
+}
+
+#[tokio::test]
+async fn rc3_repair_safety_force_sig_policy_and_dry_run_guards() {
+    use secure_profiled::signing::SignaturePolicy;
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.signature_policy = SignaturePolicy::Warn;
+    let mock = MockSystemOps::new_clean();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock.clone()),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(mock.clone()));
+
+    let (base, canon, sha) = build_loader(&cfg).load_resolved("base").unwrap();
+    let tx = mgr.begin_apply(&base, &canon, sha, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    // 1. Under signature_policy=warn with unsigned profile, top-level `signatures` must be Warn
+    let warn_scan = run_repair(&cfg, &mgr, &paths, &RepairOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(warn_scan.signatures, CheckHealth::Warn);
+
+    // 2. Valid state.json must not be overwritten by --rebuild-state without --force
+    let err = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            rebuild_state: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("--force"));
+
+    // 3. With --force and existing weaker signature_policy=off, rebuilt state takes stricter `warn`
+    let mut st = mgr.load_state().unwrap();
+    st.signature_policy = Some(SignaturePolicy::Off);
+    fs::write(
+        cfg.state_dir.join("state.json"),
+        serde_json::to_string_pretty(&st).unwrap(),
+    )
+    .unwrap();
+    run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            rebuild_state: true,
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mgr.load_state().unwrap().signature_policy,
+        Some(SignaturePolicy::Warn)
+    );
+
+    // 4. --fix-safe in dry_run_mode must not delete pending /run drop-ins or dirty markers
+    let dirty = cfg.state_dir.join("resolved-dirty.flag");
+    fs::write(&dirty, "1\n").unwrap();
+    let pend_dir = cfg.run_root.join("systemd/resolved.conf.d");
+    fs::create_dir_all(&pend_dir).unwrap();
+    let pend_file = pend_dir.join("85-secure-profiled-pending.conf");
+    fs::write(&pend_file, "[Resolve]\n").unwrap();
+    let dry_paths = SystemPaths {
+        dry_run_mode: true,
+        ..paths.clone()
+    };
+    run_repair(
+        &cfg,
+        &mgr,
+        &dry_paths,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(dirty.exists());
+    assert!(pend_file.exists());
+
+    // 5. In live mode, dirty marker must remain if live audit still shows drift
+    mock.state
+        .lock()
+        .unwrap()
+        .proc_sys
+        .insert("kernel.kptr_restrict".to_string(), "0".to_string());
+    let kept = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(dirty.exists());
+    assert!(kept
+        .actions_taken
+        .iter()
+        .any(|a| a.contains("Kept dirty marker")));
+}
+
+#[tokio::test]
+async fn rc3_rebuild_firewalld_manifest_preserves_preexisting_admin_service() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+    let mock = MockSystemOps::new_clean();
+    // Admin pre-enabled `http` in `drop` before secure-profiled existed
+    mock.state
+        .lock()
+        .unwrap()
+        .fw_runtime_svcs
+        .push("http".to_string());
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock.clone()),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(mock.clone()));
+
+    let prof_toml = r#"
+[meta]
+name = "fw-preexist"
+description = "Requires http"
+
+[network.firewall]
+required = true
+default_zone = "drop"
+open_services = ["http"]
+"#;
+    fs::write(cfg.etc_profiles_dir.join("fw-preexist.toml"), prof_toml).unwrap();
+    let (prof, canon, sha) = build_loader(&cfg).load_resolved("fw-preexist").unwrap();
+    let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    fs::remove_file(cfg.state_dir.join("firewalld-owned.json")).unwrap();
+    run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            rebuild_firewalld_manifest: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mf: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(cfg.state_dir.join("firewalld-owned.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mf["ownership_verified"], serde_json::json!(false));
+    assert_eq!(mf["owned_runtime_services"], serde_json::json!([]));
+    assert_eq!(mf["owned_permanent_services"], serde_json::json!([]));
+}
+
+#[test]
+fn rc3_validation_and_signing_hardening_checks() {
+    use secure_profiled::signing::{
+        generate_keypair, load_signing_key, load_trusted_keys, sign_profile_file,
+        verify_payload_signature,
+    };
+    use secure_profiled::validation::{is_protected_system_unit, validate_profile};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+
+    // open_services without default_zone rejected
+    fs::write(
+        cfg.etc_profiles_dir.join("no-zone.toml"),
+        "[meta]\nname = \"no-zone\"\n[network.firewall]\nopen_services = [\"ssh\"]\n",
+    )
+    .unwrap();
+    assert!(build_loader(&cfg).load_resolved("no-zone").is_err());
+
+    // Leading dash in firewall zone/service rejected
+    fs::write(
+        cfg.etc_profiles_dir.join("dash-zone.toml"),
+        "[meta]\nname = \"dash-zone\"\n[network.firewall]\ndefault_zone = \"-bad\"\n",
+    )
+    .unwrap();
+    assert!(build_loader(&cfg).load_resolved("dash-zone").is_err());
+
+    // sshd@<instance>.service is guarded by validate_sshd_lockout_guard
+    let ssh_inst: secure_profiled::profile::Profile = toml::from_str(
+        "[meta]\nname = \"inst\"\n[services.hardening]\ntargets = [\"sshd@eth0.service\"]\n[services.hardening.directives]\nProtectHome = \"yes\"\n",
+    )
+    .unwrap();
+    assert!(validate_profile(&ssh_inst).is_err());
+
+    // Critical infrastructure units are protected
+    assert!(is_protected_system_unit("firewalld.service"));
+    assert!(is_protected_system_unit("NetworkManager.service"));
+    assert!(is_protected_system_unit("secure-profile-audit.service"));
+
+    // Signing refuses symlink private keys and unsupported detached signature versions
+    let key = tmp.path().join("admin.key");
+    let publ = tmp.path().join("admin.pub");
+    generate_keypair(&key, &publ).unwrap();
+    let link = tmp.path().join("link.key");
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+    assert!(load_signing_key(&link).is_err());
+
+    let prof = tmp.path().join("p.toml");
+    let payload = b"[meta]\nname = \"p\"\n";
+    fs::write(&prof, payload).unwrap();
+    let sig_path = sign_profile_file(&prof, &key).unwrap();
+    let mut sig_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&sig_path).unwrap()).unwrap();
+    sig_json["version"] = serde_json::json!(99);
+    fs::write(&sig_path, serde_json::to_string_pretty(&sig_json).unwrap()).unwrap();
+    let trusted = load_trusted_keys(&[tmp.path().to_path_buf()]).unwrap();
+    assert!(verify_payload_signature(&prof, payload, &trusted).is_err());
+}
+
+#[tokio::test]
+async fn rc3_save_custom_profile_reverts_when_signing_key_missing_and_facts_mode_is_exact() {
+    use secure_profiled::facts::{default_facts_path, export_host_facts_file_with_paths};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.facts_mode = 0o600;
+    let mock = MockSystemOps::new_clean();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock.clone()),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(mock));
+
+    // Export facts with 0600 mode
+    let facts_p = default_facts_path(&cfg.run_root);
+    export_host_facts_file_with_paths(&cfg, &mgr, &paths, &facts_p)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&facts_p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // SaveCustomProfile with sign_after_save=true and missing key must not write unsigned .toml
+    let svc = SecureProfileService::new(
+        Arc::new(OnceLock::new()),
+        true,
+        cfg.clone(),
+        build_loader(&cfg),
+        Arc::new(RwLock::new(mgr)),
+    );
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+        .unwrap()
+        .build(&("", "", false))
+        .unwrap();
+    let err = svc
+        .save_custom_profile(
+            msg.header(),
+            "unsignable".to_string(),
+            "[meta]\nname = \"unsignable\"\ndescription = \"test\"\n".to_string(),
+            true,
+        )
+        .await;
+    assert!(err.is_err());
+    assert!(!cfg.etc_profiles_dir.join("unsignable.toml").exists());
+}
+
+#[tokio::test]
+async fn rc6_repair_watchdog_fail_closed_dirty_unsupported_and_manifest_schema() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+    let mock = MockSystemOps::new_clean();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock.clone()),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(mock.clone()));
+
+    let (base, canon, sha) = build_loader(&cfg).load_resolved("base").unwrap();
+    let tx = mgr.begin_apply(&base, &canon, sha, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    // 1. Minimal JSON missing required `owned_runtime_services` must fail RepairScan validation
+    fs::write(
+        cfg.state_dir.join("firewalld-owned.json"),
+        r#"{"managed_zone": "public"}"#,
+    )
+    .unwrap();
+    let bad_mf = run_repair(&cfg, &mgr, &paths, &RepairOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(bad_mf.firewalld_manifest, CheckHealth::Error);
+
+    // 2. When query_unit_properties fails AND stop fails, orphaned watchdog file must be preserved
+    let wd_dir = cfg.run_root.join("systemd/system");
+    fs::create_dir_all(&wd_dir).unwrap();
+    let wd_file = wd_dir.join("secure-profile-rollback-rc6orphan.timer");
+    fs::write(&wd_file, "[Timer]\n").unwrap();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.fail_unit_query = true;
+        st.fail_systemctl_stop = true;
+    }
+    assert!(run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
+    assert!(wd_file.exists());
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.fail_unit_query = false;
+        st.fail_systemctl_stop = false;
+    }
+    fs::remove_file(&wd_file).unwrap();
+
+    // 3. Dirty marker must be kept when live audit reports Unsupported (missing resolved D-Bus props)
+    let dirty = cfg.state_dir.join("resolved-dirty.flag");
+    fs::write(&dirty, "1\n").unwrap();
+    let kept = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(dirty.exists());
+    assert!(kept
+        .actions_taken
+        .iter()
+        .any(|a| a.contains("unverified/unsupported")));
+}
+
+#[tokio::test]
+async fn rc6_required_backends_without_settings_and_optional_vs_strict_targets() {
+    use secure_profiled::backends::AuditStatus;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+    let mock = MockSystemOps::new_clean();
+    // Simulate both firewalld and systemd-resolved inactive
+    mock.state.lock().unwrap().active_units.clear();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(mock.clone()));
+
+    let prof_toml = r#"
+[meta]
+name = "rc6-required-empty"
+description = "Requires firewalld and resolved without explicit zone or DNS keys"
+
+[network.firewall]
+required = true
+
+[network.resolved]
+required = true
+
+[services.hardening]
+targets = ["nonexistent-required.service"]
+optional_targets = ["nonexistent-optional.service"]
+"#;
+    fs::write(
+        cfg.etc_profiles_dir.join("rc6-required-empty.toml"),
+        prof_toml,
+    )
+    .unwrap();
+    let (prof, canon, sha) = build_loader(&cfg)
+        .load_resolved("rc6-required-empty")
+        .unwrap();
+
+    // apply_runtime must fail because required firewalld/resolved are inactive even with no zone/DNS settings
+    assert!(mgr.begin_apply(&prof, &canon, sha, Some(30)).await.is_err());
+
+    // audit must report Drift for both required inactive services and Unsupported for missing explicit target,
+    // while silently skipping missing optional_targets entry.
+    let audit = mgr.audit(&prof).await.unwrap();
+    assert!(audit.iter().any(|i| i.subsystem == "firewalld"
+        && i.key == "service"
+        && i.status == AuditStatus::Drift));
+    assert!(audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "service"
+        && i.status == AuditStatus::Drift));
+    assert!(audit.iter().any(|i| {
+        i.subsystem == "systemd-units"
+            && i.key == "nonexistent-required.service"
+            && i.status == AuditStatus::Unsupported
+    }));
+    assert!(!audit
+        .iter()
+        .any(|i| i.key == "nonexistent-optional.service"));
+}
+
+#[test]
+fn rc6_trusted_exe_filter_and_ctl_binary_trust_checks() {
+    use secure_profiled::sys_ops::trusted_system_exe_basename;
+    use secure_profiled::transaction::TransactionManager;
+    use std::os::unix::fs::PermissionsExt;
+
+    // User-controlled path or traversal must be rejected
+    assert!(trusted_system_exe_basename(Path::new("/home/user/bin/firefox"), None).is_none());
+    assert!(trusted_system_exe_basename(Path::new("/usr/../../home/user/firefox"), None).is_none());
+    assert!(trusted_system_exe_basename(Path::new("firefox"), None).is_none());
+    assert_eq!(
+        trusted_system_exe_basename(Path::new("/usr/lib64/firefox/firefox (deleted)"), None)
+            .as_deref(),
+        Some("firefox")
+    );
+    assert_eq!(
+        trusted_system_exe_basename(Path::new("/app/lib/firefox/firefox"), None).as_deref(),
+        Some("firefox")
+    );
+
+    // Non-root writable temp binary must not be accepted as a trusted watchdog helper
+    let tmp = TempDir::new().unwrap();
+    let fake_ctl = tmp.path().join("secureprofilectl");
+    fs::write(&fake_ctl, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_ctl, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!TransactionManager::is_root_trusted_ctl_binary(&fake_ctl));
+
+    // Also verify default_facts_mode is 0640 and SSH guard covers optional_targets
+    assert_eq!(secure_profiled::default_facts_mode(), 0o640);
+    let ssh_opt: secure_profiled::profile::Profile = toml::from_str(
+        "[meta]\nname = \"opt-ssh\"\n[services.hardening]\noptional_targets = [\"sshd.service\"]\n[services.hardening.directives]\nProtectHome = \"yes\"\n",
+    )
+    .unwrap();
+    assert!(secure_profiled::validation::validate_profile(&ssh_opt).is_err());
 }

@@ -1,5 +1,5 @@
 use crate::audit_log::format_epoch_iso8601;
-use crate::backends::{atomic_write_synced, AuditStatus, SystemPaths};
+use crate::backends::{atomic_write_synced_with_mode, AuditStatus, SystemPaths};
 use crate::capabilities::SystemCapabilities;
 use crate::posture::{evaluate_posture_report, PostureStatus};
 use crate::signing::SignaturePolicy;
@@ -7,10 +7,9 @@ use crate::transaction::{ActiveState, LastTransactionRecord, TransactionManager}
 use crate::{build_loader, AppConfig};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Flat, osquery / FleetDM-friendly security facts snapshot (configurable permissions, default `0644`).
+/// Flat, osquery / FleetDM-friendly security facts snapshot (configurable permissions, default `0640`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostSecurityFacts {
     pub schema_version: u32,
@@ -279,39 +278,17 @@ pub async fn export_host_facts_file_with_paths(
 ) -> Result<HostSecurityFacts> {
     let facts = collect_host_facts_with_paths(cfg, tx_mgr, paths).await?;
     let json = format!("{}\n", serde_json::to_string_pretty(&facts)?);
-    atomic_write_synced(out_path, &json)
-        .with_context(|| format!("Failed writing host facts to {}", out_path.display()))?;
     if let Some(ref group) = cfg.facts_group {
         crate::validate_facts_group_name(group)?;
-        match std::process::Command::new("chgrp")
-            .arg("--")
-            .arg(group)
-            .arg(out_path)
-            .output()
-        {
-            Ok(out) if !out.status.success() => {
-                tracing::warn!(
-                    group = %group,
-                    path = %out_path.display(),
-                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                    "Failed setting group ownership on host facts file"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    group = %group,
-                    path = %out_path.display(),
-                    "Failed invoking chgrp on host facts file: {}",
-                    e
-                );
-            }
-            _ => {}
-        }
     }
-    if let Ok(meta) = std::fs::metadata(out_path) {
-        let mut perms = meta.permissions();
-        perms.set_mode(cfg.facts_mode);
-        std::fs::set_permissions(out_path, perms).ok();
-    }
+    let out_owned = out_path.to_path_buf();
+    let mode = cfg.facts_mode;
+    let group = cfg.facts_group.clone();
+    tokio::task::spawn_blocking(move || {
+        atomic_write_synced_with_mode(&out_owned, &json, Some(mode), group.as_deref())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Host facts write task failed: {}", e))?
+    .with_context(|| format!("Failed writing host facts to {}", out_path.display()))?;
     Ok(facts)
 }

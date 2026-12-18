@@ -8,6 +8,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use tracing::{error, info, warn};
 
@@ -256,21 +257,42 @@ impl TransactionManager {
         }
     }
 
+    pub fn is_root_trusted_ctl_binary(path: &Path) -> bool {
+        let Ok(sym_meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return false;
+        }
+        if sym_meta.uid() != 0 || (sym_meta.mode() & 0o022) != 0 || (sym_meta.mode() & 0o111) == 0 {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(parent_meta) = fs::metadata(parent) else {
+            return false;
+        };
+        parent_meta.is_dir() && parent_meta.uid() == 0 && (parent_meta.mode() & 0o022) == 0
+    }
+
     fn resolve_ctl_binary() -> String {
+        if let Some(sibling) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("secureprofilectl")))
+            .filter(|p| Self::is_root_trusted_ctl_binary(p))
+        {
+            return sibling.to_string_lossy().to_string();
+        }
         for sys_path in [
-            "/usr/local/bin/secureprofilectl",
             "/usr/bin/secureprofilectl",
+            "/usr/local/bin/secureprofilectl",
         ] {
-            if Path::new(sys_path).exists() {
+            if Self::is_root_trusted_ctl_binary(Path::new(sys_path)) {
                 return sys_path.to_string();
             }
         }
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|dir| dir.join("secureprofilectl")))
-            .filter(|p| p.exists())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "/usr/bin/secureprofilectl".to_string())
+        "/usr/bin/secureprofilectl".to_string()
     }
 
     fn watchdog_unit_names(tx_id: &str, suffix: &str) -> (String, String) {
@@ -412,22 +434,35 @@ impl TransactionManager {
         if profile.meta.check_selinux_enforcing {
             let enforce_path = Path::new("/sys/fs/selinux/enforce");
             if enforce_path.exists() {
-                if let Ok(val) = fs::read_to_string(enforce_path) {
-                    let actual = val.trim().to_string();
-                    let ok = actual == "1";
-                    all.push(AuditItem {
-                        subsystem: "selinux-passive".to_string(),
-                        key: "enforce".to_string(),
-                        status: if ok {
-                            AuditStatus::Pass
-                        } else {
-                            AuditStatus::Drift
-                        },
-                        compliant: ok,
-                        expected: "1".to_string(),
-                        actual,
-                        note: Some("Read-only check requested by profile".to_string()),
-                    });
+                match fs::read_to_string(enforce_path) {
+                    Ok(val) => {
+                        let actual = val.trim().to_string();
+                        let ok = actual == "1";
+                        all.push(AuditItem {
+                            subsystem: "selinux-passive".to_string(),
+                            key: "enforce".to_string(),
+                            status: if ok {
+                                AuditStatus::Pass
+                            } else {
+                                AuditStatus::Drift
+                            },
+                            compliant: ok,
+                            expected: "1".to_string(),
+                            actual,
+                            note: Some("Read-only check requested by profile".to_string()),
+                        });
+                    }
+                    Err(e) => {
+                        all.push(AuditItem {
+                            subsystem: "selinux-passive".to_string(),
+                            key: "enforce".to_string(),
+                            status: AuditStatus::Unsupported,
+                            compliant: false,
+                            expected: "1".to_string(),
+                            actual: "<unreadable>".to_string(),
+                            note: Some(format!("Failed reading /sys/fs/selinux/enforce: {}", e)),
+                        });
+                    }
                 }
             }
         }
@@ -677,7 +712,7 @@ impl TransactionManager {
                     .await);
             }
             pending.phase = TransactionPhase::RuntimeApplied;
-        pending.started_epoch_secs = Self::now_epoch_secs();
+            pending.started_epoch_secs = Self::now_epoch_secs();
             state.pending_transaction = Some(pending.clone());
             Self::record_pending_reboot(&mut state, reboot_reasons);
             self.save_state(&state)?;
@@ -690,6 +725,9 @@ impl TransactionManager {
                 "Failed to re-arm rollback watchdog for transaction {} (original timer stays armed): {}",
                 tx_id, e
             );
+        } else if !self.tx_is_pending(&tx_id).await.unwrap_or(false) {
+            // Offline confirm/rollback raced with re-arming; immediately disarm the new timer.
+            self.disarm_external_watchdog(&tx_id).await;
         }
 
         self.audit_logger().append(
@@ -779,6 +817,28 @@ impl TransactionManager {
                     pending.transaction_id
                 );
                 let _lock = self.acquire_lock().await?;
+                let still_pending = self
+                    .load_and_reconcile_locked()
+                    .ok()
+                    .and_then(|s| s.pending_transaction)
+                    .is_some_and(|p| {
+                        p.transaction_id == pending.transaction_id
+                            && p.phase == TransactionPhase::RuntimeApplied
+                    });
+                if !still_pending {
+                    let reverted = self
+                        .revert_after_concurrent_rollback_unlocked(
+                            &pending.transaction_id,
+                            &pending.target_profile,
+                            actor,
+                        )
+                        .await;
+                    return Err(reverted.context(format!(
+                        "Backend '{}' failed during confirm: {}",
+                        backend.name(),
+                        e
+                    )));
+                }
                 let confirm_reason =
                     format!("Backend '{}' failed during confirm: {}", backend.name(), e);
                 self.audit_logger().append(

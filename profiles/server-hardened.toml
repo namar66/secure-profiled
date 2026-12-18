@@ -31,7 +31,7 @@ multicast_dns = "no"
 # Vendor chronyd.service on Fedora/RHEL is already strictly sandboxed by the distribution;
 # only harden third-party network daemons when installed.
 [services.hardening]
-targets = ["nginx.service", "postgresql.service"]
+optional_targets = ["nginx.service", "postgresql.service"]
 
 [services.hardening.directives]
 ProtectHome = "yes"

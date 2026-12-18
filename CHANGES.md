@@ -2,6 +2,107 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.3.0` (2026-12-18)
+
+Stable release consolidating all features and multi-pass audit hardening from `1.3.0-alpha.1` through `1.3.0-rc.7` (no functional changes since `1.3.0-rc.7`):
+
+- **State Diagnostics & Safe Recovery (`src/repair.rs`, `src/dbus_service.rs`, `secureprofilectl repair`):**
+  - Read-only `secureprofilectl repair` / D-Bus `RepairScan()` (`.read` Polkit action, 15s cooldown coalescing concurrent callers), explicit recovery modes (`--fix-safe`, `--rebuild-state` with `--force`, `--rebuild-firewalld-manifest` with conservative empty ownership and `ownership_verified = false`, `--exit-recovery`).
+  - Fail-closed orphaned watchdog cleanup (stops and preserves unit files if `ActiveState` cannot be verified, reloads systemd even during another active transaction), dirty-marker cleanup requiring zero `Drift` and zero `Unsupported`, and strict typed `FirewallManifest` validation shared between backend and repair.
+- **KDE Plasma Integration (`kde/secure-profiled-kde`, `src/bin/secure_profile_notifier.rs`):**
+  - Native `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` system tray applet with dynamic icons, drift notifications, and `NameOwnerChanged` recovery, plus `secure-profiled-kde` PyQt6 app / System Settings entry with Admin Mode derived custom profiles, tooltips, live watchdog countdown, and separate Diff Preview / Repair Scan tabs.
+- **OpenSCAP ARF / XCCDF Report Import (`src/oscap.rs`, `secureprofilectl import-oscap`):**
+  - Heuristic partial XML mapping (64 MiB cap, CDATA/single-pass entity decoding, multi-`<TestResult>` selection, underscore-safe `sysctl_*_<value>` rules, SSH lockout guard, and non-misleading `service_*_disabled` handling).
+- **Security, Packaging & Audit Hardening (`src/`, `profiles/`, `systemd/`, `meson_options.txt`, `man/`, `README.md`):**
+  - Hardened default `facts.json` permissions to **`0640`** (with `spawn_blocking` and explicit `/usr/bin/chgrp`); configure `facts_group` (e.g. `osquery`) for non-root collectors.
+  - Separated strict `[services.hardening].targets` (missing explicit unit reported as `AuditStatus::Unsupported`) from `optional_targets` / `optional_targets_remove` (used by curated profiles), and silenced spurious `reset-failed` journal warnings for unloaded units.
+  - Enforced `POLKIT_ACTION_READ` on `ListProfiles()` and `GetStatus()`, decoupled `mutation_lock` from `tx_manager.read()` with state-generation checks (`profile_sha256` + `last_transaction.transaction_id`) against drift audit races, enforced `required = true` backends even without explicit zone/DNS keys, recorded firewalld re-add ownership write-ahead, restricted UDP client `exe` filtering and watchdog `secureprofilectl` resolution to root-owned non-writable binaries, prevented `SUDO_UID` actor spoofing, switched `secure-profile-audit.service` to `SuccessExitStatus=1`, and fetched `history-30d.json` / `audit.json` via D-Bus first in `support-bundle`.
+
+## `1.3.0-rc.7` (2026-12-18)
+
+- **RC.6 Formatting, Test Fixture & Journal/Bundle Polish (`src/`, `tests/`):**
+  - Applied all 4 `rustfmt` adjustments reported by `cargo fmt --check` on `1.3.0-rc.6` (`src/repair.rs`, `src/sys_ops.rs`, `tests/audit_oscap_repair_edge_cases.rs`).
+  - Updated `repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recovery_mode` in `tests/fake_host_scenarios.rs` to populate all sysctl keys referenced by `laptop-mobile` on `FakeHost` so live audit has zero `Unsupported` items when verifying dirty-marker cleanup under the stricter RC.6 guard.
+  - Updated `SystemdUnitsBackend::restart_units()` (`src/backends/units.rs`) to query both `LoadState` and `ActiveState` and invoke `systemctl reset-failed --quiet` only when `ActiveState == "failed"`, preventing spurious `"Unit ... not loaded."` journal warnings.
+  - Updated `secureprofilectl support-bundle` (`src/bin/secureprofilectl.rs`) to fetch `audit.json` via D-Bus `Audit()` first before falling back to local `mgr.audit()` so unprivileged callers see root-readable sysctl checks accurately.
+
+## `1.3.0-rc.6` (2026-12-18)
+
+- **RC.5 Multi-Audit Security & Consistency Fixes (`src/`, `profiles/`, `tests/`, `meson_options.txt`, `man/`, `README.md`):**
+  - **Hardened Default `facts.json` Permissions (`src/lib.rs`, `src/facts.rs`, `src/backends/mod.rs`, `meson_options.txt`, `README.md`, `man/`):**
+    - Changed default `facts_mode` from `0644` to `0640` so unprivileged local users cannot read posture scores, drift lists, or firmware/kernel vulnerability details unless granted access via `facts_group` (e.g. `osquery`).
+    - Executed `atomic_write_synced_with_mode()` inside `tokio::task::spawn_blocking` during facts export and resolved `/usr/bin/chgrp` (`/bin/chgrp`) before falling back to `PATH`.
+  - **Strict `targets` vs. `optional_targets` (`src/profile.rs`, `src/validation.rs`, `src/backends/units.rs`, `profiles/`):**
+    - Added `[services.hardening].optional_targets` and `optional_targets_remove` (with array-union merging in `merge_toml_ast()`; `targets_remove` removes from both `targets` and `optional_targets` for child-profile compatibility).
+    - Moved optional units in curated profiles (`cis-workstation-l1`, `desktop-gaming`, `server-hardened`) to `optional_targets`.
+    - Explicit missing units in `targets` are now surfaced in `diff()` (`<not installed>`) and reported as `AuditStatus::Unsupported` in `audit()`, while missing units in `optional_targets` or `@alias` groups are skipped cleanly.
+    - Extended `validate_profile()` and `validate_sshd_lockout_guard()` to cover `optional_targets`, and skipped `systemctl reset-failed` / `try-restart` for units reporting `LoadState=not-found` to eliminate spurious journal warnings.
+  - **Repair, Watchdog & Firewalld Manifest Hardening (`src/repair.rs`, `src/backends/firewalld.rs`):**
+    - Made orphaned watchdog cleanup in `--fix-safe` fail-closed when `query_unit_properties()` fails or omits `ActiveState` (attempts `systemctl stop` and propagates failures), and ran `daemon-reload` after watchdog removal even when another transaction is active.
+    - Updated `--fix-safe` dirty-marker cleanup to require zero `AuditStatus::Drift` **and** zero `AuditStatus::Unsupported` controls via shared `partition_unverified_audit_items()`.
+    - Added strict `FirewalldBackend::validate_manifest_json()` deserializing directly into `FirewallManifest` with zone/service token checks, duplicate detection, and write-ahead warnings; reused it in `check_firewalld_manifest()`.
+  - **D-Bus Drift Race, Required Backends & Trust Checks (`src/dbus_service.rs`, `src/backends/{firewalld,resolved}.rs`, `src/sys_ops.rs`, `src/transaction.rs`, `src/bin/secureprofilectl.rs`):**
+    - Snapshotted `profile_sha256` and `last_transaction.transaction_id` before/after slow audits in `check_runtime_drift_once()` to suppress stale drift alerts during concurrent re-apply of the same profile.
+    - Enforced `firewall.required = true` when `default_zone = None` and `resolved.required = true` when no DNS keys are set across `diff()`, `audit()`, `capture_snapshot()`, `apply_runtime()`, and `persist_confirmed()`.
+    - Recorded write-ahead intent and updated `owned_runtime_services`/`managed_services` when `FirewalldBackend::apply_runtime()` re-creates a service missing after a zone switch.
+    - Restricted UDP ephemeral client `exe` filtering (`trusted_system_exe_basename()`) to trusted prefixes (`/usr/`, `/opt/`, `/app/`, `/snap/`, `/var/lib/flatpak/`), rejecting `..` traversal, non-root owners, group/world-writable inodes, and escaping host symlinks.
+    - Added `TransactionManager::is_root_trusted_ctl_binary()` checks before using `current_exe()` siblings or `/usr/local/bin/secureprofilectl` in root systemd rollback timers.
+    - Updated `secureprofilectl support-bundle` to fetch 30-day history via D-Bus `GetHistory` first before falling back to local `audit.jsonl`, avoiding `audit.lock` permission warnings for unprivileged callers.
+    - Added RC.6 regression tests in `tests/audit_oscap_repair_edge_cases.rs` and updated `facts_mode`/`optional_targets` assertions in existing tests.
+
+## `1.3.0-rc.5` (2026-12-18)
+
+- **Formatting Only (`cargo fmt`):**
+  - Applied all 55 `rustfmt` formatting adjustments reported by `cargo fmt --check` on `1.3.0-rc.4` across `src/` and `tests/` (import sorting, line wrapping, match arm indentation, and blank lines) with no functional changes.
+
+## `1.3.0-rc.4` (2026-12-18)
+
+- **Clippy & Test Fixes (`src/validation.rs`, `tests/`):**
+  - Collapsed nested `if !ssh_units.contains(&t)` into the `match` guard in `validate_sshd_lockout_guard()` to satisfy `clippy::collapsible_match` under `-D warnings`.
+  - Cloned `hdr` on the second `trigger_drift_check()` call in `tests/audit_oscap_repair_edge_cases.rs` (fixing `E0382` move before reuse).
+  - Scoped the `postgresql.service` exclusion check in `tests/transaction_flow.rs` (`test_targets_remove_persists_after_confirm`) to `targets =` lines so inherited `[services.overrides."postgresql.service"]` sections do not trigger a false failure.
+
+## `1.3.0-rc.3` (2026-12-17)
+
+- **Comprehensive RC.2 Multi-Pass Audit Fixes (`src/`, `tests/`, `man/`, `README.md`):**
+  - **Repair & Recovery (`src/repair.rs`, `src/bin/secureprofilectl.rs`):**
+    - Added `--force` (`RepairOptions::force`) so `--rebuild-state` refuses to overwrite an already valid `state.json` without explicit confirmation; took the stricter `signature_policy` of `(existing, cfg)`; separated `Drift` vs. `Unsupported` in `recovery_reason` (both set `recovery_required = true`) and warned when rebuilding without `signature_policy=enforce`.
+    - `--rebuild-firewalld-manifest` now leaves both `owned_runtime_services` and `owned_permanent_services` empty and records `ownership_verified = false` so preexisting admin rules are not deleted on profile switch.
+    - `--fix-safe` now honors `dry_run_mode`, checks `ActiveState` before stopping orphaned watchdogs, propagates removal errors, triggers `daemon-reload` after watchdog removal too, and removes dirty markers (`units-dirty.json`, `resolved-dirty.flag`) only after a clean audit (0 `Drift`).
+    - Fixed `RepairReport.signatures` to report `CheckHealth::Warn` under `signature_policy=warn` on invalid/missing signatures, and made `--exit-recovery` explicitly log any `AuditStatus::Unsupported` controls while continuing to block on `Drift`.
+    - Restricted `--session-bus` mutating `repair` away from default `/etc` and `/var/lib/secure-profiled`.
+  - **Atomic File Permissions & Signing (`src/backends/mod.rs`, `src/facts.rs`, `src/signing.rs`):**
+    - Added `atomic_write_synced_with_mode()` using `create_new(true)` (`O_CREAT|O_EXCL`) and applying `chgrp` + exact octal `mode` *before* `rename` to eliminate the `facts.json` permission race window.
+    - Rejected symlinks in `load_signing_key()`, enforced `detached.version == 1`, and validated `detached.public_key_hex` when present.
+  - **D-Bus, Concurrency & Transaction Integrity (`src/dbus_service.rs`, `src/transaction.rs`):**
+    - Replaced `tx_manager.write()` serialization with a dedicated `mutation_lock` + `tx_manager.read()` so slow drift audits never starve readers or UI polling; re-checked state after `audit()` inside `check_runtime_drift_once()`; enforced `POLKIT_ACTION_READ` on `ListProfiles()` and `GetStatus()`.
+    - Held `last_repair_scan` mutex across the scan so concurrent `RepairScan()` calls coalesce, and recorded manual drift cooldown only after `Ok(())`.
+    - Canonicalized key directory checks in `GenerateKeypair`/`SignProfile`; verified `signing.key` before write and reverted the TOML file on post-save signing failure in `SaveCustomProfile`.
+    - In `confirm_with_actor()`, routed post-rollback `persist_confirmed()` failures to `revert_after_concurrent_rollback_unlocked()`; disarmed `-confirm` watchdog if `confirm`/`rollback` raced with re-arming; preferred `current_exe()` sibling and `/usr/bin/secureprofilectl` over `/usr/local/bin`; surfaced unreadable `/sys/fs/selinux/enforce` as `AuditStatus::Unsupported`.
+  - **Validation, Profiles, Backends, Advisor & OpenSCAP (`src/validation.rs`, `src/profile.rs`, `src/oscap.rs`, `src/advisor.rs`, `src/sys_ops.rs`, `src/backends/`):**
+    - Rejected `open_services` without `default_zone` and leading `-` tokens; extended SSH lockout guard via `is_ssh_unit_name()` (including `sshd@<instance>.service` and `services.overrides` keys); added `dbus-daemon.service`, `firewalld.service`, `systemd-resolved.service`, `NetworkManager.service`, and `secure-profile-audit.service` to `is_protected_system_unit()`.
+    - Included `overrides.d` drop-ins in `validate_candidate_profile()` and blocked `meta.inherits` overrides inside drop-ins.
+    - Switched `oscap.rs` entity decoding to a single pass (preventing `&#38;lt;` double-decoding) and preserved `default_zone` when deduplicated `open_services` remains non-empty.
+    - Propagated `firewalld_runtime_services()` errors in `diff()`/`audit()`; cleaned up previously owned firewalld services (with safe rollback guard when `snap.target_zone` is empty) on transition to `default_zone = None`.
+    - Reported missing live `systemd-resolved` D-Bus properties and `query_unit_properties()` failures as `AuditStatus::Unsupported`; wrapped `ResolvedBackend::persist_confirmed()` with dirty markers; stopped stale `/run` pending drop-ins from suppressing unit restart; removed duplicate `reset-failed`.
+    - Added `.kill_on_drop(true)` (and `restorecon` timeout + `--`), `RTF_REJECT` filtering in `has_default_route()`, `/proc/<pid>/exe`-based UDP client filtering, normalized `write_proc_sys()` verification, and canonical EFI GUID `SecureBoot`/`SetupMode` checks in `src/sys_ops.rs`.
+  - **CLI & Notifier (`src/bin/secureprofilectl.rs`, `src/bin/secure_profile_notifier.rs`):**
+    - Restricted D-Bus fallback in `run_wizard()`, `repair` scan, and `run_doctor()` strictly to unreachable-daemon errors (never `AccessDenied`/`InvalidArgs`); added pre-write key/size/vendor checks and sign-failure rollback in wizard fallback; fixed empty interactive `open_services` prompt to inherit (`None`), rejected role typos, and sorted `harden_units` before `dedup()`.
+    - Required explicit path or `.toml` suffix for `sign` file resolution; checked symlinks on `import-oscap --out` and `suggest-profile --out` (atomic write); checked `--if-enabled` before `--stdout` in `export-facts`; triggered rollback on `--auto-confirm` confirm failure; recorded `warnings.txt` on partial `support-bundle` collection; updated zsh completion list.
+    - Fixed notifier tray to stop masking `trigger_drift_check()` failures as `0 drift`, track `pending_profile` and `pending_reboot` separately, increment `com.canonical.dbusmenu` revision on each refresh, release state lock before emitting D-Bus signals, stop opening GUI in `context_menu()`, use `https://` fallback and `security-low` icon for critical notifications, suppress duplicate reboot alert on rollback sync, and watch `NameOwnerChanged` for `StatusNotifierWatcher` and daemon restarts.
+  - **Tests (`tests/*.rs`):**
+    - Fixed dead failure simulation in `failed_confirm_does_not_leave_ssh_disabled_in_the_zone`, updated `test_targets_remove_persists_after_confirm` to remove `postgresql.service`, replaced timed sleep with `tokio::sync::Notify` in `concurrent_rollback.rs`, added RAII `PermGuard` around `chmod 0o555` tests, and added regression tests covering RC.3 repair, firewalld ownership, validation, signing, `facts_mode`, `SaveCustomProfile`, and `ListProfiles`/`GetStatus` Polkit gates.
+
+## `1.3.0-rc.2` (2026-12-17)
+
+- **RC.1 Multi-Audit Stabilization Fixes (`src/repair.rs`, `src/audit_log.rs`, `src/oscap.rs`, `systemd/`, `kde/`):**
+  - Fixed `secure-profile-audit.service` to use `ExecStart=` with `SuccessExitStatus=1` instead of `ExecStart=-` so real daemon crashes/errors remain visible while drift exit code `1` still refreshes `facts.json`.
+  - Hardened `AuditActor::current_process()` so untrusted `SUDO_UID` environment variables cannot spoof `actor.uid`/`user` (recorded only as `via_sudo_uid=` in `source`).
+  - In `src/repair.rs`, propagated `systemctl daemon-reload` failures in `--fix-safe` instead of ignoring them, and included `AuditStatus::Unsupported` alongside `Drift` when verifying `--rebuild-state`.
+  - In `src/oscap.rs`, defaulted `verify_default_route` to `false` so imported profiles do not inject network requirements absent from the source OpenSCAP report.
+  - In `kde/secure-profiled-kde`, updated `_toml_escape()` to use `json.dumps(..., ensure_ascii=True)[1:-1]` so control characters in rationale strings always produce valid TOML.
+  - Updated archive version references in `README.md` from `1.2.1` to `1.3.0`.
+
 ## `1.3.0-rc.1` (2026-12-17)
 
 - **KDE Plasma GUI Audit Fixes & Polish (`kde/secure-profiled-kde`, `tests/test_kde_frontend.py`):**
@@ -22,7 +123,7 @@ All notable changes to `secure-profiled` are documented in this file.
 
 - **Audit Hardening & Bug Fixes across `repair`, `oscap`, `notifier`, and Cockpit (`src/repair.rs`, `src/oscap.rs`, `src/audit_log.rs`, `src/bin/secure_profile_notifier.rs`, `systemd/`):**
   - Prevented UTF-8 byte-boundary panics in `parse_since_duration` and recorded `SUDO_UID` when running offline commands under `sudo`.
-  - Made `repair` fail-closed if `state.json` is unreadable while rollback watchdog units exist in `/run/systemd`, cleaned up orphaned `/run` pending drop-ins before removing dirty markers in `--fix-safe`, required `AuditStatus::Unsupported` checks before `--exit-recovery`, and avoided marking unverified permanent firewalld services as owned during `--rebuild-firewalld-manifest`.
+  - Made `repair` fail-closed if `state.json` is unreadable while rollback watchdog units exist in `/run/systemd`, cleaned up orphaned `/run` pending drop-ins before removing dirty markers in `--fix-safe`, kept `--exit-recovery` blocking on `AuditStatus::Drift` while noting `AuditStatus::Unsupported` controls, and avoided marking unverified permanent firewalld services as owned during `--rebuild-firewalld-manifest`.
   - Hardened `src/oscap.rs` with a 64 MiB XML size cap, CDATA/attribute-quote/numeric-entity handling, multi-`<TestResult>` selection (`--test-result-id`), underscore-safe `sysctl_*_<value>` mapping, and non-misleading handling of `service_*_disabled` rules.
   - Prefixed `ExecStart=-` in `secure-profile-audit.service` so `facts.json` still refreshes on drift exit code `1`, reaped child processes in `secure-profile-notifier`, handled D-Bus stream closure without panic, refreshed tray state on `rolled_back`, added `started_epoch_secs` to `PendingTransaction` for Cockpit watchdog countdowns, and added 15s cooldown to `RepairScan`.
 

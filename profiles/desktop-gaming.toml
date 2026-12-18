@@ -25,7 +25,7 @@ multicast_dns = "resolve"
 "fs.protected_regular" = 1
 
 [services.hardening]
-targets = ["cups.service", "avahi-daemon.service", "bluetooth.service"]
+optional_targets = ["cups.service", "avahi-daemon.service", "bluetooth.service"]
 
 [services.hardening.directives]
 ProtectSystem = "full"

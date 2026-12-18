@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.3.0
-Release:        0.7.rc1%{?dist}
+Release:        1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -154,6 +154,45 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Fri Dec 18 2026 Martin (namar66) - 1.3.0-1
+- Release 1.3.0 (state diagnostics & safe recovery, KDE Plasma integration &
+  StatusNotifierItem tray, OpenSCAP ARF/XCCDF import, hardened default 0640
+  facts.json, optional_targets vs strict targets, and RC.1-RC.7 audit fixes).
+
+* Fri Dec 18 2026 Martin (namar66) - 1.3.0-0.13.rc7
+- Apply cargo fmt fixes from 1.3.0-rc.6.
+- Populate laptop-mobile sysctls in FakeHost repair test so dirty-marker
+  cleanup verifies against zero Unsupported controls.
+- Run systemctl reset-failed only when ActiveState=failed to avoid journal
+  'Unit ... not loaded' warnings.
+- Prefer D-Bus Audit() in support-bundle before local fallback.
+
+* Fri Dec 18 2026 Martin (namar66) - 1.3.0-0.12.rc6
+- Switch default facts_mode to 0640 (with spawn_blocking & /usr/bin/chgrp).
+- Add optional_targets vs strict targets for systemd unit hardening.
+- Apply all confirmed RC.5 audit fixes (watchdog fail-closed & reload,
+  dirty marker Unsupported guard, strict FirewallManifest validation,
+  required=true backends, firewalld re-add ownership, drift audit race,
+  trusted UDP exe & ctl binary checks, support-bundle GetHistory fallback,
+  quiet reset-failed for unloaded units).
+
+* Fri Dec 18 2026 Martin (namar66) - 1.3.0-0.11.rc5
+- Apply `cargo fmt` formatting fixes reported on 1.3.0-rc.4 (no functional changes).
+
+* Fri Dec 18 2026 Martin (namar66) - 1.3.0-0.10.rc4
+- Fix clippy::collapsible_match in src/validation.rs, hdr move in
+  tests/audit_oscap_repair_edge_cases.rs, and targets line assertion in
+  tests/transaction_flow.rs.
+
+* Thu Dec 17 2026 Martin (namar66) - 1.3.0-0.9.rc3
+- Apply comprehensive RC.2 multi-pass audit fixes across repair, facts,
+  signing, dbus_service, transaction, backends, sys_ops, oscap, advisor,
+  validation, CLI, notifier, and regression test suite.
+
+* Thu Dec 17 2026 Martin (namar66) - 1.3.0-0.8.rc2
+- Apply RC.1 audit stabilization fixes across repair, audit_log, oscap,
+  secure-profile-audit.service, and KDE GUI TOML escaping.
+
 * Thu Dec 17 2026 Martin (namar66) - 1.3.0-0.7.rc1
 - Promote to 1.3.0-rc.1.
 - KDE GUI audit fixes: unique derived profile names, include actual value on

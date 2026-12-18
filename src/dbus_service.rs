@@ -6,8 +6,8 @@ use crate::capabilities::SystemCapabilities;
 use crate::facts::{default_facts_path, export_host_facts_file, remove_stale_facts_file};
 use crate::polkit::{check_bus_caller_authorized, resolve_bus_caller_actor};
 use crate::posture::evaluate_posture_report;
-use crate::repair::{run_repair, RepairOptions};
 use crate::profile::{Profile, ProfileLoader};
+use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
     canonical_toml_within, detached_sig_target, generate_keypair, sig_path_for,
     sign_profile_to_sig_path,
@@ -42,6 +42,7 @@ pub struct SecureProfileService {
     cfg: AppConfig,
     loader: ProfileLoader,
     tx_manager: Arc<RwLock<TransactionManager>>,
+    mutation_lock: Arc<Mutex<()>>,
     last_drift_fingerprint: Arc<Mutex<Option<String>>>,
     last_manual_drift_check: Arc<Mutex<Option<std::time::Instant>>>,
     last_repair_scan: Arc<Mutex<Option<(std::time::Instant, String)>>>,
@@ -61,6 +62,7 @@ impl SecureProfileService {
             cfg,
             loader,
             tx_manager,
+            mutation_lock: Arc::new(Mutex::new(())),
             last_drift_fingerprint: Arc::new(Mutex::new(None)),
             last_manual_drift_check: Arc::new(Mutex::new(None)),
             last_repair_scan: Arc::new(Mutex::new(None)),
@@ -137,6 +139,13 @@ impl SecureProfileService {
         if st.pending_transaction.is_some() {
             return Ok(());
         }
+        // Snapshot the exact state generation so a re-apply of the same profile during a slow
+        // audit discards stale drift findings instead of emitting a false alert.
+        let pre_sha = st.profile_sha256.clone();
+        let pre_last_tx = st
+            .last_transaction
+            .as_ref()
+            .map(|t| t.transaction_id.clone());
         let Some(active) = st.active_profile else {
             return Ok(());
         };
@@ -149,7 +158,19 @@ impl SecureProfileService {
             }
         };
         let items = mgr.audit(&profile).await?;
+        let post_st = mgr.load_state()?;
         drop(mgr);
+        let post_last_tx = post_st
+            .last_transaction
+            .as_ref()
+            .map(|t| t.transaction_id.clone());
+        if post_st.pending_transaction.is_some()
+            || post_st.active_profile.as_deref() != Some(active.as_str())
+            || post_st.profile_sha256 != pre_sha
+            || post_last_tx != pre_last_tx
+        {
+            return Ok(());
+        }
         let drifted: Vec<_> = items
             .into_iter()
             .filter(|i| i.status == AuditStatus::Drift)
@@ -184,7 +205,7 @@ impl SecureProfileService {
 
         let drift_count = u32::try_from(drifted.len()).unwrap_or(u32::MAX);
         let summary_json = serde_json::to_string(&drifted)?;
-        self.tx_manager.write().await.audit_logger().append(
+        self.tx_manager.read().await.audit_logger().append(
             &AuditActor::system("drift-monitor"),
             "drift_detected",
             &active,
@@ -251,7 +272,13 @@ impl SecureProfileService {
         transaction_id: &str,
     ) -> zbus::Result<()>;
 
-    pub async fn list_profiles(&self) -> fdo::Result<Vec<String>> {
+    pub async fn list_profiles(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<Vec<String>> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
         self.loader
             .list_profiles()
             .map_err(|e| fdo::Error::Failed(e.to_string()))
@@ -268,7 +295,13 @@ impl SecureProfileService {
         serde_json::to_string_pretty(&caps).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
-    pub async fn get_status(&self) -> fdo::Result<String> {
+    pub async fn get_status(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
         let mgr = self.tx_manager.read().await;
         let mut state = mgr
             .load_state()
@@ -356,12 +389,10 @@ impl SecureProfileService {
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
-        {
-            let cache = self.last_repair_scan.lock().await;
-            if let Some((ts, ref cached_json)) = *cache {
-                if ts.elapsed() < MANUAL_REPAIR_SCAN_COOLDOWN {
-                    return Ok(cached_json.clone());
-                }
+        let mut cache = self.last_repair_scan.lock().await;
+        if let Some((ts, ref cached_json)) = *cache {
+            if ts.elapsed() < MANUAL_REPAIR_SCAN_COOLDOWN {
+                return Ok(cached_json.clone());
             }
         }
         let mgr = self.tx_manager.read().await;
@@ -376,7 +407,7 @@ impl SecureProfileService {
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         let rendered =
             serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        *self.last_repair_scan.lock().await = Some((std::time::Instant::now(), rendered.clone()));
+        *cache = Some((std::time::Instant::now(), rendered.clone()));
         Ok(rendered)
     }
 
@@ -413,19 +444,18 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
         {
-            let mut last = self.last_manual_drift_check.lock().await;
-            let now = std::time::Instant::now();
+            let last = self.last_manual_drift_check.lock().await;
             if let Some(prev) = *last {
-                if now.duration_since(prev) < MANUAL_DRIFT_CHECK_COOLDOWN {
+                if prev.elapsed() < MANUAL_DRIFT_CHECK_COOLDOWN {
                     let has_drift = self.last_drift_fingerprint.lock().await.is_some();
                     return Ok(u32::from(has_drift));
                 }
             }
-            *last = Some(now);
         }
         self.check_runtime_drift_once()
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        *self.last_manual_drift_check.lock().await = Some(std::time::Instant::now());
         let has_drift = self.last_drift_fingerprint.lock().await.is_some();
         Ok(u32::from(has_drift))
     }
@@ -444,34 +474,46 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
         let default_priv_dir = self.cfg.etc_root.join("secure-profiled");
+        let check_parent_confined = |p: &std::path::Path,
+                                     expected_dir: &std::path::Path,
+                                     label: &str|
+         -> Result<(), fdo::Error> {
+            let lexical_ok = p.parent() == Some(expected_dir);
+            let canon_ok = match (
+                p.parent().and_then(|d| std::fs::canonicalize(d).ok()),
+                std::fs::canonicalize(expected_dir).ok(),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                _ => lexical_ok,
+            };
+            if !lexical_ok || !canon_ok {
+                return Err(fdo::Error::AccessDenied(format!(
+                    "{} path over D-Bus must reside inside {}",
+                    label,
+                    expected_dir.display()
+                )));
+            }
+            Ok(())
+        };
         let priv_p = if private_key_path.is_empty() {
             default_priv_dir.join("signing.key")
         } else {
             let p = PathBuf::from(private_key_path);
-            if p.parent() != Some(default_priv_dir.as_path()) {
-                return Err(fdo::Error::AccessDenied(format!(
-                    "Private key path over D-Bus must reside inside {}",
-                    default_priv_dir.display()
-                )));
-            }
+            check_parent_confined(&p, default_priv_dir.as_path(), "Private key")?;
             p
         };
         let pub_p = if public_key_path.is_empty() {
             self.cfg.trusted_keys_dir.join("local-admin.pub")
         } else {
             let p = PathBuf::from(public_key_path);
-            if p.parent() != Some(self.cfg.trusted_keys_dir.as_path()) {
-                return Err(fdo::Error::AccessDenied(format!(
-                    "Public key path over D-Bus must reside inside {}",
-                    self.cfg.trusted_keys_dir.display()
-                )));
-            }
+            check_parent_confined(&p, self.cfg.trusted_keys_dir.as_path(), "Public key")?;
             p
         };
         let actor = self.caller_actor(&hdr).await?;
+        let _mut_guard = self.mutation_lock.lock().await;
         let fp =
             generate_keypair(&priv_p, &pub_p).map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        self.tx_manager.write().await.audit_logger().append(
+        self.tx_manager.read().await.audit_logger().append(
             &actor,
             "keygen",
             "<keys>",
@@ -513,7 +555,15 @@ impl SecureProfileService {
             default_priv_dir.join("signing.key")
         } else {
             let p = PathBuf::from(private_key_path);
-            if p.parent() != Some(default_priv_dir.as_path()) {
+            let lexical_ok = p.parent() == Some(default_priv_dir.as_path());
+            let canon_ok = match (
+                p.parent().and_then(|d| std::fs::canonicalize(d).ok()),
+                std::fs::canonicalize(&default_priv_dir).ok(),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                _ => lexical_ok,
+            };
+            if !lexical_ok || !canon_ok {
                 return Err(fdo::Error::AccessDenied(format!(
                     "Private key path over D-Bus must reside inside {}",
                     default_priv_dir.display()
@@ -522,11 +572,12 @@ impl SecureProfileService {
             p
         };
         let actor = self.caller_actor(&hdr).await?;
+        let _mut_guard = self.mutation_lock.lock().await;
         let target_sig =
             detached_sig_target(&toml_path, &self.cfg.profiles_dir, &self.cfg.signatures_dir);
         let sig_path = sign_profile_to_sig_path(&toml_path, &priv_p, &target_sig)
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        self.tx_manager.write().await.audit_logger().append(
+        self.tx_manager.read().await.audit_logger().append(
             &actor,
             "sign",
             &profile_or_path,
@@ -633,7 +684,8 @@ impl SecureProfileService {
         let mut signed_note = String::new();
 
         {
-            let mgr = self.tx_manager.write().await;
+            let _mut_guard = self.mutation_lock.lock().await;
+            let mgr = self.tx_manager.read().await;
             let state = mgr.load_state().map_err(|e| {
                 fdo::Error::Failed(format!(
                     "Refusing to save profile because transaction state cannot be verified: {}",
@@ -656,6 +708,25 @@ impl SecureProfileService {
                 )));
             }
 
+            let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
+            if sign_after_save {
+                crate::signing::load_signing_key(&priv_p).map_err(|e| {
+                    mgr.audit_logger().append(
+                        &actor,
+                        "wizard_save",
+                        &profile_name,
+                        None,
+                        "failed",
+                        Some(format!("Signing key unavailable before save: {}", e)),
+                    );
+                    fdo::Error::Failed(format!(
+                        "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {}",
+                        e
+                    ))
+                })?;
+            }
+
+            let previous_content = std::fs::read_to_string(&target_path).ok();
             atomic_write_synced(&target_path, &toml_content)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
 
@@ -664,21 +735,47 @@ impl SecureProfileService {
             }
 
             if sign_after_save {
-                let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
                 let target_sig = detached_sig_target(
                     &target_path,
                     &self.cfg.profiles_dir,
                     &self.cfg.signatures_dir,
                 );
-                let sig_path = sign_profile_to_sig_path(&target_path, &priv_p, &target_sig)
-                    .map_err(|e| {
-                        fdo::Error::Failed(format!("Profile saved, but signing failed: {}", e))
-                    })?;
+                let sig_path = match sign_profile_to_sig_path(&target_path, &priv_p, &target_sig) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        match previous_content {
+                            Some(prev) => {
+                                atomic_write_synced(&target_path, &prev).ok();
+                            }
+                            None => {
+                                std::fs::remove_file(&target_path).ok();
+                            }
+                        }
+                        mgr.audit_logger().append(
+                            &actor,
+                            "wizard_save",
+                            &profile_name,
+                            None,
+                            "failed",
+                            Some(format!("Signing failed after save (reverted): {}", e)),
+                        );
+                        return Err(fdo::Error::Failed(format!(
+                            "Signing failed; profile write reverted: {}",
+                            e
+                        )));
+                    }
+                };
                 signed_note = format!(" (signed -> {})", sig_path.display());
             } else {
                 let stale_sig = sig_path_for(&target_path);
                 if stale_sig.exists() {
-                    std::fs::remove_file(&stale_sig).ok();
+                    if let Err(e) = std::fs::remove_file(&stale_sig) {
+                        warn!(
+                            path = %stale_sig.display(),
+                            "Failed removing stale signature file after unsigned profile save: {}",
+                            e
+                        );
+                    }
                 }
             }
 
@@ -722,7 +819,8 @@ impl SecureProfileService {
 
         let actor = self.caller_actor(&hdr).await?;
         let result = {
-            let mgr = self.tx_manager.write().await;
+            let _mut_guard = self.mutation_lock.lock().await;
+            let mgr = self.tx_manager.read().await;
             mgr.begin_apply_with_actor(&profile, &canonical_toml, sha256, timeout_opt, &actor)
                 .await
         };
@@ -755,7 +853,8 @@ impl SecureProfileService {
 
         let actor = self.caller_actor(&hdr).await?;
         let result = {
-            let mgr = self.tx_manager.write().await;
+            let _mut_guard = self.mutation_lock.lock().await;
+            let mgr = self.tx_manager.read().await;
             mgr.confirm_with_actor(expected, &actor).await
         };
 
@@ -789,7 +888,8 @@ impl SecureProfileService {
 
         let actor = self.caller_actor(&hdr).await?;
         let result = {
-            let mgr = self.tx_manager.write().await;
+            let _mut_guard = self.mutation_lock.lock().await;
+            let mgr = self.tx_manager.read().await;
             mgr.rollback_with_actor(expected, &actor).await
         };
 

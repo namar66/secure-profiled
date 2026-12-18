@@ -98,7 +98,13 @@ pub fn validate_profile(profile: &Profile) -> Result<()> {
         validate_sysctl_rule(key, rule)?;
     }
 
-    for target in &profile.services.hardening.targets {
+    for target in profile
+        .services
+        .hardening
+        .targets
+        .iter()
+        .chain(profile.services.hardening.optional_targets.iter())
+    {
         validate_unit_name(target)?;
     }
 
@@ -134,6 +140,13 @@ fn directive_enabled(value: &toml::Value) -> bool {
 /// Critical recovery shells and core system infrastructure units that must never be
 /// sandboxed or restarted via profile hardening (doing so can brick emergency/rescue
 /// access or break system D-Bus, Polkit, journald, or logind).
+pub fn is_ssh_unit_name(unit: &str) -> bool {
+    matches!(
+        unit,
+        "sshd.service" | "ssh.service" | "sshd@.service" | "ssh@.service"
+    ) || (unit.ends_with(".service") && (unit.starts_with("sshd@") || unit.starts_with("ssh@")))
+}
+
 pub fn is_protected_system_unit(unit: &str) -> bool {
     matches!(
         unit,
@@ -145,10 +158,15 @@ pub fn is_protected_system_unit(unit: &str) -> bool {
             | "rescue@.service"
             | "dbus.service"
             | "dbus-broker.service"
+            | "dbus-daemon.service"
             | "polkit.service"
+            | "firewalld.service"
+            | "systemd-resolved.service"
+            | "NetworkManager.service"
             | "systemd-journald.service"
             | "systemd-logind.service"
             | "secure-profiled.service"
+            | "secure-profile-audit.service"
     )
 }
 
@@ -178,18 +196,31 @@ fn validate_critical_units_guard(profile: &Profile) -> Result<()> {
 /// * `ProtectHome` hides `/home` from sshd, so `~/.ssh/authorized_keys` and home directories vanish.
 fn validate_sshd_lockout_guard(profile: &Profile) -> Result<()> {
     const SSH_ALIAS_UNITS: [&str; 2] = ["sshd.service", "ssh.service"];
-    const SSH_EXPLICIT_UNITS: [&str; 4] = [
-        "sshd.service",
-        "ssh.service",
-        "sshd@.service",
-        "ssh@.service",
-    ];
     let mut ssh_units: Vec<&str> = Vec::new();
-    for target in &profile.services.hardening.targets {
+    for target in profile
+        .services
+        .hardening
+        .targets
+        .iter()
+        .chain(profile.services.hardening.optional_targets.iter())
+    {
         match target.as_str() {
-            "@ssh-server" => ssh_units.extend(SSH_ALIAS_UNITS),
-            t if SSH_EXPLICIT_UNITS.contains(&t) => ssh_units.push(t),
+            "@ssh-server" => {
+                for u in SSH_ALIAS_UNITS {
+                    if !ssh_units.contains(&u) {
+                        ssh_units.push(u);
+                    }
+                }
+            }
+            t if is_ssh_unit_name(t) && !ssh_units.contains(&t) => {
+                ssh_units.push(t);
+            }
             _ => {}
+        }
+    }
+    for unit in profile.services.overrides.keys() {
+        if is_ssh_unit_name(unit) && !ssh_units.contains(&unit.as_str()) {
+            ssh_units.push(unit.as_str());
         }
     }
     for unit in ssh_units {
@@ -245,6 +276,11 @@ fn validate_firewall_config(profile: &Profile) -> Result<()> {
     for svc in &profile.network.firewall.open_services {
         validate_token(svc, "firewall service")?;
     }
+    if !profile.network.firewall.open_services.is_empty()
+        && profile.network.firewall.default_zone.is_none()
+    {
+        bail!("network.firewall.open_services requires network.firewall.default_zone to be set");
+    }
     Ok(())
 }
 
@@ -272,9 +308,10 @@ fn validate_resolved_config(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-fn validate_token(val: &str, label: &str) -> Result<()> {
+pub fn validate_token(val: &str, label: &str) -> Result<()> {
     if val.is_empty()
         || val.len() > 64
+        || val.starts_with('-')
         || !val
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')

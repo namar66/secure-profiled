@@ -47,7 +47,7 @@ struct Args {
     #[arg(long, default_value_t = default_facts_export(), action = ArgAction::Set)]
     facts_export: bool,
 
-    /// Octal permissions for exported facts.json (e.g. 0644, 0640, 0600)
+    /// Octal permissions for exported facts.json (default: 0640; e.g. 0640, 0600, 0644)
     #[arg(long, default_value_t = default_facts_mode_str())]
     facts_mode: String,
 

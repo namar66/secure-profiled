@@ -1,6 +1,8 @@
 use crate::audit_log::{AuditActor, AuditLogger};
 use crate::backends::firewalld::FirewalldBackend;
-use crate::backends::{atomic_write_synced, relabel_if_selinux, AuditStatus, SystemPaths};
+use crate::backends::{
+    atomic_write_synced, relabel_if_selinux, AuditItem, AuditStatus, SystemPaths,
+};
 use crate::profile::{Profile, ProfileLoader};
 use crate::signing::SignaturePolicy;
 use crate::transaction::{ActiveState, TransactionManager};
@@ -57,14 +59,12 @@ pub struct RepairOptions {
     pub rebuild_state: bool,
     pub rebuild_firewalld_manifest: bool,
     pub exit_recovery: bool,
+    pub force: bool,
 }
 
 impl RepairOptions {
     pub fn has_mutations(&self) -> bool {
-        self.fix_safe
-            || self.rebuild_state
-            || self.rebuild_firewalld_manifest
-            || self.exit_recovery
+        self.fix_safe || self.rebuild_state || self.rebuild_firewalld_manifest || self.exit_recovery
     }
 }
 
@@ -75,7 +75,38 @@ struct ReconstructedFirewallManifest {
     owned_permanent_services: Vec<String>,
     managed_services: Vec<String>,
     reconstructed: bool,
+    ownership_verified: bool,
     reconstructed_at: u64,
+}
+
+fn signature_policy_rank(policy: SignaturePolicy) -> u8 {
+    match policy {
+        SignaturePolicy::Off => 0,
+        SignaturePolicy::Warn => 1,
+        SignaturePolicy::Enforce => 2,
+    }
+}
+
+fn stricter_signature_policy(a: SignaturePolicy, b: SignaturePolicy) -> SignaturePolicy {
+    if signature_policy_rank(a) >= signature_policy_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn partition_unverified_audit_items(items: &[AuditItem]) -> (Vec<String>, Vec<String>) {
+    let mut drifted = Vec::new();
+    let mut unsupported = Vec::new();
+    for item in items {
+        let label = format!("{}:{}", item.subsystem, item.key);
+        match item.status {
+            AuditStatus::Pass => {}
+            AuditStatus::Drift => drifted.push(label),
+            AuditStatus::Unsupported => unsupported.push(label),
+        }
+    }
+    (drifted, unsupported)
 }
 
 fn now_epoch_secs() -> u64 {
@@ -209,10 +240,16 @@ fn find_orphaned_watchdogs(run_root: &Path, active_tx_id: Option<&str>) -> Vec<S
     units
 }
 
-fn cleanup_stale_pending_dropins(run_root: &Path) -> usize {
+fn cleanup_stale_pending_dropins(run_root: &Path) -> Result<usize> {
     let mut removed = 0usize;
     let res_pending = run_root.join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
-    if res_pending.exists() && fs::remove_file(&res_pending).is_ok() {
+    if res_pending.exists() {
+        fs::remove_file(&res_pending).with_context(|| {
+            format!(
+                "Failed removing stale pending drop-in {}",
+                res_pending.display()
+            )
+        })?;
         removed += 1;
     }
     let sys_dir = run_root.join("systemd/system");
@@ -226,14 +263,17 @@ fn cleanup_stale_pending_dropins(run_root: &Path) -> usize {
                     .is_some_and(|n| n.ends_with(".d"))
             {
                 let p = dir.join("85-secure-profiled-pending.conf");
-                if p.exists() && fs::remove_file(&p).is_ok() {
+                if p.exists() {
+                    fs::remove_file(&p).with_context(|| {
+                        format!("Failed removing stale pending drop-in {}", p.display())
+                    })?;
                     removed += 1;
                     fs::remove_dir(&dir).ok();
                 }
             }
         }
     }
-    removed
+    Ok(removed)
 }
 
 fn check_audit_journal(logger: &AuditLogger) -> (CheckHealth, String, Option<String>) {
@@ -255,10 +295,7 @@ fn check_audit_journal(logger: &AuditLogger) -> (CheckHealth, String, Option<Str
             if malformed > 0 {
                 (
                     CheckHealth::Warn,
-                    format!(
-                        "audit.jsonl contains {} malformed JSON line(s)",
-                        malformed
-                    ),
+                    format!("audit.jsonl contains {} malformed JSON line(s)", malformed),
                     None,
                 )
             } else {
@@ -300,17 +337,36 @@ fn check_firewalld_manifest(
     });
 
     match fs::read_to_string(&manifest_path) {
-        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(val) => {
-                let zone = val
-                    .get("managed_zone")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+        Ok(raw) => match FirewalldBackend::validate_manifest_json(&raw) {
+            Ok(warnings) => {
+                let zone = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("managed_zone")
+                            .and_then(|z| z.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
                 if zone.is_empty() && needs_fw {
                     (
                         CheckHealth::Warn,
                         "firewalld-owned.json has empty managed_zone".to_string(),
-                        Some("sudo secureprofilectl --offline repair --rebuild-firewalld-manifest".to_string()),
+                        Some(
+                            "sudo secureprofilectl --offline repair --rebuild-firewalld-manifest"
+                                .to_string(),
+                        ),
+                    )
+                } else if !warnings.is_empty() {
+                    (
+                        CheckHealth::Warn,
+                        format!(
+                            "firewalld-owned.json valid with warnings: {}",
+                            warnings.join("; ")
+                        ),
+                        Some(
+                            "sudo secureprofilectl --offline repair --rebuild-firewalld-manifest"
+                                .to_string(),
+                        ),
                     )
                 } else {
                     (
@@ -322,8 +378,11 @@ fn check_firewalld_manifest(
             }
             Err(e) => (
                 CheckHealth::Error,
-                format!("firewalld-owned.json is corrupted: {}", e),
-                Some("sudo secureprofilectl --offline repair --rebuild-firewalld-manifest".to_string()),
+                format!("firewalld-owned.json is invalid/corrupted: {}", e),
+                Some(
+                    "sudo secureprofilectl --offline repair --rebuild-firewalld-manifest"
+                        .to_string(),
+                ),
             ),
         },
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -332,7 +391,10 @@ fn check_firewalld_manifest(
                     CheckHealth::Missing,
                     "firewalld-owned.json missing while active profile manages firewalld"
                         .to_string(),
-                    Some("sudo secureprofilectl --offline repair --rebuild-firewalld-manifest".to_string()),
+                    Some(
+                        "sudo secureprofilectl --offline repair --rebuild-firewalld-manifest"
+                            .to_string(),
+                    ),
                 )
             } else {
                 (
@@ -412,37 +474,159 @@ pub async fn run_repair(
                 .pending_transaction
                 .as_ref()
                 .map(|p| p.transaction_id.as_str());
+            let mut removed_watchdogs = 0usize;
             for unit in find_orphaned_watchdogs(&cfg.run_root, active_tx) {
-                if !paths.dry_run_mode {
-                    paths.ops.run_systemctl(&["stop", &unit]).await.ok();
+                if paths.dry_run_mode {
+                    actions_taken.push(format!(
+                        "Dry-run: skipped removing orphaned watchdog unit {}",
+                        unit
+                    ));
+                    continue;
+                }
+                // Fail closed: if ActiveState cannot be queried or is missing, assume the timer
+                // may be loaded and try to stop it before removing its unit file.
+                let may_be_active = match paths
+                    .ops
+                    .query_unit_properties(&unit, &["ActiveState"])
+                    .await
+                {
+                    Ok(props) => match props.get("ActiveState").map(String::as_str) {
+                        Some(state) if !state.is_empty() => {
+                            matches!(
+                                state,
+                                "active" | "activating" | "reloading" | "deactivating"
+                            )
+                        }
+                        _ => true,
+                    },
+                    Err(_) => true,
+                };
+                if may_be_active {
+                    paths
+                        .ops
+                        .run_systemctl(&["stop", &unit])
+                        .await
+                        .with_context(|| {
+                            format!("Failed stopping orphaned watchdog unit '{}'", unit)
+                        })?;
                 }
                 for sub in ["systemd/system", "systemd/transient"] {
                     let p = cfg.run_root.join(sub).join(&unit);
                     if p.exists() {
-                        fs::remove_file(&p).ok();
+                        fs::remove_file(&p).with_context(|| {
+                            format!("Failed removing orphaned watchdog unit {}", p.display())
+                        })?;
+                        removed_watchdogs += 1;
                     }
                 }
                 actions_taken.push(format!("Removed orphaned watchdog unit {}", unit));
             }
 
+            // When a transaction is in flight the block below is skipped, but removed watchdog
+            // unit files still require daemon-reload so systemd forgets them.
+            if removed_watchdogs > 0 && active_tx.is_some() && !paths.dry_run_mode {
+                paths
+                    .ops
+                    .run_systemctl(&["daemon-reload"])
+                    .await
+                    .context("systemd daemon-reload failed during repair --fix-safe")?;
+            }
+
             if active_tx.is_none() {
-                let removed_pending = cleanup_stale_pending_dropins(&cfg.run_root);
-                if removed_pending > 0 {
-                    if !paths.dry_run_mode {
-                        paths.ops.run_systemctl(&["daemon-reload"]).await.ok();
+                if paths.dry_run_mode {
+                    let has_dirty = ["units-dirty.json", "resolved-dirty.flag"]
+                        .iter()
+                        .any(|m| cfg.state_dir.join(m).exists());
+                    if has_dirty {
+                        actions_taken.push(
+                            "Dry-run: skipped removing stale /run drop-ins and dirty markers"
+                                .to_string(),
+                        );
                     }
-                    actions_taken.push(format!(
-                        "Removed {} stale /run pending drop-in(s)",
-                        removed_pending
-                    ));
-                }
-                for marker in ["units-dirty.json", "resolved-dirty.flag"] {
-                    let mp = cfg.state_dir.join(marker);
-                    if mp.exists() {
-                        fs::remove_file(&mp).with_context(|| {
-                            format!("Failed removing orphaned dirty marker {}", mp.display())
-                        })?;
-                        actions_taken.push(format!("Removed orphaned dirty marker {}", marker));
+                } else {
+                    let removed_pending = cleanup_stale_pending_dropins(&cfg.run_root)?;
+                    if removed_pending > 0 || removed_watchdogs > 0 {
+                        paths
+                            .ops
+                            .run_systemctl(&["daemon-reload"])
+                            .await
+                            .context("systemd daemon-reload failed during repair --fix-safe")?;
+                    }
+                    if removed_pending > 0 {
+                        actions_taken.push(format!(
+                            "Removed {} stale /run pending drop-in(s)",
+                            removed_pending
+                        ));
+                    }
+
+                    let present_markers: Vec<&str> = ["units-dirty.json", "resolved-dirty.flag"]
+                        .into_iter()
+                        .filter(|m| cfg.state_dir.join(m).exists())
+                        .collect();
+                    if !present_markers.is_empty() {
+                        let clean_audit_reason = match st.active_profile.as_deref() {
+                            None => Err("no active profile recorded in state.json".to_string()),
+                            Some(active_name) => match loader.load_resolved(active_name) {
+                                Err(e) => Err(format!(
+                                    "failed loading active profile '{}': {}",
+                                    active_name, e
+                                )),
+                                Ok((profile, _, _)) => match tx_mgr.audit(&profile).await {
+                                    Err(e) => Err(format!(
+                                        "live audit failed for '{}': {}",
+                                        active_name, e
+                                    )),
+                                    Ok(items) => {
+                                        let (drifted, unsupported) =
+                                            partition_unverified_audit_items(&items);
+                                        if drifted.is_empty() && unsupported.is_empty() {
+                                            Ok(())
+                                        } else {
+                                            let mut parts = Vec::new();
+                                            if !drifted.is_empty() {
+                                                parts.push(format!(
+                                                    "drift in {}",
+                                                    drifted.join(", ")
+                                                ));
+                                            }
+                                            if !unsupported.is_empty() {
+                                                parts.push(format!(
+                                                    "unverified/unsupported {}",
+                                                    unsupported.join(", ")
+                                                ));
+                                            }
+                                            Err(format!(
+                                                "live system is not fully verified ({})",
+                                                parts.join("; ")
+                                            ))
+                                        }
+                                    }
+                                },
+                            },
+                        };
+
+                        match clean_audit_reason {
+                            Ok(()) => {
+                                for marker in present_markers {
+                                    let mp = cfg.state_dir.join(marker);
+                                    fs::remove_file(&mp).with_context(|| {
+                                        format!(
+                                            "Failed removing orphaned dirty marker {}",
+                                            mp.display()
+                                        )
+                                    })?;
+                                    actions_taken
+                                        .push(format!("Removed orphaned dirty marker {}", marker));
+                                }
+                            }
+                            Err(why) => {
+                                actions_taken.push(format!(
+                                    "Kept dirty marker(s) {} because live compliance could not be confirmed ({})",
+                                    present_markers.join(", "),
+                                    why
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -462,6 +646,13 @@ pub async fn run_repair(
 
     // 2. `--rebuild-state`: reconstruct state.json from /etc managed drop-ins and verify signatures
     if opts.rebuild_state {
+        let state_path = cfg.state_dir.join("state.json");
+        if state_path.exists() && initial_state_res.is_ok() && !opts.force {
+            bail!(
+                "Refusing to overwrite valid existing {} without --force",
+                state_path.display()
+            );
+        }
         let detected_name = detect_profile_from_etc(&cfg.etc_root)?.ok_or_else(|| {
             anyhow::anyhow!(
                 "Cannot rebuild state.json: no '# Managed by secure-profiled (profile: ...)' drop-in found under {}",
@@ -478,19 +669,26 @@ pub async fn run_repair(
             })?;
 
         let audit_items = tx_mgr.audit(&profile).await?;
-        let drifted: Vec<String> = audit_items
-            .iter()
-            .filter(|i| i.status == AuditStatus::Drift)
-            .map(|i| format!("{}:{}", i.subsystem, i.key))
-            .collect();
+        let (drifted, unsupported) = partition_unverified_audit_items(&audit_items);
 
-        let (recovery_required, recovery_reason) = if !drifted.is_empty() {
+        let (recovery_required, recovery_reason) = if !drifted.is_empty() || !unsupported.is_empty()
+        {
+            let mut parts = Vec::new();
+            if !drifted.is_empty() {
+                parts.push(format!("drift in: {}", drifted.join(", ")));
+            }
+            if !unsupported.is_empty() {
+                parts.push(format!(
+                    "unverified/unsupported: {}",
+                    unsupported.join(", ")
+                ));
+            }
             (
                 true,
                 Some(format!(
-                    "Reconstructed state.json for '{}', but live system has drift in: {}",
+                    "Reconstructed state.json for '{}', {}",
                     detected_name,
-                    drifted.join(", ")
+                    parts.join("; ")
                 )),
             )
         } else {
@@ -498,6 +696,10 @@ pub async fn run_repair(
         };
 
         let existing = initial_state_res.as_ref().ok();
+        let effective_sig_policy = match existing.and_then(|s| s.signature_policy) {
+            Some(prev_pol) => stricter_signature_policy(prev_pol, cfg.signature_policy),
+            None => cfg.signature_policy,
+        };
         let rebuilt = ActiveState {
             active_profile: Some(detected_name.clone()),
             profile_sha256: Some(sha256),
@@ -510,31 +712,32 @@ pub async fn run_repair(
                 .map(|s| s.pending_reboot_reasons.clone())
                 .unwrap_or_default(),
             pending_reboot_boot_id: existing.and_then(|s| s.pending_reboot_boot_id.clone()),
-            signature_policy: existing
-                .and_then(|s| s.signature_policy)
-                .or(Some(cfg.signature_policy)),
+            signature_policy: Some(effective_sig_policy),
         };
 
         fs::create_dir_all(cfg.state_dir.join("snapshots"))?;
-        atomic_write_synced(
-            &cfg.state_dir.join("state.json"),
-            &serde_json::to_string_pretty(&rebuilt)?,
-        )?;
+        atomic_write_synced(&state_path, &serde_json::to_string_pretty(&rebuilt)?)?;
+        let sig_note = if cfg.signature_policy != SignaturePolicy::Enforce {
+            format!(
+                "; warning: signature_policy={} did not enforce signatures during rebuild",
+                cfg.signature_policy
+            )
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "Rebuilt state.json for profile '{}' (recovery_required={}, signature_policy={}{})",
+            detected_name, recovery_required, effective_sig_policy, sig_note
+        );
         tx_mgr.audit_logger().append(
             &actor,
             "repair_rebuild_state",
             &detected_name,
             None,
             "success",
-            Some(format!(
-                "Rebuilt state.json for profile '{}' (recovery_required={})",
-                detected_name, recovery_required
-            )),
+            Some(msg.clone()),
         );
-        actions_taken.push(format!(
-            "Rebuilt state.json for active profile '{}' (recovery_required={})",
-            detected_name, recovery_required
-        ));
+        actions_taken.push(msg);
     }
 
     // 3. `--rebuild-firewalld-manifest`: reconstruct firewalld-owned.json conservatively
@@ -549,17 +752,20 @@ pub async fn run_repair(
         let zone = if let Some(ref z) = profile.network.firewall.default_zone {
             z.clone()
         } else if !paths.dry_run_mode {
-            paths
-                .ops
-                .firewalld_default_zone()
-                .await
-                .with_context(|| "Cannot rebuild firewalld manifest: failed querying active firewalld default zone")?
+            paths.ops.firewalld_default_zone().await.with_context(|| {
+                "Cannot rebuild firewalld manifest: failed querying active firewalld default zone"
+            })?
         } else {
             "public".to_string()
         };
 
-        let mut required_svcs: BTreeSet<String> =
-            profile.network.firewall.open_services.iter().cloned().collect();
+        let mut required_svcs: BTreeSet<String> = profile
+            .network
+            .firewall
+            .open_services
+            .iter()
+            .cloned()
+            .collect();
         if profile.network.firewall.preserve_ssh {
             required_svcs.insert("ssh".to_string());
         }
@@ -587,24 +793,16 @@ pub async fn run_repair(
             .filter(|s| live_svcs.contains(s))
             .collect();
 
-        // Only mark explicit profile `open_services` (not preexisting/anti-lockout channels) as
-        // runtime-owned, and leave `owned_permanent_services` empty so preexisting permanent
-        // zone services are never deleted on subsequent profile transitions.
-        let owned_runtime_services: Vec<String> = profile
-            .network
-            .firewall
-            .open_services
-            .iter()
-            .filter(|s| managed_services.contains(s))
-            .cloned()
-            .collect();
-
+        // Reconstructing from live firewalld cannot prove who originally enabled a service.
+        // Leave both `owned_runtime_services` and `owned_permanent_services` empty and mark
+        // `ownership_verified = false` so preexisting admin rules are never deleted on switch.
         let manifest = ReconstructedFirewallManifest {
             managed_zone: zone.clone(),
-            owned_runtime_services,
+            owned_runtime_services: Vec::new(),
             owned_permanent_services: Vec::new(),
             managed_services,
             reconstructed: true,
+            ownership_verified: false,
             reconstructed_at: now_epoch_secs(),
         };
 
@@ -623,16 +821,16 @@ pub async fn run_repair(
             )),
         );
         actions_taken.push(format!(
-            "Reconstructed firewalld-owned.json for zone '{}' (reconstructed=true)",
+            "Reconstructed firewalld-owned.json for zone '{}' (reconstructed=true, ownership_verified=false)",
             zone
         ));
     }
 
     // 4. `--exit-recovery`: clear recovery_required ONLY when profile, signatures, and live audit pass
     if opts.exit_recovery {
-        let mut state = tx_mgr.load_state().with_context(|| {
-            "Cannot exit recovery: state.json is unreadable or corrupted"
-        })?;
+        let mut state = tx_mgr
+            .load_state()
+            .with_context(|| "Cannot exit recovery: state.json is unreadable or corrupted")?;
         if !state.recovery_required {
             actions_taken.push("recovery_required was already false".to_string());
         } else {
@@ -646,11 +844,7 @@ pub async fn run_repair(
                 )
             })?;
             let audit_items = tx_mgr.audit(&profile).await?;
-            let drifted: Vec<String> = audit_items
-                .iter()
-                .filter(|i| i.status == AuditStatus::Drift)
-                .map(|i| format!("{}:{}", i.subsystem, i.key))
-                .collect();
+            let (drifted, unsupported) = partition_unverified_audit_items(&audit_items);
             if !drifted.is_empty() {
                 bail!(
                     "Refusing to exit recovery: live system still has {} drifted control(s): {}",
@@ -658,6 +852,16 @@ pub async fn run_repair(
                     drifted.join(", ")
                 );
             }
+
+            let unsupported_note = if unsupported.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (allowed with {} unsupported control(s): {})",
+                    unsupported.len(),
+                    unsupported.join(", ")
+                )
+            };
 
             state.recovery_required = false;
             state.recovery_reason = None;
@@ -671,11 +875,14 @@ pub async fn run_repair(
                 &active_name,
                 None,
                 "success",
-                Some("Cleared recovery_required after passing profile signature and live audit checks".to_string()),
+                Some(format!(
+                    "Cleared recovery_required after passing profile signature and live audit checks{}",
+                    unsupported_note
+                )),
             );
             actions_taken.push(format!(
-                "Cleared recovery_required for verified profile '{}'",
-                active_name
+                "Cleared recovery_required for verified profile '{}'{}",
+                active_name, unsupported_note
             ));
         }
     }
@@ -709,7 +916,9 @@ async fn scan_repair_state(
                         "state.json valid, but recovery_required=true ({})",
                         st.recovery_reason.as_deref().unwrap_or("unspecified")
                     ),
-                    suggested_action: Some("sudo secureprofilectl --offline repair --exit-recovery".to_string()),
+                    suggested_action: Some(
+                        "sudo secureprofilectl --offline repair --exit-recovery".to_string(),
+                    ),
                 });
                 add_suggestion("sudo secureprofilectl --offline repair --exit-recovery");
             } else {
@@ -771,6 +980,7 @@ async fn scan_repair_state(
     let (sig_health, loaded_profile) = if let Some(ref name) = active_name {
         match loader.load_resolved(name) {
             Ok((prof, _, _)) => {
+                let mut health = CheckHealth::Ok;
                 if cfg.signature_policy != SignaturePolicy::Off {
                     match loader.verify_profile_signatures(name) {
                         Ok(rep) => {
@@ -786,6 +996,7 @@ async fn scan_repair_state(
                             });
                         }
                         Err(e) => {
+                            health = CheckHealth::Warn;
                             findings.push(RepairFinding {
                                 component: "signatures".to_string(),
                                 status: CheckHealth::Warn,
@@ -802,7 +1013,7 @@ async fn scan_repair_state(
                         suggested_action: None,
                     });
                 }
-                (CheckHealth::Ok, Some(prof))
+                (health, Some(prof))
             }
             Err(e) => {
                 findings.push(RepairFinding {
@@ -906,7 +1117,9 @@ async fn scan_repair_state(
                     "orphaned dirty marker(s) without active transaction: {}",
                     orphaned_dirty_markers.join(", ")
                 ),
-                suggested_action: Some("sudo secureprofilectl --offline repair --fix-safe".to_string()),
+                suggested_action: Some(
+                    "sudo secureprofilectl --offline repair --fix-safe".to_string(),
+                ),
             });
             add_suggestion("sudo secureprofilectl --offline repair --fix-safe");
         }

@@ -45,6 +45,8 @@ struct FakeHostState {
     listening_ports: BTreeSet<u16>,
     /// If set, `firewalld_add_runtime_service` returns an error for this service name.
     fail_fw_add_service: Option<String>,
+    /// If set, `firewalld_add_permanent_service` returns an error for this service name.
+    fail_fw_add_permanent: Option<String>,
     /// If set, `firewalld_remove_permanent_service` returns an error for this service name.
     fail_fw_remove_permanent: Option<String>,
     /// If set, `firewalld_set_default_zone` returns an error for this target zone.
@@ -477,6 +479,12 @@ impl SystemOps for FakeHost {
 
     async fn firewalld_add_permanent_service(&self, zone: &str, service: &str) -> Result<()> {
         let mut st = self.inner.lock().unwrap();
+        if st.fail_fw_add_permanent.as_deref() == Some(service) {
+            bail!(
+                "simulated firewalld permanent add failure for '{}'",
+                service
+            );
+        }
         st.fw_permanent_zones
             .entry(zone.to_string())
             .or_default()
@@ -513,7 +521,7 @@ fn setup_host_env() -> (TempDir, AppConfig, FakeHost) {
         vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
         signature_policy: secure_profiled::signing::SignaturePolicy::Off,
         facts_export: true,
-        facts_mode: 0o644,
+        facts_mode: 0o640,
         facts_group: None,
         state_dir: root.join("state"),
         run_root: root.join("run"),
@@ -1170,18 +1178,29 @@ async fn confirm_never_removes_an_already_enabled_firewalld_service() {
 #[tokio::test]
 async fn failed_confirm_does_not_leave_ssh_disabled_in_the_zone() {
     let (_tmp, cfg, host) = host_with_ssh_already_in_drop();
+    // Remove `ssh` from permanent `drop` so `persist_confirmed` actually invokes add_permanent_service.
+    host.inner
+        .lock()
+        .unwrap()
+        .fw_permanent_zones
+        .get_mut("drop")
+        .unwrap()
+        .remove("ssh");
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
     let (p, t, s) = build_loader(&cfg).load_resolved("server-hardened").unwrap();
     let tx = mgr.begin_apply(&p, &t, s, Some(60)).await.unwrap();
 
-    // firewalld starts rejecting add_service right before the profile is persisted.
-    host.inner.lock().unwrap().fail_fw_add_service = Some("ssh".to_string());
-    mgr.confirm(Some(&tx.transaction_id)).await.ok();
+    // firewalld rejects permanent persistence right before confirm completes.
+    host.inner.lock().unwrap().fail_fw_add_permanent = Some("ssh".to_string());
+    assert!(
+        mgr.confirm(Some(&tx.transaction_id)).await.is_err(),
+        "confirm must report failure when permanent ssh persistence fails"
+    );
 
     let st = host.inner.lock().unwrap();
     assert!(
         st.fw_runtime_zones["drop"].contains("ssh"),
-        "ssh must still be enabled in 'drop' however confirm ended (events: {:?})",
+        "ssh must still be enabled in 'drop' after failed confirm rollback (events: {:?})",
         st.fw_events
     );
 }
@@ -1433,7 +1452,7 @@ async fn critical_recovery_units_and_vendor_strict_chronyd_are_guarded() {
         .warnings
         .iter()
         .any(|w| w.contains("ProtectSystem=strict")));
-    // With 1/5 unhardened controls, estimated exposure is ~2.0 (<= 3.0) -> recommend leaving untouched
+    // With 1/5 unhardened controls, estimated exposure is ~2.0 (<= 4.0) -> recommend leaving untouched
     assert!(rep.recommend_leave_untouched);
     assert!(rep
         .rendered_toml_override
@@ -1464,16 +1483,22 @@ async fn failed_firewalld_permanent_rollback_enters_recovery_required() {
     let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
     let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
 
+    struct PermGuard(PathBuf);
+    impl Drop for PermGuard {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).ok();
+        }
+    }
     let sysctl_dir = cfg.etc_root.join("sysctl.d");
     fs::set_permissions(&sysctl_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let _perm_guard = PermGuard(sysctl_dir.clone());
     {
         let mut st = host.inner.lock().unwrap();
         st.fail_fw_remove_permanent = Some("steam-streaming".to_string());
     }
 
     let confirm_res = mgr.confirm(Some(&tx2.transaction_id)).await;
-    // Restore permissions so TempDir cleanup succeeds
-    fs::set_permissions(&sysctl_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(_perm_guard);
 
     assert!(
         confirm_res.is_err(),
@@ -2025,7 +2050,14 @@ fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
         ro_vendor.join("desktop-gaming.toml"),
     )
     .unwrap();
+    struct VendorPermGuard(PathBuf);
+    impl Drop for VendorPermGuard {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).ok();
+        }
+    }
     fs::set_permissions(&ro_vendor, fs::Permissions::from_mode(0o555)).unwrap();
+    let _ro_guard = VendorPermGuard(ro_vendor.clone());
 
     cfg.profiles_dir = ro_vendor.clone();
     cfg.signatures_dir = tmp.path().join("etc-signatures");
@@ -2062,8 +2094,7 @@ fn vendor_profiles_can_be_signed_and_verified_via_etc_signatures_dir() {
     assert!(rep.verified);
     assert!(loader.load_resolved("desktop-gaming").is_ok());
 
-    // Restore permissions so TempDir cleanup succeeds
-    fs::set_permissions(&ro_vendor, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(_ro_guard);
 }
 
 #[tokio::test]
@@ -2478,10 +2509,10 @@ async fn exports_fleetdm_facts_json_and_supports_idempotent_auto_confirm() {
     assert_eq!(facts.secure_boot_enabled, Some(true));
     assert!(facts.profile_score.is_some());
 
-    // Verify file is written with 0644 permissions so non-root osquery/FleetDM agents can read it
+    // Verify file is written with default 0640 permissions (owner rw, group r, others none)
     let meta = std::fs::metadata(&facts_path).unwrap();
     use std::os::unix::fs::PermissionsExt;
-    assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
 
     let parsed: HostSecurityFacts =
         serde_json::from_str(&std::fs::read_to_string(&facts_path).unwrap()).unwrap();
@@ -3027,6 +3058,7 @@ async fn facts_export_respects_custom_mode_and_can_be_disabled() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
+    assert_eq!(secure_profiled::default_facts_mode(), 0o640);
     assert_eq!(parse_facts_mode("0644").unwrap(), 0o644);
     assert_eq!(parse_facts_mode("640").unwrap(), 0o640);
     assert_eq!(parse_facts_mode("0o600").unwrap(), 0o600);
@@ -3092,6 +3124,17 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
     use std::process::Command;
 
     let (_tmp, cfg, host) = setup_host_env();
+    let (prof, canonical, sha) = build_loader(&cfg).load_resolved("laptop-mobile").unwrap();
+    // Populate all sysctl keys referenced by `laptop-mobile` so live audit has 0 Unsupported
+    // controls and `--fix-safe` is permitted to clear orphaned dirty markers.
+    {
+        let mut st = host.inner.lock().unwrap();
+        for k in prof.kernel.sysctl.keys() {
+            st.proc_sys
+                .entry(k.clone())
+                .or_insert_with(|| "0".to_string());
+        }
+    }
     let paths = SystemPaths {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
@@ -3102,8 +3145,10 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
     let mgr = build_tx_manager_with_ops(&cfg, paths.ops.clone());
 
     // Apply & confirm `laptop-mobile` cleanly first
-    let (prof, canonical, sha) = build_loader(&cfg).load_resolved("laptop-mobile").unwrap();
-    let pending = mgr.begin_apply(&prof, &canonical, sha, Some(30)).await.unwrap();
+    let pending = mgr
+        .begin_apply(&prof, &canonical, sha, Some(30))
+        .await
+        .unwrap();
     mgr.confirm(Some(&pending.transaction_id)).await.unwrap();
 
     // Inject safe-to-clean orphans + remove firewalld-owned.json
@@ -3127,9 +3172,9 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
     assert!(scan
         .suggested_actions
         .contains(&"sudo secureprofilectl --offline repair --fix-safe".to_string()));
-    assert!(scan
-        .suggested_actions
-        .contains(&"sudo secureprofilectl --offline repair --rebuild-firewalld-manifest".to_string()));
+    assert!(scan.suggested_actions.contains(
+        &"sudo secureprofilectl --offline repair --rebuild-firewalld-manifest".to_string()
+    ));
     assert!(cfg.state_dir.join("state.json.tmp.99999").exists());
 
     // 2. `--fix-safe` cleans stale tmp, dirty markers, and orphaned watchdog units
@@ -3168,6 +3213,9 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
     let fw_raw = fs::read_to_string(cfg.state_dir.join("firewalld-owned.json")).unwrap();
     let fw_json: serde_json::Value = serde_json::from_str(&fw_raw).unwrap();
     assert_eq!(fw_json["reconstructed"], serde_json::json!(true));
+    assert_eq!(fw_json["ownership_verified"], serde_json::json!(false));
+    assert_eq!(fw_json["owned_runtime_services"], serde_json::json!([]));
+    assert_eq!(fw_json["owned_permanent_services"], serde_json::json!([]));
     assert_eq!(fw_json["managed_zone"], serde_json::json!("public"));
 
     // 4. Corrupt state.json and rebuild it from /etc managed drop-ins via `--rebuild-state`
@@ -3242,7 +3290,6 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
     assert_eq!(cli_json["repairable"], serde_json::json!(false));
 }
 
-
 #[test]
 fn import_oscap_arf_parses_failed_rules_into_valid_profile() {
     let (_dir, cfg, _host) = setup_host_env();
@@ -3310,6 +3357,7 @@ fn import_oscap_arf_parses_failed_rules_into_valid_profile() {
         toml::from_str(&report.rendered_profile_toml).unwrap();
     assert_eq!(parsed.meta.name, "oscap-hardened");
     assert_eq!(parsed.meta.inherits.as_deref(), Some("base"));
+    assert!(!parsed.checks.verify_default_route);
     assert!(parsed.meta.check_selinux_enforcing);
     assert_eq!(
         parsed.network.firewall.default_zone.as_deref(),

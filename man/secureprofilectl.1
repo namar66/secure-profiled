@@ -1,4 +1,4 @@
-.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.3.0-rc.1" "User Commands"
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.3.0" "User Commands"
 .SH NAME
 secureprofilectl \- declarative security profile CLI for secure-profiled
 .SH SYNOPSIS
@@ -42,14 +42,14 @@ Display active profile state, pending transactions, recovery flags, and reboot r
 .B recovery-status \fR[\fB--json\fR]
 Display recovery status and details/reason of the most recent transaction or rollback.
 .TP
-.B repair \fR[\fB--fix-safe\fR] [\fB--rebuild-state\fR] [\fB--rebuild-firewalld-manifest\fR] [\fB--exit-recovery\fR] [\fB--json\fR]
+.B repair \fR[\fB--fix-safe\fR] [\fB--rebuild-state\fR] [\fB--rebuild-firewalld-manifest\fR] [\fB--exit-recovery\fR] [\fB--force\fR] [\fB--json\fR]
 Diagnose state, audit journal, signatures, and firewalld manifest consistency, and perform explicit safe recovery operations.
 .TP
 .B history R[B--sinceR IDURATIONR] [B--jsonR]
 Display structured audit log entries (timestamp, Unix UID, username, source, action, profile, outcome).
 .TP
 .B export-facts \fR[\fB--output\fR \fIPATH\fR] [\fB--stdout\fR] [\fB--if-enabled\fR]
-Export flat JSON host security facts (default \fI/run/secure-profiled/facts.json\fR) for FleetDM / \fBosquery\fR ingestion (respecting \fB--facts-mode\fR, \fB--facts-group\fR, and \fB--facts-export\fR).
+Export flat JSON host security facts (default \fI/run/secure-profiled/facts.json\fR, mode \fB0640\fR) for FleetDM / \fBosquery\fR ingestion (respecting \fB--facts-mode\fR, \fB--facts-group\fR, and \fB--facts-export\fR).
 .TP
 .B support-bundle R[B--outputR IPATHR]
 Generate a compressed I.tar.gzR diagnostic archive containing BdoctorR, BstatusR, BpostureR, BauditR, 30-day BhistoryR, active profile, and BjournalctlR logs.
@@ -61,7 +61,7 @@ Inspect Bsystemd-analyze securityR for IUNITR, optionally probe sandboxing d
 Interactive step-by-step wizard to scan host capabilities, probe service sandboxing directives, save a custom profile to \fI/etc/secure-profiled/profiles/\fR, and optionally sign it.
 .TP
 .B import-oscap \fIREPORT.XML\fR [\fB--name\fR \fINAME\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--include-passed\fR] [\fB--test-result-id\fR \fIID\fR] [\fB--out\fR \fIPATH\fR] [\fB--json\fR]
-Import failed (or all) XCCDF rules from an OpenSCAP ARF / TestResult XML report into a validated TOML security profile.
+Heuristically map supported failed (or all) XCCDF rules from an OpenSCAP ARF / TestResult XML report into a validated TOML security profile (partial mapping, not full SCAP compliance).
 .TP
 .B suggest-profile INAMER [B--roleR Iserver|workstationR] [B--inheritsR IPROFILER] [B--outR IPATHR] [B--jsonR]
 Generate a tailored profile template from live listening ports, DNS connectivity, and kernel capabilities.

@@ -115,6 +115,18 @@ impl SubsystemBackend for ResolvedBackend {
                     shadowed_by: None,
                 });
             }
+            if profile.network.resolved.required
+                && !paths.dry_run_mode
+                && !Self::is_available(paths).await
+            {
+                items.push(DiffItem {
+                    subsystem: "resolved".to_string(),
+                    key: "service".to_string(),
+                    current: "<systemd-resolved inactive>".to_string(),
+                    target: "active (REQUIRED - will fail)".to_string(),
+                    shadowed_by: None,
+                });
+            }
             return Ok(items);
         }
         if !Self::is_available(paths).await {
@@ -152,8 +164,9 @@ impl SubsystemBackend for ResolvedBackend {
     async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>> {
         let etc_file = paths.etc_root.join(MANAGED_REL);
         if !Self::has_any_setting(profile) {
+            let mut items = Vec::new();
             if etc_file.exists() {
-                return Ok(vec![AuditItem {
+                items.push(AuditItem {
                     subsystem: "resolved".to_string(),
                     key: MANAGED_REL.to_string(),
                     status: AuditStatus::Drift,
@@ -161,9 +174,36 @@ impl SubsystemBackend for ResolvedBackend {
                     expected: "<no managed drop-in>".to_string(),
                     actual: "stale managed drop-in present".to_string(),
                     note: Some("Active profile does not configure systemd-resolved".to_string()),
-                }]);
+                });
             }
-            return Ok(Vec::new());
+            if profile.network.resolved.required && !paths.dry_run_mode {
+                let active = Self::is_available(paths).await;
+                items.push(AuditItem {
+                    subsystem: "resolved".to_string(),
+                    key: "service".to_string(),
+                    status: if active {
+                        AuditStatus::Pass
+                    } else {
+                        AuditStatus::Drift
+                    },
+                    compliant: active,
+                    expected: "active".to_string(),
+                    actual: if active {
+                        "active".to_string()
+                    } else {
+                        "<systemd-resolved inactive>".to_string()
+                    },
+                    note: if active {
+                        None
+                    } else {
+                        Some(
+                            "systemd-resolved.service is required by this profile but is not active"
+                                .to_string(),
+                        )
+                    },
+                });
+            }
+            return Ok(items);
         }
         if !Self::is_available(paths).await {
             let required = profile.network.resolved.required;
@@ -248,6 +288,19 @@ impl SubsystemBackend for ResolvedBackend {
                             )
                         },
                     });
+                } else {
+                    items.push(AuditItem {
+                        subsystem: "resolved".to_string(),
+                        key: key.to_string(),
+                        status: AuditStatus::Unsupported,
+                        compliant: false,
+                        expected: exp.to_string(),
+                        actual: "<unavailable via D-Bus>".to_string(),
+                        note: Some(
+                            "Could not verify live systemd-resolved property over D-Bus"
+                                .to_string(),
+                        ),
+                    });
                 }
             }
         }
@@ -260,10 +313,7 @@ impl SubsystemBackend for ResolvedBackend {
         paths: &SystemPaths,
         snap_dir: &Path,
     ) -> Result<()> {
-        if Self::has_any_setting(profile)
-            && profile.network.resolved.required
-            && !Self::is_available(paths).await
-        {
+        if profile.network.resolved.required && !Self::is_available(paths).await {
             bail!(
                 "Profile '{}' requires systemd-resolved.service, which is not active",
                 profile.meta.name
@@ -287,6 +337,12 @@ impl SubsystemBackend for ResolvedBackend {
         let run_pending = paths.run_root.join(PENDING_REL);
         let etc_file = paths.etc_root.join(MANAGED_REL);
         if !Self::has_any_setting(profile) {
+            if profile.network.resolved.required && !Self::is_available(paths).await {
+                bail!(
+                    "Profile '{}' requires systemd-resolved.service, which is not active",
+                    profile.meta.name
+                );
+            }
             let mut changed = false;
             if run_pending.exists() {
                 Self::mark_dirty(paths)?;
@@ -349,8 +405,15 @@ impl SubsystemBackend for ResolvedBackend {
         let run_pending = paths.run_root.join(PENDING_REL);
 
         if !Self::has_any_setting(profile) {
+            if profile.network.resolved.required && !Self::is_available(paths).await {
+                bail!(
+                    "Profile '{}' requires systemd-resolved.service, which is not active",
+                    profile.meta.name
+                );
+            }
             let mut changed = false;
             if run_pending.exists() {
+                Self::mark_dirty(paths)?;
                 fs::remove_file(&run_pending).with_context(|| {
                     format!("Failed removing pending drop-in {}", run_pending.display())
                 })?;
@@ -360,6 +423,7 @@ impl SubsystemBackend for ResolvedBackend {
                 changed = true;
             }
             if etc_file.exists() {
+                Self::mark_dirty(paths)?;
                 fs::remove_file(&etc_file).with_context(|| {
                     format!(
                         "Failed removing stale managed drop-in {}",
@@ -371,8 +435,11 @@ impl SubsystemBackend for ResolvedBackend {
                 }
                 changed = true;
             }
-            if changed && Self::is_available(paths).await {
-                Self::reload_resolved(paths).await?;
+            if changed {
+                if Self::is_available(paths).await {
+                    Self::reload_resolved(paths).await?;
+                }
+                Self::clear_dirty(paths);
             }
             return Ok(BackendOutcome::default());
         }
@@ -386,6 +453,7 @@ impl SubsystemBackend for ResolvedBackend {
             }
             return Ok(BackendOutcome::default());
         }
+        Self::mark_dirty(paths)?;
         atomic_write_synced(&etc_file, &Self::render(profile))?;
         relabel_if_selinux(paths, &etc_file).await;
 
@@ -398,6 +466,7 @@ impl SubsystemBackend for ResolvedBackend {
             }
         }
         Self::reload_resolved(paths).await?;
+        Self::clear_dirty(paths);
         Ok(BackendOutcome::default())
     }
 

@@ -1,7 +1,7 @@
 project(
   'secure-profiled',
   'rust',
-  version: '1.3.0-rc.1',
+  version: '1.3.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
 )
@@ -43,7 +43,7 @@ mode_check = run_command(
   check: false,
 )
 if mode_check.returncode() != 0
-  error('Invalid facts_mode "' + default_facts_mode + '": expected 3-digit octal mode such as 0644, 0640, or 0600')
+  error('Invalid facts_mode "' + default_facts_mode + '": expected 3-digit octal mode such as 0640, 0600, or 0644')
 endif
 
 cargo_build_env = {

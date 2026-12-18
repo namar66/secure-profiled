@@ -54,40 +54,41 @@ pub struct OscapImportReport {
     pub rendered_profile_toml: String,
 }
 
-fn decode_numeric_char_refs(input: &str) -> String {
+fn decode_xml_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(amp) = rest.find("&#") {
+    while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        let after = &rest[amp + 2..];
+        let after = &rest[amp + 1..];
         if let Some(semi) = after.find(';') {
-            let body = &after[..semi];
-            let parsed = if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X'))
-            {
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-            } else {
-                body.parse::<u32>().ok().and_then(char::from_u32)
-            };
-            if let Some(ch) = parsed {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
+            let entity = &after[..semi];
+            if !entity.is_empty() && entity.len() <= 16 && !entity.contains('&') {
+                let decoded_char = match entity {
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    e if e.starts_with("#x") || e.starts_with("#X") => {
+                        u32::from_str_radix(&e[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded_char {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
             }
         }
-        out.push_str("&#");
+        out.push('&');
         rest = after;
     }
     out.push_str(rest);
     out
-}
-
-fn decode_xml_entities(input: &str) -> String {
-    decode_numeric_char_refs(input)
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
 }
 
 /// Finds the closing `>` of an XML tag starting at `tag_start` (`<`), respecting quoted attribute values.
@@ -227,9 +228,7 @@ fn parse_rule_results_in_slice(xml: &str) -> Result<Vec<OscapRuleResult>> {
         let Some(gt) = find_tag_end(xml, lt) else {
             bail!("Malformed unclosed XML tag in OpenSCAP report");
         };
-        if xml[lt..].starts_with("</")
-            || xml[lt..].starts_with("<?")
-            || xml[lt..].starts_with("<!")
+        if xml[lt..].starts_with("</") || xml[lt..].starts_with("<?") || xml[lt..].starts_with("<!")
         {
             cursor = gt + 1;
             continue;
@@ -296,9 +295,7 @@ fn parse_test_result_blocks(xml: &str) -> Result<Vec<ParsedTestResultBlock>> {
         let Some(gt) = find_tag_end(xml, lt) else {
             bail!("Malformed unclosed XML tag in OpenSCAP report");
         };
-        if xml[lt..].starts_with("</")
-            || xml[lt..].starts_with("<?")
-            || xml[lt..].starts_with("<!")
+        if xml[lt..].starts_with("</") || xml[lt..].starts_with("<?") || xml[lt..].starts_with("<!")
         {
             cursor = gt + 1;
             continue;
@@ -421,7 +418,10 @@ fn normalize_sysctl_underscores(raw: &str) -> String {
         .replace("dmesg_restrict", "dmesg\x01restrict")
         .replace("randomize_va_space", "randomize\x01va\x01space")
         .replace("ptrace_scope", "ptrace\x01scope")
-        .replace("unprivileged_bpf_disabled", "unprivileged\x01bpf\x01disabled")
+        .replace(
+            "unprivileged_bpf_disabled",
+            "unprivileged\x01bpf\x01disabled",
+        )
         .replace("kexec_load_disabled", "kexec\x01load\x01disabled")
         .replace("modules_disabled", "modules\x01disabled")
         .replace("perf_event_paranoid", "perf\x01event\x01paranoid")
@@ -435,7 +435,10 @@ fn normalize_sysctl_underscores(raw: &str) -> String {
         .replace("send_redirects", "send\x01redirects")
         .replace("log_martians", "log\x01martians")
         .replace("tcp_syncookies", "tcp\x01syncookies")
-        .replace("icmp_echo_ignore_broadcasts", "icmp\x01echo\x01ignore\x01broadcasts")
+        .replace(
+            "icmp_echo_ignore_broadcasts",
+            "icmp\x01echo\x01ignore\x01broadcasts",
+        )
         .replace(
             "icmp_ignore_bogus_error_responses",
             "icmp\x01ignore\x01bogus\x01error\x01responses",
@@ -551,12 +554,7 @@ pub fn import_oscap_arf_file(
     }
     let raw_xml = fs::read_to_string(arf_path)
         .with_context(|| format!("Failed reading OpenSCAP report {}", arf_path.display()))?;
-    import_oscap_arf_str(
-        cfg,
-        &arf_path.display().to_string(),
-        &raw_xml,
-        opts,
-    )
+    import_oscap_arf_str(cfg, &arf_path.display().to_string(), &raw_xml, opts)
 }
 
 pub fn import_oscap_arf_str(
@@ -644,7 +642,7 @@ pub fn import_oscap_arf_str(
             overrides: BTreeMap::new(),
         },
         checks: HealthChecksConfig {
-            verify_default_route: true,
+            verify_default_route: false,
             verify_dns_host: None,
         },
         rationale: BTreeMap::new(),
@@ -702,7 +700,11 @@ pub fn import_oscap_arf_str(
                     .iter()
                     .any(|s| s == "ssh")
                 {
-                    profile.network.firewall.open_services.push("ssh".to_string());
+                    profile
+                        .network
+                        .firewall
+                        .open_services
+                        .push("ssh".to_string());
                 }
                 mapped_controls.push(OscapMappedControl {
                     rule_id: item.rule_id,
@@ -802,15 +804,16 @@ pub fn import_oscap_arf_str(
                         .kernel
                         .sysctl
                         .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
-                    if profile.network.firewall.default_zone
-                        == parent.network.firewall.default_zone
+                    if profile.network.firewall.default_zone == parent.network.firewall.default_zone
                     {
-                        profile.network.firewall.default_zone = None;
                         profile
                             .network
                             .firewall
                             .open_services
                             .retain(|s| !parent.network.firewall.open_services.contains(s));
+                        if profile.network.firewall.open_services.is_empty() {
+                            profile.network.firewall.default_zone = None;
+                        }
                     }
                     if profile.network.resolved.dnssec == parent.network.resolved.dnssec {
                         profile.network.resolved.dnssec = None;

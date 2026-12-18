@@ -1,4 +1,4 @@
-.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.3.0-rc.1" "System Administration"
+.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.3.0" "System Administration"
 .SH NAME
 secure-profiled \- declarative security profile orchestrator D-Bus daemon
 .SH SYNOPSIS
@@ -19,7 +19,7 @@ Detached Ed25519 profile signature verification policy (default: compile-time op
 Enable or disable automatic export of \fI/run/secure-profiled/facts.json\fR (default: true).
 .TP
 .B --facts-mode \fIMODE\fR
-Octal file permissions for exported \fIfacts.json\fR (e.g. 0644, 0640, 0600; default: 0644).
+Octal file permissions for exported \fIfacts.json\fR (default: 0640; e.g. 0640, 0600, 0644). Use \fB--facts-group\fR to grant read access to non-root collectors such as osquery/FleetDM.
 .TP
 .B --facts-group \fIGROUP\fR
 Optional group owner for exported \fIfacts.json\fR (e.g. osquery).

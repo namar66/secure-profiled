@@ -5,7 +5,9 @@ use crate::profile::{
     FirewallConfig, HealthChecksConfig, KernelConfig, MetaConfig, NetworkConfig, Profile,
     ResolvedConfig, ServiceHardeningConfig, ServicesConfig, SysctlRule,
 };
-use crate::validation::{is_protected_system_unit, validate_profile, validate_unit_name};
+use crate::validation::{
+    is_protected_system_unit, is_ssh_unit_name, validate_profile, validate_unit_name,
+};
 use crate::{build_loader, AppConfig};
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
@@ -129,10 +131,7 @@ pub struct ProfileSuggestionReport {
 }
 
 fn is_ssh_unit(unit: &str) -> bool {
-    matches!(
-        unit,
-        "sshd.service" | "ssh.service" | "sshd@.service" | "ssh@.service"
-    )
+    is_ssh_unit_name(unit)
 }
 
 fn is_time_sync_unit(unit: &str) -> bool {
@@ -1022,10 +1021,11 @@ pub async fn suggest_profile(
         }
     }
 
-    let fw_zone_opt = if parent_prof
-        .as_ref()
-        .and_then(|p| p.network.firewall.default_zone.as_deref())
-        == Some(default_zone.as_str())
+    let fw_zone_opt = if open_services.is_empty()
+        && parent_prof
+            .as_ref()
+            .and_then(|p| p.network.firewall.default_zone.as_deref())
+            == Some(default_zone.as_str())
     {
         None
     } else {
@@ -1226,6 +1226,22 @@ pub async fn build_wizard_profile(
             }
         }
         profile.network.firewall.open_services = deduped;
+    }
+
+    if !profile.network.firewall.open_services.is_empty()
+        && profile.network.firewall.default_zone.is_none()
+    {
+        profile.network.firewall.default_zone = spec
+            .firewall_zone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                parent_prof
+                    .as_ref()
+                    .and_then(|p| p.network.firewall.default_zone.clone())
+            });
     }
 
     if let Some(dnssec) = &spec.dnssec {

@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::net::lookup_host;
 use tokio::process::Command;
@@ -222,12 +223,13 @@ impl SystemOps for LiveSystemOps {
                 proc_path.display()
             )
         })?;
+        let normalized_target = value.split_whitespace().collect::<Vec<_>>().join(" ");
         let verify = self.read_proc_sys(key).unwrap_or_default();
-        if verify != value {
+        if verify != normalized_target {
             bail!(
                 "Verification failed for sysctl '{}': wrote '{}', read back '{}'",
                 key,
-                value,
+                normalized_target,
                 verify
             );
         }
@@ -277,23 +279,35 @@ impl SystemOps for LiveSystemOps {
         if !Path::new("/sys/fs/selinux/enforce").exists() {
             return;
         }
-        match Command::new("restorecon")
-            .arg("-F")
-            .arg(path)
-            .status()
-            .await
+        match tokio::time::timeout(
+            Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
+            Command::new("restorecon")
+                .arg("-F")
+                .arg("--")
+                .arg(path)
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
         {
-            Ok(status) if !status.success() => {
+            Ok(Ok(status)) if !status.success() => {
                 warn!(
                     "restorecon -F {} exited with non-zero status {}",
                     path.display(),
                     status
                 );
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!("Failed running restorecon -F {}: {}", path.display(), e);
             }
-            Ok(_) => {}
+            Err(_) => {
+                warn!(
+                    "Timed out running restorecon -F {} after {}s",
+                    path.display(),
+                    SYSTEMCTL_TIMEOUT_SECS
+                );
+            }
+            Ok(Ok(_)) => {}
         }
     }
 
@@ -302,6 +316,7 @@ impl SystemOps for LiveSystemOps {
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
             Command::new("systemd-analyze")
                 .args(["security", "--json=short", unit])
+                .kill_on_drop(true)
                 .output(),
         )
         .await
@@ -324,6 +339,7 @@ impl SystemOps for LiveSystemOps {
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
             Command::new("systemd-analyze")
                 .args(["security", unit])
+                .kill_on_drop(true)
                 .output(),
         )
         .await
@@ -357,7 +373,7 @@ impl SystemOps for LiveSystemOps {
         for p in props {
             cmd.arg("-p").arg(p);
         }
-        cmd.arg(unit);
+        cmd.arg(unit).kill_on_drop(true);
 
         let output =
             tokio::time::timeout(Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS), cmd.output())
@@ -383,7 +399,10 @@ impl SystemOps for LiveSystemOps {
     async fn run_probe_command(&self, cmd: &str) -> Result<()> {
         let output = tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("sh").args(["-c", cmd]).output(),
+            Command::new("sh")
+                .args(["-c", cmd])
+                .kill_on_drop(true)
+                .output(),
         )
         .await
         .with_context(|| format!("Timed out running probe health command '{}'", cmd))?
@@ -422,33 +441,36 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn has_default_route(&self) -> Result<bool> {
-        let ipv4_route = fs::read_to_string("/proc/net/route")
-            .ok()
-            .is_some_and(|content| {
-                content.lines().skip(1).any(|line| {
-                    let cols: Vec<_> = line.split_whitespace().collect();
-                    // Destination == 00000000 and RTF_UP (0x1) flag set
-                    cols.len() >= 4
-                        && cols[1] == "00000000"
-                        && u32::from_str_radix(cols[3], 16).is_ok_and(|flags| (flags & 0x1) != 0)
-                })
-            });
+        let v4_raw = fs::read_to_string("/proc/net/route");
+        let ipv4_route = v4_raw.as_ref().ok().is_some_and(|content| {
+            content.lines().skip(1).any(|line| {
+                let cols: Vec<_> = line.split_whitespace().collect();
+                // Destination == 00000000, RTF_UP (0x1) set, and RTF_REJECT (0x0200) clear
+                cols.len() >= 4
+                    && cols[1] == "00000000"
+                    && u32::from_str_radix(cols[3], 16)
+                        .is_ok_and(|flags| (flags & 0x1) != 0 && (flags & 0x0200) == 0)
+            })
+        });
         if ipv4_route {
             return Ok(true);
         }
 
-        let ipv6_route = fs::read_to_string("/proc/net/ipv6_route")
-            .ok()
-            .is_some_and(|content| {
-                content.lines().any(|line| {
-                    let cols: Vec<_> = line.split_whitespace().collect();
-                    // dest == 00000000000000000000000000000000, prefix == 00, RTF_UP (0x1)
-                    cols.len() >= 9
-                        && cols[0] == "00000000000000000000000000000000"
-                        && cols[1] == "00"
-                        && u32::from_str_radix(cols[8], 16).is_ok_and(|flags| (flags & 0x1) != 0)
-                })
-            });
+        let v6_raw = fs::read_to_string("/proc/net/ipv6_route");
+        let ipv6_route = v6_raw.as_ref().ok().is_some_and(|content| {
+            content.lines().any(|line| {
+                let cols: Vec<_> = line.split_whitespace().collect();
+                // dest == ::, prefix == 00, RTF_UP (0x1) set, and RTF_REJECT (0x0200) clear
+                cols.len() >= 9
+                    && cols[0] == "00000000000000000000000000000000"
+                    && cols[1] == "00"
+                    && u32::from_str_radix(cols[8], 16)
+                        .is_ok_and(|flags| (flags & 0x1) != 0 && (flags & 0x0200) == 0)
+            })
+        });
+        if v4_raw.is_err() && v6_raw.is_err() {
+            bail!("Failed reading both /proc/net/route and /proc/net/ipv6_route");
+        }
         Ok(ipv6_route)
     }
 
@@ -550,13 +572,15 @@ impl SystemOps for LiveSystemOps {
                 }
                 let (bind_addr, is_loopback) = decode_proc_net_addr(addr_hex, is_v6);
                 let inode = cols[9].parse::<u64>().ok();
-                let process = inode.and_then(|ino| inode_procs.get(&ino).cloned());
-                // Skip ephemeral UDP client sockets owned by desktop browsers/clients (WebRTC/QUIC)
-                // while keeping real UDP daemons on high ports (e.g. WireGuard 51820/udp) visible.
+                let proc_info = inode.and_then(|ino| inode_procs.get(&ino));
+                let process = proc_info.map(|(comm, _)| comm.clone());
+                let exe_name = proc_info.and_then(|(_, exe)| exe.as_deref());
+                // Skip ephemeral UDP client sockets owned by desktop browsers/clients (WebRTC/QUIC),
+                // matching the real executable basename from /proc/<pid>/exe (not spoofable comm).
                 if proto == "udp"
                     && port >= ephemeral_lo
                     && port <= ephemeral_hi
-                    && process.as_deref().is_some_and(is_ephemeral_udp_client_proc)
+                    && exe_name.is_some_and(is_ephemeral_udp_client_proc)
                 {
                     continue;
                 }
@@ -580,21 +604,34 @@ impl SystemOps for LiveSystemOps {
 
     fn secure_boot_enabled(&self) -> Option<bool> {
         let efivars_dir = Path::new("/sys/firmware/efi/efivars");
-        let entries = fs::read_dir(efivars_dir).ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.starts_with("SecureBoot-") {
-                if let Ok(bytes) = fs::read(entry.path()) {
-                    if let Some(state) = parse_secure_boot_efivar_bytes(&bytes) {
-                        return Some(state);
+        let canonical_sb = efivars_dir.join("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+        let canonical_setup = efivars_dir.join("SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+        let sb_state = if let Ok(bytes) = fs::read(&canonical_sb) {
+            parse_secure_boot_efivar_bytes(&bytes)
+        } else {
+            let entries = fs::read_dir(efivars_dir).ok()?;
+            let mut found = None;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|n| n.starts_with("SecureBoot-")) {
+                    if let Ok(bytes) = fs::read(entry.path()) {
+                        if let Some(state) = parse_secure_boot_efivar_bytes(&bytes) {
+                            found = Some(state);
+                            break;
+                        }
                     }
                 }
             }
+            found
+        }?;
+        if sb_state {
+            if let Ok(setup_bytes) = fs::read(&canonical_setup) {
+                if parse_secure_boot_efivar_bytes(&setup_bytes) == Some(true) {
+                    return Some(false);
+                }
+            }
         }
-        None
+        Some(sb_state)
     }
 
     fn tpm_present(&self) -> bool {
@@ -702,6 +739,7 @@ impl SystemOps for LiveSystemOps {
                     Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
                     Command::new("firewall-cmd")
                         .arg(format!("--set-default-zone={}", zone))
+                        .kill_on_drop(true)
                         .status(),
                 )
                 .await
@@ -824,7 +862,7 @@ fn decode_proc_net_addr(hex: &str, is_v6: bool) -> (String, bool) {
     (hex.to_string(), false)
 }
 
-fn map_socket_inodes_to_processes() -> HashMap<u64, String> {
+fn map_socket_inodes_to_processes() -> HashMap<u64, (String, Option<String>)> {
     let mut map = HashMap::new();
     let Ok(proc_entries) = fs::read_dir("/proc") else {
         return map;
@@ -841,7 +879,7 @@ fn map_socket_inodes_to_processes() -> HashMap<u64, String> {
         let Ok(fd_entries) = fs::read_dir(pid_dir.join("fd")) else {
             continue;
         };
-        let mut comm_cache: Option<String> = None;
+        let mut info_cache: Option<(String, Option<String>)> = None;
         for fd in fd_entries.flatten() {
             let Ok(link) = fs::read_link(fd.path()) else {
                 continue;
@@ -854,12 +892,17 @@ fn map_socket_inodes_to_processes() -> HashMap<u64, String> {
                 .and_then(|s| s.strip_suffix(']'))
             {
                 if let Ok(ino) = ino_str.parse::<u64>() {
-                    let proc_name = comm_cache.get_or_insert_with(|| {
-                        fs::read_to_string(pid_dir.join("comm"))
+                    let proc_info = info_cache.get_or_insert_with(|| {
+                        let comm = fs::read_to_string(pid_dir.join("comm"))
                             .map(|s| s.trim().to_string())
-                            .unwrap_or_else(|_| format!("pid:{}", pid_str))
+                            .unwrap_or_else(|_| format!("pid:{}", pid_str));
+                        let exe_link = pid_dir.join("exe");
+                        let exe_base = fs::read_link(&exe_link)
+                            .ok()
+                            .and_then(|p| trusted_system_exe_basename(&p, Some(&exe_link)));
+                        (comm, exe_base)
                     });
-                    map.insert(ino, proc_name.clone());
+                    map.insert(ino, proc_info.clone());
                 }
             }
         }
@@ -875,6 +918,51 @@ fn read_ip_local_port_range() -> (u16, u16) {
             Some((nums.next()?, nums.next()?))
         })
         .unwrap_or((32768, 60999))
+}
+
+const TRUSTED_EXE_PREFIXES: [&str; 5] = ["/usr/", "/opt/", "/app/", "/snap/", "/var/lib/flatpak/"];
+
+/// Returns the executable basename only when `exe_target` resides under a trusted system prefix
+/// without `..` traversal and (when `exe_link` is provided) refers to a root-owned inode not
+/// writable by group or others. Prevents user-controlled binaries like `~/bin/firefox` from
+/// hiding UDP listeners from the posture report.
+pub fn trusted_system_exe_basename(exe_target: &Path, exe_link: Option<&Path>) -> Option<String> {
+    let raw = exe_target.to_str()?;
+    let (full, is_deleted) = match raw.strip_suffix(" (deleted)") {
+        Some(stripped) => (stripped, true),
+        None => (raw, false),
+    };
+    let full_path = Path::new(full);
+    if !full_path.is_absolute()
+        || full_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        || !TRUSTED_EXE_PREFIXES.iter().any(|pre| full.starts_with(pre))
+    {
+        return None;
+    }
+    if let Some(link) = exe_link {
+        let meta = fs::metadata(link).ok()?;
+        if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            return None;
+        }
+        // If the path exists in the host mount namespace, ensure no symlink escapes the trusted
+        // prefixes (container-private paths like Flatpak's `/app/...` are checked via inode above).
+        if !is_deleted && full_path.exists() {
+            let canon = fs::canonicalize(full_path).ok()?;
+            let canon_str = canon.to_str()?;
+            if !TRUSTED_EXE_PREFIXES
+                .iter()
+                .any(|pre| canon_str.starts_with(pre))
+            {
+                return None;
+            }
+        }
+    }
+    full_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
 }
 
 fn is_ephemeral_udp_client_proc(comm: &str) -> bool {

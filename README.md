@@ -1,4 +1,4 @@
-# secure-profiled (v1.3.0-rc.1)
+# secure-profiled (v1.3.0)
 
 Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), an interactive & Cockpit custom profile builder (`wizard`), FleetDM / `osquery` JSON host facts export (`export-facts`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `developer-workstation`, `laptop-mobile`, `container-host`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
 
@@ -20,7 +20,7 @@ See [`CHANGES.md`](CHANGES.md) for the full release history.
   - `secureprofilectl analyze-unit <unit>` parses `systemd-analyze security`, protects critical recovery/infrastructure units and SSH sessions, and renders ready-to-use `[services.overrides]` TOML snippets.
 - **FleetDM / `osquery` Security Facts Export (`export-facts`):**
   - Exports a flat JSON snapshot (`/run/secure-profiled/facts.json`) covering active profile, signature policy, transaction/recovery/reboot state, audit compliance & drift keys, posture scores, and boot/firmware security flags.
-  - Automatically refreshed on daemon startup, `confirm`, `rollback`, runtime drift detection, and via `secure-profile-audit.timer`, with configurable permissions (`--facts-mode`, default `0644`), optional group ownership (`--facts-group`), or complete opt-out (`--facts-export false`).
+  - Automatically refreshed on daemon startup, `confirm`, `rollback`, runtime drift detection, and via `secure-profile-audit.timer`, with hardened default permissions (`--facts-mode`, **default `0640`** so local unprivileged users cannot read posture/vulnerability details), optional group ownership (`--facts-group`, e.g. `osquery`), or complete opt-out (`--facts-export false`).
 - **Audit Trail (`history`) & Diagnostics (`support-bundle`):**
   - Every `apply`, `confirm`, `rollback`, `keygen`, `sign`, `wizard_save`, and runtime drift event is recorded in `/var/lib/secure-profiled/audit.jsonl` with Unix UID, username, source (`dbus`, `offline-cli`, `watchdog`, `drift-monitor`), and outcome.
   - `secureprofilectl support-bundle` packages `doctor`, `status`, `audit`, `posture`, `history`, the active profile, and `journalctl` output into a single `0600` `.tar.gz` archive.
@@ -39,7 +39,7 @@ secureprofilectl sign <profile>                # Sign a profile TOML file (.toml
 secureprofilectl verify <profile>              # Verify signatures across the full inheritance chain
 secureprofilectl wizard [--non-interactive]    # Interactive or scripted custom profile builder
 secureprofilectl analyze-unit <unit> [--probe] # Suggest & test systemd sandbox directives
-secureprofilectl import-oscap <arf.xml>        # Import OpenSCAP ARF/XCCDF XML results into TOML
+secureprofilectl import-oscap <arf.xml>        # Heuristic partial import of OpenSCAP ARF/XCCDF XML into TOML
 secureprofilectl suggest-profile <name>        # Generate a host-tailored profile template
 secureprofilectl diff <profile>                # Preview changes required for <profile>
 secureprofilectl apply <profile> [--timeout 30] [--auto-confirm] # Apply (+ optional idempotent confirm)
@@ -48,7 +48,7 @@ secureprofilectl rollback                      # Immediately revert pending tran
 secureprofilectl audit [--quiet]               # Audit live system against confirmed active profile
 secureprofilectl status                        # Show active profile, pending tx, and reboot flags
 secureprofilectl recovery-status               # Show recovery status and last transaction outcome
-secureprofilectl repair [--fix-safe] [--json]  # Diagnose state & safely repair orphaned artifacts
+secureprofilectl repair [--fix-safe] [--force] # Diagnose state & safely repair orphaned artifacts (--force for valid state.json)
 secureprofilectl history [--since 7d] [--json] # View structured audit log (who, when, what)
 secureprofilectl export-facts [--stdout]       # Export JSON facts (/run/secure-profiled/facts.json)
 secureprofilectl support-bundle                # Export diagnostic .tar.gz support archive
@@ -66,7 +66,7 @@ secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 | `offline` | `false` | Build offline using vendored Cargo crates (`vendor/`) |
 | `signature_policy` | `off` | Default detached Ed25519 signature verification policy (`off`, `warn`, `enforce`) |
 | `facts_export` | `true` | Enable automatic export of `/run/secure-profiled/facts.json` (`true` / `false`) |
-| `facts_mode` | `0644` | Octal file permissions for `facts.json` (e.g. `0644`, `0640`, `0600`) |
+| `facts_mode` | `0640` | Octal file permissions for `facts.json` (default: `0640`; e.g. `0640`, `0600`, `0644`) |
 | `facts_group` | `""` | Optional group owner for `facts.json` (e.g. `osquery` or `wheel`) |
 
 All four policy/facts defaults can also be overridden at runtime via CLI flags (`--signature-policy`, `--facts-export`, `--facts-mode`, `--facts-group`) on both `secure-profiled` and `secureprofilectl`.
@@ -84,8 +84,8 @@ meson setup build --prefix=/usr
 meson compile -C build
 meson test -C build
 
-# Example A: Desktop workstation without FleetDM (restrict facts.json to root or disable export)
-meson setup build --prefix=/usr -Dfacts_mode=0640
+# Example A: Desktop workstation without FleetDM (default facts_mode is already 0640; tighten to 0600 or disable export)
+meson setup build --prefix=/usr -Dfacts_mode=0600
 # or completely disabled:
 meson setup build --prefix=/usr -Dfacts_export=false
 
@@ -130,7 +130,7 @@ Distributions shipping their own signed profiles inside an RPM or OSTree image c
 
 ## Packaging & Removal Notes
 
-- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.2.1.tar.xz`, vendor crates (`secure-profiled-1.2.1-vendor.tar.xz`), and invoke `rpmbuild`:
+- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.3.0.tar.xz`, vendor crates (`secure-profiled-1.3.0-vendor.tar.xz`), and invoke `rpmbuild`:
   ```bash
   ./scripts/build-rpm.sh -bb   # build binary RPMs
   ./scripts/build-rpm.sh -bs   # build source RPM (.src.rpm)
