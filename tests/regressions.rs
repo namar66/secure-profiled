@@ -659,7 +659,7 @@ fn load_trusted_keys_rejects_symlinks_and_writable_keys() {
     let pub_sym = keys_dir.join("sym.pub");
     symlink(&pub_sym_target, &pub_sym).unwrap();
 
-    let loaded = load_trusted_keys(&[keys_dir.clone()]).unwrap();
+    let loaded = load_trusted_keys(std::slice::from_ref(&keys_dir)).unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].key_id, fp_ok);
 

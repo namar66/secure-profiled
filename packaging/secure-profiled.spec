@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.3.2
-Release:        0.1.rc1%{?dist}
+Release:        1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -154,6 +154,27 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Sat Dec 19 2026 Martin (namar66) - 1.3.2-1
+- Release 1.3.2 (P0 supply-chain & hygiene hardening: committed Cargo.lock,
+  GitHub Actions CI, deny.toml, .cargo/audit.toml, SECURITY.md, HTTPS
+  Cockpit links, trusted-keys.d symlink/mode validation, and absolute
+  chgrp lookup).
+
+* Sat Dec 19 2026 Martin (namar66) - 1.3.2-0.3.rc3
+- Document and ignore RUSTSEC-2026-0620 (nightly + AVX-512 only) in
+  deny.toml and .cargo/audit.toml while ed25519-dalek 2.2.0 pins
+  curve25519-dalek ^4.
+- Remove 4 unused license allowances from deny.toml.
+- Enforce supply-chain checks in .github/workflows/ci.yml (drop
+  continue-on-error) and note the stable Rust build requirement in
+  SECURITY.md.
+- Sync Cargo.lock package version to 1.3.2-rc.3.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.3.2-0.2.rc2
+- Fix clippy::cloned_ref_to_slice_refs in tests/regressions.rs.
+- Commit generated Cargo.lock (format v4, synced to 1.3.2-rc.2).
+- Update RPM tarball version examples in README.md to 1.3.2.
+
 * Sat Dec 19 2026 Martin (namar66) - 1.3.2-0.1.rc1
 - P0 supply-chain & hygiene hardening:
   - Stop excluding Cargo.lock in scripts/bundle.py and scripts/build-rpm.sh.

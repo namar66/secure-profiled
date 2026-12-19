@@ -2,6 +2,38 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.3.2` (2026-12-19)
+
+Stable maintenance release consolidating P0 supply-chain and hygiene hardening from `1.3.2-rc.1` through `1.3.2-rc.3` (no functional changes since `1.3.2-rc.3`):
+
+- **Reproducible Builds (`Cargo.lock`, `scripts/bundle.py`, `scripts/build-rpm.sh`):**
+  - Committed `Cargo.lock` (format v4, 153 packages) to the repository and bundle, and stopped excluding it in `scripts/bundle.py` and `scripts/build-rpm.sh` so `meson.build` builds offline with `--locked`.
+- **CI, Supply-Chain Policy & Governance (`.github/workflows/ci.yml`, `deny.toml`, `.cargo/audit.toml`, `SECURITY.md`):**
+  - Added GitHub Actions workflow (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `bash -n`, JSON/XML policy checks, `tests/test_kde_frontend.py`, and enforced `cargo-deny` + `rustsec/audit-check`).
+  - Added `deny.toml` (unused licenses trimmed) and `.cargo/audit.toml` documenting the scoped exception for `RUSTSEC-2026-0620` (`curve25519-dalek 4.1.3` via `ed25519-dalek 2.2.0`, affecting only `nightly` builds with AVX-512 IFMA/VL).
+  - Added `SECURITY.md` covering private vulnerability disclosure, the trust model, and the `stable` Rust release toolchain requirement.
+- **Security Hygiene (`src/signing.rs`, `src/backends/mod.rs`, `desktop/`, `kde/`, `tests/`):**
+  - Hardened `load_trusted_keys()` to skip symlinked or group/world-writable (`mode & 0o022 != 0`) `trusted-keys.d` directories and `*.pub` files, with regression test `load_trusted_keys_rejects_symlinks_and_writable_keys` (using `std::slice::from_ref`).
+  - Removed the bare `PATH` `"chgrp"` fallback in `atomic_write_synced_with_mode()`, allowing only `/usr/bin/chgrp` or `/bin/chgrp`.
+  - Switched remaining Cockpit launcher URLs in `desktop/io.github.namar66.SecureProfile1.desktop` and `kde/secure-profiled-kde` (plus `tests/test_kde_frontend.py`) from `http://` to `https://`.
+  - Updated RPM tarball version examples in `README.md` from `1.3.1` to `1.3.2`.
+
+## `1.3.2-rc.3` (2026-12-19)
+
+- **Supply-Chain Audit Policy & CI Enforcement (`deny.toml`, `.cargo/audit.toml`, `.github/workflows/ci.yml`, `SECURITY.md`):**
+  - Ignored `RUSTSEC-2026-0620` (`curve25519-dalek 4.1.3` via `ed25519-dalek 2.2.0` `^4`) with rationale in `deny.toml` and new `.cargo/audit.toml`: the bug affects only `nightly` builds targeting AVX-512 IFMA/VL, not `stable` builds.
+  - Removed 4 unused license entries (`BSD-2-Clause`, `ISC`, `Zlib`, `CC0-1.0`) reported by `cargo deny check` from `deny.toml`.
+  - Removed `continue-on-error: true` from both `EmbarkStudios/cargo-deny-action@v2` and `rustsec/audit-check@v2` in `.github/workflows/ci.yml` so future advisories or policy regressions fail CI.
+  - Documented the `stable` Rust toolchain requirement in `SECURITY.md`.
+  - Synced `secure-profiled` version in `Cargo.lock` to `1.3.2-rc.3`.
+
+## `1.3.2-rc.2` (2026-12-19)
+
+- **RC.1 Clippy Fix & Lockfile (`tests/regressions.rs`, `Cargo.lock`, `README.md`):**
+  - Fixed `clippy::cloned_ref_to_slice_refs` in `load_trusted_keys_rejects_symlinks_and_writable_keys` by passing `std::slice::from_ref(&keys_dir)` instead of `&[keys_dir.clone()]`.
+  - Added the generated `Cargo.lock` (format v4, 153 packages, synced to `1.3.2-rc.2`) to the repository and bundle for reproducible `--locked` builds.
+  - Updated the RPM archive filename example in `README.md` from `1.3.1` to `1.3.2`.
+
 ## `1.3.2-rc.1` (2026-12-19)
 
 - **P0 Supply-Chain & Hygiene Hardening (`scripts/`, `.github/`, `src/`, `desktop/`, `kde/`, `tests/`):**
