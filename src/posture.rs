@@ -170,10 +170,31 @@ const BASELINE_CONTROLS: &[SecurityControl] = &[
     },
     SecurityControl {
         subsystem: "sysctl",
+        key: "net.ipv4.conf.all.secure_redirects",
+        title: "IPv4 secure ICMP redirect rejection",
+        ideal_rule: BaselineRule::ExactStr("0"),
+        risk_description: "System accepts ICMP redirects from listed gateways, allowing routing manipulation.",
+    },
+    SecurityControl {
+        subsystem: "sysctl",
         key: "net.ipv4.tcp_syncookies",
         title: "TCP SYN flood protection",
         ideal_rule: BaselineRule::ExactStr("1"),
         risk_description: "TCP SYN cookies are disabled, leaving sockets vulnerable to SYN flood exhaustion.",
+    },
+    SecurityControl {
+        subsystem: "sysctl",
+        key: "net.ipv4.tcp_rfc1337",
+        title: "TCP TIME-WAIT assassination protection (RFC 1337)",
+        ideal_rule: BaselineRule::ExactStr("1"),
+        risk_description: "Allows RST packets to terminate sockets in TIME-WAIT (RFC 1337 disabled), increasing spoofing-based teardown risk.",
+    },
+    SecurityControl {
+        subsystem: "sysctl",
+        key: "net.mptcp.enabled",
+        title: "Multipath TCP (MPTCP) disabled",
+        ideal_rule: BaselineRule::ExactStr("0"),
+        risk_description: "MPTCP expands TCP attack surface when multipath connections are not needed.",
     },
     SecurityControl {
         subsystem: "sysctl",
@@ -698,74 +719,8 @@ fn read_selinux_enforce() -> Option<String> {
     fs::read_to_string(p).ok().map(|s| s.trim().to_string())
 }
 
-fn parse_resolved_file(path: &Path, map: &mut HashMap<String, String>) {
-    let Ok(content) = fs::read_to_string(path) else {
-        return;
-    };
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim();
-            if matches!(key, "DNSSEC" | "DNSOverTLS" | "LLMNR" | "MulticastDNS") {
-                map.insert(key.to_string(), v.trim().to_string());
-            }
-        }
-    }
-}
-
-fn read_resolved_config_hierarchy(paths: &SystemPaths) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    parse_resolved_file(&paths.etc_root.join("systemd/resolved.conf"), &mut map);
-
-    // Mirror systemd drop-in precedence: `/etc` > `/run` > `/usr/lib` for identical filenames
-    // (including `/dev/null` masks), sorted globally by filename across directories.
-    let mut dirs = vec![
-        paths.etc_root.join("systemd/resolved.conf.d"),
-        paths.run_root.join("systemd/resolved.conf.d"),
-    ];
-    if !paths.dry_run_mode {
-        dirs.push(Path::new("/usr/lib/systemd/resolved.conf.d").to_path_buf());
-    }
-
-    let mut effective: BTreeMap<String, Option<std::path::PathBuf>> = BTreeMap::new();
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("conf") {
-                continue;
-            }
-            let Some(name) = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if effective.contains_key(&name) {
-                continue;
-            }
-            let masked = fs::canonicalize(&path).is_ok_and(|real| real == Path::new("/dev/null"))
-                || fs::metadata(&path).is_ok_and(|m| m.len() == 0);
-            effective.insert(name, if masked { None } else { Some(path) });
-        }
-    }
-
-    for (_name, path_opt) in effective {
-        if let Some(path) = path_opt {
-            parse_resolved_file(&path, &mut map);
-        }
-    }
-    map
-}
-
 async fn read_resolved_effective(paths: &SystemPaths) -> HashMap<String, String> {
-    let mut map = read_resolved_config_hierarchy(paths);
+    let mut map = crate::backends::resolved::ResolvedBackend::read_config_hierarchy(paths);
     if paths.dry_run_mode {
         return map;
     }

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run unit & integration tests
+        run: cargo test
+
+  extras:
+    name: Scripts, XML/JSON & KDE Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate bash scripts
+        run: for f in scripts/*.sh; do bash -n "$f"; done
+      - name: Validate JSON & XML policies
+        run: |
+          python3 -m json.tool cockpit/manifest.json > /dev/null
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("polkit/io.github.namar66.SecureProfile1.policy"); ET.parse("dbus/io.github.namar66.SecureProfile1.conf")'
+      - name: Compile & test KDE frontend
+        run: |
+          python3 -m py_compile kde/secure-profiled-kde
+          python3 tests/test_kde_frontend.py
+
+  supply-chain:
+    name: Dependency Audit & Deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        continue-on-error: true
+      - uses: rustsec/audit-check@v2
+        continue-on-error: true
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

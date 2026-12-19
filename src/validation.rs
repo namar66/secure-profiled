@@ -18,10 +18,34 @@ pub const ALLOWED_SYSCTL_EXACT: &[&str] = &[
     "kernel.sysrq",
     "kernel.modules_disabled",
     "kernel.perf_event_paranoid",
+    "kernel.io_uring_disabled",
+    "kernel.io_uring_group",
+    "kernel.split_lock_mitigate",
+    "kernel.ftrace_enabled",
+    "kernel.core_uses_pid",
+    "kernel.ctrl-alt-del",
+    "kernel.panic_on_oops",
+    "kernel.shm_rmid_forced",
+    "dev.tty.ldisc_autoload",
+    "dev.tty.legacy_tiocsti",
     "fs.suid_dumpable",
     "vm.max_map_count",
     "vm.mmap_min_addr",
+    "vm.mmap_rnd_bits",
+    "vm.mmap_rnd_compat_bits",
+    "vm.unprivileged_userfaultfd",
+    "vm.memfd_noexec",
+    "crypto.af_alg_restrict",
+    "abi.vsyscall32",
+    "net.mptcp.enabled",
     "user.max_user_namespaces",
+    "user.max_cgroup_namespaces",
+    "user.max_ipc_namespaces",
+    "user.max_mnt_namespaces",
+    "user.max_net_namespaces",
+    "user.max_pid_namespaces",
+    "user.max_time_namespaces",
+    "user.max_uts_namespaces",
 ];
 
 pub fn is_irreversible_sysctl(key: &str, previous_val: &str, target_val: &str) -> bool {
@@ -30,6 +54,11 @@ pub fn is_irreversible_sysctl(key: &str, previous_val: &str, target_val: &str) -
         "kernel.unprivileged_bpf_disabled" => target_val == "1" && previous_val != "1",
         "kernel.modules_disabled" => previous_val == "0" && target_val == "1",
         "kernel.yama.ptrace_scope" => target_val == "3" && previous_val != "3",
+        // Conservative guard: raising vm.memfd_noexec can be monotonic in PID namespaces.
+        "vm.memfd_noexec" => match (previous_val.parse::<u8>(), target_val.parse::<u8>()) {
+            (Ok(prev), Ok(target)) => target > prev,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -284,26 +313,143 @@ fn validate_firewall_config(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
+fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+fn validate_resolved_dns_list(entries: &[String], label: &str) -> Result<()> {
+    if entries.len() > 16 {
+        bail!(
+            "Too many {} entries ({}; maximum is 16)",
+            label,
+            entries.len()
+        );
+    }
+    for entry in entries {
+        if entry.is_empty()
+            || entry.len() > 256
+            || entry
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_ascii_control())
+        {
+            bail!("Invalid {} entry '{}'", label, entry);
+        }
+        let addr_part = match entry.split_once('#') {
+            Some((addr, sni)) => {
+                if !is_valid_dns_hostname(sni) {
+                    bail!(
+                        "Invalid SNI hostname '{}' in {} entry '{}'",
+                        sni,
+                        label,
+                        entry
+                    );
+                }
+                addr
+            }
+            None => entry.as_str(),
+        };
+        let ip = if let Ok(sa) = addr_part.parse::<std::net::SocketAddr>() {
+            if sa.port() == 0 {
+                bail!(
+                    "Invalid {} entry '{}': port must be between 1 and 65535",
+                    label,
+                    entry
+                );
+            }
+            sa.ip()
+        } else if let Ok(ip) = addr_part.parse::<std::net::IpAddr>() {
+            ip
+        } else {
+            bail!(
+                "Invalid {} entry '{}': expected IPv4/IPv6 address with optional :port and #sni",
+                label,
+                entry
+            );
+        };
+        // Reject addresses that parse as IP literals but cannot serve DNS queries.
+        // Interface-scoped IPv6 links (e.g. `fe80::1%eth0`) are also rejected by `std::net::IpAddr`.
+        let check_ip = match ip {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+            other => other,
+        };
+        let is_v4_broadcast = matches!(check_ip, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+        if check_ip.is_unspecified() || check_ip.is_multicast() || is_v4_broadcast {
+            bail!(
+                "Invalid {} entry '{}': unspecified, multicast and broadcast addresses are not usable DNS servers",
+                label,
+                entry
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_resolved_config(profile: &Profile) -> Result<()> {
-    if let Some(v) = &profile.network.resolved.dnssec {
+    let r = &profile.network.resolved;
+    if let Some(v) = &r.dnssec {
         if !matches!(v.as_str(), "yes" | "no" | "allow-downgrade") {
             bail!("Invalid DNSSEC value '{}'", v);
         }
     }
-    if let Some(v) = &profile.network.resolved.dns_over_tls {
+    if let Some(v) = &r.dns_over_tls {
         if !matches!(v.as_str(), "yes" | "no" | "opportunistic") {
             bail!("Invalid DNSOverTLS value '{}'", v);
         }
     }
-    if let Some(v) = &profile.network.resolved.llmnr {
+    if let Some(v) = &r.llmnr {
         if !matches!(v.as_str(), "yes" | "no" | "resolve") {
             bail!("Invalid LLMNR value '{}'", v);
         }
     }
-    if let Some(v) = &profile.network.resolved.multicast_dns {
+    if let Some(v) = &r.multicast_dns {
         if !matches!(v.as_str(), "yes" | "no" | "resolve") {
             bail!("Invalid MulticastDNS value '{}'", v);
         }
+    }
+    if let Some(v) = &r.resolve_unicast_single_label {
+        if !matches!(v.as_str(), "yes" | "no") {
+            bail!("Invalid ResolveUnicastSingleLabel value '{}'", v);
+        }
+    }
+    if let Some(v) = &r.cache {
+        if !matches!(v.as_str(), "yes" | "no" | "no-negative") {
+            bail!("Invalid Cache value '{}'", v);
+        }
+    }
+    if let Some(v) = &r.cache_from_localhost {
+        if !matches!(v.as_str(), "yes" | "no") {
+            bail!("Invalid CacheFromLocalhost value '{}'", v);
+        }
+    }
+    if let Some(v) = &r.read_etc_hosts {
+        if !matches!(v.as_str(), "yes" | "no") {
+            bail!("Invalid ReadEtcHosts value '{}'", v);
+        }
+    }
+    if let Some(v) = &r.dns_stub_listener {
+        if !matches!(v.as_str(), "yes" | "no" | "udp" | "tcp") {
+            bail!("Invalid DNSStubListener value '{}'", v);
+        }
+    }
+    if let Some(entries) = &r.dns {
+        validate_resolved_dns_list(entries, "DNS")?;
+    }
+    if let Some(entries) = &r.fallback_dns {
+        validate_resolved_dns_list(entries, "FallbackDNS")?;
     }
     Ok(())
 }
@@ -330,6 +476,9 @@ pub fn validate_sysctl_key(key: &str) -> Result<()> {
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
     {
         bail!("Invalid characters in sysctl key '{}'", key);
+    }
+    if key == "net.ipv4.tcp_fastopen_key" || key.ends_with(".stable_secret") {
+        bail!("Secret sysctl key '{}' is not allowed in profiles", key);
     }
     let allowed = ALLOWED_SYSCTL_EXACT.contains(&key)
         || ALLOWED_SYSCTL_PREFIXES
@@ -437,4 +586,45 @@ fn validate_scalar_string(directive: &str, raw_val: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dns_address_tests {
+    use super::validate_resolved_dns_list;
+
+    fn check(entry: &str) -> bool {
+        validate_resolved_dns_list(&[entry.to_string()], "DNS").is_ok()
+    }
+
+    #[test]
+    fn rejects_unusable_dns_addresses() {
+        for bad in [
+            "0.0.0.0",
+            "::",
+            "[::]:53",
+            "::ffff:0.0.0.0",
+            "::ffff:224.0.0.1",
+            "::ffff:255.255.255.255",
+            "224.0.0.1",
+            "ff02::fb",
+            "255.255.255.255",
+            "1.1.1.1:0",
+            "fe80::1%eth0",
+        ] {
+            assert!(!check(bad), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn accepts_regular_dns_addresses() {
+        for good in [
+            "1.1.1.1",
+            "9.9.9.9#dns.quad9.net",
+            "2606:4700:4700::1111",
+            "[2606:4700:4700::1111]:853#cloudflare-dns.com",
+            "192.168.1.1:5353",
+        ] {
+            assert!(check(good), "{good} must be accepted");
+        }
+    }
 }

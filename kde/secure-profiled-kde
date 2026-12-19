@@ -736,10 +736,10 @@ def main() -> None:
             check=False,
         ).returncode
         if rc == 0:
-            subprocess.Popen(["xdg-open", "http://localhost:9090/secure-profiled"])
+            subprocess.Popen(["xdg-open", "https://localhost:9090/secure-profiled"])
         return
     except Exception:
-        subprocess.Popen(["xdg-open", "http://localhost:9090/secure-profiled"])
+        subprocess.Popen(["xdg-open", "https://localhost:9090/secure-profiled"])
 
 
 if __name__ == "__main__":

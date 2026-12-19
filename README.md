@@ -1,4 +1,4 @@
-# secure-profiled (v1.3.0)
+# secure-profiled (v1.3.2-rc.1)
 
 Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), an interactive & Cockpit custom profile builder (`wizard`), FleetDM / `osquery` JSON host facts export (`export-facts`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `developer-workstation`, `laptop-mobile`, `container-host`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
 
@@ -12,6 +12,8 @@ See [`CHANGES.md`](CHANGES.md) for the full release history.
   - Supports `--auto-confirm` for idempotent configuration management (exits `0` without changes when the target profile is already active with zero drift).
 - **Active Post-Apply Connectivity & DNS Health Checks (`[checks]`):**
   - `verify_default_route = true` and `verify_dns_host = "..."` verify IPv4/IPv6 default routing and DNS resolution over `systemd-resolved` immediately after runtime apply, rolling back automatically on failure before confirmation.
+  - When setting `[network.resolved].dns_stub_listener = "no"`, also enable `verify_dns_host` so broken name resolution triggers automatic rollback before confirmation. Note that interface-scoped IPv6 DNS literals (such as `fe80::1%eth0` / `ADDRESS%IFNAME`) are currently rejected by `std::net::IpAddr` validation.
+  - Starting with `1.3.1`, `profiles/base.toml` sets `net.mptcp.enabled = 0` (inherited by all curated profiles); override it back to `1` in a derived profile or `overrides.d` drop-in if Multipath TCP is needed.
 - **Preflight Diagnostics (`doctor`), Posture Scoring (`posture`), & Recovery Inspection (`recovery-status`):**
   - `secureprofilectl doctor` inspects UEFI Secure Boot, TPM 2.0, Linux Kernel Lockdown, IOMMU DMA groups, CPU vulnerability mitigations, `/proc/cmdline` security overrides, SELinux (`restorecon`), Polkit, `firewalld`, `systemd-resolved`, `/proc/sys` writability, unsupported kernel parameters (such as `ipv6.disable=1`), and one-way kernel locks (`kernel.unprivileged_bpf_disabled`, `kernel.kexec_load_disabled`, `kernel.modules_disabled`).
   - `secureprofilectl posture` evaluates live sysctls, DNS settings, firewall zones, SELinux enforcement, boot/firmware posture, and listening network sockets (`/proc/net/{tcp,tcp6,udp,udp6}`) against a strict baseline while distinguishing approved profile trade-offs (`EXPECTED`) from real exposure (`VULNERABLE`).
@@ -130,7 +132,7 @@ Distributions shipping their own signed profiles inside an RPM or OSTree image c
 
 ## Packaging & Removal Notes
 
-- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.3.0.tar.xz`, vendor crates (`secure-profiled-1.3.0-vendor.tar.xz`), and invoke `rpmbuild`:
+- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.3.1.tar.xz`, vendor crates (`secure-profiled-1.3.1-vendor.tar.xz`), and invoke `rpmbuild`:
   ```bash
   ./scripts/build-rpm.sh -bb   # build binary RPMs
   ./scripts/build-rpm.sh -bs   # build source RPM (.src.rpm)

@@ -179,7 +179,22 @@ pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
 pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
     let mut keys = Vec::new();
     for dir in dirs {
-        if !dir.is_dir() {
+        let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            warn!(
+                "Skipping trusted key directory {} (symlink or not a directory)",
+                dir.display()
+            );
+            continue;
+        }
+        if dir_meta.permissions().mode() & 0o022 != 0 {
+            warn!(
+                "Skipping trusted key directory {} with unsafe permissions {:04o} (group/world writable)",
+                dir.display(),
+                dir_meta.permissions().mode() & 0o7777
+            );
             continue;
         }
         let mut entries: Vec<_> = fs::read_dir(dir)?
@@ -189,6 +204,24 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
             .collect();
         entries.sort();
         for path in entries {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                warn!(
+                    "Skipping trusted public key {} (symlink or not a regular file)",
+                    path.display()
+                );
+                continue;
+            }
+            if meta.permissions().mode() & 0o022 != 0 {
+                warn!(
+                    "Skipping trusted public key {} with unsafe permissions {:04o} (group/world writable)",
+                    path.display(),
+                    meta.permissions().mode() & 0o7777
+                );
+                continue;
+            }
             let raw = match fs::read_to_string(&path) {
                 Ok(r) => r,
                 Err(e) => {

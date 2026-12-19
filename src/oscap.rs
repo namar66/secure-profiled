@@ -389,12 +389,26 @@ fn default_hardened_sysctl_rule(key: &str) -> Option<SysctlRule> {
         "fs.protected_fifos" => Some(SysctlRule::ExactInt(2)),
         "fs.protected_regular" => Some(SysctlRule::ExactInt(2)),
         "fs.suid_dumpable" => Some(SysctlRule::ExactInt(0)),
-        "net.ipv4.tcp_syncookies" => Some(SysctlRule::ExactInt(1)),
+        "net.ipv4.tcp_syncookies"
+        | "net.ipv4.tcp_rfc1337"
+        | "kernel.core_uses_pid"
+        | "kernel.panic_on_oops"
+        | "crypto.af_alg_restrict"
+        | "vm.memfd_noexec" => Some(SysctlRule::ExactInt(1)),
+        "kernel.io_uring_disabled" => Some(SysctlRule::ExactInt(2)),
+        "dev.tty.ldisc_autoload"
+        | "dev.tty.legacy_tiocsti"
+        | "vm.unprivileged_userfaultfd"
+        | "abi.vsyscall32"
+        | "kernel.ftrace_enabled"
+        | "kernel.ctrl-alt-del"
+        | "net.mptcp.enabled" => Some(SysctlRule::ExactInt(0)),
         "net.ipv4.icmp_echo_ignore_broadcasts" => Some(SysctlRule::ExactInt(1)),
         "net.ipv4.icmp_ignore_bogus_error_responses" => Some(SysctlRule::ExactInt(1)),
         k if k.ends_with(".rp_filter") => Some(SysctlRule::ExactInt(1)),
         k if k.ends_with(".log_martians") => Some(SysctlRule::ExactInt(1)),
         k if k.ends_with(".accept_redirects")
+            || k.ends_with(".secure_redirects")
             || k.ends_with(".accept_source_route")
             || k.ends_with(".send_redirects")
             || k.ends_with(".accept_ra")
@@ -445,6 +459,29 @@ fn normalize_sysctl_underscores(raw: &str) -> String {
         )
         .replace("accept_ra", "accept\x01ra")
         .replace("ip_forward", "ip\x01forward")
+        .replace("secure_redirects", "secure\x01redirects")
+        .replace("tcp_rfc1337", "tcp\x01rfc1337")
+        .replace("ldisc_autoload", "ldisc\x01autoload")
+        .replace("legacy_tiocsti", "legacy\x01tiocsti")
+        .replace("io_uring_disabled", "io\x01uring\x01disabled")
+        .replace("io_uring_group", "io\x01uring\x01group")
+        .replace("unprivileged_userfaultfd", "unprivileged\x01userfaultfd")
+        .replace("memfd_noexec", "memfd\x01noexec")
+        .replace("mmap_rnd_bits", "mmap\x01rnd\x01bits")
+        .replace("mmap_rnd_compat_bits", "mmap\x01rnd\x01compat\x01bits")
+        .replace("af_alg_restrict", "af\x01alg\x01restrict")
+        .replace("split_lock_mitigate", "split\x01lock\x01mitigate")
+        .replace("ftrace_enabled", "ftrace\x01enabled")
+        .replace("core_uses_pid", "core\x01uses\x01pid")
+        .replace("panic_on_oops", "panic\x01on\x01oops")
+        .replace("shm_rmid_forced", "shm\x01rmid\x01forced")
+        .replace("max_cgroup_namespaces", "max\x01cgroup\x01namespaces")
+        .replace("max_ipc_namespaces", "max\x01ipc\x01namespaces")
+        .replace("max_mnt_namespaces", "max\x01mnt\x01namespaces")
+        .replace("max_net_namespaces", "max\x01net\x01namespaces")
+        .replace("max_pid_namespaces", "max\x01pid\x01namespaces")
+        .replace("max_time_namespaces", "max\x01time\x01namespaces")
+        .replace("max_uts_namespaces", "max\x01uts\x01namespaces")
         .replace('_', ".")
         .replace('\x01', "_")
 }

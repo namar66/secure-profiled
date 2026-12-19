@@ -3,8 +3,8 @@
 %endif
 
 Name:           secure-profiled
-Version:        1.3.0
-Release:        1%{?dist}
+Version:        1.3.2
+Release:        0.1.rc1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -154,6 +154,45 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Sat Dec 19 2026 Martin (namar66) - 1.3.2-0.1.rc1
+- P0 supply-chain & hygiene hardening:
+  - Stop excluding Cargo.lock in scripts/bundle.py and scripts/build-rpm.sh.
+  - Add .github/workflows/ci.yml, deny.toml, and SECURITY.md.
+  - Switch Cockpit launcher links from http:// to https://.
+  - Reject symlinks and group/world-writable dirs/files in load_trusted_keys().
+  - Remove bare PATH fallback for chgrp in atomic_write_synced_with_mode().
+
+* Sat Dec 19 2026 Martin (namar66) - 1.3.1-1
+- Release 1.3.1 (expanded sysctl hardening baseline & allowlist, secret
+  sysctl denylist, vm.memfd_noexec monotonic guard, opt-in extended
+  systemd-resolved options with DNS list resets & shadowing audit, and
+  RC.1-RC.3 audit/correctness fixes).
+
+* Sat Dec 19 2026 Martin (namar66) - 1.3.1-0.3.rc3
+- Share SYSCTL_KERNEL_MISSING across sysctl audit, repair, and apply
+  --auto-confirm so absent kernel knobs do not block healthy hosts while
+  real Unsupported checks remain non-compliant.
+- Restrict ResolvedBackend::parse_resolved_file() to [Resolve] sections.
+- Propagate parent directory open/fsync errors in atomic_write_synced_with_mode().
+- Reject unspecified, multicast, broadcast, and mapped-invalid DNS literals.
+- Apply cargo-fmt fixes from 1.3.1-rc.2 and add regression tests.
+- Document net.mptcp.enabled=0 compatibility default in base.toml.
+
+* Fri Dec 18 2026 Martin (namar66) - 1.3.1-0.2.rc2
+- Apply cargo fmt fix in src/oscap.rs and fix tcp_rfc1337 posture wording.
+- Add opt-in [network.resolved] options: resolve_unicast_single_label,
+  cache, cache_from_localhost, read_etc_hosts, dns_stub_listener, dns, and
+  fallback_dns with strict validation, DNS list resets, and drop-in
+  shadowing audit.
+
+* Fri Dec 18 2026 Martin (namar66) - 1.3.1-0.1.rc1
+- Add IPv4 secure_redirects=0, tcp_rfc1337=1, and net.mptcp.enabled=0 to
+  base profile and posture baseline.
+- Expand sysctl allowlist with 24 additional Linux 7.3 hardening knobs.
+- Block secret sysctl keys (tcp_fastopen_key, *.stable_secret).
+- Add conservative monotonic guard for vm.memfd_noexec and extend oscap
+  slug mappings, live-system-diff regex, and regression tests.
+
 * Fri Dec 18 2026 Martin (namar66) - 1.3.0-1
 - Release 1.3.0 (state diagnostics & safe recovery, KDE Plasma integration &
   StatusNotifierItem tray, OpenSCAP ARF/XCCDF import, hardened default 0640

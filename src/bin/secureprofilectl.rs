@@ -15,7 +15,9 @@ use secure_profiled::oscap::{import_oscap_arf_file, OscapImportOptions};
 use secure_profiled::posture::{
     evaluate_posture_report, PostureItem, PostureReport, PostureStatus,
 };
-use secure_profiled::repair::{run_repair, CheckHealth, RepairOptions, RepairReport};
+use secure_profiled::repair::{
+    partition_unverified_audit_items, run_repair, CheckHealth, RepairOptions, RepairReport,
+};
 use secure_profiled::signing::{
     detached_sig_target, generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
 };
@@ -1001,12 +1003,20 @@ async fn main() -> Result<()> {
             {
                 if let Ok(audit_raw) = proxy.audit().await {
                     if let Ok(items) = serde_json::from_str::<Vec<AuditItem>>(&audit_raw) {
-                        if items.iter().all(|i| i.status != AuditStatus::Drift) {
+                        let (drifted, unsupported) = partition_unverified_audit_items(&items);
+                        if drifted.is_empty() && unsupported.is_empty() {
                             println!(
                                 "Profile '{}' is already active and compliant (0 drift); no changes applied.",
                                 profile
                             );
                             return Ok(());
+                        }
+                        if drifted.is_empty() && !unsupported.is_empty() {
+                            eprintln!(
+                                "Note: active profile '{}' has unverified/unsupported control(s) ({}); not skipping --auto-confirm.",
+                                profile,
+                                unsupported.join(", ")
+                            );
                         }
                     }
                 }
@@ -1486,7 +1496,8 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                         && state.active_profile.as_deref() == Some(profile.as_str())
                     {
                         if let Ok(items) = mgr.audit(&prof).await {
-                            if items.iter().all(|i| i.status != AuditStatus::Drift) {
+                            let (drifted, unsupported) = partition_unverified_audit_items(&items);
+                            if drifted.is_empty() && unsupported.is_empty() {
                                 let facts_out = default_facts_path(&cfg.run_root);
                                 if cfg.facts_export {
                                     export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
@@ -1498,6 +1509,13 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                                     profile
                                 );
                                 return Ok(());
+                            }
+                            if drifted.is_empty() && !unsupported.is_empty() {
+                                eprintln!(
+                                    "Note: active profile '{}' has unverified/unsupported control(s) ({}); not skipping --auto-confirm.",
+                                    profile,
+                                    unsupported.join(", ")
+                                );
                             }
                         }
                     }

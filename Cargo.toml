@@ -1,6 +1,6 @@
 [package]
 name = "secure-profiled"
-version = "1.3.0"
+version = "1.3.2-rc.1"
 edition = "2021"
 description = "Declarative security profile orchestrator for systemd-based Linux systems"
 license = "GPL-3.0-or-later"

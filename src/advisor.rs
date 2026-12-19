@@ -1082,6 +1082,7 @@ pub async fn suggest_profile(
                 dns_over_tls: res_dot,
                 llmnr: res_llmnr,
                 multicast_dns: res_mdns,
+                ..ResolvedConfig::default()
             },
         },
         kernel: KernelConfig { sysctl },

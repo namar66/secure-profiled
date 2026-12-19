@@ -1,0 +1,25 @@
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `1.3.x` | Yes (active maintenance) |
+| `< 1.3.0` | No — please upgrade |
+
+## Reporting a Vulnerability
+
+Please report suspected security vulnerabilities privately using GitHub Security Advisories on the repository (`https://github.com/namar66/secure-profiled/security/advisories/new`).
+
+Do not open public issues for unpatched vulnerabilities. Include:
+
+- Affected version and distribution / kernel version (`uname -r`)
+- Output of `secureprofilectl doctor` (if relevant)
+- Minimal reproduction steps and expected vs. actual behavior
+
+## Trust Model Summary
+
+- **Privileged daemon (`secure-profiled`)** runs as `root` on the system D-Bus (`io.github.namar66.SecureProfile1`), hardened with `systemd` sandboxing directives and `unsafe_code = "forbid"`.
+- **Authorization** is enforced fail-closed via Polkit (`polkit/io.github.namar66.SecureProfile1.policy`). On multi-user systems, administrators can override `io.github.namar66.SecureProfile1.read` in `/etc/polkit-1/rules.d/`.
+- **Profile signing** (`--signature-policy enforce`) verifies detached Ed25519 `.sig` files across the full inheritance and `overrides.d` chain. Trusted public keys in `trusted-keys.d` must not be symlinks or writable by group/others (`mode & 0o022 == 0`).
+- **Host facts** (`/run/secure-profiled/facts.json`) default to mode `0640` with optional `--facts-group` for non-root collectors such as `osquery`/FleetDM.

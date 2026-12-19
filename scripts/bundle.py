@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 EXCLUDE_DIRS = {".git", "target", "build", "vendor", "__pycache__"}
-EXCLUDE_FILES = {"Cargo.lock", ".DS_Store"}
+EXCLUDE_FILES = {".DS_Store"}
 
 EXT_LANG = {
     ".rs": "rust",

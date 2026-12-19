@@ -5,8 +5,9 @@ use super::{
 use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::warn;
 
 pub struct ResolvedBackend;
@@ -21,9 +22,17 @@ impl ResolvedBackend {
             || r.dns_over_tls.is_some()
             || r.llmnr.is_some()
             || r.multicast_dns.is_some()
+            || r.resolve_unicast_single_label.is_some()
+            || r.cache.is_some()
+            || r.cache_from_localhost.is_some()
+            || r.read_etc_hosts.is_some()
+            || r.dns_stub_listener.is_some()
+            || r.dns.is_some()
+            || r.fallback_dns.is_some()
     }
 
     fn render(profile: &Profile) -> String {
+        let r = &profile.network.resolved;
         let mut lines = vec![
             format!(
                 "# Managed by secure-profiled (profile: {})",
@@ -31,19 +40,145 @@ impl ResolvedBackend {
             ),
             "[Resolve]".to_string(),
         ];
-        if let Some(v) = &profile.network.resolved.dnssec {
+        if let Some(v) = &r.dnssec {
             lines.push(format!("DNSSEC={}", v));
         }
-        if let Some(v) = &profile.network.resolved.dns_over_tls {
+        if let Some(v) = &r.dns_over_tls {
             lines.push(format!("DNSOverTLS={}", v));
         }
-        if let Some(v) = &profile.network.resolved.llmnr {
+        if let Some(v) = &r.llmnr {
             lines.push(format!("LLMNR={}", v));
         }
-        if let Some(v) = &profile.network.resolved.multicast_dns {
+        if let Some(v) = &r.multicast_dns {
             lines.push(format!("MulticastDNS={}", v));
         }
+        if let Some(v) = &r.resolve_unicast_single_label {
+            lines.push(format!("ResolveUnicastSingleLabel={}", v));
+        }
+        if let Some(v) = &r.cache {
+            lines.push(format!("Cache={}", v));
+        }
+        if let Some(v) = &r.cache_from_localhost {
+            lines.push(format!("CacheFromLocalhost={}", v));
+        }
+        if let Some(v) = &r.read_etc_hosts {
+            lines.push(format!("ReadEtcHosts={}", v));
+        }
+        if let Some(v) = &r.dns_stub_listener {
+            lines.push(format!("DNSStubListener={}", v));
+        }
+        if let Some(servers) = &r.dns {
+            lines.push("DNS=".to_string());
+            if !servers.is_empty() {
+                lines.push(format!("DNS={}", servers.join(" ")));
+            }
+        }
+        if let Some(servers) = &r.fallback_dns {
+            lines.push("FallbackDNS=".to_string());
+            if !servers.is_empty() {
+                lines.push(format!("FallbackDNS={}", servers.join(" ")));
+            }
+        }
         lines.join("\n") + "\n"
+    }
+
+    fn parse_resolved_file(path: &Path, map: &mut HashMap<String, String>) {
+        let Ok(content) = fs::read_to_string(path) else {
+            return;
+        };
+        let mut in_resolve = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                in_resolve = trimmed == "[Resolve]";
+                continue;
+            }
+            if !in_resolve {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                match key {
+                    "DNS" | "FallbackDNS" => {
+                        let norm = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if norm.is_empty() {
+                            map.insert(key.to_string(), String::new());
+                        } else if let Some(prev) = map.get_mut(key) {
+                            if prev.is_empty() {
+                                *prev = norm;
+                            } else {
+                                prev.push(' ');
+                                prev.push_str(&norm);
+                            }
+                        } else {
+                            map.insert(key.to_string(), norm);
+                        }
+                    }
+                    "DNSSEC"
+                    | "DNSOverTLS"
+                    | "LLMNR"
+                    | "MulticastDNS"
+                    | "ResolveUnicastSingleLabel"
+                    | "Cache"
+                    | "CacheFromLocalhost"
+                    | "ReadEtcHosts"
+                    | "DNSStubListener" => {
+                        map.insert(key.to_string(), v.trim().to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Reads the effective `systemd-resolved` configuration across `resolved.conf` and drop-in
+    /// directories, mirroring systemd precedence (`/etc` > `/run` > `/usr/lib`, including masks).
+    pub fn read_config_hierarchy(paths: &SystemPaths) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        Self::parse_resolved_file(&paths.etc_root.join("systemd/resolved.conf"), &mut map);
+
+        let mut dirs = vec![
+            paths.etc_root.join("systemd/resolved.conf.d"),
+            paths.run_root.join("systemd/resolved.conf.d"),
+        ];
+        if !paths.dry_run_mode {
+            dirs.push(PathBuf::from("/usr/lib/systemd/resolved.conf.d"));
+        }
+
+        let mut effective: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("conf") {
+                    continue;
+                }
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if effective.contains_key(&name) {
+                    continue;
+                }
+                let masked = fs::canonicalize(&path)
+                    .is_ok_and(|real| real == Path::new("/dev/null"))
+                    || fs::metadata(&path).is_ok_and(|m| m.len() == 0);
+                effective.insert(name, if masked { None } else { Some(path) });
+            }
+        }
+
+        for path in effective.into_values().flatten() {
+            Self::parse_resolved_file(&path, &mut map);
+        }
+        map
     }
 
     fn dirty_marker_path(paths: &SystemPaths) -> std::path::PathBuf {
@@ -301,6 +436,66 @@ impl SubsystemBackend for ResolvedBackend {
                                 .to_string(),
                         ),
                     });
+                }
+            }
+
+            let r = &profile.network.resolved;
+            let dns_exp = r.dns.as_ref().map(|v| v.join(" "));
+            let fallback_exp = r.fallback_dns.as_ref().map(|v| v.join(" "));
+            let file_checks = [
+                (
+                    "ResolveUnicastSingleLabel",
+                    r.resolve_unicast_single_label.as_deref(),
+                ),
+                ("Cache", r.cache.as_deref()),
+                ("CacheFromLocalhost", r.cache_from_localhost.as_deref()),
+                ("ReadEtcHosts", r.read_etc_hosts.as_deref()),
+                ("DNSStubListener", r.dns_stub_listener.as_deref()),
+                ("DNS", dns_exp.as_deref()),
+                ("FallbackDNS", fallback_exp.as_deref()),
+            ];
+            if file_checks.iter().any(|(_, exp)| exp.is_some()) {
+                let hierarchy = Self::read_config_hierarchy(paths);
+                for (key, exp_opt) in file_checks {
+                    let Some(exp) = exp_opt else {
+                        continue;
+                    };
+                    if let Some(eff_val) = hierarchy.get(key) {
+                        let ok = eff_val == exp;
+                        items.push(AuditItem {
+                            subsystem: "resolved".to_string(),
+                            key: key.to_string(),
+                            status: if ok {
+                                AuditStatus::Pass
+                            } else {
+                                AuditStatus::Drift
+                            },
+                            compliant: ok,
+                            expected: exp.to_string(),
+                            actual: eff_val.clone(),
+                            note: if ok {
+                                Some(
+                                    "Verified from effective systemd-resolved drop-in hierarchy"
+                                        .to_string(),
+                                )
+                            } else {
+                                Some(
+                                    "Effective value overridden by another systemd-resolved drop-in"
+                                        .to_string(),
+                                )
+                            },
+                        });
+                    } else if !file_ok {
+                        items.push(AuditItem {
+                            subsystem: "resolved".to_string(),
+                            key: key.to_string(),
+                            status: AuditStatus::Drift,
+                            compliant: false,
+                            expected: exp.to_string(),
+                            actual: "<not configured>".to_string(),
+                            note: Some("Managed drop-in is missing or altered".to_string()),
+                        });
+                    }
                 }
             }
         }

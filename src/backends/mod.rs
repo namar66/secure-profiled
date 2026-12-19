@@ -138,33 +138,41 @@ pub fn atomic_write_synced_with_mode(
             .with_context(|| format!("Failed creating temp file {}", tmp.display()))?;
         file.write_all(content.as_bytes())?;
         if let Some(grp) = group {
-            let chgrp_bin = ["/usr/bin/chgrp", "/bin/chgrp"]
+            if let Some(chgrp_bin) = ["/usr/bin/chgrp", "/bin/chgrp"]
                 .into_iter()
                 .find(|p| Path::new(p).exists())
-                .unwrap_or("chgrp");
-            match std::process::Command::new(chgrp_bin)
-                .arg("--")
-                .arg(grp)
-                .arg(&tmp)
-                .output()
             {
-                Ok(out) if !out.status.success() => {
-                    tracing::warn!(
-                        group = %grp,
-                        path = %target.display(),
-                        stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                        "Failed setting group ownership on temp file before rename"
-                    );
+                match std::process::Command::new(chgrp_bin)
+                    .arg("--")
+                    .arg(grp)
+                    .arg(&tmp)
+                    .output()
+                {
+                    Ok(out) if !out.status.success() => {
+                        tracing::warn!(
+                            group = %grp,
+                            path = %target.display(),
+                            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                            "Failed setting group ownership on temp file before rename"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            group = %grp,
+                            path = %target.display(),
+                            "Failed invoking {} on temp file before rename: {}",
+                            chgrp_bin,
+                            e
+                        );
+                    }
+                    _ => {}
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        group = %grp,
-                        path = %target.display(),
-                        "Failed invoking chgrp on temp file before rename: {}",
-                        e
-                    );
-                }
-                _ => {}
+            } else {
+                tracing::warn!(
+                    group = %grp,
+                    path = %target.display(),
+                    "Neither /usr/bin/chgrp nor /bin/chgrp was found; skipping group ownership change"
+                );
             }
         }
         if let Some(exact_mode) = mode {
@@ -192,9 +200,11 @@ pub fn atomic_write_synced_with_mode(
         return Err(e);
     }
 
-    if let Ok(dir_file) = File::open(parent) {
-        dir_file.sync_all().ok();
-    }
+    let dir_file = File::open(parent)
+        .with_context(|| format!("Failed opening parent directory {}", parent.display()))?;
+    dir_file
+        .sync_all()
+        .with_context(|| format!("Failed syncing parent directory {}", parent.display()))?;
     Ok(())
 }
 

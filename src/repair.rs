@@ -1,5 +1,6 @@
 use crate::audit_log::{AuditActor, AuditLogger};
 use crate::backends::firewalld::FirewalldBackend;
+use crate::backends::sysctl::SYSCTL_KERNEL_MISSING;
 use crate::backends::{
     atomic_write_synced, relabel_if_selinux, AuditItem, AuditStatus, SystemPaths,
 };
@@ -95,7 +96,11 @@ fn stricter_signature_policy(a: SignaturePolicy, b: SignaturePolicy) -> Signatur
     }
 }
 
-fn partition_unverified_audit_items(items: &[AuditItem]) -> (Vec<String>, Vec<String>) {
+/// Splits non-passing audit items into `(drifted, unsupported)`.
+/// A sysctl key that the running kernel does not expose (`SYSCTL_KERNEL_MISSING`,
+/// e.g. `net.mptcp.enabled` without `CONFIG_MPTCP`) is excluded from `unsupported`
+/// so it does not keep recovery markers or idempotent `--auto-confirm` stuck forever.
+pub fn partition_unverified_audit_items(items: &[AuditItem]) -> (Vec<String>, Vec<String>) {
     let mut drifted = Vec::new();
     let mut unsupported = Vec::new();
     for item in items {
@@ -103,7 +108,11 @@ fn partition_unverified_audit_items(items: &[AuditItem]) -> (Vec<String>, Vec<St
         match item.status {
             AuditStatus::Pass => {}
             AuditStatus::Drift => drifted.push(label),
-            AuditStatus::Unsupported => unsupported.push(label),
+            AuditStatus::Unsupported => {
+                if !(item.subsystem == "sysctl" && item.actual == SYSCTL_KERNEL_MISSING) {
+                    unsupported.push(label);
+                }
+            }
         }
     }
     (drifted, unsupported)

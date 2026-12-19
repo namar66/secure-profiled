@@ -125,9 +125,13 @@ impl FakeHost {
             ("net.ipv4.conf.default.rp_filter", "1"),
             ("net.ipv4.conf.all.accept_redirects", "1"),
             ("net.ipv4.conf.default.accept_redirects", "1"),
+            ("net.ipv4.conf.all.secure_redirects", "1"),
+            ("net.ipv4.conf.default.secure_redirects", "1"),
             ("net.ipv6.conf.all.accept_redirects", "1"),
             ("net.ipv6.conf.default.accept_redirects", "1"),
             ("net.ipv4.tcp_syncookies", "1"),
+            ("net.ipv4.tcp_rfc1337", "0"),
+            ("net.mptcp.enabled", "1"),
             ("fs.protected_symlinks", "1"),
             ("fs.protected_hardlinks", "1"),
             ("fs.protected_fifos", "1"),
@@ -3383,4 +3387,92 @@ fn import_oscap_arf_parses_failed_rules_into_valid_profile() {
             .and_then(|v| v.as_bool()),
         Some(false)
     );
+}
+
+#[tokio::test]
+async fn resolved_extended_options_render_reset_dns_and_detect_shadowing() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let res_conf_dir = cfg.etc_root.join("systemd");
+    fs::create_dir_all(&res_conf_dir).unwrap();
+    fs::write(
+        res_conf_dir.join("resolved.conf"),
+        "[Resolve]\nDNS=8.8.8.8\nCache=yes\n",
+    )
+    .unwrap();
+
+    let prof_toml = r#"
+[meta]
+name = "resolved-ext-live"
+description = "Extended systemd-resolved options test"
+inherits = "base"
+
+[network.resolved]
+resolve_unicast_single_label = "no"
+cache = "no-negative"
+cache_from_localhost = "no"
+read_etc_hosts = "yes"
+dns_stub_listener = "no"
+dns = ["9.9.9.9#dns.quad9.net"]
+fallback_dns = []
+"#;
+    fs::write(
+        cfg.etc_profiles_dir.join("resolved-ext-live.toml"),
+        prof_toml,
+    )
+    .unwrap();
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+    let (prof, canon, sha) = build_loader(&cfg)
+        .load_resolved("resolved-ext-live")
+        .unwrap();
+    let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    let managed = fs::read_to_string(
+        cfg.etc_root
+            .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf"),
+    )
+    .unwrap();
+    assert!(managed.contains("ResolveUnicastSingleLabel=no\n"));
+    assert!(managed.contains("Cache=no-negative\n"));
+    assert!(managed.contains("CacheFromLocalhost=no\n"));
+    assert!(managed.contains("ReadEtcHosts=yes\n"));
+    assert!(managed.contains("DNSStubListener=no\n"));
+    assert!(managed.contains("DNS=\nDNS=9.9.9.9#dns.quad9.net\n"));
+    assert!(managed.contains("FallbackDNS=\n"));
+
+    let clean_audit = mgr.audit(&prof).await.unwrap();
+    assert_eq!(
+        clean_audit
+            .iter()
+            .filter(|i| i.status == AuditStatus::Drift)
+            .count(),
+        0
+    );
+    assert!(clean_audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "DNS"
+        && i.actual == "9.9.9.9#dns.quad9.net"
+        && i.status == AuditStatus::Pass));
+    assert!(clean_audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "FallbackDNS"
+        && i.actual.is_empty()
+        && i.status == AuditStatus::Pass));
+
+    let override_file = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/99-override.conf");
+    fs::write(
+        &override_file,
+        "[Resolve]\nResolveUnicastSingleLabel=yes\nDNS=1.1.1.1\n",
+    )
+    .unwrap();
+    let drifted_audit = mgr.audit(&prof).await.unwrap();
+    assert!(drifted_audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "ResolveUnicastSingleLabel"
+        && i.actual == "yes"
+        && i.status == AuditStatus::Drift));
+    assert!(drifted_audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "DNS"
+        && i.actual == "9.9.9.9#dns.quad9.net 1.1.1.1"
+        && i.status == AuditStatus::Drift));
 }

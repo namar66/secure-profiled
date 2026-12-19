@@ -124,7 +124,7 @@ capture_snapshot() {
 
     # 2. Kernel sysctls (security-relevant namespaces, sorted deterministically)
     if command -v sysctl >/dev/null 2>&1; then
-        sysctl -a 2>/dev/null             | grep -E '^(kernel|net\.ipv4|net\.ipv6|net\.core|fs\.protected_|fs\.suid_dumpable|vm\.max_map_count|vm\.mmap_min_addr|user\.max_user_namespaces)'             | LC_ALL=C sort > "${snap_dir}/sysctl.txt" || true
+        sysctl -a 2>/dev/null             | grep -E '^(kernel|net\.ipv4|net\.ipv6|net\.core|net\.mptcp\.|dev\.tty\.|crypto\.af_alg_restrict|abi\.vsyscall32|fs\.protected_|fs\.suid_dumpable|vm\.max_map_count|vm\.mmap_min_addr|vm\.mmap_rnd|vm\.unprivileged_userfaultfd|vm\.memfd_noexec|user\.max_)'             | LC_ALL=C sort > "${snap_dir}/sysctl.txt" || true
     fi
 
     # 3. Firewalld runtime & permanent state (if active)

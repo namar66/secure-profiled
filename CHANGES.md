@@ -2,6 +2,74 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.3.2-rc.1` (2026-12-19)
+
+- **P0 Supply-Chain & Hygiene Hardening (`scripts/`, `.github/`, `src/`, `desktop/`, `kde/`, `tests/`):**
+  - **Reproducible Builds (`scripts/bundle.py`, `scripts/build-rpm.sh`):** Stopped excluding `Cargo.lock` from bundles and RPM staging (`meson.build` already passes `--locked` automatically when `Cargo.lock` is present).
+  - **CI & Governance (`.github/workflows/ci.yml`, `deny.toml`, `SECURITY.md`):** Added GitHub Actions workflow (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `bash -n`, XML/JSON validation, `tests/test_kde_frontend.py`, plus `cargo-deny` and `rustsec/audit-check`), license/advisory policy (`deny.toml`), and private vulnerability disclosure policy (`SECURITY.md`).
+  - **HTTPS Cockpit Links (`desktop/io.github.namar66.SecureProfile1.desktop`, `kde/secure-profiled-kde`, `tests/test_kde_frontend.py`):** Switched remaining `http://localhost:9090/secure-profiled` launcher URLs to `https://` to match `secure-profile-notifier`.
+  - **Trusted Key Loading (`src/signing.rs`, `tests/regressions.rs`):** Hardened `load_trusted_keys()` to skip symlinked or group/world-writable (`mode & 0o022 != 0`) `trusted-keys.d` directories and `*.pub` files, with regression test `load_trusted_keys_rejects_symlinks_and_writable_keys`.
+  - **Absolute `chgrp` Lookup (`src/backends/mod.rs`):** Removed the bare `PATH` `"chgrp"` fallback in `atomic_write_synced_with_mode()`, invoking only `/usr/bin/chgrp` or `/bin/chgrp` and warning cleanly if neither exists.
+
+## `1.3.1` (2026-12-19)
+
+Stable release consolidating all features, baseline hardening updates, and multi-pass audit fixes from `1.3.1-rc.1` through `1.3.1-rc.3` (no functional changes since `1.3.1-rc.3`):
+
+- **Expanded `sysctl` Hardening Baseline & Allowlist (`profiles/base.toml`, `src/validation.rs`, `src/posture.rs`, `src/oscap.rs`, `scripts/live-system-diff.sh`):**
+  - Added baseline IPv4/MPTCP defaults inherited by all curated profiles: `net.ipv4.conf.all.secure_redirects = 0`, `net.ipv4.conf.default.secure_redirects = 0`, `net.ipv4.tcp_rfc1337 = 1`, and `net.mptcp.enabled = 0` *(compatibility note: applications or VPNs requiring Multipath TCP should override `"net.mptcp.enabled" = 1` in a derived child profile or `overrides.d` drop-in)*.
+  - Expanded `ALLOWED_SYSCTL_EXACT` with 24 additional Linux 7.3 hardening knobs (`net.mptcp.enabled`, `dev.tty.*`, `kernel.io_uring_*`, `vm.memfd_noexec`, `vm.mmap_rnd*`, `crypto.af_alg_restrict`, `abi.vsyscall32`, `user.max_*_namespaces`, etc.), explicitly blocked secret sysctl keys (`net.ipv4.tcp_fastopen_key`, `*.stable_secret`), and added a conservative monotonic guard for `vm.memfd_noexec` (`target > prev`).
+  - Fixed `net.ipv4.tcp_rfc1337` `risk_description` in `src/posture.rs` to describe the disabled state (`0`).
+- **Extended Opt-In `systemd-resolved` Schema & Validation (`src/profile.rs`, `src/backends/resolved.rs`, `src/validation.rs`):**
+  - Added 7 opt-in `[network.resolved]` settings (unset in curated profiles so existing scores and DNS providers stay unchanged): `resolve_unicast_single_label`, `cache`, `cache_from_localhost`, `read_etc_hosts`, `dns_stub_listener`, `dns`, and `fallback_dns`.
+  - Emits explicit empty resets (`DNS=`, `FallbackDNS=`) before list values, shares `read_config_hierarchy()` with `src/posture.rs`, audits drop-in shadowing for all 7 new settings, and restricts `parse_resolved_file()` strictly to `[Resolve]` sections.
+  - Strictly validates DNS lists (max 16 entries, IPv4/IPv6/`[IPv6]:port` parsing rejecting port `0`, unspecified/multicast/broadcast addresses including IPv4-mapped IPv6 forms such as `::ffff:0.0.0.0`, and RFC-style `#sni` hostnames). Note that interface-scoped IPv6 literals (`fe80::1%eth0`) are rejected by `std::net::IpAddr`, and `[checks].verify_dns_host` is recommended whenever setting `dns_stub_listener = "no"`.
+- **Audit, Repair, `--auto-confirm` & Durability Fixes (`src/backends/sysctl.rs`, `src/backends/mod.rs`, `src/repair.rs`, `src/bin/secureprofilectl.rs`):**
+  - Shared `SYSCTL_KERNEL_MISSING` (`"<not supported by kernel>"`) across `SysctlBackend::audit()` and exported `partition_unverified_audit_items()`, excluding only kernel-absent sysctls (e.g. `net.mptcp.enabled` without `CONFIG_MPTCP`) while keeping missing required units, unreadable sysctls, and unavailable `systemd-resolved` D-Bus properties blocking.
+  - Reused `partition_unverified_audit_items()` in both D-Bus and `--offline` `apply --auto-confirm` branches so unverified `Unsupported` controls are not treated as compliant.
+  - Propagated `File::open(parent)` and `dir_file.sync_all()` errors in `atomic_write_synced_with_mode()` instead of ignoring them with `.ok()`, preventing `confirm` from disarming the external rollback watchdog without confirmed directory durability.
+- **Formatting, Tests & Documentation:**
+  - Applied `cargo fmt` adjustments across `src/oscap.rs`, `tests/fake_host_scenarios.rs`, and `tests/regressions.rs`, and added unit/regression tests covering DNS literal rejection, `[Resolve]` section boundaries, `SYSCTL_KERNEL_MISSING` partitioning, and extended `resolved` drop-in shadowing.
+
+## `1.3.1-rc.3` (2026-12-19)
+
+- **RC.2 Multi-Audit Fixes & Formatting (`src/`, `tests/`, `README.md`):**
+  - **Missing Kernel Sysctl Handling (`src/backends/sysctl.rs`, `src/repair.rs`, `src/bin/secureprofilectl.rs`):**
+    - Shared `SYSCTL_KERNEL_MISSING` (`"<not supported by kernel>"`) between `SysctlBackend::audit()` and exported `partition_unverified_audit_items()`.
+    - Excluded only kernel-absent sysctls (e.g. `net.mptcp.enabled` on kernels built without `CONFIG_MPTCP`) from `unsupported` in `partition_unverified_audit_items()`, so `--fix-safe` dirty-marker cleanup, `--rebuild-state`, and idempotent `--auto-confirm` do not stay stuck forever while missing required units, unreadable sysctls, and unavailable `systemd-resolved` D-Bus properties still remain blocking.
+  - **Idempotent `--auto-confirm` Verification (`src/bin/secureprofilectl.rs`):**
+    - Updated both online (D-Bus) and `--offline` `apply --auto-confirm` paths to reuse `partition_unverified_audit_items()` instead of checking only `status != AuditStatus::Drift`, preventing unverified `Unsupported` checks from being treated as fully compliant (with a stderr note explaining why re-apply is proceeding).
+  - **`systemd-resolved` Section-Aware Parser (`src/backends/resolved.rs`):**
+    - Updated `ResolvedBackend::parse_resolved_file()` to track section headers and parse directives strictly inside `[Resolve]`, ignoring keys placed before `[Resolve]` or under other sections such as `[Other]`.
+  - **Durable Directory `fsync()` (`src/backends/mod.rs`):**
+    - Propagated `File::open(parent)` and `dir_file.sync_all()` errors with context in `atomic_write_synced_with_mode()` instead of ignoring them with `.ok()`, preventing `confirm` from disarming the external rollback watchdog if directory durability is not confirmed.
+  - **Stricter DNS Server Address Validation (`src/validation.rs`):**
+    - Rejected unspecified (`0.0.0.0`, `::`), multicast, and IPv4 broadcast addresses (including `:port` and IPv4-mapped IPv6 forms such as `::ffff:0.0.0.0`) in `validate_resolved_dns_list()`, and added `dns_address_tests`. Documented that interface-scoped IPv6 literals (`fe80::1%eth0`) are rejected by `std::net::IpAddr` and recommended setting `[checks].verify_dns_host` when using `dns_stub_listener = "no"`.
+  - **Formatting & Tests (`tests/fake_host_scenarios.rs`, `tests/regressions.rs`):**
+    - Applied both `rustfmt` adjustments from `cargo-fmt-1.3.1-rc2.txt`.
+    - Added regression tests `resolved_parser_respects_resolve_section_boundaries` and `partition_unverified_excludes_only_kernel_missing_sysctls`.
+  - **Compatibility Note (`profiles/base.toml`):**
+    - `net.mptcp.enabled = 0` remains enabled by default in `profiles/base.toml` (inherited by all curated profiles, including `desktop-gaming` and `cis-workstation-l1`). Applications or VPNs requiring Multipath TCP should set `"net.mptcp.enabled" = 1` in a derived child profile or `overrides.d` drop-in.
+
+## `1.3.1-rc.2` (2026-12-18)
+
+- **Extended `systemd-resolved` Schema, Drop-in Shadowing Audit & RC.1 Polish (`src/`, `tests/`):**
+  - Applied the single `rustfmt` adjustment reported by `cargo fmt --check` on `1.3.1-rc.1` (`src/oscap.rs:465`).
+  - Fixed `net.ipv4.tcp_rfc1337` `risk_description` in `src/posture.rs` to describe the risk when disabled (`0`) rather than the behavior when enabled (`1`).
+  - Extended `[network.resolved]` (`ResolvedConfig` in `src/profile.rs`) with 7 opt-in settings (left unset in curated profiles so existing scores and DNS providers remain untouched): `resolve_unicast_single_label`, `cache` (`yes` / `no` / `no-negative`), `cache_from_localhost`, `read_etc_hosts`, `dns_stub_listener` (`yes` / `no` / `udp` / `tcp`), `dns`, and `fallback_dns`.
+  - Added strict validation in `src/validation.rs` (canonical option values, max 16 DNS entries, IPv4/IPv6/`[IPv6]:port` parsing via `std::net` rejecting port `0`, and RFC-style `#sni` hostname checks).
+  - Updated `ResolvedBackend` (`src/backends/resolved.rs`) to emit empty reset assignments (`DNS=`, `FallbackDNS=`) before list values, share `read_config_hierarchy()` (with `;` comment and additive `DNS`/`FallbackDNS` handling) with `src/posture.rs`, and audit drop-in shadowing for all 7 new settings.
+  - Added `..ResolvedConfig::default()` in `src/advisor.rs` and added validation + drop-in shadowing tests in `tests/regressions.rs` and `tests/fake_host_scenarios.rs`.
+
+## `1.3.1-rc.1` (2026-12-18)
+
+- **Expanded `sysctl` Hardening Baseline & Allowlist (`profiles/base.toml`, `src/validation.rs`, `src/posture.rs`, `src/oscap.rs`, `scripts/live-system-diff.sh`, `tests/`):**
+  - Added baseline IPv4 and MPTCP hardening defaults to `profiles/base.toml` (inherited by all curated profiles) and `BASELINE_CONTROLS` in `src/posture.rs`: `net.ipv4.conf.all.secure_redirects = 0`, `net.ipv4.conf.default.secure_redirects = 0`, `net.ipv4.tcp_rfc1337 = 1`, and `net.mptcp.enabled = 0`.
+  - Expanded `ALLOWED_SYSCTL_EXACT` in `src/validation.rs` with 24 kernel/TTY/VM/crypto/ABI/MPTCP/namespace hardening knobs observed on Linux 7.3.9 (`net.mptcp.enabled`, `dev.tty.ldisc_autoload`, `dev.tty.legacy_tiocsti`, `kernel.io_uring_disabled`, `kernel.io_uring_group`, `kernel.split_lock_mitigate`, `kernel.ftrace_enabled`, `kernel.core_uses_pid`, `kernel.ctrl-alt-del`, `kernel.panic_on_oops`, `kernel.shm_rmid_forced`, `vm.unprivileged_userfaultfd`, `vm.memfd_noexec`, `vm.mmap_rnd_bits`, `vm.mmap_rnd_compat_bits`, `crypto.af_alg_restrict`, `abi.vsyscall32`, and `user.max_{cgroup,ipc,mnt,net,pid,time,uts}_namespaces`).
+  - Explicitly denied secret sysctl keys (`net.ipv4.tcp_fastopen_key`, `*.stable_secret`) in `validate_sysctl_key()`.
+  - Added a conservative monotonic guard for `vm.memfd_noexec` (`target > prev`) in `is_irreversible_sysctl()` so rollbacks skip lowering it at runtime instead of failing into `RECOVERY_REQUIRED`.
+  - Extended `src/oscap.rs` slug normalization/default rules and `scripts/live-system-diff.sh` `sysctl -a` capture regex for the new keys.
+  - Added the new `base.toml` defaults to `FakeHost::fedora_workstation()` (`tests/fake_host_scenarios.rs`) and extended allowlist/secret/irreversible regression checks (`tests/regressions.rs`).
+
 ## `1.3.0` (2026-12-18)
 
 Stable release consolidating all features and multi-pass audit hardening from `1.3.0-alpha.1` through `1.3.0-rc.7` (no functional changes since `1.3.0-rc.7`):

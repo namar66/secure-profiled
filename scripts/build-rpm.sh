@@ -131,7 +131,6 @@ tar -C "${REPO_DIR}" \
     --exclude='./redhat-linux-build' \
     --exclude='./vendor' \
     --exclude='./.cargo' \
-    --exclude='./Cargo.lock' \
     --exclude='*.swp' \
     --exclude='*.rs.bk' \
     -cf - . | tar -C "${STAGE_DIR}/${PKG_NAME}" -xf -

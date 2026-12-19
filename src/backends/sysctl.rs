@@ -11,6 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
+/// `actual` value reported when the running kernel does not expose a sysctl key at all.
+pub const SYSCTL_KERNEL_MISSING: &str = "<not supported by kernel>";
+
 pub struct SysctlBackend;
 
 const MANAGED_FILE: &str = "80-secure-profiled-managed.conf";
@@ -213,7 +216,7 @@ impl SubsystemBackend for SysctlBackend {
                         status: AuditStatus::Unsupported,
                         compliant: false,
                         expected,
-                        actual: "<not supported by kernel>".to_string(),
+                        actual: SYSCTL_KERNEL_MISSING.to_string(),
                         note: Some("Kernel does not expose this sysctl parameter".to_string()),
                     });
                 }

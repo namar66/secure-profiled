@@ -2,7 +2,7 @@
 
 use secure_profiled::backends::firewalld::FirewalldBackend;
 use secure_profiled::backends::SystemPaths;
-use secure_profiled::validation::{is_irreversible_sysctl, validate_sysctl_key};
+use secure_profiled::validation::{is_irreversible_sysctl, validate_profile, validate_sysctl_key};
 use secure_profiled::{build_loader, AppConfig};
 use std::collections::HashSet;
 use std::fs;
@@ -66,8 +66,21 @@ fn dangerous_kernel_sysctl_keys_are_rejected() {
     assert!(validate_sysctl_key("kernel.core_pattern").is_err());
     assert!(validate_sysctl_key("kernel.modprobe").is_err());
     assert!(validate_sysctl_key("kernel.poweroff_cmd").is_err());
+    assert!(validate_sysctl_key("net.ipv4.tcp_fastopen_key").is_err());
+    assert!(validate_sysctl_key("net.ipv6.conf.all.stable_secret").is_err());
+    assert!(validate_sysctl_key("fs.binfmt_misc.status").is_err());
     assert!(validate_sysctl_key("kernel.kptr_restrict").is_ok());
     assert!(validate_sysctl_key("kernel.yama.ptrace_scope").is_ok());
+    assert!(validate_sysctl_key("net.mptcp.enabled").is_ok());
+    assert!(validate_sysctl_key("dev.tty.ldisc_autoload").is_ok());
+    assert!(validate_sysctl_key("dev.tty.legacy_tiocsti").is_ok());
+    assert!(validate_sysctl_key("kernel.io_uring_disabled").is_ok());
+    assert!(validate_sysctl_key("vm.unprivileged_userfaultfd").is_ok());
+    assert!(validate_sysctl_key("vm.memfd_noexec").is_ok());
+    assert!(validate_sysctl_key("vm.mmap_rnd_bits").is_ok());
+    assert!(validate_sysctl_key("crypto.af_alg_restrict").is_ok());
+    assert!(validate_sysctl_key("abi.vsyscall32").is_ok());
+    assert!(validate_sysctl_key("user.max_net_namespaces").is_ok());
 }
 
 #[test]
@@ -106,6 +119,9 @@ fn irreversible_sysctl_table_matches_kernel_semantics() {
         "1"
     ));
     assert!(is_irreversible_sysctl("kernel.modules_disabled", "0", "1"));
+    assert!(is_irreversible_sysctl("vm.memfd_noexec", "0", "1"));
+    assert!(is_irreversible_sysctl("vm.memfd_noexec", "1", "2"));
+    assert!(!is_irreversible_sysctl("vm.memfd_noexec", "2", "1"));
 }
 
 #[test]
@@ -452,4 +468,203 @@ fn every_bundled_profile_loads() {
         "28672"
     );
     assert!(cnt_host.meta.check_secure_boot);
+}
+
+#[test]
+fn resolved_extended_options_and_dns_validation() {
+    let (_tmp, cfg) = env();
+    fs::create_dir_all(&cfg.etc_profiles_dir).unwrap();
+    let valid = r#"
+[meta]
+name = "resolved-ext-ok"
+description = "Valid extended systemd-resolved settings"
+
+[network.resolved]
+dnssec = "yes"
+dns_over_tls = "yes"
+llmnr = "no"
+multicast_dns = "no"
+resolve_unicast_single_label = "no"
+cache = "no-negative"
+cache_from_localhost = "no"
+read_etc_hosts = "yes"
+dns_stub_listener = "no"
+dns = ["9.9.9.9#dns.quad9.net", "149.112.112.112:853#dns.quad9.net", "2620:fe::fe#dns.quad9.net", "[2620:fe::9]:853#dns.quad9.net"]
+fallback_dns = []
+"#;
+    let parsed: secure_profiled::profile::Profile = toml::from_str(valid).unwrap();
+    assert!(validate_profile(&parsed).is_ok());
+
+    for bad_snippet in [
+        r#"resolve_unicast_single_label = "maybe""#,
+        r#"cache = "invalid""#,
+        r#"cache_from_localhost = "resolve""#,
+        r#"read_etc_hosts = "1""#,
+        r#"dns_stub_listener = "quic""#,
+        r#"dns = ["9.9.9.9:0"]"#,
+        r#"dns = ["9.9.9.9#"]"#,
+        r#"dns = ["9.9.9.9#a#b"]"#,
+        r#"dns = ["9.9.9.9#-bad.example"]"#,
+        r#"dns = ["9.9.9.9#bad..example"]"#,
+        r#"dns = ["9.9.9.9 1.1.1.1"]"#,
+        r#"dns = ["dns.quad9.net"]"#,
+        r#"fallback_dns = ["[::1]:0"]"#,
+    ] {
+        let bad_toml = format!(
+            "[meta]\nname = \"bad\"\ndescription = \"bad\"\n[network.resolved]\n{}\n",
+            bad_snippet
+        );
+        let p: secure_profiled::profile::Profile = toml::from_str(&bad_toml).unwrap();
+        assert!(
+            validate_profile(&p).is_err(),
+            "expected validation failure for {}",
+            bad_snippet
+        );
+    }
+
+    let mut too_many = parsed.clone();
+    too_many.network.resolved.dns = Some((1..=17).map(|i| format!("192.0.2.{}", i)).collect());
+    assert!(validate_profile(&too_many).is_err());
+}
+
+#[test]
+fn resolved_parser_respects_resolve_section_boundaries() {
+    use secure_profiled::backends::resolved::ResolvedBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let etc_root = tmp.path().join("etc");
+    let run_root = tmp.path().join("run");
+    let dropin_dir = etc_root.join("systemd/resolved.conf.d");
+    fs::create_dir_all(&dropin_dir).unwrap();
+    fs::write(
+        dropin_dir.join("50-sections.conf"),
+        concat!(
+            "DNSSEC=no\n",
+            "[Resolve]\n",
+            "DNSSEC=yes\n",
+            "DNS=9.9.9.9#dns.quad9.net\n",
+            "[Other]\n",
+            "DNSSEC=no\n",
+            "ResolveUnicastSingleLabel=yes\n",
+            "DNS=1.1.1.1\n",
+            "FallbackDNS=8.8.8.8\n",
+            "[Resolve]\n",
+            "ReadEtcHosts=yes\n",
+        ),
+    )
+    .unwrap();
+
+    let paths = SystemPaths::live(tmp.path().join("state"), run_root, etc_root, true);
+    let parsed = ResolvedBackend::read_config_hierarchy(&paths);
+    assert_eq!(parsed.get("DNSSEC").map(String::as_str), Some("yes"));
+    assert_eq!(
+        parsed.get("DNS").map(String::as_str),
+        Some("9.9.9.9#dns.quad9.net")
+    );
+    assert_eq!(parsed.get("ReadEtcHosts").map(String::as_str), Some("yes"));
+    assert!(!parsed.contains_key("ResolveUnicastSingleLabel"));
+    assert!(!parsed.contains_key("FallbackDNS"));
+}
+
+#[test]
+fn partition_unverified_excludes_only_kernel_missing_sysctls() {
+    use secure_profiled::backends::sysctl::SYSCTL_KERNEL_MISSING;
+    use secure_profiled::backends::{AuditItem, AuditStatus};
+    use secure_profiled::repair::partition_unverified_audit_items;
+
+    let items = vec![
+        AuditItem {
+            subsystem: "sysctl".to_string(),
+            key: "net.mptcp.enabled".to_string(),
+            expected: "0".to_string(),
+            actual: SYSCTL_KERNEL_MISSING.to_string(),
+            status: AuditStatus::Unsupported,
+            compliant: false,
+            note: None,
+        },
+        AuditItem {
+            subsystem: "sysctl".to_string(),
+            key: "net.core.bpf_jit_harden".to_string(),
+            expected: "2".to_string(),
+            actual: "<unreadable>".to_string(),
+            status: AuditStatus::Unsupported,
+            compliant: false,
+            note: None,
+        },
+        AuditItem {
+            subsystem: "resolved".to_string(),
+            key: "DNSSEC".to_string(),
+            expected: "yes".to_string(),
+            actual: "<unavailable via D-Bus>".to_string(),
+            status: AuditStatus::Unsupported,
+            compliant: false,
+            note: None,
+        },
+        AuditItem {
+            subsystem: "systemd-units".to_string(),
+            key: "nginx.service".to_string(),
+            expected: "unit installed and hardened".to_string(),
+            actual: "<not installed>".to_string(),
+            status: AuditStatus::Unsupported,
+            compliant: false,
+            note: None,
+        },
+        AuditItem {
+            subsystem: "sysctl".to_string(),
+            key: "kernel.kptr_restrict".to_string(),
+            expected: "2".to_string(),
+            actual: "1".to_string(),
+            status: AuditStatus::Drift,
+            compliant: false,
+            note: None,
+        },
+    ];
+
+    let (drifted, unsupported) = partition_unverified_audit_items(&items);
+    assert_eq!(drifted, vec!["sysctl:kernel.kptr_restrict"]);
+    assert_eq!(
+        unsupported,
+        vec![
+            "sysctl:net.core.bpf_jit_harden",
+            "resolved:DNSSEC",
+            "systemd-units:nginx.service",
+        ]
+    );
+}
+
+#[test]
+fn load_trusted_keys_rejects_symlinks_and_writable_keys() {
+    use secure_profiled::signing::{generate_keypair, load_trusted_keys};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = TempDir::new().unwrap();
+    let keys_dir = tmp.path().join("trusted-keys.d");
+    fs::create_dir_all(&keys_dir).unwrap();
+    fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let priv_ok = tmp.path().join("ok.key");
+    let pub_ok = keys_dir.join("ok.pub");
+    let fp_ok = generate_keypair(&priv_ok, &pub_ok).unwrap();
+
+    // Group/world-writable public key must be skipped
+    let priv_bad = tmp.path().join("bad.key");
+    let pub_bad = keys_dir.join("bad.pub");
+    generate_keypair(&priv_bad, &pub_bad).unwrap();
+    fs::set_permissions(&pub_bad, fs::Permissions::from_mode(0o666)).unwrap();
+
+    // Symlinked public key must be skipped
+    let priv_sym = tmp.path().join("sym.key");
+    let pub_sym_target = tmp.path().join("sym-target.pub");
+    generate_keypair(&priv_sym, &pub_sym_target).unwrap();
+    let pub_sym = keys_dir.join("sym.pub");
+    symlink(&pub_sym_target, &pub_sym).unwrap();
+
+    let loaded = load_trusted_keys(&[keys_dir.clone()]).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].key_id, fp_ok);
+
+    // Group/world-writable directory itself must be skipped
+    fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let loaded_unsafe_dir = load_trusted_keys(&[keys_dir]).unwrap();
+    assert!(loaded_unsafe_dir.is_empty());
 }

@@ -98,6 +98,20 @@ pub struct ResolvedConfig {
     pub llmnr: Option<String>,
     #[serde(default)]
     pub multicast_dns: Option<String>,
+    #[serde(default)]
+    pub resolve_unicast_single_label: Option<String>,
+    #[serde(default)]
+    pub cache: Option<String>,
+    #[serde(default)]
+    pub cache_from_localhost: Option<String>,
+    #[serde(default)]
+    pub read_etc_hosts: Option<String>,
+    #[serde(default)]
+    pub dns_stub_listener: Option<String>,
+    #[serde(default)]
+    pub dns: Option<Vec<String>>,
+    #[serde(default)]
+    pub fallback_dns: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

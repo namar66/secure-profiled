@@ -60,7 +60,7 @@ class TestKdeFrontend(unittest.TestCase):
         self.assertEqual(mock_run.call_count, 2)
         self.assertEqual(mock_run.call_args_list[1].args[0][0], "kdialog")
         mock_popen.assert_called_once_with(
-            ["xdg-open", "http://localhost:9090/secure-profiled"]
+            ["xdg-open", "https://localhost:9090/secure-profiled"]
         )
 
     def test_suggest_custom_profile_name_avoids_overwriting_active_and_existing(self):
