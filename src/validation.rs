@@ -205,6 +205,7 @@ fn validate_critical_units_guard(profile: &Profile) -> Result<()> {
         .hardening
         .targets
         .iter()
+        .chain(profile.services.hardening.optional_targets.iter())
         .chain(profile.services.overrides.keys())
     {
         if is_protected_system_unit(unit) {
@@ -477,8 +478,26 @@ pub fn validate_sysctl_key(key: &str) -> Result<()> {
     {
         bail!("Invalid characters in sysctl key '{}'", key);
     }
-    if key == "net.ipv4.tcp_fastopen_key" || key.ends_with(".stable_secret") {
-        bail!("Secret sysctl key '{}' is not allowed in profiles", key);
+    if matches!(
+        key,
+        "net.ipv4.tcp_fastopen_key"
+            | "net.ipv6.conf.all.stable_secret"
+            | "net.ipv6.conf.default.stable_secret"
+            | "kernel.core_pattern"
+            | "kernel.core_pipe_limit"
+            | "kernel.modprobe"
+            | "kernel.hotplug"
+            | "kernel.poweroff_cmd"
+            | "kernel.random.boot_id"
+            | "kernel.random.uuid"
+            | "kernel.random.entropy_avail"
+    ) || key.ends_with(".stable_secret")
+        || key.ends_with(".secret")
+    {
+        bail!(
+            "Secret or unsafe execution sysctl key '{}' is not allowed in profiles",
+            key
+        );
     }
     let allowed = ALLOWED_SYSCTL_EXACT.contains(&key)
         || ALLOWED_SYSCTL_PREFIXES

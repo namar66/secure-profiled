@@ -5,9 +5,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use tracing::warn;
+use tracing::{info, warn};
 
 const MAX_AUDIT_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+const MAX_AUDIT_LOG_BACKUPS: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditActor {
@@ -91,7 +92,11 @@ impl AuditLogger {
     }
 
     pub fn backup_log_path(&self) -> PathBuf {
-        self.state_dir.join("audit.jsonl.1")
+        self.backup_log_path_n(1)
+    }
+
+    pub fn backup_log_path_n(&self, index: usize) -> PathBuf {
+        self.state_dir.join(format!("audit.jsonl.{}", index))
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -142,7 +147,14 @@ impl AuditLogger {
         let path = self.log_path();
         if let Ok(meta) = fs::metadata(&path) {
             if meta.len() >= MAX_AUDIT_LOG_BYTES {
-                let bak = self.backup_log_path();
+                for idx in (1..MAX_AUDIT_LOG_BACKUPS).rev() {
+                    let src = self.backup_log_path_n(idx);
+                    if src.exists() {
+                        let dst = self.backup_log_path_n(idx + 1);
+                        fs::rename(&src, &dst).ok();
+                    }
+                }
+                let bak = self.backup_log_path_n(1);
                 fs::rename(&path, &bak).ok();
             }
         }
@@ -170,6 +182,18 @@ impl AuditLogger {
             .with_context(|| format!("Failed opening audit journal {}", path.display()))?;
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
+        info!(
+            target: "secure_profiled::audit",
+            action = ?entry.action,
+            profile = ?entry.profile,
+            outcome = ?entry.outcome,
+            uid = entry.uid,
+            user = ?entry.user,
+            source = ?entry.source,
+            tx = ?entry.transaction_id.as_deref().unwrap_or(""),
+            detail = ?entry.detail.as_deref().unwrap_or(""),
+            "audit event"
+        );
         Ok(())
     }
 
@@ -177,7 +201,12 @@ impl AuditLogger {
         let _lock = self.acquire_audit_lock()?;
         let cutoff = since_secs.map(|s| now_epoch_secs().saturating_sub(s));
         let mut entries = Vec::new();
-        for path in [self.backup_log_path(), self.log_path()] {
+        let mut paths: Vec<PathBuf> = (1..=MAX_AUDIT_LOG_BACKUPS)
+            .rev()
+            .map(|idx| self.backup_log_path_n(idx))
+            .collect();
+        paths.push(self.log_path());
+        for path in paths {
             if !path.exists() {
                 continue;
             }

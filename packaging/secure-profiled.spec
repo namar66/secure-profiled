@@ -3,8 +3,8 @@
 %endif
 
 Name:           secure-profiled
-Version:        1.3.2
-Release:        1%{?dist}
+Version:        1.4.0
+Release:        0.12.rc5%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -154,6 +154,96 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.12.rc5
+- Fix UMask regression preventing unprivileged systemd-resolve from
+  reading managed resolved.conf.d drop-ins (switch secure-profiled.service
+  to UMask=0022 and write resolved drop-ins with explicit 0644 / 0755
+  directory permissions in src/backends/resolved.rs).
+- Apply 3 rustfmt adjustments in src/bin/secureprofilectl.rs.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.11.rc4
+- Restore full systemd sandboxing in secure-profiled.service (After=,
+  StateDirectory/RuntimeDirectory, PrivateDevices, ProtectKernelLogs,
+  ProtectHostname, RestrictNamespaces, MemoryDenyWriteExecute,
+  SystemCallFilter=@system-service, AF_UNIX/AF_INET/AF_INET6, drop
+  /proc from ReadWritePaths) and add /run/secure-profiled to tmpfiles.
+- Replace string-based JSON redaction in support-bundle --redact with
+  recursive serde_json::Value redaction; resolve system binaries from
+  /usr/bin and /bin without PATH; check symlinked ancestor directories;
+  document best-effort review note.
+- Use Debug (?) formatting in audit_log.rs journald mirror to prevent
+  log injection.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.10.rc3
+- Fix escaped string quotes in redact_json_user_field() and its unit
+  test in src/bin/secureprofilectl.rs.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.9.rc2
+- RC.1 code audit fixes (security, concurrency, parser, and redaction):
+  - Extend validate_critical_units_guard() to cover optional_targets.
+  - Serialize live SuggestWizardProfile(probe_units=true) and
+    ApplyProfile() profile loading under mutation_lock; release
+    last_drift_fingerprint lock before I/O and invalidate read caches
+    on drift, keygen, sign, and failed confirm/rollback.
+  - Harden quick-xml parser in src/oscap.rs against nested <result>
+    elements, eliminate double-parsing, and bound file reads against
+    FIFOs/special files.
+  - Improve support-bundle --redact for IPv6 %zone suffixes, FQDN +
+    short hostnames, JSON key preservation, and LDAP/SSSD JSON users.
+  - Route probe_selinux() in src/capabilities.rs through
+    SystemOps::selinux_enforce() and fix quoting/newlines in
+    scripts/e2e-resolved-rollback.sh.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.8.rc1
+- Promote to 1.4.0-rc.1 consolidating all alpha.1-alpha.7 changes.
+- Fix clippy::collapsible_match in src/oscap.rs (quick-xml parser).
+- Include updated Cargo.lock with quick-xml 0.37.5 synced to 1.4.0-rc.1.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.7.alpha7
+- Replace manual XML parser in src/oscap.rs with `quick-xml = "0.37"`.
+- Remove unused `std::fs` and `std::path::Path` imports in src/posture.rs.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.6.alpha6
+- Abstract SELinux enforce reads behind SystemOps::selinux_enforce() and
+  stub it to "1" on FakeHost so tests are deterministic regardless of
+  the host's setenforce state.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.5.alpha5
+- Expand sysctl denylist in src/validation.rs (core_pattern, core_pipe_limit,
+  modprobe, hotplug, poweroff_cmd, random.{boot_id,uuid,entropy_avail}, and
+  *.secret).
+- Finalize systemd/secure-profiled.service with CAP_SYS_PTRACE,
+  CAP_SYS_RESOURCE, and /proc in ReadWritePaths (verified on Fedora 45 VM).
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.4.alpha4
+- Add systemd/secure-profiled.service with conservative
+  CapabilityBoundingSet (CAP_SYS_ADMIN, CAP_NET_ADMIN, CAP_DAC_OVERRIDE,
+  CAP_CHOWN, CAP_FOWNER, CAP_SETGID, CAP_AUDIT_WRITE) and sandboxing.
+- Fix string values ("yes"/"no") for [network.resolved] options in
+  scripts/e2e-resolved-rollback.sh.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.3.alpha3
+- Add `scripts/e2e-resolved-rollback.sh` live VM E2E test for extended
+  [network.resolved] options (dns_stub_listener="no" + verify_dns_host
+  automatic rollback verification).
+- Apply alpha.2 rustfmt and clippy fixes in src/bin/secureprofilectl.rs.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.2.alpha2
+- Add `support-bundle --redact` to mask usernames, /home paths,
+  hostname, non-loopback IPv4/IPv6 addresses, via_sudo_uid, and
+  sensitive journal/warning lines (zero new dependencies).
+- Fix escaped quotes in `tests/regressions.rs`
+  (`audit_logger_reads_multi_rotated_backups_oldest_first`).
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.1.alpha1
+- P1 hardening & maintainability updates:
+  - Add 10s TTL cache for D-Bus GetCapabilities() and GetPosture() with
+    invalidation on apply/confirm/rollback/save_custom_profile/drift_cleared.
+  - Split fine-grained Polkit actions (.audit and .wizard) from .read/.sign.
+  - Retain 5 rotated audit.jsonl backups (audit.jsonl.1..5) and emit
+    structured tracing::info! events (target: secure_profiled::audit).
+  - Sync Cargo.lock to 1.4.0-alpha.1 and document multi-user Polkit rules.
+
 * Sat Dec 19 2026 Martin (namar66) - 1.3.2-1
 - Release 1.3.2 (P0 supply-chain & hygiene hardening: committed Cargo.lock,
   GitHub Actions CI, deny.toml, .cargo/audit.toml, SECURITY.md, HTTPS

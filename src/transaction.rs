@@ -432,37 +432,34 @@ impl TransactionManager {
             all.extend(backend.audit(profile, &self.paths).await?);
         }
         if profile.meta.check_selinux_enforcing {
-            let enforce_path = Path::new("/sys/fs/selinux/enforce");
-            if enforce_path.exists() {
-                match fs::read_to_string(enforce_path) {
-                    Ok(val) => {
-                        let actual = val.trim().to_string();
-                        let ok = actual == "1";
-                        all.push(AuditItem {
-                            subsystem: "selinux-passive".to_string(),
-                            key: "enforce".to_string(),
-                            status: if ok {
-                                AuditStatus::Pass
-                            } else {
-                                AuditStatus::Drift
-                            },
-                            compliant: ok,
-                            expected: "1".to_string(),
-                            actual,
-                            note: Some("Read-only check requested by profile".to_string()),
-                        });
-                    }
-                    Err(e) => {
-                        all.push(AuditItem {
-                            subsystem: "selinux-passive".to_string(),
-                            key: "enforce".to_string(),
-                            status: AuditStatus::Unsupported,
-                            compliant: false,
-                            expected: "1".to_string(),
-                            actual: "<unreadable>".to_string(),
-                            note: Some(format!("Failed reading /sys/fs/selinux/enforce: {}", e)),
-                        });
-                    }
+            match self.paths.ops.selinux_enforce() {
+                Ok(Some(actual)) => {
+                    let ok = actual == "1";
+                    all.push(AuditItem {
+                        subsystem: "selinux-passive".to_string(),
+                        key: "enforce".to_string(),
+                        status: if ok {
+                            AuditStatus::Pass
+                        } else {
+                            AuditStatus::Drift
+                        },
+                        compliant: ok,
+                        expected: "1".to_string(),
+                        actual,
+                        note: Some("Read-only check requested by profile".to_string()),
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    all.push(AuditItem {
+                        subsystem: "selinux-passive".to_string(),
+                        key: "enforce".to_string(),
+                        status: AuditStatus::Unsupported,
+                        compliant: false,
+                        expected: "1".to_string(),
+                        actual: "<unreadable>".to_string(),
+                        note: Some(format!("Failed reading /sys/fs/selinux/enforce: {}", e)),
+                    });
                 }
             }
         }

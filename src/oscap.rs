@@ -5,6 +5,8 @@ use crate::profile::{
 use crate::validation::{validate_profile, ALLOWED_SYSCTL_EXACT};
 use crate::{build_loader, AppConfig};
 use anyhow::{bail, Context, Result};
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::reader::Reader;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -54,275 +56,143 @@ pub struct OscapImportReport {
     pub rendered_profile_toml: String,
 }
 
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
-            if !entity.is_empty() && entity.len() <= 16 && !entity.contains('&') {
-                let decoded_char = match entity {
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "amp" => Some('&'),
-                    e if e.starts_with("#x") || e.starts_with("#X") => {
-                        u32::from_str_radix(&e[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
-                    _ => None,
-                };
-                if let Some(ch) = decoded_char {
-                    out.push(ch);
-                    rest = &after[semi + 1..];
-                    continue;
-                }
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Finds the closing `>` of an XML tag starting at `tag_start` (`<`), respecting quoted attribute values.
-fn find_tag_end(xml: &str, tag_start: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (offset, &b) in xml.as_bytes()[tag_start + 1..].iter().enumerate() {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(tag_start + 1 + offset),
-            None => {}
-        }
-    }
-    None
-}
-
-fn extract_xml_attr(tag_header: &str, attr_name: &str) -> Option<String> {
-    let bytes = tag_header.as_bytes();
-    for quote in ['"', '\''] {
-        let needle = format!("{}={}", attr_name, quote);
-        let mut search_from = 0usize;
-        while let Some(rel) = tag_header[search_from..].find(&needle) {
-            let pos = search_from + rel;
-            let boundary_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
-            if boundary_ok {
-                let start = pos + needle.len();
-                if let Some(end_rel) = tag_header[start..].find(quote) {
-                    return Some(decode_xml_entities(&tag_header[start..start + end_rel]));
-                }
-            }
-            search_from = pos + 1;
-        }
-    }
-    None
-}
-
-fn find_closing_tag(xml: &str, from_pos: usize, tag_local: &str) -> Option<(usize, usize)> {
-    let mut cursor = from_pos;
-    while let Some(lt_rel) = xml[cursor..].find('<') {
-        let lt = cursor + lt_rel;
-        if xml[lt..].starts_with("<![CDATA[") {
-            let end_cdata = xml[lt + 9..].find("]]>")?;
-            cursor = lt + 9 + end_cdata + 3;
-            continue;
-        }
-        if xml[lt..].starts_with("<!--") {
-            let end_comment = xml[lt + 4..].find("-->")?;
-            cursor = lt + 4 + end_comment + 3;
-            continue;
-        }
-        let gt = find_tag_end(xml, lt)?;
-        if !xml[lt..].starts_with("</") {
-            cursor = gt + 1;
-            continue;
-        }
-        let close_inner = xml[lt + 2..gt].trim();
-        let local = close_inner.rsplit(':').next().unwrap_or(close_inner);
-        if local == tag_local {
-            return Some((lt, gt + 1));
-        }
-        cursor = gt + 1;
-    }
-    None
-}
-
-fn extract_child_element_text(fragment: &str, child_local: &str) -> Option<String> {
-    let mut cursor = 0usize;
-    while let Some(lt_rel) = fragment[cursor..].find('<') {
-        let lt = cursor + lt_rel;
-        if fragment[lt..].starts_with("<![CDATA[") {
-            let end_cdata = fragment[lt + 9..].find("]]>")?;
-            cursor = lt + 9 + end_cdata + 3;
-            continue;
-        }
-        if fragment[lt..].starts_with("<!--") {
-            let end_comment = fragment[lt + 4..].find("-->")?;
-            cursor = lt + 4 + end_comment + 3;
-            continue;
-        }
-        let gt = find_tag_end(fragment, lt)?;
-        if fragment[lt..].starts_with("</")
-            || fragment[lt..].starts_with("<?")
-            || fragment[lt..].starts_with("<!")
-        {
-            cursor = gt + 1;
-            continue;
-        }
-        let tag_inner = fragment[lt + 1..gt].trim();
-        let self_closing = tag_inner.ends_with('/');
-        let header = tag_inner.trim_end_matches('/');
-        let raw_name = header.split_whitespace().next().unwrap_or("");
-        let local = raw_name.rsplit(':').next().unwrap_or(raw_name);
-        if local == child_local {
-            if self_closing {
-                return Some(String::new());
-            }
-            let content_start = gt + 1;
-            let (content_end, _) = find_closing_tag(fragment, content_start, child_local)?;
-            return Some(decode_xml_entities(
-                fragment[content_start..content_end].trim(),
-            ));
-        }
-        cursor = gt + 1;
-    }
-    None
-}
-
 #[derive(Debug, Clone)]
 struct ParsedTestResultBlock {
     id: Option<String>,
     results: Vec<OscapRuleResult>,
 }
 
-fn parse_rule_results_in_slice(xml: &str) -> Result<Vec<OscapRuleResult>> {
-    let mut results = Vec::new();
-    let mut cursor = 0usize;
+fn attr_value(e: &BytesStart<'_>, name: &[u8]) -> Result<Option<String>> {
+    for attr_res in e.attributes() {
+        let attr = attr_res.with_context(|| "Malformed XML attribute in OpenSCAP report")?;
+        if attr.key.as_ref() == name {
+            let val = attr
+                .unescape_value()
+                .with_context(|| "Failed decoding XML attribute value in OpenSCAP report")?;
+            return Ok(Some(val.into_owned()));
+        }
+    }
+    Ok(None)
+}
 
-    while let Some(lt_rel) = xml[cursor..].find('<') {
-        let lt = cursor + lt_rel;
-        if xml[lt..].starts_with("<![CDATA[") {
-            if let Some(end_cdata) = xml[lt + 9..].find("]]>") {
-                cursor = lt + 9 + end_cdata + 3;
-                continue;
-            } else {
-                bail!("Unclosed CDATA section in OpenSCAP report");
-            }
-        }
-        if xml[lt..].starts_with("<!--") {
-            if let Some(end_c) = xml[lt + 4..].find("-->") {
-                cursor = lt + 4 + end_c + 3;
-                continue;
-            } else {
-                bail!("Malformed XML comment in OpenSCAP report");
-            }
-        }
-        let Some(gt) = find_tag_end(xml, lt) else {
-            bail!("Malformed unclosed XML tag in OpenSCAP report");
-        };
-        if xml[lt..].starts_with("</") || xml[lt..].starts_with("<?") || xml[lt..].starts_with("<!")
+fn parse_oscap_xml_internal(
+    xml: &str,
+) -> Result<(Vec<ParsedTestResultBlock>, Vec<OscapRuleResult>)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut blocks: Vec<ParsedTestResultBlock> = Vec::new();
+    let mut orphan_results: Vec<OscapRuleResult> = Vec::new();
+
+    let mut in_test_result = false;
+    let mut current_tr_id: Option<String> = None;
+    let mut current_tr_results: Vec<OscapRuleResult> = Vec::new();
+
+    let mut rule_result_depth: usize = 0;
+    let mut current_rule_idref = String::new();
+    let mut current_rule_result: Option<String> = None;
+
+    let mut in_result_tag = false;
+    let mut current_result_text = String::new();
+
+    loop {
+        match reader
+            .read_event()
+            .with_context(|| "Malformed XML in OpenSCAP report")?
         {
-            cursor = gt + 1;
-            continue;
-        }
-
-        let tag_inner = xml[lt + 1..gt].trim();
-        let self_closing = tag_inner.ends_with('/');
-        let header = tag_inner.trim_end_matches('/');
-        let raw_name = header.split_whitespace().next().unwrap_or("");
-        let local_name = raw_name.rsplit(':').next().unwrap_or(raw_name);
-
-        if local_name == "rule-result" {
-            let idref = extract_xml_attr(header, "idref").unwrap_or_default();
-            if self_closing {
-                cursor = gt + 1;
-                continue;
+            Event::Start(e) => {
+                if rule_result_depth > 0 {
+                    if rule_result_depth == 1 && e.local_name().as_ref() == b"result" {
+                        in_result_tag = true;
+                        current_result_text.clear();
+                    }
+                    rule_result_depth += 1;
+                } else {
+                    match e.local_name().as_ref() {
+                        b"TestResult" => {
+                            in_test_result = true;
+                            current_tr_id = attr_value(&e, b"id")?;
+                            current_tr_results.clear();
+                        }
+                        b"rule-result" => {
+                            rule_result_depth = 1;
+                            current_rule_idref = attr_value(&e, b"idref")?.unwrap_or_default();
+                            current_rule_result = None;
+                        }
+                        _ => {}
+                    }
+                }
             }
-            let body_start = gt + 1;
-            let Some((body_end, after_close)) = find_closing_tag(xml, body_start, "rule-result")
-            else {
-                bail!(
-                    "Unclosed <rule-result> element for idref '{}' in OpenSCAP report",
-                    idref
-                );
-            };
-            let body = &xml[body_start..body_end];
-            if !idref.is_empty() {
-                if let Some(res_val) = extract_child_element_text(body, "result") {
-                    results.push(OscapRuleResult {
-                        rule_id: idref,
-                        result: res_val.to_ascii_lowercase(),
+            Event::Empty(e) => match e.local_name().as_ref() {
+                b"result" if rule_result_depth == 1 && current_rule_result.is_none() => {
+                    current_rule_result = Some(String::new());
+                }
+                _ => {}
+            },
+            Event::Text(e) if in_result_tag && rule_result_depth == 2 => {
+                let text = e
+                    .unescape()
+                    .with_context(|| "Failed decoding XML text entity in OpenSCAP report")?;
+                current_result_text.push_str(&text);
+            }
+            Event::CData(e) if in_result_tag && rule_result_depth == 2 => {
+                let text = std::str::from_utf8(e.as_ref())
+                    .with_context(|| "Invalid UTF-8 in CDATA section of OpenSCAP report")?;
+                current_result_text.push_str(text);
+            }
+            Event::End(e) => {
+                if rule_result_depth > 0 {
+                    rule_result_depth -= 1;
+                    if in_result_tag
+                        && rule_result_depth == 1
+                        && e.local_name().as_ref() == b"result"
+                    {
+                        in_result_tag = false;
+                        if current_rule_result.is_none() {
+                            current_rule_result = Some(current_result_text.trim().to_string());
+                        }
+                        current_result_text.clear();
+                    } else if rule_result_depth == 0 {
+                        if !current_rule_idref.is_empty() {
+                            if let Some(res_val) = current_rule_result.take() {
+                                let item = OscapRuleResult {
+                                    rule_id: std::mem::take(&mut current_rule_idref),
+                                    result: res_val.to_ascii_lowercase(),
+                                };
+                                if in_test_result {
+                                    current_tr_results.push(item);
+                                } else {
+                                    orphan_results.push(item);
+                                }
+                            }
+                        }
+                        current_rule_idref.clear();
+                        current_rule_result = None;
+                    }
+                } else if in_test_result && e.local_name().as_ref() == b"TestResult" {
+                    in_test_result = false;
+                    blocks.push(ParsedTestResultBlock {
+                        id: current_tr_id.take(),
+                        results: std::mem::take(&mut current_tr_results),
                     });
                 }
             }
-            cursor = after_close;
-        } else {
-            cursor = gt + 1;
+            Event::Eof => break,
+            _ => {}
         }
     }
 
-    Ok(results)
-}
-
-fn parse_test_result_blocks(xml: &str) -> Result<Vec<ParsedTestResultBlock>> {
-    let mut blocks = Vec::new();
-    let mut cursor = 0usize;
-
-    while let Some(lt_rel) = xml[cursor..].find('<') {
-        let lt = cursor + lt_rel;
-        if xml[lt..].starts_with("<![CDATA[") {
-            let Some(end_cdata) = xml[lt + 9..].find("]]>") else {
-                bail!("Unclosed CDATA section in OpenSCAP report");
-            };
-            cursor = lt + 9 + end_cdata + 3;
-            continue;
-        }
-        if xml[lt..].starts_with("<!--") {
-            let Some(end_c) = xml[lt + 4..].find("-->") else {
-                bail!("Malformed XML comment in OpenSCAP report");
-            };
-            cursor = lt + 4 + end_c + 3;
-            continue;
-        }
-        let Some(gt) = find_tag_end(xml, lt) else {
-            bail!("Malformed unclosed XML tag in OpenSCAP report");
-        };
-        if xml[lt..].starts_with("</") || xml[lt..].starts_with("<?") || xml[lt..].starts_with("<!")
-        {
-            cursor = gt + 1;
-            continue;
-        }
-
-        let tag_inner = xml[lt + 1..gt].trim();
-        let self_closing = tag_inner.ends_with('/');
-        let header = tag_inner.trim_end_matches('/');
-        let raw_name = header.split_whitespace().next().unwrap_or("");
-        let local_name = raw_name.rsplit(':').next().unwrap_or(raw_name);
-
-        if local_name == "TestResult" && !self_closing {
-            let tr_id = extract_xml_attr(header, "id");
-            let body_start = gt + 1;
-            let Some((body_end, after_close)) = find_closing_tag(xml, body_start, "TestResult")
-            else {
-                bail!("Unclosed <TestResult> element in OpenSCAP report");
-            };
-            let results = parse_rule_results_in_slice(&xml[body_start..body_end])?;
-            blocks.push(ParsedTestResultBlock { id: tr_id, results });
-            cursor = after_close;
-        } else {
-            cursor = gt + 1;
-        }
+    if rule_result_depth > 0 {
+        bail!(
+            "Unclosed <rule-result> element for idref '{}' in OpenSCAP report",
+            current_rule_idref
+        );
+    }
+    if in_test_result {
+        bail!("Unclosed <TestResult> element in OpenSCAP report");
     }
 
-    Ok(blocks)
+    Ok((blocks, orphan_results))
 }
 
 /// Parses `<rule-result>` / `<xccdf:rule-result>` entries from an OpenSCAP ARF or XCCDF results XML document.
@@ -334,11 +204,11 @@ pub fn parse_oscap_xml_results(xml: &str) -> Result<Vec<OscapRuleResult>> {
             MAX_OSCAP_XML_BYTES
         );
     }
-    let blocks = parse_test_result_blocks(xml)?;
+    let (blocks, orphans) = parse_oscap_xml_internal(xml)?;
     let results = if let Some(last_block) = blocks.into_iter().last() {
         last_block.results
     } else {
-        parse_rule_results_in_slice(xml)?
+        orphans
     };
 
     if results.is_empty() {
@@ -579,8 +449,19 @@ pub fn import_oscap_arf_file(
     arf_path: &Path,
     opts: &OscapImportOptions,
 ) -> Result<OscapImportReport> {
-    let meta = fs::metadata(arf_path)
+    use std::io::Read;
+
+    let file = fs::File::open(arf_path)
+        .with_context(|| format!("Failed opening OpenSCAP report {}", arf_path.display()))?;
+    let meta = file
+        .metadata()
         .with_context(|| format!("Failed inspecting OpenSCAP report {}", arf_path.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "OpenSCAP report {} must be a regular file",
+            arf_path.display()
+        );
+    }
     if meta.len() > MAX_OSCAP_XML_BYTES as u64 {
         bail!(
             "OpenSCAP report {} ({} bytes) exceeds maximum allowed size ({} MiB)",
@@ -589,8 +470,19 @@ pub fn import_oscap_arf_file(
             MAX_OSCAP_XML_BYTES / (1024 * 1024)
         );
     }
-    let raw_xml = fs::read_to_string(arf_path)
+    let mut buf = Vec::new();
+    file.take((MAX_OSCAP_XML_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
         .with_context(|| format!("Failed reading OpenSCAP report {}", arf_path.display()))?;
+    if buf.len() > MAX_OSCAP_XML_BYTES {
+        bail!(
+            "OpenSCAP report {} exceeds maximum allowed size ({} MiB)",
+            arf_path.display(),
+            MAX_OSCAP_XML_BYTES / (1024 * 1024)
+        );
+    }
+    let raw_xml = String::from_utf8(buf)
+        .with_context(|| format!("OpenSCAP report {} is not valid UTF-8", arf_path.display()))?;
     import_oscap_arf_str(cfg, &arf_path.display().to_string(), &raw_xml, opts)
 }
 
@@ -612,10 +504,10 @@ pub fn import_oscap_arf_str(
         crate::profile::ProfileLoader::validate_profile_name(parent)?;
     }
 
-    let blocks = parse_test_result_blocks(raw_xml)?;
+    let (blocks, orphans) = parse_oscap_xml_internal(raw_xml)?;
     let mut warnings = Vec::new();
     let all_results = if blocks.is_empty() {
-        parse_rule_results_in_slice(raw_xml)?
+        orphans
     } else if let Some(ref wanted_id) = opts.test_result_id {
         blocks
             .into_iter()

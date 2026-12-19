@@ -2,6 +2,120 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.4.0-rc.5` (2026-12-19)
+
+- **`systemd-resolved` Drop-in Permissions Fix (`systemd/secure-profiled.service`, `src/backends/resolved.rs`, `tests/fake_host_scenarios.rs`):**
+  - Switched `systemd/secure-profiled.service` from `UMask=0027` to `UMask=0022` so managed drop-ins in `/etc/systemd/resolved.conf.d` (and `/run/systemd/resolved.conf.d`) are readable by the unprivileged `systemd-resolve` daemon user (`UMask=0027` caused `0640 root:root` drop-ins to fail with `Permission denied` on `systemd-resolved` reload/restart; sensitive files still enforce `0700`/`0600`/`facts_mode` explicitly).
+  - Hardened `ResolvedBackend::write_dropin()` to explicitly write drop-ins with mode `0644` (`atomic_write_synced_with_mode`) and ensure `resolved.conf.d` has mode `0755`, self-healing existing `0640`/`0750` artifacts on the next `apply`/`confirm`.
+  - Extended `resolved_extended_options_render_reset_dns_and_detect_shadowing` to assert `0755` directory and `0644` file permissions.
+- **Formatting (`src/bin/secureprofilectl.rs`):**
+  - Applied the 3 `rustfmt` adjustments reported on `1.4.0-rc.4`.
+
+## `1.4.0-rc.4` (2026-12-19)
+
+- **Systemd Unit Hardening & Startup Ordering (`systemd/secure-profiled.service`, `systemd/secure-profiled-tmpfiles.conf`):**
+  - Restored full sandboxing directives dropped in `alpha.4`: `Documentation=`, `After=dbus.service polkit.service systemd-sysctl.service firewalld.service systemd-resolved.service`, `StateDirectory=secure-profiled`, `StateDirectoryMode=0700`, `RuntimeDirectory=secure-profiled`, `RuntimeDirectoryPreserve=yes`, `PrivateDevices=yes`, `ProtectKernelLogs=yes`, `ProtectHostname=yes`, `RestrictNamespaces=yes`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, and `SystemCallErrorNumber=EPERM`.
+  - Intentionally kept `ProtectProc=invisible` omitted (required for `GetPosture` `/proc/<pid>/{fd,exe}` socket mapping), dropped `/proc` from `ReadWritePaths` (redundant under `ProtectKernelTunables=false`), tightened `RestrictAddressFamilies` to `AF_UNIX AF_INET AF_INET6` (dropping `AF_NETLINK` while preserving fallback DNS checks when `systemd-resolved` is inactive), kept `NoNewPrivileges=true` (verified on Fedora 45 SELinux enforcing), and added `d /run/secure-profiled 0755 root root -` to `systemd/secure-profiled-tmpfiles.conf`.
+- **Support Bundle Redaction & Archive Hardening (`src/bin/secureprofilectl.rs`, `man/secureprofilectl.1`, `README.md`):**
+  - Replaced line-based `"user"` matching with recursive `serde_json::Value` redaction (`redact_support_json` / `redact_json_value`) for all `.json` bundle files, handling compact JSON, arbitrary whitespace, multiple nested `"user"` fields per line, and escaped quotes while preserving JSON keys and `"root"`/`"unknown"`.
+  - Resolved `uname`, `rpm`, `journalctl`, and `tar` strictly from `/usr/bin` or `/bin` (`resolve_system_bin()`) instead of `$PATH`.
+  - Added ancestor symlink verification (`ensure_no_unsafe_bundle_symlinks()`) rejecting symlinked immediate parent directories and any non-root symlinked ancestors while allowing root-owned OS symlinks (e.g. `/home -> /var/home`).
+  - Documented the best-effort nature of `--redact` in CLI output, `man/secureprofilectl.1`, and `README.md`.
+- **Audit Log `journald` Mirror Hardening (`src/audit_log.rs`):**
+  - Switched string fields in `tracing::info!(target: "secure_profiled::audit", ...)` from Display (`%`) to Debug (`?`) to escape newlines and control characters and prevent log injection.
+
+## `1.4.0-rc.3` (2026-12-19)
+
+- **Syntax Fix (`src/bin/secureprofilectl.rs`):**
+  - Fixed unescaped double quotes inside string literals in `redact_json_user_field()` and the JSON redaction assertions in `support_bundle_redact_masks_pii_ips_host_and_secret_lines` (`E0762`).
+
+## `1.4.0-rc.2` (2026-12-19)
+
+- **RC.1 Security & Logic Audit Fixes (`src/`, `scripts/`, `tests/`):**
+  - **Critical Units Guard (`src/validation.rs`):** Extended `validate_critical_units_guard()` to check `[services.hardening].optional_targets` in addition to `targets` and `services.overrides`, closing a bypass that allowed sandboxing critical units such as `polkit.service`, `dbus-broker.service`, `secure-profiled.service`, or `emergency.service`.
+  - **D-Bus Concurrency & Cache Consistency (`src/dbus_service.rs`):**
+    - Serialized `SuggestWizardProfile` with `probe_units = true` under `mutation_lock` and invalidated read caches afterwards.
+    - Moved `loader.load_resolved()` inside `mutation_lock` in `apply_profile()` to prevent races against `save_custom_profile(..., sign_after_save=true)`.
+    - Dropped `last_drift_fingerprint` mutex before audit logging, D-Bus signaling, cache invalidation, and facts export in `check_runtime_drift_once()`, and invalidated read caches on drift detection, `generate_keypair()`, `sign_profile()`, and failed `confirm()`/`rollback()` transitions.
+  - **OpenSCAP `quick-xml` Parser Hardening (`src/oscap.rs`):**
+    - Tracked element nesting depth inside `<rule-result>` so nested `<result>` tags inside `<check>` or `<message>` cannot override the direct `<xccdf:result>` child.
+    - Eliminated double XML parsing for reports without `<TestResult>` blocks.
+    - Hardened `import_oscap_arf_file()` to open the file once, reject non-regular files (such as FIFOs/devices), and cap reads via `Read::take(MAX_OSCAP_XML_BYTES + 1)`.
+  - **Support Bundle Redaction (`src/bin/secureprofilectl.rs`):**
+    - Handled full IPv6 interface zone suffixes (`fe80::1%eth0`, `fe80::2%wlp3s0`), collected both `/etc/hostname` and `/proc/sys/kernel/hostname` (including short names from FQDNs), preserved JSON keys (`"user":`, `"status":`) when local usernames collide with field names, and masked non-root/non-unknown `"user": "..."` values in JSON files (e.g. LDAP/SSSD accounts).
+  - **Deterministic SELinux Capability Probe & E2E Script Polish (`src/capabilities.rs`, `scripts/e2e-resolved-rollback.sh`, `tests/audit_oscap_repair_edge_cases.rs`):**
+    - Routed `probe_selinux()` through `ops.selinux_enforce()` and added `selinux_enforce()` to `MockSystemOps`.
+    - Fixed escaped quotes and `printf '%s\n'` newlines in `scripts/e2e-resolved-rollback.sh`.
+    - Added regression tests covering `optional_targets` critical-unit rejection, nested `<result>` / orphan `<rule-result>` XML parsing, deterministic SELinux capability probing, and extended `--redact` edge cases.
+
+## `1.4.0-rc.1` (2026-12-19)
+
+First release candidate of the `1.4.0` cycle consolidating all changes from `1.4.0-alpha.1` through `1.4.0-alpha.7`:
+
+- **Clippy & Lockfile (`src/oscap.rs`, `Cargo.lock`):**
+  - Fixed `clippy::collapsible_match` in `parse_oscap_xml_internal()` by collapsing `current_rule_result.is_none()` into the `Event::Empty` `match` guard.
+  - Committed the updated `Cargo.lock` including `quick-xml 0.37.5` and synced `secure-profiled` to `1.4.0-rc.1`.
+- **Summary of `1.4.0` Cycle Additions (from `alpha.1`–`alpha.7`):**
+  - 10s TTL read cache on `GetCapabilities()` and `GetPosture()` (`src/dbus_service.rs`).
+  - Fine-grained Polkit `.audit` and `.wizard` actions (`polkit/io.github.namar66.SecureProfile1.policy`).
+  - Increased audit log retention (`MAX_AUDIT_LOG_BACKUPS = 5`) and `journald` mirror via `tracing`.
+  - `secureprofilectl support-bundle --redact` for masking usernames, `/home` paths, hostnames, non-loopback IPs, `via_sudo_uid`, and sensitive log lines.
+  - Live VM E2E rollback test `scripts/e2e-resolved-rollback.sh` for extended `[network.resolved]` options.
+  - Verified `systemd/secure-profiled.service` hardening with `CapabilityBoundingSet` (`CAP_SYS_PTRACE`, `CAP_SYS_RESOURCE`, etc.) and `/proc` in `ReadWritePaths`.
+  - Expanded `sysctl` denylist in `src/validation.rs` (`core_pattern`, `modprobe`, `hotplug`, `poweroff_cmd`, `kernel.random.*`, `*.secret`).
+  - Deterministic `SystemOps::selinux_enforce()` abstraction so tests pass identically under `setenforce 0` and `setenforce 1`.
+  - Replaced manual XML parser in `src/oscap.rs` with `quick-xml = "0.37"`.
+
+## `1.4.0-alpha.7` (2026-12-19)
+
+- **OpenSCAP XML Parser (`src/oscap.rs`, `Cargo.toml`):**
+  - Replaced the hand-rolled XML parser (`decode_xml_entities`, `find_tag_end`, `extract_xml_attr`, `find_closing_tag`, `extract_child_element_text`) with `quick-xml = "0.37"` using `Reader::from_str`, `local_name()`, attribute/text unescaping, CDATA handling, and explicit unclosed-tag checks.
+  - Note: run `cargo update -p secure-profiled` or `cargo test` (without `--locked`) once locally to add `quick-xml` to `Cargo.lock` and regenerate `vendor/` for offline RPM builds.
+- **Clippy Cleanup (`src/posture.rs`):**
+  - Removed unused `std::fs` and `std::path::Path` imports flagged after `SystemOps::selinux_enforce()` migration.
+
+## `1.4.0-alpha.6` (2026-12-19)
+
+- **Deterministic SELinux Handling in Tests (`src/sys_ops.rs`, `src/transaction.rs`, `src/posture.rs`, `tests/fake_host_scenarios.rs`):**
+  - Added `SystemOps::selinux_enforce(&self) -> Result<Option<String>>` (defaulting to reading `/sys/fs/selinux/enforce` on live hosts) and routed both `TransactionManager::audit()` and `evaluate_posture_report()` through it.
+  - Overrode `selinux_enforce()` on `FakeHost` to return `Ok(Some("1".to_string()))` so `tests/fake_host_scenarios.rs` passes identically under both `setenforce 0` and `setenforce 1`.
+
+## `1.4.0-alpha.5` (2026-12-19)
+
+- **Expanded `sysctl` Denylist (`src/validation.rs`, `tests/regressions.rs`):**
+  - Blocked additional secret and command-execution sysctl keys: `kernel.core_pattern`, `kernel.core_pipe_limit`, `kernel.modprobe`, `kernel.hotplug`, `kernel.poweroff_cmd`, `kernel.random.{boot_id,uuid,entropy_avail}`, and `*.secret` (in addition to `net.ipv4.tcp_fastopen_key` and `*.stable_secret`).
+- **Finalized `systemd/secure-profiled.service` Hardening:**
+  - Added `CAP_SYS_PTRACE`, `CAP_SYS_RESOURCE`, and `/proc` in `ReadWritePaths` (verified on live Fedora 45 VM across all 10 curated/custom profiles).
+
+## `1.4.0-alpha.4` (2026-12-19)
+
+- **Systemd Unit Hardening (`systemd/secure-profiled.service`):**
+  - Added `systemd/secure-profiled.service` with conservative `CapabilityBoundingSet` (`CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_CHOWN`, `CAP_FOWNER`, `CAP_SETGID`, `CAP_AUDIT_WRITE`), `ReadWritePaths` for `/var/lib/secure-profiled`, `/run`, `/etc/secure-profiled`, `/etc/sysctl.d`, `/etc/systemd/resolved.conf.d`, and `/etc/systemd/system`, and `ProtectKernelTunables=false` for runtime `sysctl` writes.
+- **E2E Script Fix (`scripts/e2e-resolved-rollback.sh`):**
+  - Fixed `read_etc_hosts`, `cache_from_localhost`, and `resolve_unicast_single_label` in the temporary test profile to use string values (`"yes"` / `"no"`) matching the `[network.resolved]` schema.
+
+## `1.4.0-alpha.3` (2026-12-19)
+
+- **Live VM E2E Test for `[network.resolved]` (`scripts/e2e-resolved-rollback.sh`):**
+  - Added a standalone root VM test script verifying that `dns_stub_listener = "no"` paired with the extended `[network.resolved]` options and `[checks].verify_dns_host` triggers an automatic pre-confirm rollback, removes `/run/systemd/resolved.conf.d/85-secure-profiled-pending.conf`, preserves `/etc/systemd/resolved.conf.d/80-secure-profiled-managed.conf`, clears `pending_transaction`, and leaves `systemd-resolved.service` active.
+- **Alpha.2 Formatting & Clippy Fixes (`src/bin/secureprofilectl.rs`):**
+  - Removed extra blank line before `struct RedactConfig`, collapsed nested `if` in `RedactConfig::from_host()`, and replaced `sort_by` with `sort_by_key(|a| std::cmp::Reverse(a.len()))`.
+
+## `1.4.0-alpha.2` (2026-12-19)
+
+- **Support Bundle Redaction (`src/bin/secureprofilectl.rs`, `man/secureprofilectl.1`, `README.md`):**
+  - Added `--redact` flag to `secureprofilectl support-bundle` using zero-dependency Rust helpers to mask non-system usernames (`uid >= 1000` plus `SUDO_USER`/`USER`/`LOGNAME`), `/home/<user>` paths, `via_sudo_uid=<n>`, hostnames (`/etc/hostname`), non-loopback/non-unspecified IPv4 and IPv6 addresses (preserving `127.0.0.1`, `0.0.0.0`, `::1`, and timestamps), and `journalctl`/warning lines containing sensitive keywords (`password`, `passwd`, `secret`, `bearer `, `authorization:`, `private key`, `api_key`, `access_token`).
+  - Recorded `Redacted  : true|false` in `meta.txt` and added unit test `support_bundle_redact_masks_pii_ips_host_and_secret_lines`.
+- **Test Fix (`tests/regressions.rs`):**
+  - Included the escaped-quote fix in `audit_logger_reads_multi_rotated_backups_oldest_first`.
+
+## `1.4.0-alpha.1` (2026-12-19)
+
+- **P1 Multi-User Authorization, Read Caching & Audit Retention (`polkit/`, `src/`, `tests/`, `SECURITY.md`):**
+  - **TTL Cache for Read Methods (`src/dbus_service.rs`):** Added a 10s TTL cache (`READ_CACHE_TTL`) for `GetCapabilities()` and `GetPosture()` (matching `RepairScan()`), invalidated automatically on `apply_profile()`, `confirm()`, `rollback()`, `save_custom_profile()`, and `drift_cleared`.
+  - **Fine-Grained Polkit Actions (`polkit/io.github.namar66.SecureProfile1.policy`, `src/dbus_service.rs`, `SECURITY.md`):** Added dedicated `.audit` (for `Audit()`, `TriggerDriftCheck()`, `RepairScan()`, and `GetHistory()`) and `.wizard` (for `SuggestWizardProfile()` without `probe_units` and unsigned `SaveCustomProfile()`) actions; `.apply` now implies `.confirm`, `.rollback`, and `.audit`.
+  - **Audit Log Retention & `journald` Mirror (`src/audit_log.rs`, `tests/regressions.rs`):** Increased rotation retention from 1 backup to `MAX_AUDIT_LOG_BACKUPS = 5` (`audit.jsonl.1`..`audit.jsonl.5`, oldest-first reads) and mirrored audit entries via structured `tracing::info!(target: "secure_profiled::audit", ...)` for native `journald` capture without extra dependencies. Added regression test `audit_logger_reads_multi_rotated_backups_oldest_first`.
+
 ## `1.3.2` (2026-12-19)
 
 Stable maintenance release consolidating P0 supply-chain and hygiene hardening from `1.3.2-rc.1` through `1.3.2-rc.3` (no functional changes since `1.3.2-rc.3`):

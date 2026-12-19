@@ -67,6 +67,9 @@ impl SystemOps for MockSystemOps {
             .insert(key.to_string(), value.to_string());
         Ok(())
     }
+    fn selinux_enforce(&self) -> Result<Option<String>> {
+        Ok(Some("1".to_string()))
+    }
     async fn is_unit_active(&self, unit: &str) -> bool {
         self.state
             .lock()
@@ -848,4 +851,63 @@ fn rc6_trusted_exe_filter_and_ctl_binary_trust_checks() {
     )
     .unwrap();
     assert!(secure_profiled::validation::validate_profile(&ssh_opt).is_err());
+}
+
+#[tokio::test]
+async fn rc2_audit_fixes_critical_optional_targets_oscap_nesting_and_selinux_probe() {
+    // 1. Critical system/recovery units must also be rejected in optional_targets
+    for forbidden in [
+        "polkit.service",
+        "dbus-broker.service",
+        "secure-profiled.service",
+        "emergency.service",
+    ] {
+        let raw = format!(
+            "[meta]\nname = \"bad-opt\"\n[services.hardening]\noptional_targets = [\"{}\"]\n",
+            forbidden
+        );
+        let prof: secure_profiled::profile::Profile = toml::from_str(&raw).unwrap();
+        let err = secure_profiled::validation::validate_profile(&prof)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("critical system/recovery unit"),
+            "expected critical unit rejection for {}, got: {}",
+            forbidden,
+            err
+        );
+    }
+
+    // 2. Nested <result> inside <check>/<message> must not shadow direct <xccdf:result>
+    let nested_xml = r#"<xccdf:TestResult id="tr-nested">
+      <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_kptr_restrict">
+        <xccdf:check>
+          <xccdf:check-content-ref name="c1"/>
+          <result>pass</result>
+        </xccdf:check>
+        <xccdf:message><result>notapplicable</result></xccdf:message>
+        <xccdf:result>fail</xccdf:result>
+      </xccdf:rule-result>
+    </xccdf:TestResult>"#;
+    let parsed_nested = parse_oscap_xml_results(nested_xml).unwrap();
+    assert_eq!(parsed_nested.len(), 1);
+    assert_eq!(parsed_nested[0].result, "fail");
+
+    // 3. Orphan <rule-result> without wrapping <TestResult> works in single pass
+    let orphan_xml = r#"<root>
+      <rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_sysrq">
+        <result>fail</result>
+      </rule-result>
+    </root>"#;
+    let parsed_orphan = parse_oscap_xml_results(orphan_xml).unwrap();
+    assert_eq!(parsed_orphan.len(), 1);
+    assert_eq!(parsed_orphan[0].result, "fail");
+
+    // 4. SystemCapabilities::probe_with_ops uses ops.selinux_enforce() deterministically
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.dry_run_mode = true;
+    let ops = MockSystemOps::default();
+    let caps = secure_profiled::capabilities::SystemCapabilities::probe_with_ops(&cfg, &ops).await;
+    assert_eq!(caps.selinux.status, "enforcing");
 }

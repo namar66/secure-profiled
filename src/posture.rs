@@ -4,8 +4,6 @@ use crate::sys_ops::ListeningPort;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -356,7 +354,7 @@ pub async fn evaluate_posture_report(
                 }
             }),
             "firewalld" => fw_zone.clone(),
-            "selinux" => read_selinux_enforce(),
+            "selinux" => paths.ops.selinux_enforce().ok().flatten(),
             _ => None,
         };
 
@@ -712,11 +710,6 @@ fn lookup_rationale(profile: &Profile, subsystem: &str, key: &str) -> Option<Str
         .get(key)
         .or_else(|| profile.rationale.get(&format!("{}.{}", subsystem, key)))
         .cloned()
-}
-
-fn read_selinux_enforce() -> Option<String> {
-    let p = Path::new("/sys/fs/selinux/enforce");
-    fs::read_to_string(p).ok().map(|s| s.trim().to_string())
 }
 
 async fn read_resolved_effective(paths: &SystemPaths) -> HashMap<String, String> {

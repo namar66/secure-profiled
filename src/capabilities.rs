@@ -111,7 +111,7 @@ impl SystemCapabilities {
             .unwrap_or_else(|_| "unknown".to_string());
 
         let boot = probe_boot_firmware(ops, &mut warnings);
-        let selinux = probe_selinux();
+        let selinux = probe_selinux(ops);
         if selinux.status != "disabled" && !selinux.restorecon_available {
             warnings.push(
                 "SELinux is enabled, but `restorecon` was not found in PATH; relabeling in /etc will fail."
@@ -301,12 +301,12 @@ async fn probe_service(
     }
 }
 
-fn probe_selinux() -> SelinuxCapability {
-    let status = match fs::read_to_string("/sys/fs/selinux/enforce") {
-        Ok(val) if val.trim() == "1" => "enforcing".to_string(),
-        Ok(_) => "permissive".to_string(),
-        Err(_) if Path::new("/sys/fs/selinux").exists() => "permissive".to_string(),
-        Err(_) => "disabled".to_string(),
+fn probe_selinux(ops: &dyn SystemOps) -> SelinuxCapability {
+    let status = match ops.selinux_enforce() {
+        Ok(Some(val)) if val.trim() == "1" => "enforcing".to_string(),
+        Ok(Some(_)) => "permissive".to_string(),
+        Ok(None) => "disabled".to_string(),
+        Err(_) => "permissive".to_string(),
     };
     let restorecon_available = [
         "/usr/sbin/restorecon",

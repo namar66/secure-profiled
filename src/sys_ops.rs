@@ -129,6 +129,14 @@ pub trait SystemOps: Send + Sync {
     }
 
     // Systemd & SELinux
+    fn selinux_enforce(&self) -> Result<Option<String>> {
+        let enforce_path = Path::new("/sys/fs/selinux/enforce");
+        if enforce_path.exists() {
+            Ok(Some(fs::read_to_string(enforce_path)?.trim().to_string()))
+        } else {
+            Ok(None)
+        }
+    }
     async fn is_unit_active(&self, unit: &str) -> bool;
     async fn run_systemctl(&self, args: &[&str]) -> Result<()>;
     async fn restorecon(&self, path: &Path);

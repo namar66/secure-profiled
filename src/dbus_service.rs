@@ -27,6 +27,8 @@ use zbus::{fdo, interface, Connection};
 pub const OBJECT_PATH: &str = "/io/github/namar66/SecureProfile1";
 
 pub const POLKIT_ACTION_READ: &str = "io.github.namar66.SecureProfile1.read";
+pub const POLKIT_ACTION_AUDIT: &str = "io.github.namar66.SecureProfile1.audit";
+pub const POLKIT_ACTION_WIZARD: &str = "io.github.namar66.SecureProfile1.wizard";
 pub const POLKIT_ACTION_APPLY: &str = "io.github.namar66.SecureProfile1.apply";
 pub const POLKIT_ACTION_CONFIRM: &str = "io.github.namar66.SecureProfile1.confirm";
 pub const POLKIT_ACTION_ROLLBACK: &str = "io.github.namar66.SecureProfile1.rollback";
@@ -35,6 +37,7 @@ pub const POLKIT_ACTION_MANAGE_KEYS: &str = "io.github.namar66.SecureProfile1.ma
 
 const MANUAL_DRIFT_CHECK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const MANUAL_REPAIR_SCAN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+const READ_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct SecureProfileService {
     conn: Arc<std::sync::OnceLock<Connection>>,
@@ -46,6 +49,8 @@ pub struct SecureProfileService {
     last_drift_fingerprint: Arc<Mutex<Option<String>>>,
     last_manual_drift_check: Arc<Mutex<Option<std::time::Instant>>>,
     last_repair_scan: Arc<Mutex<Option<(std::time::Instant, String)>>>,
+    last_capabilities_cache: Arc<Mutex<Option<(std::time::Instant, String)>>>,
+    last_posture_cache: Arc<Mutex<Option<(std::time::Instant, String)>>>,
 }
 
 impl SecureProfileService {
@@ -66,7 +71,15 @@ impl SecureProfileService {
             last_drift_fingerprint: Arc::new(Mutex::new(None)),
             last_manual_drift_check: Arc::new(Mutex::new(None)),
             last_repair_scan: Arc::new(Mutex::new(None)),
+            last_capabilities_cache: Arc::new(Mutex::new(None)),
+            last_posture_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    async fn invalidate_read_caches(&self) {
+        *self.last_capabilities_cache.lock().await = None;
+        *self.last_posture_cache.lock().await = None;
+        *self.last_repair_scan.lock().await = None;
     }
 
     fn ensure_persistent_mutation_allowed(&self) -> Result<(), fdo::Error> {
@@ -184,6 +197,7 @@ impl SecureProfileService {
             }
             drop(prev);
             if was_drifted {
+                self.invalidate_read_caches().await;
                 self.emit_tx_event("drift_cleared", &active, "").await;
                 self.sync_facts_file().await;
             }
@@ -197,11 +211,15 @@ impl SecureProfileService {
         keys.sort();
         let fingerprint = format!("{}|{}", active, keys.join(";"));
 
-        let mut prev = self.last_drift_fingerprint.lock().await;
-        if prev.as_deref() == Some(fingerprint.as_str()) {
-            return Ok(());
+        {
+            let mut prev = self.last_drift_fingerprint.lock().await;
+            if prev.as_deref() == Some(fingerprint.as_str()) {
+                return Ok(());
+            }
+            *prev = Some(fingerprint);
         }
-        *prev = Some(fingerprint);
+
+        self.invalidate_read_caches().await;
 
         let drift_count = u32::try_from(drifted.len()).unwrap_or(u32::MAX);
         let summary_json = serde_json::to_string(&drifted)?;
@@ -291,8 +309,17 @@ impl SecureProfileService {
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
+        let mut cache = self.last_capabilities_cache.lock().await;
+        if let Some((ts, ref cached_json)) = *cache {
+            if ts.elapsed() < READ_CACHE_TTL {
+                return Ok(cached_json.clone());
+            }
+        }
         let caps = SystemCapabilities::probe(&self.cfg).await;
-        serde_json::to_string_pretty(&caps).map_err(|e| fdo::Error::Failed(e.to_string()))
+        let rendered =
+            serde_json::to_string_pretty(&caps).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        *cache = Some((std::time::Instant::now(), rendered.clone()));
+        Ok(rendered)
     }
 
     pub async fn get_status(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
@@ -317,7 +344,7 @@ impl SecureProfileService {
     ) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, false)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -340,6 +367,12 @@ impl SecureProfileService {
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
+        let mut cache = self.last_posture_cache.lock().await;
+        if let Some((ts, ref cached_json)) = *cache {
+            if ts.elapsed() < READ_CACHE_TTL {
+                return Ok(cached_json.clone());
+            }
+        }
         let active_name = {
             let mgr = self.tx_manager.read().await;
             mgr.load_state().ok().and_then(|s| s.active_profile)
@@ -356,7 +389,10 @@ impl SecureProfileService {
         let report = evaluate_posture_report(&paths, active_profile.as_ref())
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))
+        let rendered =
+            serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        *cache = Some((std::time::Instant::now(), rendered.clone()));
+        Ok(rendered)
     }
 
     pub async fn diff(
@@ -385,7 +421,7 @@ impl SecureProfileService {
     pub async fn repair_scan(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, false)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -414,7 +450,7 @@ impl SecureProfileService {
     pub async fn audit(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, false)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -439,7 +475,7 @@ impl SecureProfileService {
     pub async fn trigger_drift_check(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<u32> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, false)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -510,17 +546,21 @@ impl SecureProfileService {
             p
         };
         let actor = self.caller_actor(&hdr).await?;
-        let _mut_guard = self.mutation_lock.lock().await;
-        let fp =
-            generate_keypair(&priv_p, &pub_p).map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        self.tx_manager.read().await.audit_logger().append(
-            &actor,
-            "keygen",
-            "<keys>",
-            None,
-            "success",
-            Some(format!("Generated keypair {}", fp)),
-        );
+        let fp = {
+            let _mut_guard = self.mutation_lock.lock().await;
+            let fp =
+                generate_keypair(&priv_p, &pub_p).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            self.tx_manager.read().await.audit_logger().append(
+                &actor,
+                "keygen",
+                "<keys>",
+                None,
+                "success",
+                Some(format!("Generated keypair {}", fp)),
+            );
+            fp
+        };
+        self.invalidate_read_caches().await;
         Ok(fp)
     }
 
@@ -572,19 +612,23 @@ impl SecureProfileService {
             p
         };
         let actor = self.caller_actor(&hdr).await?;
-        let _mut_guard = self.mutation_lock.lock().await;
-        let target_sig =
-            detached_sig_target(&toml_path, &self.cfg.profiles_dir, &self.cfg.signatures_dir);
-        let sig_path = sign_profile_to_sig_path(&toml_path, &priv_p, &target_sig)
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        self.tx_manager.read().await.audit_logger().append(
-            &actor,
-            "sign",
-            &profile_or_path,
-            None,
-            "success",
-            Some(format!("Signed -> {}", sig_path.display())),
-        );
+        let sig_path = {
+            let _mut_guard = self.mutation_lock.lock().await;
+            let target_sig =
+                detached_sig_target(&toml_path, &self.cfg.profiles_dir, &self.cfg.signatures_dir);
+            let sig_path = sign_profile_to_sig_path(&toml_path, &priv_p, &target_sig)
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            self.tx_manager.read().await.audit_logger().append(
+                &actor,
+                "sign",
+                &profile_or_path,
+                None,
+                "success",
+                Some(format!("Signed -> {}", sig_path.display())),
+            );
+            sig_path
+        };
+        self.invalidate_read_caches().await;
         Ok(sig_path.to_string_lossy().to_string())
     }
 
@@ -595,7 +639,7 @@ impl SecureProfileService {
     ) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_WIZARD, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -619,9 +663,18 @@ impl SecureProfileService {
             self.cfg.etc_root.clone(),
             self.cfg.dry_run_mode,
         );
-        let report = build_wizard_profile(&self.cfg, &paths, &spec)
-            .await
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let res = {
+            let _mut_guard = if spec.probe_units {
+                Some(self.mutation_lock.lock().await)
+            } else {
+                None
+            };
+            build_wizard_profile(&self.cfg, &paths, &spec).await
+        };
+        if spec.probe_units {
+            self.invalidate_read_caches().await;
+        }
+        let report = res.map_err(|e| fdo::Error::Failed(e.to_string()))?;
         serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
@@ -635,7 +688,12 @@ impl SecureProfileService {
         self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_SIGN, true)
+            let required_action = if sign_after_save {
+                POLKIT_ACTION_SIGN
+            } else {
+                POLKIT_ACTION_WIZARD
+            };
+            check_bus_caller_authorized(self.bus_conn()?, sender, required_action, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -789,6 +847,7 @@ impl SecureProfileService {
             );
         }
 
+        self.invalidate_read_caches().await;
         self.emit_tx_event("profile_saved", &profile_name, "").await;
         Ok(target_path.to_string_lossy().to_string())
     }
@@ -806,11 +865,6 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
 
-        let (profile, canonical_toml, sha256) = self
-            .loader
-            .load_resolved(&profile_name)
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-
         let timeout_opt = if timeout_secs > 0 {
             Some(timeout_secs)
         } else {
@@ -820,11 +874,16 @@ impl SecureProfileService {
         let actor = self.caller_actor(&hdr).await?;
         let result = {
             let _mut_guard = self.mutation_lock.lock().await;
+            let (profile, canonical_toml, sha256) = self
+                .loader
+                .load_resolved(&profile_name)
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             let mgr = self.tx_manager.read().await;
             mgr.begin_apply_with_actor(&profile, &canonical_toml, sha256, timeout_opt, &actor)
                 .await
         };
 
+        self.invalidate_read_caches().await;
         self.emit_state_changed().await;
 
         let pending = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
@@ -858,11 +917,12 @@ impl SecureProfileService {
             mgr.confirm_with_actor(expected, &actor).await
         };
 
+        self.invalidate_read_caches().await;
+        self.emit_state_changed().await;
+        self.sync_facts_file().await;
+
         let active = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
         *self.last_drift_fingerprint.lock().await = None;
-        self.emit_state_changed().await;
-
-        self.sync_facts_file().await;
         self.emit_tx_event("confirmed", &active, &expected_tx_id)
             .await;
         Ok(active)
@@ -893,11 +953,12 @@ impl SecureProfileService {
             mgr.rollback_with_actor(expected, &actor).await
         };
 
+        self.invalidate_read_caches().await;
+        self.emit_state_changed().await;
+        self.sync_facts_file().await;
+
         let tx_id = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
         *self.last_drift_fingerprint.lock().await = None;
-        self.emit_state_changed().await;
-
-        self.sync_facts_file().await;
         self.emit_tx_event("rolled_back", "", &tx_id).await;
         Ok(tx_id)
     }

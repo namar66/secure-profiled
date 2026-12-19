@@ -227,6 +227,10 @@ impl SystemOps for FakeHost {
         Ok(())
     }
 
+    fn selinux_enforce(&self) -> Result<Option<String>> {
+        Ok(Some("1".to_string()))
+    }
+
     async fn is_unit_active(&self, unit: &str) -> bool {
         self.inner.lock().unwrap().active_units.contains(unit)
     }
@@ -3392,9 +3396,13 @@ fn import_oscap_arf_parses_failed_rules_into_valid_profile() {
 
 #[tokio::test]
 async fn resolved_extended_options_render_reset_dns_and_detect_shadowing() {
+    use std::os::unix::fs::PermissionsExt;
+
     let (_tmp, cfg, host) = setup_host_env();
     let res_conf_dir = cfg.etc_root.join("systemd");
-    fs::create_dir_all(&res_conf_dir).unwrap();
+    let dropin_dir = res_conf_dir.join("resolved.conf.d");
+    fs::create_dir_all(&dropin_dir).unwrap();
+    fs::set_permissions(&dropin_dir, fs::Permissions::from_mode(0o750)).unwrap();
     fs::write(
         res_conf_dir.join("resolved.conf"),
         "[Resolve]\nDNS=8.8.8.8\nCache=yes\n",
@@ -3429,11 +3437,18 @@ fallback_dns = []
     let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
     mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
 
-    let managed = fs::read_to_string(
-        cfg.etc_root
-            .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf"),
-    )
-    .unwrap();
+    let managed_path = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
+    assert_eq!(
+        fs::metadata(&dropin_dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::metadata(&managed_path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let managed = fs::read_to_string(&managed_path).unwrap();
     assert!(managed.contains("ResolveUnicastSingleLabel=no\n"));
     assert!(managed.contains("Cache=no-negative\n"));
     assert!(managed.contains("CacheFromLocalhost=no\n"));

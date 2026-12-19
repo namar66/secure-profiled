@@ -1,12 +1,13 @@
 use super::{
-    atomic_write_synced, relabel_if_selinux, AuditItem, AuditStatus, BackendOutcome, DiffItem,
-    SubsystemBackend, SystemPaths,
+    atomic_write_synced, atomic_write_synced_with_mode, relabel_if_selinux, AuditItem, AuditStatus,
+    BackendOutcome, DiffItem, SubsystemBackend, SystemPaths,
 };
 use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -206,6 +207,22 @@ impl ResolvedBackend {
             return true;
         }
         paths.ops.is_unit_active("systemd-resolved.service").await
+    }
+
+    /// Writes a `systemd-resolved` drop-in with explicit `0644` file permissions and ensures
+    /// its `resolved.conf.d` parent directory is `0755` so the unprivileged `systemd-resolve`
+    /// daemon user can always read it even under a restrictive process `umask`.
+    fn write_dropin(target: &Path, content: &str) -> Result<()> {
+        atomic_write_synced_with_mode(target, content, Some(0o644), None)?;
+        if let Some(parent) = target.parent() {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).with_context(|| {
+                format!(
+                    "Failed setting 0755 permissions on systemd-resolved drop-in directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        Ok(())
     }
 
     async fn reload_resolved(paths: &SystemPaths) -> Result<()> {
@@ -584,7 +601,7 @@ impl SubsystemBackend for ResolvedBackend {
             return Ok(BackendOutcome::default());
         }
         Self::mark_dirty(paths)?;
-        atomic_write_synced(&run_pending, &Self::render(profile))?;
+        Self::write_dropin(&run_pending, &Self::render(profile))?;
         Self::reload_resolved(paths).await?;
         Self::clear_dirty(paths);
         Ok(BackendOutcome::default())
@@ -649,7 +666,7 @@ impl SubsystemBackend for ResolvedBackend {
             return Ok(BackendOutcome::default());
         }
         Self::mark_dirty(paths)?;
-        atomic_write_synced(&etc_file, &Self::render(profile))?;
+        Self::write_dropin(&etc_file, &Self::render(profile))?;
         relabel_if_selinux(paths, &etc_file).await;
 
         if run_pending.exists() {
@@ -686,7 +703,7 @@ impl SubsystemBackend for ResolvedBackend {
         if etc_bak.exists() {
             let orig = fs::read_to_string(&etc_bak)?;
             if fs::read_to_string(&etc_file).ok().as_deref() != Some(orig.as_str()) {
-                atomic_write_synced(&etc_file, &orig)?;
+                Self::write_dropin(&etc_file, &orig)?;
                 relabel_if_selinux(paths, &etc_file).await;
                 changed = true;
             }

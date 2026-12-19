@@ -1,7 +1,7 @@
 [Unit]
 Description=Declarative Security Profile Orchestrator Daemon
 Documentation=https://github.com/namar66/secure-profiled
-After=dbus.service systemd-sysctl.service firewalld.service systemd-resolved.service
+After=dbus.service polkit.service systemd-sysctl.service firewalld.service systemd-resolved.service
 Wants=dbus.service
 
 [Service]
@@ -9,28 +9,50 @@ Type=dbus
 BusName=io.github.namar66.SecureProfile1
 ExecStart=/usr/libexec/secure-profiled
 Restart=on-failure
+RestartSec=5s
 StateDirectory=secure-profiled
 StateDirectoryMode=0700
 RuntimeDirectory=secure-profiled
 RuntimeDirectoryPreserve=yes
 
+# Process & filesystem sandboxing
+# NoNewPrivileges=true is verified on Fedora 45 with SELinux enforcing (note: a future
+# confined SELinux domain would require an explicit nnp_transition rule for restorecon).
+# ProtectProc=invisible is intentionally omitted because GetPosture inspects /proc/<pid>/{fd,exe}
+# to map listening network sockets to owning processes.
+NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/run -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system -/etc/secure-profiled /var/lib/secure-profiled
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ProtectClock=yes
-ProtectHostname=yes
-ProtectProc=invisible
+ProtectKernelTunables=false
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 MemoryDenyWriteExecute=yes
-RestrictAddressFamilies=AF_UNIX
+RemoveIPC=yes
+# Managed drop-ins (e.g. /etc/systemd/resolved.conf.d) must be readable by unprivileged
+# system daemons such as systemd-resolve; sensitive state/facts enforce 0700/0600/0640 explicitly.
+UMask=0022
+
+# Verified on live Fedora 45 VM across all 10 profiles:
+#   - CAP_SYS_PTRACE is required to write kernel.yama.ptrace_scope=2
+#   - CAP_SYS_RESOURCE is required to write user.max_user_namespaces
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETGID CAP_AUDIT_WRITE CAP_SYS_PTRACE CAP_SYS_RESOURCE
+
+# Writable state, runtime, and managed configuration paths (/proc/sys remains writable under
+# ProtectSystem=strict when ProtectKernelTunables=false).
+ReadWritePaths=/var/lib/secure-profiled /run -/etc/secure-profiled -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system
+
+# AF_UNIX covers D-Bus/Polkit/firewalld/systemd-resolved; AF_INET/AF_INET6 retain fallback
+# DNS health checks when systemd-resolved is inactive.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM

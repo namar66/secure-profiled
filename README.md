@@ -1,4 +1,4 @@
-# secure-profiled (v1.3.2)
+# secure-profiled (v1.4.0-rc.5)
 
 Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), an interactive & Cockpit custom profile builder (`wizard`), FleetDM / `osquery` JSON host facts export (`export-facts`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `developer-workstation`, `laptop-mobile`, `container-host`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
 
@@ -25,7 +25,7 @@ See [`CHANGES.md`](CHANGES.md) for the full release history.
   - Automatically refreshed on daemon startup, `confirm`, `rollback`, runtime drift detection, and via `secure-profile-audit.timer`, with hardened default permissions (`--facts-mode`, **default `0640`** so local unprivileged users cannot read posture/vulnerability details), optional group ownership (`--facts-group`, e.g. `osquery`), or complete opt-out (`--facts-export false`).
 - **Audit Trail (`history`) & Diagnostics (`support-bundle`):**
   - Every `apply`, `confirm`, `rollback`, `keygen`, `sign`, `wizard_save`, and runtime drift event is recorded in `/var/lib/secure-profiled/audit.jsonl` with Unix UID, username, source (`dbus`, `offline-cli`, `watchdog`, `drift-monitor`), and outcome.
-  - `secureprofilectl support-bundle` packages `doctor`, `status`, `audit`, `posture`, `history`, the active profile, and `journalctl` output into a single `0600` `.tar.gz` archive.
+  - `secureprofilectl support-bundle [--redact]` packages `doctor`, `status`, `audit`, `posture`, `history`, the active profile, and `journalctl` output into a single `0600` `.tar.gz` archive (`--redact` applies best-effort masking of usernames, hostnames, non-loopback IPs, and sensitive log lines; review before sharing externally).
 
 ---
 
@@ -53,7 +53,7 @@ secureprofilectl recovery-status               # Show recovery status and last t
 secureprofilectl repair [--fix-safe] [--force] # Diagnose state & safely repair orphaned artifacts (--force for valid state.json)
 secureprofilectl history [--since 7d] [--json] # View structured audit log (who, when, what)
 secureprofilectl export-facts [--stdout]       # Export JSON facts (/run/secure-profiled/facts.json)
-secureprofilectl support-bundle                # Export diagnostic .tar.gz support archive
+secureprofilectl support-bundle [--redact]     # Export diagnostic .tar.gz support archive
 secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 ```
 

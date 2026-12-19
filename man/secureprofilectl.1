@@ -1,4 +1,4 @@
-.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.3.2" "User Commands"
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.4.0-rc.5" "User Commands"
 .SH NAME
 secureprofilectl \- declarative security profile CLI for secure-profiled
 .SH SYNOPSIS
@@ -51,8 +51,8 @@ Display structured audit log entries (timestamp, Unix UID, username, source, act
 .B export-facts \fR[\fB--output\fR \fIPATH\fR] [\fB--stdout\fR] [\fB--if-enabled\fR]
 Export flat JSON host security facts (default \fI/run/secure-profiled/facts.json\fR, mode \fB0640\fR) for FleetDM / \fBosquery\fR ingestion (respecting \fB--facts-mode\fR, \fB--facts-group\fR, and \fB--facts-export\fR).
 .TP
-.B support-bundle R[B--outputR IPATHR]
-Generate a compressed I.tar.gzR diagnostic archive containing BdoctorR, BstatusR, BpostureR, BauditR, 30-day BhistoryR, active profile, and BjournalctlR logs.
+.B support-bundle \fR[\fB--output\fR \fIPATH\fR] [\fB--redact\fR]
+Generate a compressed \fI.tar.gz\fR diagnostic archive containing \fBdoctor\fR, \fBstatus\fR, \fBposture\fR, \fBaudit\fR, 30-day \fBhistory\fR, active profile, and \fBjournalctl\fR logs. With \fB--redact\fR, best-effort masking is applied to usernames, hostnames, non-loopback IPs, and sensitive log lines (review the archive before sharing externally).
 .TP
 .B analyze-unit IUNITR [B--strictnessR Ibalanced|strictR] [B--probeR] [B--test-cmdR ICMDR] [B--jsonR]
 Inspect Bsystemd-analyze securityR for IUNITR, optionally probe sandboxing directives in I/runR, and output TOML overrides.

@@ -67,6 +67,11 @@ fn dangerous_kernel_sysctl_keys_are_rejected() {
     assert!(validate_sysctl_key("kernel.modprobe").is_err());
     assert!(validate_sysctl_key("kernel.poweroff_cmd").is_err());
     assert!(validate_sysctl_key("net.ipv4.tcp_fastopen_key").is_err());
+    assert!(validate_sysctl_key("kernel.core_pattern").is_err());
+    assert!(validate_sysctl_key("kernel.modprobe").is_err());
+    assert!(validate_sysctl_key("kernel.hotplug").is_err());
+    assert!(validate_sysctl_key("kernel.poweroff_cmd").is_err());
+    assert!(validate_sysctl_key("net.ipv6.conf.eth0.stable_secret").is_err());
     assert!(validate_sysctl_key("net.ipv6.conf.all.stable_secret").is_err());
     assert!(validate_sysctl_key("fs.binfmt_misc.status").is_err());
     assert!(validate_sysctl_key("kernel.kptr_restrict").is_ok());
@@ -667,4 +672,31 @@ fn load_trusted_keys_rejects_symlinks_and_writable_keys() {
     fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o777)).unwrap();
     let loaded_unsafe_dir = load_trusted_keys(&[keys_dir]).unwrap();
     assert!(loaded_unsafe_dir.is_empty());
+}
+
+#[test]
+fn audit_logger_reads_multi_rotated_backups_oldest_first() {
+    use secure_profiled::audit_log::{AuditActor, AuditLogger};
+
+    let tmp = TempDir::new().unwrap();
+    let logger = AuditLogger::new(tmp.path().to_path_buf());
+    let actor = AuditActor::system("test");
+
+    // Seed rotated backups .3, .2, .1 directly and append a live entry
+    for (idx, action) in [(3, "old-3"), (2, "old-2"), (1, "old-1")] {
+        let line = format!(
+            "{{\"timestamp_epoch_secs\":{},\"timestamp_iso\":\"2026-12-19T00:00:0{}Z\",\"uid\":0,\"user\":\"root\",\"source\":\"test\",\"action\":\"{}\",\"profile\":\"base\",\"outcome\":\"success\"}}\n",
+            1000 + (4 - idx),
+            4 - idx,
+            action
+        );
+        fs::write(logger.backup_log_path_n(idx), line).unwrap();
+    }
+    logger
+        .try_append(&actor, "live-entry", "base", None, "success", None)
+        .unwrap();
+
+    let entries = logger.read_entries(None).unwrap();
+    let actions: Vec<&str> = entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, vec!["old-3", "old-2", "old-1", "live-entry"]);
 }

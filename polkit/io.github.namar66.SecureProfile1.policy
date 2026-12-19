@@ -4,12 +4,32 @@
  "http://www.freedesktop.org/standards/polkit/1/policyconfig.dtd">
 <policyconfig>
   <action id="io.github.namar66.SecureProfile1.read">
-    <description>Inspect security posture, audit history, and configuration diffs</description>
-    <message>Authentication is required to inspect security posture and audit history</message>
+    <description>Inspect security posture, capabilities, profiles, and configuration diffs</description>
+    <message>Authentication is required to inspect security posture and configuration diffs</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.namar66.SecureProfile1.audit">
+    <description>Run compliance audits, drift checks, repair scans, and read audit history</description>
+    <message>Authentication is required to run security audits and inspect audit history</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.namar66.SecureProfile1.wizard">
+    <description>Generate and save unsigned custom security profiles</description>
+    <message>Authentication is required to create or save a custom security profile</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
 
@@ -21,7 +41,7 @@
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.imply">io.github.namar66.SecureProfile1.confirm io.github.namar66.SecureProfile1.rollback</annotate>
+    <annotate key="org.freedesktop.policykit.imply">io.github.namar66.SecureProfile1.confirm io.github.namar66.SecureProfile1.rollback io.github.namar66.SecureProfile1.audit</annotate>
   </action>
 
   <action id="io.github.namar66.SecureProfile1.confirm">
