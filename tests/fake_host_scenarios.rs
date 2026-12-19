@@ -3158,9 +3158,10 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
     // Inject safe-to-clean orphans + remove firewalld-owned.json
     fs::write(cfg.state_dir.join("state.json.tmp.99999"), "partial").unwrap();
     fs::write(cfg.state_dir.join("resolved-dirty.flag"), "1").unwrap();
+    let watchdog_dir = cfg.run_root.join("systemd/system");
+    fs::create_dir_all(&watchdog_dir).unwrap();
     fs::write(
-        cfg.run_root
-            .join("systemd/system/secure-profile-rollback-orphan123.timer"),
+        watchdog_dir.join("secure-profile-rollback-orphan123.timer"),
         "[Timer]\n",
     )
     .unwrap();
