@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.4.0
-Release:        0.12.rc5%{?dist}
+Release:        1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -154,6 +154,28 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-1
+- Release 1.4.0 consolidating alpha.1-alpha.7 and rc.1-rc.7 (no code
+  changes since 1.4.0-rc.7; Cargo.lock updated with quick-xml 0.41.0).
+- Restored full systemd unit hardening (UMask=0022 + explicit 0644/0755
+  resolved.conf.d drop-ins), 10s D-Bus read caches, fine-grained Polkit
+  .audit/.wizard actions, 5-backup audit.jsonl retention with escaped
+  journald mirroring, recursive JSON support-bundle --redact, expanded
+  sysctl denylist, deterministic SELinux tests, and quick-xml 0.41.0
+  (resolving RUSTSEC-2026-0194 and RUSTSEC-2026-0195).
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.14.rc7
+- Fix quick-xml 0.41 E0061 on attr.normalized_value() by decoding
+  attribute bytes with single-pass unescape_xml_attr_value() reusing
+  resolve_xml_entity_ref() (with XML 1.0 whitespace normalization).
+- Apply rustfmt fix in resolve_xml_entity_ref() in src/oscap.rs.
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.13.rc6
+- Upgrade quick-xml dependency from 0.37 to 0.41 to resolve
+  RUSTSEC-2026-0194 and RUSTSEC-2026-0195 in cargo-deny/cargo-audit.
+- Update src/oscap.rs for quick-xml 0.41 API (normalized_value() and
+  explicit Event::GeneralRef entity decoding).
+
 * Sat Dec 19 2026 Martin (namar66) - 1.4.0-0.12.rc5
 - Fix UMask regression preventing unprivileged systemd-resolve from
   reading managed resolved.conf.d drop-ins (switch secure-profiled.service

@@ -2,6 +2,39 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.4.0` (2026-12-19)
+
+Stable release consolidating all features, hardening, and fixes from `1.4.0-alpha.1` through `1.4.0-rc.7` (no source code changes since `1.4.0-rc.7`; `Cargo.lock` committed with `quick-xml 0.41.0`):
+
+- **Systemd Unit Hardening & `systemd-resolved` Permissions (`systemd/secure-profiled.service`, `systemd/secure-profiled-tmpfiles.conf`, `src/backends/resolved.rs`):**
+  - Restored full sandboxing (`After=`, `StateDirectory=secure-profiled` `0700`, `RuntimeDirectory=secure-profiled`, `RuntimeDirectoryPreserve=yes`, `PrivateDevices=yes`, `ProtectKernelLogs=yes`, `ProtectHostname=yes`, `RestrictNamespaces=yes`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, `SystemCallErrorNumber=EPERM`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `NoNewPrivileges=true` verified under SELinux enforcing, `/proc` removed from `ReadWritePaths`; `ProtectProc=invisible` intentionally omitted for `GetPosture` socket-to-process mapping) and added `d /run/secure-profiled 0755 root root -` to `systemd/secure-profiled-tmpfiles.conf`.
+  - Switched `UMask=0027` to `UMask=0022` and added `ResolvedBackend::write_dropin()` enforcing `0644` file / `0755` directory permissions so the unprivileged `systemd-resolve` user can always read managed drop-ins (verified 10/10 profiles with `0 drift` on live Fedora 45 VM).
+- **D-Bus Authorization, Concurrency & Caching (`polkit/`, `src/dbus_service.rs`, `src/validation.rs`):**
+  - Added dedicated `.audit` and `.wizard` Polkit actions (`.apply` implies `.confirm`, `.rollback`, and `.audit`), 10s TTL caches for `GetCapabilities()` and `GetPosture()` invalidated on mutations/drift, serialized live `SuggestWizardProfile(probe_units=true)` and `ApplyProfile()` loading under `mutation_lock`, and released `last_drift_fingerprint` lock before I/O.
+  - Extended `validate_critical_units_guard()` to cover `[services.hardening].optional_targets` and expanded the `sysctl` denylist (`core_pattern`, `core_pipe_limit`, `modprobe`, `hotplug`, `poweroff_cmd`, `kernel.random.{boot_id,uuid,entropy_avail}`, `*.secret`).
+- **Audit Trail & Support Bundle Hardening (`src/audit_log.rs`, `src/bin/secureprofilectl.rs`, `man/secureprofilectl.1`, `README.md`):**
+  - Increased rotation retention to `MAX_AUDIT_LOG_BACKUPS = 5` and mirrored audit events to `journald` via `tracing::info!(target: "secure_profiled::audit", ...)` using Debug (`?`) escaping against log injection.
+  - Added `support-bundle --redact` (best-effort) with recursive `serde_json::Value` redaction, IPv6 `%zone` and FQDN/short hostname masking, absolute `/usr/bin`/`/bin` binary resolution, and ancestor symlink checks (`ensure_no_unsafe_bundle_symlinks()`).
+- **OpenSCAP Parser & Supply-Chain Security (`src/oscap.rs`, `Cargo.toml`, `Cargo.lock`):**
+  - Replaced the manual XML parser with `quick-xml = "0.41"` (`0.41.0` locked, resolving `RUSTSEC-2026-0194` and `RUSTSEC-2026-0195`), tracking `<rule-result>` nesting depth, rejecting non-regular files with bounded reads, handling `Event::GeneralRef` and attribute decoding in a single pass with XML 1.0 whitespace normalization (`unescape_xml_attr_value()` / `resolve_xml_entity_ref()`).
+  - `zbus` stays on `5.x` (`5.19.0`) for `1.4.0` (`cargo audit` reports 0 vulnerabilities and 3 upstream `unmaintained` warnings for `zbus_names 4.3.5` [`RUSTSEC-2026-0371`], `zvariant 5.15.1` [`RUSTSEC-2026-0370`], and `zvariant_derive 5.15.1` [`RUSTSEC-2026-0372`]); migration to `zbus 6.x` is deferred to a follow-up release.
+- **Test Determinism & Live E2E (`src/sys_ops.rs`, `src/capabilities.rs`, `scripts/e2e-resolved-rollback.sh`):**
+  - Routed SELinux enforce probes through `SystemOps::selinux_enforce()` so tests behave identically under `setenforce 0` and `1`, and added `scripts/e2e-resolved-rollback.sh`.
+
+## `1.4.0-rc.7` (2026-12-19)
+
+- **`quick-xml 0.41` Compile & Format Fixes (`src/oscap.rs`):**
+  - Fixed `E0061` on `attr.normalized_value()` (which requires `quick_xml::XmlVersion` in `0.41.0`) by reading `attr.value` as UTF-8 and decoding attributes in a single pass via `unescape_xml_attr_value()` reusing `resolve_xml_entity_ref()` (with XML 1.0 whitespace normalization for literal `\r\n`/`\r`/`\n`/`\t`, preserving character references such as `&#10;`/`&#38;`).
+  - Applied the `rustfmt` adjustment reported for `dec.parse::<u32>().with_context(...)` in `resolve_xml_entity_ref()`.
+
+## `1.4.0-rc.6` (2026-12-19)
+
+- **Security Dependency Update (`Cargo.toml`, `src/oscap.rs`):**
+  - Upgraded `quick-xml` from `"0.37"` to `"0.41"` to resolve `RUSTSEC-2026-0194` (O(N²) duplicate attribute check) and `RUSTSEC-2026-0195` (unbounded namespace declaration allocation in `NsReader`).
+  - Migrated `src/oscap.rs` to the `quick-xml 0.41` API: switched `attr.unescape_value()` to `attr.normalized_value()`, read `Event::Text` as UTF-8 bytes (`std::str::from_utf8(e.as_ref())`), and handled `Event::GeneralRef` with single-pass `resolve_xml_entity_ref()` supporting XML predefined and numeric/hex character references (rejecting null and out-of-range code points and unknown entities).
+  - Note: run `cargo update -p quick-xml` once locally to refresh `Cargo.lock` with the real `quick-xml 0.41.x` checksum before running `--locked` builds, CI, or offline RPM vendoring.
+  - Note: `zbus` stays on `5.0` for `1.4.0`; migration to `zbus 6.x` is deferred to a follow-up release.
+
 ## `1.4.0-rc.5` (2026-12-19)
 
 - **`systemd-resolved` Drop-in Permissions Fix (`systemd/secure-profiled.service`, `src/backends/resolved.rs`, `tests/fake_host_scenarios.rs`):**

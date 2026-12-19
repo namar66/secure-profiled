@@ -62,14 +62,82 @@ struct ParsedTestResultBlock {
     results: Vec<OscapRuleResult>,
 }
 
+fn resolve_xml_entity_ref(entity: &str) -> Result<String> {
+    match entity {
+        "lt" => return Ok("<".to_string()),
+        "gt" => return Ok(">".to_string()),
+        "amp" => return Ok("&".to_string()),
+        "apos" => return Ok("'".to_string()),
+        "quot" => return Ok("\"".to_string()),
+        _ => {}
+    }
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        let code = u32::from_str_radix(hex, 16)
+            .with_context(|| format!("Invalid hex XML character reference '&{};'", entity))?;
+        let ch = char::from_u32(code).filter(|&c| c != '\0').ok_or_else(|| {
+            anyhow::anyhow!("Out-of-range XML character reference '&{};'", entity)
+        })?;
+        return Ok(ch.to_string());
+    }
+    if let Some(dec) = entity.strip_prefix('#') {
+        let code = dec
+            .parse::<u32>()
+            .with_context(|| format!("Invalid numeric XML character reference '&{};'", entity))?;
+        let ch = char::from_u32(code).filter(|&c| c != '\0').ok_or_else(|| {
+            anyhow::anyhow!("Out-of-range XML character reference '&{};'", entity)
+        })?;
+        return Ok(ch.to_string());
+    }
+    bail!(
+        "Unknown XML entity reference '&{};' in OpenSCAP report",
+        entity
+    )
+}
+
+fn unescape_xml_attr_value(raw: &str) -> Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => {
+                let mut entity = String::new();
+                let mut closed = false;
+                for ec in chars.by_ref() {
+                    if ec == ';' {
+                        closed = true;
+                        break;
+                    }
+                    entity.push(ec);
+                }
+                if !closed {
+                    bail!(
+                        "Unterminated XML entity reference '&{}' in OpenSCAP attribute",
+                        entity
+                    );
+                }
+                out.push_str(&resolve_xml_entity_ref(&entity)?);
+            }
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
 fn attr_value(e: &BytesStart<'_>, name: &[u8]) -> Result<Option<String>> {
     for attr_res in e.attributes() {
         let attr = attr_res.with_context(|| "Malformed XML attribute in OpenSCAP report")?;
         if attr.key.as_ref() == name {
-            let val = attr
-                .unescape_value()
-                .with_context(|| "Failed decoding XML attribute value in OpenSCAP report")?;
-            return Ok(Some(val.into_owned()));
+            let raw = std::str::from_utf8(attr.value.as_ref())
+                .with_context(|| "Invalid UTF-8 in XML attribute value of OpenSCAP report")?;
+            return Ok(Some(unescape_xml_attr_value(raw)?));
         }
     }
     Ok(None)
@@ -130,10 +198,15 @@ fn parse_oscap_xml_internal(
                 _ => {}
             },
             Event::Text(e) if in_result_tag && rule_result_depth == 2 => {
-                let text = e
-                    .unescape()
-                    .with_context(|| "Failed decoding XML text entity in OpenSCAP report")?;
-                current_result_text.push_str(&text);
+                let text = std::str::from_utf8(e.as_ref())
+                    .with_context(|| "Invalid UTF-8 in text node of OpenSCAP report")?;
+                current_result_text.push_str(text);
+            }
+            Event::GeneralRef(e) if in_result_tag && rule_result_depth == 2 => {
+                let entity = std::str::from_utf8(e.as_ref())
+                    .with_context(|| "Invalid UTF-8 in XML entity reference of OpenSCAP report")?;
+                let resolved = resolve_xml_entity_ref(entity)?;
+                current_result_text.push_str(&resolved);
             }
             Event::CData(e) if in_result_tag && rule_result_depth == 2 => {
                 let text = std::str::from_utf8(e.as_ref())

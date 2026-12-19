@@ -1,6 +1,6 @@
 [package]
 name = "secure-profiled"
-version = "1.4.0-rc.5"
+version = "1.4.0"
 edition = "2021"
 description = "Declarative security profile orchestrator for systemd-based Linux systems"
 license = "GPL-3.0-or-later"
@@ -25,7 +25,7 @@ clap_complete = "4.5"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 fs2 = "0.4"
-quick-xml = "0.37"
+quick-xml = "0.41"
 tempfile = "3.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
