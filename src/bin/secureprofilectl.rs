@@ -834,6 +834,9 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| default_facts_path(&cfg.run_root));
         if *if_enabled && !cfg.facts_export {
             if !*stdout {
+                if cfg.dry_run_mode {
+                    secure_profiled::ensure_dry_run_paths_allowed([("facts_output", out_path.as_path())])?;
+                }
                 remove_stale_facts_file(&out_path);
             }
             return Ok(());
@@ -3247,6 +3250,26 @@ mod support_bundle_tests {
         assert!(!json_redacted.contains("weird"));
         assert!(!json_redacted.contains("workstation01"));
         assert!(!json_redacted.contains("192.168.1.42"));
+
+        // Sensitive JSON keys (case-insensitive, nested objects & arrays) + invalid JSON fallback.
+        let secrets_json = r#"{"password":"secret123","nested":{"API_KEY":"abc123","credentials":{"access_token":"token123"}},"items":[{"authorization":"Bearer xyz"}],"status":"ok"}"#;
+        let secrets_redacted = redact_support_json(secrets_json, &rcfg);
+        let parsed_secrets: serde_json::Value =
+            serde_json::from_str(&secrets_redacted).expect("redacted secrets JSON must stay valid");
+        assert_eq!(parsed_secrets["password"], "<REDACTED>");
+        assert_eq!(parsed_secrets["nested"]["API_KEY"], "<REDACTED>");
+        assert_eq!(parsed_secrets["nested"]["credentials"], "<REDACTED>");
+        assert_eq!(parsed_secrets["items"][0]["authorization"], "<REDACTED>");
+        assert_eq!(parsed_secrets["status"], "ok");
+        assert!(!secrets_redacted.contains("secret123"));
+        assert!(!secrets_redacted.contains("abc123"));
+        assert!(!secrets_redacted.contains("token123"));
+        assert!(!secrets_redacted.contains("Bearer xyz"));
+
+        let invalid_json = "not valid json: password=topsecret workstation01";
+        let invalid_redacted = redact_support_json(invalid_json, &rcfg);
+        assert!(!invalid_redacted.contains("topsecret"));
+        assert!(!invalid_redacted.contains("workstation01"));
     }
 
     #[test]

@@ -88,8 +88,8 @@
     }
     await manager.wait();
     if (!listenersBound) {
-      manager.addEventListener("DriftDetected", (_ev, profileName, count) => {
-        showBanner("Drift detected on active profile '" + profileName + "' (" + count + " control(s)).", false, false);
+      manager.addEventListener("DriftDetected", (_ev, count) => {
+        showBanner("Drift detected (" + count + " control(s)).", false, false);
         refreshAll();
       });
       manager.addEventListener("TransactionEvent", () => {

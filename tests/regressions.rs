@@ -134,6 +134,22 @@ fn dry_run_rejects_system_and_independent_writable_paths() {
     cfg.etc_profiles_dir = _tmp.path().join("etc-profiles");
     cfg.run_root = PathBuf::from("/tmp/../etc");
     assert!(cfg.validate_dry_run_paths().is_err());
+
+    // Symlink pointing to /etc with nonexistent nested subdirectories must be rejected.
+    let link_etc = _tmp.path().join("link-etc");
+    std::os::unix::fs::symlink("/etc", &link_etc).unwrap();
+    cfg.run_root = link_etc.join("nonexistent/nested/dir");
+    assert!(cfg.validate_dry_run_paths().is_err());
+
+    let link_run = _tmp.path().join("link-run");
+    std::os::unix::fs::symlink("/run", &link_run).unwrap();
+    cfg.run_root = link_run.join("nonexistent/facts");
+    assert!(cfg.validate_dry_run_paths().is_err());
+
+    let link_varlib = _tmp.path().join("link-varlib");
+    std::os::unix::fs::symlink("/var/lib", &link_varlib).unwrap();
+    cfg.run_root = link_varlib.join("nonexistent/state");
+    assert!(cfg.validate_dry_run_paths().is_err());
 }
 
 #[test]

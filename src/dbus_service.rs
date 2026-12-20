@@ -798,26 +798,39 @@ impl SecureProfileService {
                 let sig_path = match sign_profile_to_sig_path(&target_path, &priv_p, &target_sig) {
                     Ok(p) => p,
                     Err(e) => {
-                        match previous_content {
-                            Some(prev) => {
-                                atomic_write_synced(&target_path, &prev).ok();
-                            }
-                            None => {
-                                std::fs::remove_file(&target_path).ok();
-                            }
-                        }
+                        let revert_err = match previous_content {
+                            Some(prev) => atomic_write_synced(&target_path, &prev).err(),
+                            None => std::fs::remove_file(&target_path)
+                                .err()
+                                .map(anyhow::Error::from),
+                        };
+                        let (audit_detail, err_msg) = match revert_err {
+                            None => (
+                                format!("Signing failed after save (reverted): {}", e),
+                                format!("Signing failed; profile write reverted: {}", e),
+                            ),
+                            Some(re) => (
+                                format!(
+                                    "Signing failed after save AND revert failed: {}; revert error: {}",
+                                    e, re
+                                ),
+                                format!(
+                                    "Signing failed ({}) AND reverting {} failed: {}",
+                                    e,
+                                    target_path.display(),
+                                    re
+                                ),
+                            ),
+                        };
                         mgr.audit_logger().append(
                             &actor,
                             "wizard_save",
                             &profile_name,
                             None,
                             "failed",
-                            Some(format!("Signing failed after save (reverted): {}", e)),
+                            Some(audit_detail),
                         );
-                        return Err(fdo::Error::Failed(format!(
-                            "Signing failed; profile write reverted: {}",
-                            e
-                        )));
+                        return Err(fdo::Error::Failed(err_msg));
                     }
                 };
                 if !self.cfg.dry_run_mode {

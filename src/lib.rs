@@ -173,13 +173,33 @@ pub(crate) fn is_forbidden_dry_run_path(path: &Path) -> bool {
     {
         return true;
     }
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-        let real_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        path.file_name()
-            .map(|name| real_parent.join(name))
-            .unwrap_or(real_parent)
-    });
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) => {
+            let mut current = path;
+            let mut suffix = Vec::new();
+            loop {
+                match std::fs::canonicalize(current) {
+                    Ok(mut base) => {
+                        for part in suffix.into_iter().rev() {
+                            base.push(part);
+                        }
+                        break base;
+                    }
+                    Err(_) => {
+                        let Some(name) = current.file_name() else {
+                            return true;
+                        };
+                        suffix.push(name.to_os_string());
+                        let Some(parent) = current.parent() else {
+                            return true;
+                        };
+                        current = parent;
+                    }
+                }
+            }
+        }
+    };
     [
         "/etc",
         "/run",

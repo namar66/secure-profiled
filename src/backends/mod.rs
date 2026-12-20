@@ -127,9 +127,14 @@ pub fn atomic_write_synced_with_mode(
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let parent = target.parent().ok_or_else(|| {
+    let raw_parent = target.parent().ok_or_else(|| {
         anyhow::anyhow!("Target path {} has no parent directory", target.display())
     })?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
     fs::create_dir_all(parent)?;
 
     let fname = target
