@@ -31,7 +31,7 @@ pub fn default_signature_policy() -> SignaturePolicy {
         Some(raw) if !raw.trim().is_empty() => raw
             .parse::<SignaturePolicy>()
             .expect("Invalid SECURE_PROFILED_DEFAULT_SIGNATURE_POLICY at build time"),
-        _ => SignaturePolicy::warn,
+        _ => SignaturePolicy::Warn,
     }
 }
 

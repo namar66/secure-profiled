@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.4.1
-Release:        0.8.rc8%{?dist}
+Release:        1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -161,6 +161,20 @@ done
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Sun Dec 20 2026 Martin (namar66) - 1.4.1-1
+- Release 1.4.1 consolidating rc.1-rc.9 (zbus 6.7.0, transaction/firewalld
+  hardening, trust-anchor checks, semantic sysctl.d audit, dry-run path
+  guards, D-Bus Properties/signal privacy, network sysctl validation,
+  non-standard SSH anti-lockout, bundled Ed25519 key keys/namar66-2026.pub,
+  all 9 detached profiles/*.toml.sig signatures, and default
+  signature_policy=warn).
+
+* Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.9.rc9
+- Bundle upstream Ed25519 public key keys/namar66-2026.pub
+  (key_id: 469c20fa8c8de592) and document its SHA-256 fingerprint in SECURITY.md.
+- Switch default signature_policy from 'off' to 'warn' in src/lib.rs,
+  meson_options.txt, kde/secure-profiled-kde, README.md, and manpages.
+
 * Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.8.rc8
 - Prepare Meson, RPM spec, and CI for repository-bundled vendor public
   keys (keys/*.pub) and detached profile signatures (profiles/*.toml.sig).

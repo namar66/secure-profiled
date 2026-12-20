@@ -1,4 +1,4 @@
-.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.4.1-rc.8" "System Administration"
+.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.4.1" "System Administration"
 .SH NAME
 secure-profiled \- declarative security profile orchestrator D-Bus daemon
 .SH SYNOPSIS
@@ -13,7 +13,7 @@ is a system D-Bus service (\fIio.github.namar66.SecureProfile1\fR) managing tran
 Interval for periodic background drift monitoring (default: 300; 0 disables).
 .TP
 .B --signature-policy \fIoff|warn|enforce\fR
-Detached Ed25519 profile signature verification policy (default: compile-time option, usually off).
+Detached Ed25519 profile signature verification policy (default: compile-time option, usually warn).
 .TP
 .B --facts-export \fItrue|false\fR
 Enable or disable automatic export of \fI/run/secure-profiled/facts.json\fR (default: true).

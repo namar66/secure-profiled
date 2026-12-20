@@ -320,7 +320,7 @@ def try_pyqt6() -> bool:
             self.pending_tx_timeout = 30
             self.pending_tx_started_secs = 0
             self.active_profile_name = "<none>"
-            self.signature_policy = "off"
+            self.signature_policy = "warn"
             self.known_profiles: list[str] = []
             self.posture_items: list[dict[str, Any]] = []
 
@@ -600,7 +600,7 @@ def try_pyqt6() -> bool:
 
             active = status.get("active_profile") or "<none>"
             self.active_profile_name = active
-            self.signature_policy = str(status.get("signature_policy") or "off")
+            self.signature_policy = str(status.get("signature_policy") or "warn")
             rec = status.get("recovery_required", False)
             reb = status.get("pending_reboot", False)
             extra = []

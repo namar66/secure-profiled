@@ -2,6 +2,25 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.4.1` (2026-12-20)
+
+Stable release consolidating all changes from `1.4.1-rc.1` through `1.4.1-rc.9`:
+
+- **Bundled Vendor Key & Signed Profiles (`keys/namar66-2026.pub`, `profiles/*.toml.sig`, `SECURITY.md`):**
+  - Added detached Ed25519 signatures (`*.toml.sig`, `key_id: 469c20fa8c8de592`) for all 9 bundled profiles in `profiles/` alongside `keys/namar66-2026.pub`.
+  - Default `signature_policy` is now `warn` (use `--signature-policy enforce` to block unsigned or tampered profiles).
+- **Security, Hardening & `zbus 6.7.0` Migration:**
+  - Migrated to `zbus 6.7.0` (`Cargo.lock` 141 crates, removing the 3 upstream `unmaintained` warnings).
+  - Enforced centralized `--session-bus` dry-run path guards, restricted `org.freedesktop.DBus.Properties` to `root`, stripped sensitive payloads from broadcast D-Bus signals, validated network `sysctl` values, extended SSH anti-lockout detection to non-standard ports, added trust-anchor ownership/size bounds, switched `sysctl.d` audit to semantic compliance checks (preserving drift detection for tampered unsupported keys), propagated `save_state()` errors in concurrent-rollback recovery, and made watchdog `secureprofilectl` resolution fail-closed.
+
+## `1.4.1-rc.9` (2026-12-20)
+
+- **Bundled Upstream Public Key (`keys/namar66-2026.pub`, `SECURITY.md`):**
+  - Added `keys/namar66-2026.pub` (`key_id: 469c20fa8c8de592`, SHA-256: `469c20fa8c8de5920e5c2d02fd8e1748bb891f968580b79450e4bc7f258b9d62`).
+  - Documented the key fingerprint in `SECURITY.md`.
+- **Default Signature Policy (`src/lib.rs`, `meson_options.txt`, `kde/secure-profiled-kde`, `README.md`, `man/secure-profiled.8`):**
+  - Switched default `signature_policy` from `off` to `warn` (logs warnings for unsigned or invalid profiles without blocking local custom profiles).
+
 ## `1.4.1-rc.8` (2026-12-20)
 
 - **Repository-Bundled Vendor Key & Signature Support (`meson.build`, `packaging/secure-profiled.spec`, `.github/workflows/ci.yml`, `.gitignore`):**
