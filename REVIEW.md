@@ -1,0 +1,60 @@
+# Code Review Guidelines for `secure-profiled`
+
+This document defines architecture invariants, security requirements, and intentional design exceptions for human reviewers and AI assistants reviewing `secure-profiled`.
+
+## 1. Core Security & Architecture Invariants
+
+### Compiler & Supply Chain
+- Keep `unsafe_code = "forbid"`, `unused_must_use = "deny"`, and `let_underscore_must_use = "deny"` in `Cargo.toml`.
+- Build and test with the `stable` Rust toolchain (not `nightly`).
+- Keep `Cargo.lock` committed and use `--locked` in CI, Meson, and RPM packaging.
+- Do not add new runtime dependencies without a clear security and maintenance justification.
+
+### Dry-Run / `--session-bus` Safety
+- Every code path that writes files or triggers mutations under `--session-bus` / `dry_run_mode` must validate target paths through `ensure_dry_run_paths_allowed()` (`src/lib.rs`) and reject system prefixes (`/etc`, `/run`, `/var/lib`, `/usr/lib/secure-profiled`, `/usr/share/secure-profiled`, `/usr/local/etc`, `/usr/local/var`).
+- Do not run startup transaction rollback when running with `--session-bus`.
+
+### D-Bus & Polkit Authorization
+- Every D-Bus method must enforce its matching Polkit action (`POLKIT_ACTION_READ`, `.audit`, `.wizard`, `.apply`, `.confirm`, `.rollback`, `.sign`, `.manage-keys`).
+- Keep `org.freedesktop.DBus.Properties` restricted to `user="root"` in `dbus/io.github.namar66.SecureProfile1.conf`.
+- Broadcast signals (`DriftDetected`, `TransactionEvent`) must not carry sensitive payloads such as profile names, transaction IDs, or drift JSON. Clients (such as `secure-profile-notifier`) must re-sync state via `GetStatus()`.
+- Note: if a D-Bus signal signature changes, remember that already running `secure-profile-notifier.service` user instances must be restarted to match.
+
+### Transaction, Rollback & Watchdog Integrity
+- Keep the two-phase model (`apply` runtime → `confirm` persist to `/etc` or dead-man-switch rollback).
+- In `src/transaction.rs`, `revert_after_concurrent_rollback_unlocked()` must propagate `save_state()` failures and preserve snapshots instead of ignoring errors before pruning.
+- `resolve_ctl_binary()` must fail closed and refuse `apply` if no root-owned, non-writable `secureprofilectl` helper is found.
+- Directory `fsync()` errors in `atomic_write_synced_with_mode()` must be propagated so `confirm` cannot disarm the rollback watchdog without confirmed durability.
+
+### Subsystems & Backends
+- **`firewalld` (`src/backends/firewalld.rs`):** Add required/anti-lockout services (`ssh`, `cockpit`, and non-standard SSH listeners detected via `has_ssh_listener()`) and switch `default_zone` *before* removing stale runtime services from the previous zone. Never remove preexisting admin rules that are not tracked in the ownership manifest.
+- **`systemd-resolved` (`src/backends/resolved.rs`, `systemd/secure-profiled.service`):** Keep `UMask=0022` and explicit `0644` file / `0755` directory permissions so the unprivileged `systemd-resolve` user can read managed drop-ins. Keep `parse_resolved_file()` scoped strictly to `[Resolve]` sections.
+- **`sysctl` (`src/backends/sysctl.rs`, `src/validation.rs`):** Keep semantic compliance checks (`parse_managed_conf()` + `managed_file_problems()`) instead of byte-for-byte comparison, and do not re-introduce skipping keys absent from `/proc/sys` when auditing `/etc/sysctl.d/80-secure-profiled-managed.conf`. Keep dangerous/secret keys denied and reject insecure network values (`ip_forward=1`, `accept_redirects=1`, `rp_filter=0`, etc.).
+- **Signing & Trust Anchors (`src/signing.rs`):** Trusted public keys and directories in `trusted-keys.d` must reject symlinks, group/world-writable modes (`mode & 0o022 != 0`), non-root/non-self owners, and files exceeding 4 KiB. Private key reads must stay bounded.
+- **Support Bundle (`src/bin/secureprofilectl.rs`):** Keep `redact_support_json()` masking sensitive JSON keys recursively, and keep its invalid-JSON fallback calling `redact_support_text_inner(input, cfg, true, true)` so sensitive lines are still redacted. Keep archive parent/ancestor symlink checks and absolute `/usr/bin`/`/bin` binary lookup.
+
+## 2. Intentional Exceptions (Do Not Flag as Bugs)
+
+- **`RUSTSEC-2026-0620` (`curve25519-dalek 4.1.3`):** Intentionally ignored in `deny.toml` and `.cargo/audit.toml` because it affects only `nightly` builds targeting AVX-512 IFMA/VL, while this project builds on `stable` Rust.
+- **`ProtectProc=invisible` omitted in `systemd/secure-profiled.service`:** Intentional; required so `GetPosture` can map listening sockets via `/proc/<pid>/{fd,exe}`.
+- **`secureprofilectl history` printing `e.user` / `e.uid`:** Intentional audit output requested by an authorized caller (not unintended clear-text secret logging).
+- **Managed `/etc` drop-ins retained on package removal:** Intentional on `dnf remove secure-profiled` so active hardening policies are not silently reverted during replacement or removal.
+- **`net.mptcp.enabled = 0` in `profiles/base.toml`:** Intentional default inherited by all curated profiles; users needing MPTCP override it in a derived profile or `overrides.d`.
+- **Default `signature_policy = "warn"`:** Intentional for `1.4.x` so local custom profiles continue working while vendor signatures (`keys/namar66-2026.pub`, `profiles/*.toml.sig`) are verified.
+
+## 3. Required Verification Checklist
+
+For code changes in `src/` or `tests/`:
+1. `cargo fmt --check`
+2. `cargo clippy --all-targets -- -D warnings`
+3. `cargo test --locked` (must pass identically under SELinux enforcing and permissive)
+
+For packaging, scripts, or frontend changes:
+- `bash -n scripts/*.sh`
+- `python3 -m json.tool cockpit/manifest.json > /dev/null`
+- `python3 -m py_compile kde/secure-profiled-kde && python3 tests/test_kde_frontend.py`
+
+For changes affecting live systemd/network/rollback behavior:
+- `./scripts/e2e-podman-smoke.sh`
+- `sudo ./scripts/e2e-resolved-rollback.sh`
+- `sudo ./scripts/live-profile-matrix-test.sh` (on a disposable VM)
