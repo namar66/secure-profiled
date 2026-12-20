@@ -14,8 +14,7 @@ use tracing::{error, info, warn};
 
 const WATCHDOG_CONFIRM_SUFFIX: &str = "-confirm";
 use uuid::Uuid;
-use zbus::zvariant::{OwnedObjectPath, Value};
-use zbus::{proxy, Connection};
+use zbus::{proxy, Connection, OwnedObjectPath, Variant};
 
 #[proxy(
     interface = "org.freedesktop.systemd1.Manager",
@@ -27,8 +26,8 @@ trait SystemdWatchdogManager {
         &self,
         name: &str,
         mode: &str,
-        properties: Vec<(&str, Value<'_>)>,
-        aux: Vec<(&str, Vec<(&str, Value<'_>)>)>,
+        properties: Vec<(&str, Variant<'_>)>,
+        aux: Vec<(&str, Vec<(&str, Variant<'_>)>)>,
     ) -> zbus::Result<OwnedObjectPath>;
 
     fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
@@ -276,23 +275,23 @@ impl TransactionManager {
         parent_meta.is_dir() && parent_meta.uid() == 0 && (parent_meta.mode() & 0o022) == 0
     }
 
-    fn resolve_ctl_binary() -> String {
+    fn resolve_ctl_binary() -> Result<String> {
         if let Some(sibling) = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|dir| dir.join("secureprofilectl")))
             .filter(|p| Self::is_root_trusted_ctl_binary(p))
         {
-            return sibling.to_string_lossy().to_string();
+            return Ok(sibling.to_string_lossy().to_string());
         }
         for sys_path in [
             "/usr/bin/secureprofilectl",
             "/usr/local/bin/secureprofilectl",
         ] {
             if Self::is_root_trusted_ctl_binary(Path::new(sys_path)) {
-                return sys_path.to_string();
+                return Ok(sys_path.to_string());
             }
         }
-        "/usr/bin/secureprofilectl".to_string()
+        bail!("No root-owned, non-writable secureprofilectl binary found for rollback watchdog")
     }
 
     fn watchdog_unit_names(tx_id: &str, suffix: &str) -> (String, String) {
@@ -340,14 +339,14 @@ impl TransactionManager {
         let timer_props = vec![
             (
                 "Description",
-                Value::from("Dead-man switch rollback timer for secure-profiled"),
+                Variant::from("Dead-man switch rollback timer for secure-profiled"),
             ),
-            ("OnActiveSec", Value::from(usec)),
-            ("AccuracySec", Value::from(100_000u64)),
-            ("RemainAfterElapse", Value::from(false)),
+            ("OnActiveSec", Variant::from(usec)),
+            ("AccuracySec", Variant::from(100_000u64)),
+            ("RemainAfterElapse", Variant::from(false)),
         ];
 
-        let ctl_path = Self::resolve_ctl_binary();
+        let ctl_path = Self::resolve_ctl_binary()?;
         let state_arg = self.state_dir.to_string_lossy().to_string();
         let run_arg = self.paths.run_root.to_string_lossy().to_string();
         let etc_arg = self.paths.etc_root.to_string_lossy().to_string();
@@ -374,10 +373,10 @@ impl TransactionManager {
         let service_props = vec![
             (
                 "Description",
-                Value::from("Offline rollback of unconfirmed security profile"),
+                Variant::from("Offline rollback of unconfirmed security profile"),
             ),
-            ("Type", Value::from("oneshot")),
-            ("ExecStart", Value::from(exec_start)),
+            ("Type", Variant::from("oneshot")),
+            ("ExecStart", Variant::from(exec_start)),
         ];
 
         proxy
@@ -986,6 +985,18 @@ impl TransactionManager {
                     tx_id
                 );
             }
+            Ok(st)
+                if st.pending_transaction.is_none()
+                    && st.last_transaction.as_ref().is_some_and(|last| {
+                        last.transaction_id == tx_id
+                            && last.outcome == TransactionOutcome::Confirmed
+                    }) =>
+            {
+                return anyhow::anyhow!(
+                    "Transaction '{}' was already confirmed concurrently; not reverting",
+                    tx_id
+                );
+            }
             Err(e) => return e,
             Ok(st) => st,
         };
@@ -1003,7 +1014,14 @@ impl TransactionManager {
             Self::record_pending_reboot(&mut state, reboot_reasons);
         }
         if failures.is_empty() {
-            self.save_state(&state).ok();
+            if let Err(save_err) = self.save_state(&state) {
+                self.prune_old_snapshots(Some(tx_id));
+                return anyhow::anyhow!(
+                    "Transaction '{}' was rolled back while apply was in progress and late changes were reverted, but saving updated state failed ({}); snapshots preserved",
+                    tx_id,
+                    save_err
+                );
+            }
             self.prune_old_snapshots(None);
             anyhow::anyhow!(
                 "Transaction '{}' was rolled back while apply was in progress; late changes were reverted",

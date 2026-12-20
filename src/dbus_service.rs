@@ -83,10 +83,19 @@ impl SecureProfileService {
     }
 
     fn ensure_persistent_mutation_allowed(&self) -> Result<(), fdo::Error> {
-        if self.session_bus && self.cfg.etc_root == std::path::Path::new("/etc") {
-            return Err(fdo::Error::AccessDenied(
-                "Refusing persistent /etc write in --session-bus dry-run mode".to_string(),
-            ));
+        if self.session_bus {
+            if self.cfg.etc_root == std::path::Path::new("/etc") {
+                return Err(fdo::Error::AccessDenied(
+                    "Refusing persistent /etc write in --session-bus dry-run mode".to_string(),
+                ));
+            }
+            if self.cfg.run_root == std::path::Path::new("/run")
+                || self.cfg.state_dir == std::path::Path::new("/var/lib/secure-profiled")
+            {
+                return Err(fdo::Error::AccessDenied(
+                    "Refusing persistent system write in --session-bus dry-run mode".to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -618,6 +627,9 @@ impl SecureProfileService {
                 detached_sig_target(&toml_path, &self.cfg.profiles_dir, &self.cfg.signatures_dir);
             let sig_path = sign_profile_to_sig_path(&toml_path, &priv_p, &target_sig)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            if !self.cfg.dry_run_mode {
+                LiveSystemOps.restorecon(&sig_path).await;
+            }
             self.tx_manager.read().await.audit_logger().append(
                 &actor,
                 "sign",
@@ -823,6 +835,9 @@ impl SecureProfileService {
                         )));
                     }
                 };
+                if !self.cfg.dry_run_mode {
+                    LiveSystemOps.restorecon(&sig_path).await;
+                }
                 signed_note = format!(" (signed -> {})", sig_path.display());
             } else {
                 let stale_sig = sig_path_for(&target_path);
@@ -858,6 +873,7 @@ impl SecureProfileService {
         profile_name: String,
         timeout_secs: u64,
     ) -> fdo::Result<String> {
+        self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
             check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_APPLY, true)
@@ -897,6 +913,7 @@ impl SecureProfileService {
         #[zbus(header)] hdr: Header<'_>,
         expected_tx_id: String,
     ) -> fdo::Result<String> {
+        self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
             check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_CONFIRM, true)
@@ -933,6 +950,7 @@ impl SecureProfileService {
         #[zbus(header)] hdr: Header<'_>,
         expected_tx_id: String,
     ) -> fdo::Result<String> {
+        self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
             check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_ROLLBACK, true)

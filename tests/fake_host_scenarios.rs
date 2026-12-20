@@ -2652,7 +2652,6 @@ async fn dbus_wizard_and_save_custom_profile_enforce_authorization_and_fail_clos
     use tokio::sync::RwLock;
 
     let msg = zbus::message::Message::method_call(OBJECT_PATH, "SuggestWizardProfile")
-        .unwrap()
         .build(&("{}",))
         .unwrap();
     let hdr = msg.header();
@@ -2947,7 +2946,6 @@ async fn save_custom_profile_blocks_vendor_shadowing_parent_overwrite_and_sessio
     use tokio::sync::RwLock;
 
     let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
-        .unwrap()
         .build(&("", "", false))
         .unwrap();
     let hdr = msg.header();

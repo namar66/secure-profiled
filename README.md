@@ -1,4 +1,4 @@
-# secure-profiled (v1.4.0)
+# secure-profiled (v1.4.1-rc.6)
 
 Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), an interactive & Cockpit custom profile builder (`wizard`), FleetDM / `osquery` JSON host facts export (`export-facts`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `developer-workstation`, `laptop-mobile`, `container-host`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
 
@@ -132,7 +132,7 @@ Distributions shipping their own signed profiles inside an RPM or OSTree image c
 
 ## Packaging & Removal Notes
 
-- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.4.0.tar.xz`, vendor crates (`secure-profiled-1.4.0-vendor.tar.xz`), and invoke `rpmbuild`:
+- **Offline RPM / SRPM builds (`scripts/build-rpm.sh`):** Use the helper script with standard `rpmbuild` flags (`-bb` binary RPMs, `-bs` source RPM, `-ba` both) to automatically pack `secure-profiled-v1.4.1.tar.xz`, vendor crates (`secure-profiled-1.4.1-vendor.tar.xz`), and invoke `rpmbuild`:
   ```bash
   ./scripts/build-rpm.sh -bb   # build binary RPMs
   ./scripts/build-rpm.sh -bs   # build source RPM (.src.rpm)

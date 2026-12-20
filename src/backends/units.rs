@@ -335,6 +335,14 @@ impl SubsystemBackend for SystemdUnitsBackend {
                     "NoNewPrivileges",
                     "ProtectHome",
                     "PrivateTmp",
+                    "PrivateDevices",
+                    "ProtectKernelTunables",
+                    "ProtectKernelModules",
+                    "ProtectKernelLogs",
+                    "ProtectControlGroups",
+                    "MemoryDenyWriteExecute",
+                    "LockPersonality",
+                    "RestrictRealtime",
                 ]
                 .iter()
                 .copied()
@@ -483,6 +491,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
         let mut affected = Vec::new();
 
         for (unit, content) in &targets {
+            Self::record_dirty_units(paths, std::slice::from_ref(unit))?;
             let etc_dropin = paths
                 .etc_root
                 .join(format!("systemd/system/{}.d/{}", unit, MANAGED_NAME));

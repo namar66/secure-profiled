@@ -555,37 +555,38 @@ async fn cleanup_probe_dropin(paths: &SystemPaths, unit: &str) -> Result<()> {
     let probe_path = paths
         .run_root
         .join(format!("systemd/system/{}.d/{}", unit, PROBE_DROPIN_NAME));
+    let mut errs = Vec::new();
     if probe_path.exists() {
-        fs::remove_file(&probe_path).with_context(|| {
-            format!(
-                "Failed removing temporary probe drop-in {}; unit may still run with probe overrides",
-                probe_path.display()
-            )
-        })?;
-        if let Some(parent) = probe_path.parent() {
+        if let Err(e) = fs::remove_file(&probe_path) {
+            errs.push(format!(
+                "Failed removing temporary probe drop-in {}; unit may still run with probe overrides: {}",
+                probe_path.display(),
+                e
+            ));
+        } else if let Some(parent) = probe_path.parent() {
             fs::remove_dir(parent).ok();
         }
     }
-    paths
-        .ops
-        .run_systemctl(&["daemon-reload"])
-        .await
-        .with_context(|| {
-            format!(
-                "Failed running systemctl daemon-reload after probing '{}'",
-                unit
-            )
-        })?;
+    if let Err(e) = paths.ops.run_systemctl(&["daemon-reload"]).await {
+        errs.push(format!(
+            "Failed running systemctl daemon-reload after probing '{}': {}",
+            unit, e
+        ));
+    }
     paths
         .ops
         .run_systemctl(&["reset-failed", "--quiet", unit])
         .await
         .ok();
-    paths
-        .ops
-        .run_systemctl(&["restart", unit])
-        .await
-        .with_context(|| format!("Failed restoring unit '{}' after sandbox probe", unit))?;
+    if let Err(e) = paths.ops.run_systemctl(&["restart", unit]).await {
+        errs.push(format!(
+            "Failed restoring unit '{}' after sandbox probe: {}",
+            unit, e
+        ));
+    }
+    if !errs.is_empty() {
+        bail!("{}", errs.join("; "));
+    }
     Ok(())
 }
 

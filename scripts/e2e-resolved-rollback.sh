@@ -76,7 +76,6 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> [1/5] Recording baseline systemd-resolved state..."
-PREV_STATUS="$(secureprofilectl status)"
 PREV_MANAGED_EXISTS=0
 if [[ -f "${MANAGED_DROPIN}" ]]; then
     PREV_MANAGED_EXISTS=1

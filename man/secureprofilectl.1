@@ -1,4 +1,4 @@
-.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.4.0" "User Commands"
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.4.1-rc.6" "User Commands"
 .SH NAME
 secureprofilectl \- declarative security profile CLI for secure-profiled
 .SH SYNOPSIS
@@ -45,7 +45,7 @@ Display recovery status and details/reason of the most recent transaction or rol
 .B repair \fR[\fB--fix-safe\fR] [\fB--rebuild-state\fR] [\fB--rebuild-firewalld-manifest\fR] [\fB--exit-recovery\fR] [\fB--force\fR] [\fB--json\fR]
 Diagnose state, audit journal, signatures, and firewalld manifest consistency, and perform explicit safe recovery operations.
 .TP
-.B history R[B--sinceR IDURATIONR] [B--jsonR]
+.B history \fR[\fB--since\fR \fIDURATION\fR] [\fB--json\fR]
 Display structured audit log entries (timestamp, Unix UID, username, source, action, profile, outcome).
 .TP
 .B export-facts \fR[\fB--output\fR \fIPATH\fR] [\fB--stdout\fR] [\fB--if-enabled\fR]
@@ -54,8 +54,8 @@ Export flat JSON host security facts (default \fI/run/secure-profiled/facts.json
 .B support-bundle \fR[\fB--output\fR \fIPATH\fR] [\fB--redact\fR]
 Generate a compressed \fI.tar.gz\fR diagnostic archive containing \fBdoctor\fR, \fBstatus\fR, \fBposture\fR, \fBaudit\fR, 30-day \fBhistory\fR, active profile, and \fBjournalctl\fR logs. With \fB--redact\fR, best-effort masking is applied to usernames, hostnames, non-loopback IPs, and sensitive log lines (review the archive before sharing externally).
 .TP
-.B analyze-unit IUNITR [B--strictnessR Ibalanced|strictR] [B--probeR] [B--test-cmdR ICMDR] [B--jsonR]
-Inspect Bsystemd-analyze securityR for IUNITR, optionally probe sandboxing directives in I/runR, and output TOML overrides.
+.B analyze-unit \fIUNIT\fR [\fB--strictness\fR \fIbalanced|strict\fR] [\fB--probe\fR] [\fB--test-cmd\fR \fICMD\fR] [\fB--json\fR]
+Inspect \fBsystemd-analyze security\fR for \fIUNIT\fR, optionally probe sandboxing directives in \fI/run\fR, and output TOML overrides.
 .TP
 .B wizard \fR[\fB--name\fR \fINAME\fR] [\fB--role\fR \fIserver|workstation\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--probe-units\fR] [\fB--sign\fR] [\fB--non-interactive\fR]
 Interactive step-by-step wizard to scan host capabilities, probe service sandboxing directives, save a custom profile to \fI/etc/secure-profiled/profiles/\fR, and optionally sign it.
@@ -63,7 +63,7 @@ Interactive step-by-step wizard to scan host capabilities, probe service sandbox
 .B import-oscap \fIREPORT.XML\fR [\fB--name\fR \fINAME\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--include-passed\fR] [\fB--test-result-id\fR \fIID\fR] [\fB--out\fR \fIPATH\fR] [\fB--json\fR]
 Heuristically map supported failed (or all) XCCDF rules from an OpenSCAP ARF / TestResult XML report into a validated TOML security profile (partial mapping, not full SCAP compliance).
 .TP
-.B suggest-profile INAMER [B--roleR Iserver|workstationR] [B--inheritsR IPROFILER] [B--outR IPATHR] [B--jsonR]
+.B suggest-profile \fINAME\fR [\fB--role\fR \fIserver|workstation\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--out\fR \fIPATH\fR] [\fB--json\fR]
 Generate a tailored profile template from live listening ports, DNS connectivity, and kernel capabilities.
 .TP
 .B keygen \fR[\fB--private-key\fR \fIPATH\fR] [\fB--public-key\fR \fIPATH\fR]

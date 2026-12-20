@@ -251,15 +251,20 @@ fn find_orphaned_watchdogs(run_root: &Path, active_tx_id: Option<&str>) -> Vec<S
 
 fn cleanup_stale_pending_dropins(run_root: &Path) -> Result<usize> {
     let mut removed = 0usize;
-    let res_pending = run_root.join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
-    if res_pending.exists() {
-        fs::remove_file(&res_pending).with_context(|| {
-            format!(
-                "Failed removing stale pending drop-in {}",
-                res_pending.display()
-            )
-        })?;
-        removed += 1;
+    for rel in [
+        "sysctl.d/85-secure-profiled-pending.conf",
+        "systemd/resolved.conf.d/85-secure-profiled-pending.conf",
+    ] {
+        let pending = run_root.join(rel);
+        if pending.exists() {
+            fs::remove_file(&pending).with_context(|| {
+                format!(
+                    "Failed removing stale pending drop-in {}",
+                    pending.display()
+                )
+            })?;
+            removed += 1;
+        }
     }
     let sys_dir = run_root.join("systemd/system");
     if let Ok(entries) = fs::read_dir(&sys_dir) {

@@ -60,6 +60,50 @@ impl SysctlBackend {
         lines.join("\n") + "\n"
     }
 
+    /// Parses `key = value` lines of a managed drop-in; comments and blank lines are skipped and
+    /// whitespace inside values is collapsed so formatting changes never matter.
+    fn parse_managed_conf(raw: &str) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let value = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                map.insert(k.trim().to_string(), value);
+            }
+        }
+        map
+    }
+
+    /// Semantic comparison of the persisted drop-in against the profile. The file must carry a
+    /// value that satisfies each rule (min/max rules may legitimately persist the live value that
+    /// was current at apply time) and must not contain keys the profile does not manage.
+    fn managed_file_problems(profile: &Profile, paths: &SystemPaths, raw: &str) -> Vec<String> {
+        let persisted = Self::parse_managed_conf(raw);
+        let mut problems = Vec::new();
+        for (key, rule) in &profile.kernel.sysctl {
+            match persisted.get(key) {
+                None => {
+                    if paths.dry_run_mode || paths.ops.read_proc_sys(key).is_some() {
+                        problems.push(format!("{} is missing", key));
+                    }
+                }
+                Some(v) if !rule.is_compliant(v) => {
+                    problems.push(format!("{} = {} does not satisfy the profile", key, v))
+                }
+                Some(_) => {}
+            }
+        }
+        for key in persisted.keys() {
+            if !profile.kernel.sysctl.contains_key(key) {
+                problems.push(format!("unexpected key {}", key));
+            }
+        }
+        problems
+    }
+
     fn write_live_key(paths: &SystemPaths, key: &str, value: &str) -> Result<()> {
         if paths.dry_run_mode {
             return Ok(());
@@ -174,6 +218,41 @@ impl SubsystemBackend for SysctlBackend {
 
     async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>> {
         let mut items = Vec::new();
+        if !profile.kernel.sysctl.is_empty() {
+            let etc_file = paths.etc_root.join(MANAGED_REL);
+            let actual_conf = fs::read_to_string(&etc_file).unwrap_or_default();
+            let problems = Self::managed_file_problems(profile, paths, &actual_conf);
+            let file_ok = problems.is_empty();
+            items.push(AuditItem {
+                subsystem: "sysctl".to_string(),
+                key: MANAGED_REL.to_string(),
+                status: if file_ok {
+                    AuditStatus::Pass
+                } else {
+                    AuditStatus::Drift
+                },
+                compliant: file_ok,
+                expected: format!("managed sysctl drop-in for '{}'", profile.meta.name),
+                actual: if file_ok {
+                    "matches".to_string()
+                } else {
+                    "missing or modified".to_string()
+                },
+                note: if file_ok {
+                    None
+                } else {
+                    Some(format!(
+                        "Persistent sysctl.d managed drop-in is missing or altered (changes may be lost on reboot): {}",
+                        problems
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ))
+                },
+            });
+        }
         for (key, rule) in &profile.kernel.sysctl {
             let expected = rule.display_expected();
             let shadowed = Self::conflicting_shadow(paths, key, rule);

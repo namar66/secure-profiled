@@ -119,7 +119,9 @@ async fn main() -> Result<()> {
     let loader = build_loader(&cfg);
     let tx_manager = Arc::new(RwLock::new(build_tx_manager(&cfg)));
 
-    {
+    if args.session_bus {
+        info!("Skipping startup transaction rollback in --session-bus dry-run mode");
+    } else {
         let mgr = tx_manager.write().await;
         match mgr.load_state() {
             Ok(state) => {
@@ -145,10 +147,10 @@ async fn main() -> Result<()> {
 
     let builder = if args.session_bus {
         info!("Starting secure-profiled on D-Bus SESSION bus (dry-run mode)");
-        connection::Builder::session()?
+        connection::Builder::session()
     } else {
         info!("Starting secure-profiled on D-Bus SYSTEM bus");
-        connection::Builder::system()?
+        connection::Builder::system()
     };
 
     let conn_cell = Arc::new(std::sync::OnceLock::new());
@@ -158,7 +160,7 @@ async fn main() -> Result<()> {
     let service =
         SecureProfileService::new(conn_cell.clone(), args.session_bus, cfg, loader, tx_manager);
 
-    let conn = builder.serve_at(OBJECT_PATH, service)?.build().await?;
+    let conn = builder.serve_at(OBJECT_PATH, service).build().await?;
     conn_cell
         .set(conn.clone())
         .map_err(|_| anyhow::anyhow!("D-Bus connection cell already initialized"))?;

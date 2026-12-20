@@ -62,6 +62,13 @@ struct ParsedTestResultBlock {
     results: Vec<OscapRuleResult>,
 }
 
+fn is_valid_xml10_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
 fn resolve_xml_entity_ref(entity: &str) -> Result<String> {
     match entity {
         "lt" => return Ok("<".to_string()),
@@ -77,18 +84,22 @@ fn resolve_xml_entity_ref(entity: &str) -> Result<String> {
     {
         let code = u32::from_str_radix(hex, 16)
             .with_context(|| format!("Invalid hex XML character reference '&{};'", entity))?;
-        let ch = char::from_u32(code).filter(|&c| c != '\0').ok_or_else(|| {
-            anyhow::anyhow!("Out-of-range XML character reference '&{};'", entity)
-        })?;
+        let ch = char::from_u32(code)
+            .filter(|&c| is_valid_xml10_char(c))
+            .ok_or_else(|| {
+                anyhow::anyhow!("Out-of-range XML character reference '&{};'", entity)
+            })?;
         return Ok(ch.to_string());
     }
     if let Some(dec) = entity.strip_prefix('#') {
         let code = dec
             .parse::<u32>()
             .with_context(|| format!("Invalid numeric XML character reference '&{};'", entity))?;
-        let ch = char::from_u32(code).filter(|&c| c != '\0').ok_or_else(|| {
-            anyhow::anyhow!("Out-of-range XML character reference '&{};'", entity)
-        })?;
+        let ch = char::from_u32(code)
+            .filter(|&c| is_valid_xml10_char(c))
+            .ok_or_else(|| {
+                anyhow::anyhow!("Out-of-range XML character reference '&{};'", entity)
+            })?;
         return Ok(ch.to_string());
     }
     bail!(
@@ -178,6 +189,9 @@ fn parse_oscap_xml_internal(
                 } else {
                     match e.local_name().as_ref() {
                         b"TestResult" => {
+                            if in_test_result {
+                                bail!("Nested <TestResult> element in OpenSCAP report");
+                            }
                             in_test_result = true;
                             current_tr_id = attr_value(&e, b"id")?;
                             current_tr_results.clear();

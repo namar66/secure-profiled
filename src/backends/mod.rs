@@ -142,36 +142,33 @@ pub fn atomic_write_synced_with_mode(
                 .into_iter()
                 .find(|p| Path::new(p).exists())
             {
-                match std::process::Command::new(chgrp_bin)
+                let out = std::process::Command::new(chgrp_bin)
                     .arg("--")
                     .arg(grp)
                     .arg(&tmp)
                     .output()
-                {
-                    Ok(out) if !out.status.success() => {
-                        tracing::warn!(
-                            group = %grp,
-                            path = %target.display(),
-                            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                            "Failed setting group ownership on temp file before rename"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            group = %grp,
-                            path = %target.display(),
-                            "Failed invoking {} on temp file before rename: {}",
+                    .with_context(|| {
+                        format!(
+                            "Failed invoking {} for group '{}' on {}",
                             chgrp_bin,
-                            e
-                        );
-                    }
-                    _ => {}
+                            grp,
+                            target.display()
+                        )
+                    })?;
+                if !out.status.success() {
+                    anyhow::bail!(
+                        "Failed setting group '{}' on {} via {}: {}",
+                        grp,
+                        target.display(),
+                        chgrp_bin,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
                 }
             } else {
-                tracing::warn!(
-                    group = %grp,
-                    path = %target.display(),
-                    "Neither /usr/bin/chgrp nor /bin/chgrp was found; skipping group ownership change"
+                anyhow::bail!(
+                    "Cannot set group '{}' on {}: neither /usr/bin/chgrp nor /bin/chgrp was found",
+                    grp,
+                    target.display()
                 );
             }
         }

@@ -1,8 +1,7 @@
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use tracing::warn;
-use zbus::zvariant::Value;
-use zbus::{proxy, Connection};
+use zbus::{proxy, Connection, Variant};
 
 #[proxy(
     interface = "org.freedesktop.PolicyKit1.Authority",
@@ -12,7 +11,7 @@ use zbus::{proxy, Connection};
 trait PolkitAuthority {
     fn check_authorization(
         &self,
-        subject: (&str, HashMap<&str, Value<'_>>),
+        subject: (&str, HashMap<&str, Variant<'_>>),
         action_id: &str,
         details: HashMap<&str, &str>,
         flags: u32,
@@ -33,7 +32,7 @@ pub async fn check_bus_caller_authorized(
 
     let proxy = PolkitAuthorityProxy::new(conn).await?;
     let mut subject_details = HashMap::new();
-    subject_details.insert("name", Value::from(bus_name));
+    subject_details.insert("name", Variant::from(bus_name));
 
     let flags = if allow_user_interaction { 1 } else { 0 };
     let (is_authorized, is_challenge, _details) = proxy

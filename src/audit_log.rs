@@ -151,11 +151,25 @@ impl AuditLogger {
                     let src = self.backup_log_path_n(idx);
                     if src.exists() {
                         let dst = self.backup_log_path_n(idx + 1);
-                        fs::rename(&src, &dst).ok();
+                        if let Err(e) = fs::rename(&src, &dst) {
+                            warn!(
+                                "Failed rotating audit backup {} -> {}: {}",
+                                src.display(),
+                                dst.display(),
+                                e
+                            );
+                        }
                     }
                 }
                 let bak = self.backup_log_path_n(1);
-                fs::rename(&path, &bak).ok();
+                if let Err(e) = fs::rename(&path, &bak) {
+                    warn!(
+                        "Failed rotating audit log {} -> {}: {}",
+                        path.display(),
+                        bak.display(),
+                        e
+                    );
+                }
             }
         }
 

@@ -8,8 +8,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 use zbus::export::ordered_stream::OrderedStreamExt;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedObjectPath, Value};
-use zbus::{interface, proxy, Connection};
+use zbus::{interface, proxy, Connection, OwnedObjectPath, Variant};
 
 const SNI_OBJ_PATH: &str = "/StatusNotifierItem";
 const MENU_OBJ_PATH: &str = "/MenuBar";
@@ -55,7 +54,7 @@ trait DesktopNotifications {
         summary: &str,
         body: &str,
         actions: Vec<&str>,
-        hints: HashMap<&str, Value<'_>>,
+        hints: HashMap<&str, Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
 }
@@ -243,7 +242,11 @@ impl TrayItemService {
     async fn scroll(&self, _delta: i32, _orientation: &str) {}
 }
 
-type DbusMenuItem = (i32, HashMap<String, Value<'static>>, Vec<Value<'static>>);
+type DbusMenuItem = (
+    i32,
+    HashMap<String, Variant<'static>>,
+    Vec<Variant<'static>>,
+);
 
 struct TrayMenuService {
     state: Arc<RwLock<TrayVisualState>>,
@@ -291,18 +294,21 @@ impl TrayMenuService {
         let header_label = format!("Profile: {}", st.active_profile);
         let status_label = format!("Status: {}", st.subtitle);
 
-        let make_item =
-            |id: i32, label: String, icon: Option<&'static str>, enabled: bool| -> Value<'static> {
-                let mut props: HashMap<String, Value<'static>> = HashMap::new();
-                props.insert("label".to_string(), Value::from(label));
-                props.insert("enabled".to_string(), Value::from(enabled));
-                props.insert("visible".to_string(), Value::from(true));
-                if let Some(ic) = icon {
-                    props.insert("icon-name".to_string(), Value::from(ic));
-                }
-                let tuple: DbusMenuItem = (id, props, Vec::new());
-                Value::from(tuple)
-            };
+        let make_item = |id: i32,
+                         label: String,
+                         icon: Option<&'static str>,
+                         enabled: bool|
+         -> Variant<'static> {
+            let mut props: HashMap<String, Variant<'static>> = HashMap::new();
+            props.insert("label".to_string(), Variant::from(label));
+            props.insert("enabled".to_string(), Variant::from(enabled));
+            props.insert("visible".to_string(), Variant::from(true));
+            if let Some(ic) = icon {
+                props.insert("icon-name".to_string(), Variant::from(ic));
+            }
+            let tuple: DbusMenuItem = (id, props, Vec::new());
+            Variant::from(tuple)
+        };
 
         let children = if parent_id == 0 {
             vec![
@@ -321,12 +327,12 @@ impl TrayMenuService {
         };
 
         let mut root_props = HashMap::new();
-        root_props.insert("children-display".to_string(), Value::from("submenu"));
+        root_props.insert("children-display".to_string(), Variant::from("submenu"));
         let rev = self.revision.load(Ordering::Relaxed);
         (rev, (0, root_props, children))
     }
 
-    async fn event(&self, id: i32, event_id: &str, _data: Value<'_>, _timestamp: u32) {
+    async fn event(&self, id: i32, event_id: &str, _data: Variant<'_>, _timestamp: u32) {
         if event_id != "clicked" {
             return;
         }
@@ -407,10 +413,10 @@ async fn send_desktop_notification(
         return;
     };
     let mut hints = HashMap::new();
-    hints.insert("urgency", Value::from(if critical { 2u8 } else { 1u8 }));
+    hints.insert("urgency", Variant::from(if critical { 2u8 } else { 1u8 }));
     hints.insert(
         "desktop-entry",
-        Value::from("io.github.namar66.SecureProfile1"),
+        Variant::from("io.github.namar66.SecureProfile1"),
     );
     let icon = if critical {
         "security-low"

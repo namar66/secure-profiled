@@ -3,15 +3,15 @@
 %endif
 
 Name:           secure-profiled
-Version:        1.4.0
-Release:        1%{?dist}
+Version:        1.4.1
+Release:        0.6.rc6%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/namar66/secure-profiled
 Source0:        %{name}-v%{version}.tar.xz
-# Generate offline crate bundle with:
-#   cargo generate-lockfile && cargo vendor && tar -cJf secure-profiled-%{version}-vendor.tar.xz vendor Cargo.lock
+# Generate offline crate bundle with (Cargo.lock is committed in the repo):
+#   cargo vendor && tar -cJf secure-profiled-%{version}-vendor.tar.xz vendor Cargo.lock
 Source1:        %{name}-%{version}-vendor.tar.xz
 
 BuildRequires:  cargo
@@ -154,6 +154,63 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.6.rc6
+- Fix rustfmt wrapping in redact_json_value() (src/bin/secureprofilectl.rs).
+- Validate all profile sysctl keys in SysctlBackend::managed_file_problems()
+  even if not exposed by the running kernel (src/backends/sysctl.rs).
+- Extend --session-bus dry-run guard to run_root/state_dir
+  (src/dbus_service.rs) and skip startup rollback under --session-bus
+  (src/main.rs).
+- Continue daemon-reload and unit restart if remove_file() fails in
+  cleanup_probe_dropin() (src/advisor.rs).
+
+* Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.5.rc5
+- Enforce root/self ownership and 4 KiB cap in load_trusted_keys(), and
+  add 4 KiB bounded read in load_signing_key() (src/signing.rs).
+- Switch SysctlBackend::audit() managed drop-in check from byte-equality
+  to semantic key/value compliance check (src/backends/sysctl.rs).
+- Remove unused CAP_AUDIT_WRITE from systemd/secure-profiled.service.
+- Propagate save_state() errors and preserve snapshots in
+  revert_after_concurrent_rollback_unlocked(), and fail closed in
+  resolve_ctl_binary() (src/transaction.rs).
+- Mask sensitive JSON keys in redact_json_value() (src/bin/secureprofilectl.rs).
+- Attempt restart even if daemon-reload fails in cleanup_probe_dropin()
+  (src/advisor.rs).
+- Guard apply/confirm/rollback against default /etc writes in
+  --session-bus mode (src/dbus_service.rs).
+
+* Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.4.rc4
+- Remove redundant '?' on infallible zbus 6 Builder::serve_at() in src/main.rs.
+- Fix concurrent confirm race in src/transaction.rs, reorder firewalld
+  stale-service cleanup after default_zone switch, add permanent-service
+  and sysctl.d drop-in checks to diff()/audit(), and fix rollback zone.
+- Harden atomic_write_synced_with_mode chgrp error handling, oscap XML 1.0
+  char/nested-TestResult checks, signing key/sig bounds & restorecon,
+  repair sysctl pending drop-in cleanup, units dirty tracking, audit_log
+  rotation warnings, and facts/wizard error reporting.
+- Fix raw 0x0C escapes in man/secureprofilectl.1, Polkit hint in KDE GUI,
+  README RPM version examples, scripts, meson --locked, and rustfmt.
+
+* Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.3.rc3
+- Remove redundant '?' on infallible zbus 6 connection::Builder::session()
+  and system() calls in src/main.rs (E0277).
+- Remove redundant '.unwrap()' on infallible zbus 6 Message::method_call()
+  calls in audit_oscap_repair_edge_cases and fake_host_scenarios tests (E0599).
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.1-0.2.rc2
+- Remove redundant '?' on infallible zbus 6 ProxyBuilder::path() calls
+  in src/sys_ops.rs (E0277).
+- Apply rustfmt wrapping on DbusMenuItem in src/bin/secure_profile_notifier.rs.
+- Commit updated Cargo.lock (zbus 6.7.0, 141 packages; resolves
+  RUSTSEC-2026-0370/0371/0372 unmaintained warnings and drops 13 crates).
+
+* Sat Dec 19 2026 Martin (namar66) - 1.4.1-0.1.rc1
+- Migrate zbus dependency from 5.0 to 6.0 with explicit features
+  ["tokio", "proxy", "service"].
+- Replace deprecated zbus::zvariant::{Value, OwnedObjectPath} aliases
+  with zbus::{Variant, OwnedObjectPath} in polkit, sys_ops, transaction,
+  and secure_profile_notifier.
+
 * Sat Dec 19 2026 Martin (namar66) - 1.4.0-1
 - Release 1.4.0 consolidating alpha.1-alpha.7 and rc.1-rc.7 (no code
   changes since 1.4.0-rc.7; Cargo.lock updated with quick-xml 0.41.0).

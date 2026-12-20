@@ -265,8 +265,14 @@ pub async fn export_host_facts_file(
 }
 
 pub fn remove_stale_facts_file(out_path: &Path) {
-    if out_path.exists() {
-        std::fs::remove_file(out_path).ok();
+    if let Err(e) = std::fs::remove_file(out_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                "Failed removing stale facts file {}: {}",
+                out_path.display(),
+                e
+            );
+        }
     }
 }
 

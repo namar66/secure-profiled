@@ -273,7 +273,7 @@ def try_pyqt6() -> bool:
                 layout.addWidget(warn_lbl)
 
             hint = QLabel(
-                "Changes are saved into a new derived custom profile via D-Bus (Polkit .sign) and can then be applied safely with the rollback watchdog."
+                "Changes are saved into a new derived custom profile via D-Bus (Polkit .wizard, or .sign when signing) and can then be applied safely with the rollback watchdog."
             )
             hint.setWordWrap(True)
             hint.setStyleSheet("font-size: 11px; color: gray;")

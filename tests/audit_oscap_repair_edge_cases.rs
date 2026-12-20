@@ -353,7 +353,6 @@ async fn dbus_service_repair_scan_and_drift_cooldown_work_with_mock_host() {
     );
 
     let msg = zbus::message::Message::method_call(OBJECT_PATH, "RepairScan")
-        .unwrap()
         .build(&())
         .unwrap();
     let hdr = msg.header();
@@ -666,7 +665,6 @@ async fn rc3_save_custom_profile_reverts_when_signing_key_missing_and_facts_mode
         Arc::new(RwLock::new(mgr)),
     );
     let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
-        .unwrap()
         .build(&("", "", false))
         .unwrap();
     let err = svc

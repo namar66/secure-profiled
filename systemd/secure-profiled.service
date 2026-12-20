@@ -44,7 +44,7 @@ UMask=0022
 # Verified on live Fedora 45 VM across all 10 profiles:
 #   - CAP_SYS_PTRACE is required to write kernel.yama.ptrace_scope=2
 #   - CAP_SYS_RESOURCE is required to write user.max_user_namespaces
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETGID CAP_AUDIT_WRITE CAP_SYS_PTRACE CAP_SYS_RESOURCE
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETGID CAP_SYS_PTRACE CAP_SYS_RESOURCE
 
 # Writable state, runtime, and managed configuration paths (/proc/sys remains writable under
 # ProtectSystem=strict when ProtectKernelTunables=false).

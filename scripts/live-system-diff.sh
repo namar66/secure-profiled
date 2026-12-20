@@ -250,8 +250,7 @@ case "${COMMAND}" in
             exit 1
         fi
         mkdir -p "${OUT_DIR}"
-        printf '%s
-' "${PROFILE}" > "${OUT_DIR}/target-profile.txt"
+        printf '%s\n' "${PROFILE}" > "${OUT_DIR}/target-profile.txt"
 
         echo "==> [1/4] Capturing pre-apply baseline snapshot..."
         capture_snapshot "baseline"

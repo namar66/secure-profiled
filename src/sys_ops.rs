@@ -9,8 +9,7 @@ use std::time::Duration;
 use tokio::net::lookup_host;
 use tokio::process::Command;
 use tracing::warn;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{proxy, Connection};
+use zbus::{proxy, Connection, OwnedObjectPath};
 
 const SYSTEMCTL_TIMEOUT_SECS: u64 = 15;
 
@@ -806,7 +805,7 @@ impl SystemOps for LiveSystemOps {
         let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
         let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
         let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
-            .path(zone_obj_path)?
+            .path(zone_obj_path)
             .build()
             .await?;
         Ok(cfg_zone_proxy.get_services().await?)
@@ -817,7 +816,7 @@ impl SystemOps for LiveSystemOps {
         let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
         let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
         let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
-            .path(zone_obj_path)?
+            .path(zone_obj_path)
             .build()
             .await?;
         cfg_zone_proxy.add_service(service).await?;
@@ -829,7 +828,7 @@ impl SystemOps for LiveSystemOps {
         let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
         let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
         let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
-            .path(zone_obj_path)?
+            .path(zone_obj_path)
             .build()
             .await?;
         cfg_zone_proxy.remove_service(service).await?;

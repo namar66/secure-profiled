@@ -1503,7 +1503,15 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                             if drifted.is_empty() && unsupported.is_empty() {
                                 let facts_out = default_facts_path(&cfg.run_root);
                                 if cfg.facts_export {
-                                    export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
+                                    if let Err(e) =
+                                        export_host_facts_file(cfg, &mgr, &facts_out).await
+                                    {
+                                        eprintln!(
+                                            "Warning: failed exporting facts file {}: {}",
+                                            facts_out.display(),
+                                            e
+                                        );
+                                    }
                                 } else {
                                     remove_stale_facts_file(&facts_out);
                                 }
@@ -1586,7 +1594,13 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             let active = mgr.confirm_with_actor(expected, &actor).await?;
             let facts_out = default_facts_path(&cfg.run_root);
             if cfg.facts_export {
-                export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
+                if let Err(e) = export_host_facts_file(cfg, &mgr, &facts_out).await {
+                    eprintln!(
+                        "Warning: failed exporting facts file {}: {}",
+                        facts_out.display(),
+                        e
+                    );
+                }
             } else {
                 remove_stale_facts_file(&facts_out);
             }
@@ -1607,7 +1621,13 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             let tx_id = mgr.rollback_with_actor(expected, &actor).await?;
             let facts_out = default_facts_path(&cfg.run_root);
             if cfg.facts_export {
-                export_host_facts_file(cfg, &mgr, &facts_out).await.ok();
+                if let Err(e) = export_host_facts_file(cfg, &mgr, &facts_out).await {
+                    eprintln!(
+                        "Warning: failed exporting facts file {}: {}",
+                        facts_out.display(),
+                        e
+                    );
+                }
             } else {
                 remove_stale_facts_file(&facts_out);
             }
@@ -2163,18 +2183,47 @@ fn redact_support_text(input: &str, cfg: &RedactConfig, redact_log_lines: bool) 
     redact_support_text_inner(input, cfg, redact_log_lines, false)
 }
 
+fn is_sensitive_json_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "client_secret"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "api_key"
+            | "authorization"
+            | "private_key"
+            | "credential"
+            | "credentials"
+    )
+}
+
 fn redact_json_value(val: &mut serde_json::Value, cfg: &RedactConfig) {
     match val {
         serde_json::Value::Object(map) => {
             for (k, v) in map.iter_mut() {
-                match (k.as_str(), v) {
-                    ("user", serde_json::Value::String(s)) => {
+                if k == "user" {
+                    if let serde_json::Value::String(s) = v {
                         if !s.is_empty() && s != "root" && s != "unknown" && s != "<REDACTED_USER>"
                         {
                             *s = "<REDACTED_USER>".to_string();
                         }
+                    } else {
+                        redact_json_value(v, cfg);
                     }
-                    (_, other) => redact_json_value(other, cfg),
+                } else if is_sensitive_json_key(k) {
+                    if let serde_json::Value::String(s) = v {
+                        if !s.is_empty() && s != "<REDACTED>" {
+                            *s = "<REDACTED>".to_string();
+                        }
+                    } else {
+                        redact_json_value(v, cfg);
+                    }
+                } else {
+                    redact_json_value(v, cfg);
                 }
             }
         }
@@ -3039,14 +3088,21 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
             let sig_p = match sign_profile_to_sig_path(&target_path, &priv_key_path, &target_sig) {
                 Ok(p) => p,
                 Err(e) => {
-                    match previous_content {
+                    let revert_err = match previous_content {
                         Some(prev) => {
                             secure_profiled::backends::atomic_write_synced(&target_path, &prev)
-                                .ok();
+                                .err()
                         }
-                        None => {
-                            std::fs::remove_file(&target_path).ok();
-                        }
+                        None => std::fs::remove_file(&target_path).err().map(Into::into),
+                    };
+                    if let Some(re) = revert_err {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Signing failed and reverting {} also failed: {}",
+                                target_path.display(),
+                                re
+                            )
+                        });
                     }
                     return Err(e).with_context(|| "Signing failed; reverted saved profile write");
                 }
@@ -3054,8 +3110,14 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
             detail.push_str(&format!(" (signed -> {})", sig_p.display()));
         } else {
             let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
-            if stale_sig.exists() {
-                std::fs::remove_file(&stale_sig).ok();
+            if let Err(e) = std::fs::remove_file(&stale_sig) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "Warning: failed removing stale signature {}: {}",
+                        stale_sig.display(),
+                        e
+                    );
+                }
             }
         }
         AuditLogger::new(cfg.state_dir.clone()).append(

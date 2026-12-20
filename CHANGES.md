@@ -2,6 +2,66 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.4.1-rc.6` (2026-12-20)
+
+- **Strict Managed `sysctl.d` Drop-In Audit (`src/backends/sysctl.rs`):**
+  - Removed the `read_proc_sys(key).is_none()` skip from `managed_file_problems()` so tampered or non-compliant values in `/etc/sysctl.d/80-secure-profiled-managed.conf` are detected even when the running kernel does not expose a key.
+- **Session-Bus Dry-Run & Startup Rollback Guards (`src/dbus_service.rs`, `src/main.rs`):**
+  - Extended `ensure_persistent_mutation_allowed()` to reject default `/run` and `/var/lib/secure-profiled` paths in addition to `/etc` under `--session-bus`.
+  - Skipped startup transaction rollback when running with `--session-bus`.
+- **Resilient Probe Cleanup & Formatting (`src/advisor.rs`, `src/bin/secureprofilectl.rs`):**
+  - Recorded `fs::remove_file()` errors in `cleanup_probe_dropin()` instead of returning early, so `daemon-reload` and unit `restart` are still attempted.
+  - Applied the single `rustfmt` adjustment in `redact_json_value()` (`src/bin/secureprofilectl.rs`).
+
+## `1.4.1-rc.5` (2026-12-20)
+
+- **Trust Anchor & Private Key Hardening (`src/signing.rs`):**
+  - Enforced `uid == 0` (or the current process UID for tests) and a 4 KiB file-size cap in `load_trusted_keys()` for both directories and `*.pub` files.
+  - Added a 4 KiB bounded read (`File::take`) in `load_signing_key()`.
+- **Semantic `sysctl.d` Drop-In Audit (`src/backends/sysctl.rs`):**
+  - Replaced byte-for-byte comparison of `/etc/sysctl.d/80-secure-profiled-managed.conf` with `parse_managed_conf()` + `managed_file_problems()`, preventing false drift when formatting changes or when `min`/`max` rules persist a compliant host value.
+- **Transaction Recovery & Watchdog Fail-Closed (`src/transaction.rs`):**
+  - Propagated `save_state()` failures and preserved snapshots in `revert_after_concurrent_rollback_unlocked()` instead of ignoring errors before pruning.
+  - Changed `resolve_ctl_binary()` to return `Result<String>`, refusing `apply` if no root-owned, non-writable `secureprofilectl` helper is found.
+- **Support Bundle, Probe Cleanup, Systemd & Session-Bus Guards:**
+  - Extended `redact_json_value()` in `src/bin/secureprofilectl.rs` to mask sensitive JSON keys (`password`, `passwd`, `secret`, `client_secret`, `token`, `access_token`, `refresh_token`, `api_key`, `authorization`, `private_key`, `credential`, `credentials`) case-insensitively.
+  - Updated `cleanup_probe_dropin()` in `src/advisor.rs` to still attempt unit restart even when `daemon-reload` fails, returning combined errors.
+  - Added `ensure_persistent_mutation_allowed()` guards to `apply_profile()`, `confirm()`, and `rollback()` in `src/dbus_service.rs` to block default `/etc` writes under `--session-bus`.
+  - Removed unused `CAP_AUDIT_WRITE` from `systemd/secure-profiled.service`.
+
+## `1.4.1-rc.4` (2026-12-20)
+
+- **`zbus 6.7.0` Final Compile Fix (`src/main.rs`):**
+  - Removed redundant `?` after `builder.serve_at(OBJECT_PATH, service)` (`E0277`).
+- **Transaction, Firewalld & Audit Hardening (`src/transaction.rs`, `src/backends/`, `src/repair.rs`, `src/oscap.rs`, `src/signing.rs`, `src/dbus_service.rs`):**
+  - Prevented concurrent `confirm` calls from rolling back an already-confirmed transaction in `revert_after_concurrent_rollback_unlocked()`.
+  - Reordered `FirewalldBackend::apply_runtime()` to add required/anti-lockout services and switch `default_zone` before removing stale runtime services from the previous zone; added `permanent-service:<svc>` checks to `diff()`/`audit()` and restored/verified previous owned runtime services in `previous_manifest.managed_zone` during `rollback()`.
+  - Checked `/etc/sysctl.d/80-secure-profiled-managed.conf` in `SysctlBackend::audit()`, included `sysctl.d/85-secure-profiled-pending.conf` in `cleanup_stale_pending_dropins()`, recorded dirty units before `etc_dropin` writes in `SystemdUnitsBackend::persist_confirmed()`, and expanded `tracked_keys` in `SystemdUnitsBackend::audit()`.
+  - Propagated `chgrp` errors in `atomic_write_synced_with_mode()`, rejected invalid XML 1.0 control characters and nested `<TestResult>` blocks in `src/oscap.rs`, hardened `load_signing_key()` / `verify_payload_signature_with_dirs()` (regular file checks, 64 KiB cap) and `detached_sig_target()` canonicalization, and ran `restorecon` on newly written `.sig` files in `src/dbus_service.rs`.
+- **Error Reporting, Docs, Packaging & Formatting:**
+  - Logged rotation rename errors in `src/audit_log.rs`, non-`NotFound` removal errors in `src/facts.rs`, and `export_host_facts_file()` / stale-sig / offline wizard revert errors in `src/bin/secureprofilectl.rs`.
+  - Fixed raw `0x0C` bytes in `man/secureprofilectl.1`, Polkit `.wizard`/`.sign` hint in `kde/secure-profiled-kde`, RPM tarball examples in `README.md`, `printf` newline in `scripts/live-system-diff.sh`, unused `PREV_STATUS` in `scripts/e2e-resolved-rollback.sh`, `Source1` comment in `packaging/secure-profiled.spec`, `--locked` for online builds in `meson.build`, and applied all `rustfmt` adjustments.
+
+## `1.4.1-rc.3` (2026-12-20)
+
+- **`zbus 6.7.0` Bin & Test Builder Fixes (`src/main.rs`, `tests/audit_oscap_repair_edge_cases.rs`, `tests/fake_host_scenarios.rs`):**
+  - Removed redundant `?` after `connection::Builder::session()` and `connection::Builder::system()` in `src/main.rs` (both return `zbus::connection::Builder` directly in `zbus 6.7.0`, fixing `E0277` and cascading errors).
+  - Removed redundant `.unwrap()` after `zbus::message::Message::method_call(...)` in `tests/audit_oscap_repair_edge_cases.rs` and `tests/fake_host_scenarios.rs` (`method_call()` returns `zbus::message::Builder` directly in `zbus 6.7.0`, fixing `E0599`).
+
+## `1.4.1-rc.2` (2026-12-19)
+
+- **`zbus 6.7.0` Compile, Format & Lockfile Fixes (`src/sys_ops.rs`, `src/bin/secure_profile_notifier.rs`, `Cargo.lock`):**
+  - Removed redundant `?` after `FirewallDConfigZoneProxy::builder(&conn).path(zone_obj_path)` in `firewalld_permanent_services()`, `firewalld_add_permanent_service()`, and `firewalld_remove_permanent_service()` (`zbus::proxy::Builder::path()` returns `Builder` directly in `zbus 6.7.0`, fixing `E0277`).
+  - Applied the `rustfmt` wrapping adjustment on `type DbusMenuItem` in `src/bin/secure_profile_notifier.rs`.
+  - Committed the updated `Cargo.lock` (141 packages, down from 154; `zbus 6.7.0`, `quick-xml 0.41.0`), eliminating the three `unmaintained` warnings (`RUSTSEC-2026-0370`, `RUSTSEC-2026-0371`, `RUSTSEC-2026-0372`) and the duplicate `toml_datetime`/`toml_edit` entries in `cargo-deny`. `.cargo/audit.toml` remains in place solely for `RUSTSEC-2026-0620` (`curve25519-dalek 4.1.3`, nightly + AVX-512 IFMA/VL only).
+
+## `1.4.1-rc.1` (2026-12-19)
+
+- **`zbus 6.x` Migration (`Cargo.toml`, `src/polkit.rs`, `src/sys_ops.rs`, `src/transaction.rs`, `src/bin/secure_profile_notifier.rs`):**
+  - Upgraded `zbus` from `5.0` (`features = ["tokio"]`) to `6.0` with explicit `features = ["tokio", "proxy", "service"]` (required because `zbus 6` gates `proxy` and `object_server`/`interface` behind separate feature flags).
+  - Replaced deprecated `zbus::zvariant::Value` and `zbus::zvariant::OwnedObjectPath` aliases with `zbus::Variant` and `zbus::OwnedObjectPath` in `src/polkit.rs`, `src/sys_ops.rs`, `src/transaction.rs`, and `src/bin/secure_profile_notifier.rs` (keeping `serde_json::Value` untouched).
+  - Note: run `cargo update -p zbus` locally to regenerate `Cargo.lock` with the real `zbus 6.x` dependency graph and checksums before running `--locked` builds, CI, or offline RPM vendoring.
+
 ## `1.4.0` (2026-12-19)
 
 Stable release consolidating all features, hardening, and fixes from `1.4.0-alpha.1` through `1.4.0-rc.7` (no source code changes since `1.4.0-rc.7`; `Cargo.lock` committed with `quick-xml 0.41.0`):
