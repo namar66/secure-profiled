@@ -835,7 +835,10 @@ async fn main() -> Result<()> {
         if *if_enabled && !cfg.facts_export {
             if !*stdout {
                 if cfg.dry_run_mode {
-                    secure_profiled::ensure_dry_run_paths_allowed([("facts_output", out_path.as_path())])?;
+                    secure_profiled::ensure_dry_run_paths_allowed([(
+                        "facts_output",
+                        out_path.as_path(),
+                    )])?;
                 }
                 remove_stale_facts_file(&out_path);
             }
@@ -2253,7 +2256,7 @@ fn redact_support_json(input: &str, cfg: &RedactConfig) -> String {
             return pretty;
         }
     }
-    redact_support_text_inner(input, cfg, false, true)
+    redact_support_text_inner(input, cfg, true, true)
 }
 
 async fn run_support_bundle(
@@ -3258,7 +3261,10 @@ mod support_bundle_tests {
             serde_json::from_str(&secrets_redacted).expect("redacted secrets JSON must stay valid");
         assert_eq!(parsed_secrets["password"], "<REDACTED>");
         assert_eq!(parsed_secrets["nested"]["API_KEY"], "<REDACTED>");
-        assert_eq!(parsed_secrets["nested"]["credentials"], "<REDACTED>");
+        assert_eq!(
+            parsed_secrets["nested"]["credentials"]["access_token"],
+            "<REDACTED>"
+        );
         assert_eq!(parsed_secrets["items"][0]["authorization"], "<REDACTED>");
         assert_eq!(parsed_secrets["status"], "ok");
         assert!(!secrets_redacted.contains("secret123"));

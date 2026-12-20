@@ -138,7 +138,7 @@ pub struct AppConfig {
     pub enable_watchdog: bool,
 }
 
-pub(crate) fn ensure_dry_run_paths_allowed<'a, I>(paths: I) -> Result<()>
+pub fn ensure_dry_run_paths_allowed<'a, I>(paths: I) -> Result<()>
 where
     I: IntoIterator<Item = (&'a str, &'a Path)>,
 {
