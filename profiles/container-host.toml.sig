@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "algorithm": "ed25519",
+  "key_id": "469c20fa8c8de592",
+  "public_key_hex": "99131a885ab5ea7b5633a009fa156597a5ff3ffb461ad43717c449d68d3ed0c2",
+  "file_sha256": "a3cca17d28656ffc296745b26c52910170681df45747e405c89639138aac6886",
+  "signature_hex": "092776119b1d23c8442fcd51a7c85193daaa87946c42d7e2064b7e6cb6abb1232aaf668d3789821b4ef3d8487e888f0026beef79785a4b1ab0af90fa6dcab604"
+}
