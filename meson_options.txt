@@ -1,5 +1,5 @@
 option('offline', type: 'boolean', value: false, description: 'Build offline using vendored crates')
-option('signature_policy', type: 'combo', choices: ['off', 'warn', 'enforce'], value: 'off', description: 'Default profile signature verification policy')
+option('signature_policy', type: 'combo', choices: ['off', 'warn', 'enforce'], value: 'warn', description: 'Default profile signature verification policy')
 option('facts_export', type: 'boolean', value: true, description: 'Enable automatic export of /run/secure-profiled/facts.json')
 option('facts_mode', type: 'string', value: '0640', description: 'Octal file permissions for facts.json (default: 0640; e.g. 0640, 0600, 0644)')
 option('facts_group', type: 'string', value: '', description: 'Optional group owner for facts.json (e.g. osquery or wheel)')

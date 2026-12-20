@@ -66,7 +66,7 @@ secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `offline` | `false` | Build offline using vendored Cargo crates (`vendor/`) |
-| `signature_policy` | `off` | Default detached Ed25519 signature verification policy (`off`, `warn`, `enforce`) |
+| `signature_policy` | `warn` | Default detached Ed25519 signature verification policy (`off`, `warn`, `enforce`) |
 | `facts_export` | `true` | Enable automatic export of `/run/secure-profiled/facts.json` (`true` / `false`) |
 | `facts_mode` | `0640` | Octal file permissions for `facts.json` (default: `0640`; e.g. `0640`, `0600`, `0644`) |
 | `facts_group` | `""` | Optional group owner for `facts.json` (e.g. `osquery` or `wheel`) |
