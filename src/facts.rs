@@ -282,6 +282,7 @@ pub async fn export_host_facts_file_with_paths(
     paths: &SystemPaths,
     out_path: &Path,
 ) -> Result<HostSecurityFacts> {
+    paths.validate_dry_run_roots()?;
     let facts = collect_host_facts_with_paths(cfg, tx_mgr, paths).await?;
     let json = format!("{}\n", serde_json::to_string_pretty(&facts)?);
     if let Some(ref group) = cfg.facts_group {

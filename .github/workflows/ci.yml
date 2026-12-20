@@ -24,6 +24,26 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run unit & integration tests
         run: cargo test
+      - name: Verify bundled profile signatures (when keys/*.pub are present)
+        run: |
+          if compgen -G "keys/*.pub" > /dev/null; then
+            empty_etc=$(mktemp -d)
+            empty_keys=$(mktemp -d)
+            trap 'rm -rf "$empty_etc" "$empty_keys"' EXIT
+            for f in profiles/*.toml; do
+              name=$(basename "$f" .toml)
+              cargo run --locked --bin secureprofilectl -- \
+                --offline \
+                --profiles-dir profiles \
+                --etc-profiles-dir "$empty_etc" \
+                --vendor-trusted-keys-dir keys \
+                --trusted-keys-dir "$empty_keys" \
+                --signature-policy enforce \
+                verify "$name"
+            done
+          else
+            echo "No keys/*.pub bundled yet; skipping signature verification."
+          fi
 
   extras:
     name: Scripts, XML/JSON & KDE Frontend

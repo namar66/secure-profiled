@@ -2,6 +2,29 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.4.1-rc.8` (2026-12-20)
+
+- **Repository-Bundled Vendor Key & Signature Support (`meson.build`, `packaging/secure-profiled.spec`, `.github/workflows/ci.yml`, `.gitignore`):**
+  - Updated `meson.build` to automatically install `keys/*.pub` into `/usr/share/secure-profiled/trusted-keys.d` and `profiles/*.toml.sig` into `/usr/lib/secure-profiled/profiles` (mode `0644`) whenever present, without failing when the repository has no keys yet.
+  - Updated `packaging/secure-profiled.spec` to generate `signed-artifacts.files` during `%install` and package any installed `*.pub` and `*.toml.sig` files via `%files -f signed-artifacts.files`.
+  - Added a CI step in `.github/workflows/ci.yml` that verifies every profile in `profiles/*.toml` with `--signature-policy enforce` once `keys/*.pub` are committed.
+  - Added `*.key` to `.gitignore` to help avoid accidentally committing private signing keys.
+- **Note:** Default `signature_policy` remains `off` for now (planned switch to `warn` once keys and signatures are committed).
+
+## `1.4.1-rc.7` (2026-12-20)
+
+- **Centralized Dry-Run Path Guards (`src/lib.rs`, `src/backends/mod.rs`, `src/dbus_service.rs`, `src/facts.rs`, `src/repair.rs`, `src/transaction.rs`, `src/main.rs`, `src/bin/secureprofilectl.rs`):**
+  - Added `ensure_dry_run_paths_allowed()` / `is_forbidden_dry_run_path()` checking `etc_root`, `run_root`, `state_dir`, `etc_profiles_dir`, `signatures_dir`, and `trusted_keys_dir`, rejecting relative paths, `..` traversal, and system prefixes (`/etc`, `/run`, `/var/lib`, `/usr/lib/secure-profiled`, `/usr/share/secure-profiled`, `/usr/local/etc`, `/usr/local/var`).
+  - Enforced checks at startup (`main.rs`, `secureprofilectl.rs`), in `sync_facts_file()`, `export_host_facts_file_with_paths()`, mutating `run_repair()`, and `TransactionManager::{apply,confirm,rollback}`.
+- **D-Bus Properties & Broadcast Signal Privacy (`dbus/io.github.namar66.SecureProfile1.conf`, `src/dbus_service.rs`, `src/bin/secure_profile_notifier.rs`):**
+  - Restricted `org.freedesktop.DBus.Properties` to `user="root"`.
+  - Removed `profile_name`, `transaction_id`, and `drift_items_json` from `drift_detected` and `transaction_event` signals; `secure-profile-notifier` now re-syncs state via `GetStatus()`.
+- **Network `sysctl` Value Validation (`src/validation.rs`, `tests/regressions.rs`):**
+  - Rejected enabling `net.ipv4.ip_forward`, `net.ipv6.conf.{all,default}.forwarding`, `*.accept_redirects`, `*.secure_redirects`, `*.accept_source_route`, `*.send_redirects` (`1`) and disabling `*.rp_filter` (`0`).
+- **Non-Standard SSH Port Anti-Lockout (`src/sys_ops.rs`, `src/backends/firewalld.rs`):**
+  - Added `has_ssh_listener()` and process/`exe` matching (`sshd`, `ssh`, `dropbear`, `dropbear_multi`) in `has_active_remote_ssh_session()` with unit tests.
+- **Note:** Default `signature_policy` intentionally remains `off` in `1.4.1-rc.7` until profile signing workflows are finalized.
+
 ## `1.4.1-rc.6` (2026-12-20)
 
 - **Strict Managed `sysctl.d` Drop-In Audit (`src/backends/sysctl.rs`):**

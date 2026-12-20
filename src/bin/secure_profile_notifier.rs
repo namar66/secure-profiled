@@ -20,20 +20,10 @@ const MENU_OBJ_PATH: &str = "/MenuBar";
 )]
 trait SecureProfileEvents {
     #[zbus(signal)]
-    fn drift_detected(
-        &self,
-        profile_name: &str,
-        drift_count: u32,
-        drift_items_json: &str,
-    ) -> zbus::Result<()>;
+    fn drift_detected(&self, drift_count: u32) -> zbus::Result<()>;
 
     #[zbus(signal)]
-    fn transaction_event(
-        &self,
-        event: &str,
-        profile_name: &str,
-        transaction_id: &str,
-    ) -> zbus::Result<()>;
+    fn transaction_event(&self, event: &str) -> zbus::Result<()>;
 
     fn get_status(&self) -> zbus::Result<String>;
     fn trigger_drift_check(&self) -> zbus::Result<u32>;
@@ -645,23 +635,25 @@ async fn main() -> Result<()> {
                     break;
                 };
                 if let Ok(body_args) = sig.args() {
+                    sync_initial_status(&proxy, &tray_state, &session_conn, &menu_revision, false).await;
                     let snapshot = {
                         let mut st = tray_state.write().await;
-                        st.active_profile = body_args.profile_name.to_string();
                         st.drifted_count = body_args.drift_count;
                         st.recompute();
                         st.clone()
                     };
                     emit_tray_refresh(&session_conn, &snapshot, &menu_revision).await;
-                    let summary = format!(
-                        "Security Drift Detected ({})",
-                        body_args.profile_name
-                    );
                     let body = format!(
-                        "{} control(s) drifted from active profile '{}'. Run 'secureprofilectl audit' or open Security Profiles to inspect.",
-                        body_args.drift_count, body_args.profile_name
+                        "{} control(s) drifted. Run 'secureprofilectl audit' or open Security Profiles to inspect.",
+                        body_args.drift_count
                     );
-                    send_desktop_notification(&session_conn, &summary, &body, true).await;
+                    send_desktop_notification(
+                        &session_conn,
+                        "Security Drift Detected",
+                        &body,
+                        true,
+                    )
+                    .await;
                 }
             }
             tx_opt = tx_stream.next() => {
@@ -670,34 +662,21 @@ async fn main() -> Result<()> {
                     break;
                 };
                 if let Ok(ev) = sig.args() {
+                    sync_initial_status(&proxy, &tray_state, &session_conn, &menu_revision, false).await;
                     match ev.event {
                         "applied" => {
-                            let snapshot = {
-                                let mut st = tray_state.write().await;
-                                st.pending_profile = Some(ev.profile_name.to_string());
-                                st.pending_tx = true;
-                                st.recompute();
-                                st.clone()
-                            };
-                            emit_tray_refresh(&session_conn, &snapshot, &menu_revision).await;
                             send_desktop_notification(
                                 &session_conn,
                                 "Pending Security Profile Confirmation",
-                                &format!(
-                                    "Runtime profile '{}' applied (tx {}). Confirm before the rollback timer expires.",
-                                    ev.profile_name, ev.transaction_id
-                                ),
+                                "A runtime security profile was applied. Confirm before the rollback timer expires.",
                                 true,
-                            ).await;
+                            )
+                            .await;
                         }
                         "confirmed" => {
                             let snapshot = {
                                 let mut st = tray_state.write().await;
-                                st.active_profile = ev.profile_name.to_string();
-                                st.pending_profile = None;
-                                st.pending_tx = false;
                                 st.drifted_count = 0;
-                                st.recovery_required = false;
                                 st.recompute();
                                 st.clone()
                             };
@@ -705,26 +684,19 @@ async fn main() -> Result<()> {
                             send_desktop_notification(
                                 &session_conn,
                                 "Security Profile Confirmed",
-                                &format!("Active profile '{}' persisted to /etc.", ev.profile_name),
+                                "The active security profile was persisted to /etc.",
                                 false,
-                            ).await;
+                            )
+                            .await;
                         }
                         "rolled_back" => {
-                            let snapshot = {
-                                let mut st = tray_state.write().await;
-                                st.pending_profile = None;
-                                st.pending_tx = false;
-                                st.recompute();
-                                st.clone()
-                            };
-                            emit_tray_refresh(&session_conn, &snapshot, &menu_revision).await;
-                            sync_initial_status(&proxy, &tray_state, &session_conn, &menu_revision, false).await;
                             send_desktop_notification(
                                 &session_conn,
                                 "Security Profile Rolled Back",
-                                &format!("Transaction {} was rolled back.", ev.transaction_id),
+                                "The previous security profile configuration was restored.",
                                 false,
-                            ).await;
+                            )
+                            .await;
                         }
                         "drift_cleared" => {
                             let snapshot = {

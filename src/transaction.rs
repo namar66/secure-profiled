@@ -508,6 +508,7 @@ impl TransactionManager {
         timeout_override: Option<u64>,
         actor: &AuditActor,
     ) -> Result<PendingTransaction> {
+        self.paths.validate_dry_run_roots()?;
         let tx_id = Uuid::new_v4().to_string();
         let timeout = timeout_override.unwrap_or(profile.meta.rollback_timeout);
         if !(5..=3600).contains(&timeout) {
@@ -751,6 +752,7 @@ impl TransactionManager {
         expected_tx_id: Option<&str>,
         actor: &AuditActor,
     ) -> Result<String> {
+        self.paths.validate_dry_run_roots()?;
         let pending = {
             let _lock = self.acquire_lock().await?;
             let state = self.load_and_reconcile_locked()?;
@@ -922,6 +924,7 @@ impl TransactionManager {
         expected_tx_id: Option<&str>,
         actor: &AuditActor,
     ) -> Result<String> {
+        self.paths.validate_dry_run_roots()?;
         let _lock = self.acquire_lock().await?;
         self.rollback_unlocked_with_reason(
             expected_tx_id,

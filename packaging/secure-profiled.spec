@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.4.1
-Release:        0.6.rc6%{?dist}
+Release:        0.8.rc8%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -89,6 +89,13 @@ install -d -m 0755 %{buildroot}%{_sysconfdir}/secure-profiled/trusted-keys.d
 install -d -m 0755 %{buildroot}%{_sysconfdir}/secure-profiled/signatures
 install -d -m 0755 %{buildroot}%{_datadir}/secure-profiled/trusted-keys.d
 install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
+: > signed-artifacts.files
+for f in %{buildroot}%{_datadir}/secure-profiled/trusted-keys.d/*.pub; do
+    [ -f "$f" ] && printf '%s\n' "${f#%{buildroot}}" >> signed-artifacts.files
+done
+for f in %{buildroot}%{_prefix}/lib/secure-profiled/profiles/*.toml.sig; do
+    [ -f "$f" ] && printf '%s\n' "${f#%{buildroot}}" >> signed-artifacts.files
+done
 
 %post
 %systemd_post secure-profiled.service secure-profile-audit.timer
@@ -106,7 +113,7 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %preun notifier
 %systemd_user_preun secure-profile-notifier.service
 
-%files
+%files -f signed-artifacts.files
 %license LICENSE
 %doc README.md CHANGES.md
 %{_bindir}/secureprofilectl
@@ -154,6 +161,24 @@ install -d -m 0700 %{buildroot}%{_sharedstatedir}/secure-profiled
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.8.rc8
+- Prepare Meson, RPM spec, and CI for repository-bundled vendor public
+  keys (keys/*.pub) and detached profile signatures (profiles/*.toml.sig).
+- Ignore *.key files in .gitignore to prevent accidental private key commits.
+- Keep default signature_policy as 'off' until keys are added (planned 'warn').
+
+* Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.7.rc7
+- Close dry-run path bypasses across CLI, D-Bus, startup, facts export,
+  repair, and transactions via validate_dry_run_paths() / validate_dry_run_roots().
+- Restrict org.freedesktop.DBus.Properties to root and strip profile names,
+  transaction IDs, and drift JSON from broadcast D-Bus signals.
+- Reject insecure network sysctl values (ip_forward=1, forwarding=1,
+  accept_redirects=1, secure_redirects=1, accept_source_route=1,
+  send_redirects=1, rp_filter=0) in validation.rs.
+- Extend SSH anti-lockout detection to non-standard ports via process/exe
+  matching in sys_ops.rs and firewalld.rs.
+- Keep default signature_policy as 'off' (enforce transition deferred).
+
 * Sun Dec 20 2026 Martin (namar66) - 1.4.1-0.6.rc6
 - Fix rustfmt wrapping in redact_json_value() (src/bin/secureprofilectl.rs).
 - Validate all profile sysctl keys in SysctlBackend::managed_file_problems()

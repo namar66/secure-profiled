@@ -160,6 +160,9 @@ pub trait SystemOps: Send + Sync {
     // Management access detection (anti-lockout safeguard for SSH & Cockpit)
     async fn has_active_remote_ssh_session(&self) -> bool;
     async fn is_tcp_port_listening(&self, port: u16) -> bool;
+    async fn has_ssh_listener(&self) -> bool {
+        self.is_tcp_port_listening(22).await
+    }
     async fn listening_ports(&self) -> Vec<ListeningPort>;
 
     // Boot, firmware & CPU mitigation inspection (read-only)
@@ -203,6 +206,15 @@ pub trait SystemOps: Send + Sync {
     async fn firewalld_permanent_services(&self, zone: &str) -> Result<Vec<String>>;
     async fn firewalld_add_permanent_service(&self, zone: &str, service: &str) -> Result<()>;
     async fn firewalld_remove_permanent_service(&self, zone: &str, service: &str) -> Result<()>;
+}
+
+fn is_ssh_process_name(name: &str) -> bool {
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    matches!(basename, "sshd" | "ssh" | "dropbear" | "dropbear_multi")
+}
+
+fn is_ssh_process(comm: &str, exe: Option<&str>) -> bool {
+    exe.is_some_and(is_ssh_process_name) || is_ssh_process_name(comm)
 }
 
 /// Production implementation talking to `/proc/sys`, `systemctl`, `restorecon`, and system D-Bus.
@@ -516,7 +528,7 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn has_active_remote_ssh_session(&self) -> bool {
-        // Check established TCP connections on local port 22 (0x0016) from non-loopback peers
+        let inode_procs = map_socket_inodes_to_processes();
         let check_proc_tcp = |path: &str, is_v6: bool| -> bool {
             let Ok(content) = fs::read_to_string(path) else {
                 return false;
@@ -524,13 +536,17 @@ impl SystemOps for LiveSystemOps {
             content.lines().skip(1).any(|line| {
                 let cols: Vec<_> = line.split_whitespace().collect();
                 if cols.len() < 4 || cols[3] != "01" {
-                    // 01 == TCP_ESTABLISHED
                     return false;
                 }
                 let Some((_, local_port_hex)) = cols[1].split_once(':') else {
                     return false;
                 };
-                if u16::from_str_radix(local_port_hex, 16).ok() != Some(22) {
+                let local_port = u16::from_str_radix(local_port_hex, 16).ok();
+                let inode = cols.get(9).and_then(|v| v.parse::<u64>().ok());
+                let ssh_owned = inode
+                    .and_then(|ino| inode_procs.get(&ino))
+                    .is_some_and(|(comm, exe)| is_ssh_process(comm, exe.as_deref()));
+                if local_port != Some(22) && !ssh_owned {
                     return false;
                 }
                 let Some((rem_ip_hex, _)) = cols[2].split_once(':') else {
@@ -548,6 +564,13 @@ impl SystemOps for LiveSystemOps {
             .await
             .iter()
             .any(|p| p.protocol == "tcp" && p.port == port)
+    }
+
+    async fn has_ssh_listener(&self) -> bool {
+        self.listening_ports().await.iter().any(|p| {
+            p.protocol == "tcp"
+                && (p.port == 22 || p.process.as_deref().is_some_and(is_ssh_process_name))
+        })
     }
 
     async fn listening_ports(&self) -> Vec<ListeningPort> {
@@ -1064,5 +1087,21 @@ mod ipv6_mapped_loopback_tests {
             Some("none")
         );
         assert_eq!(parse_lockdown_mode(""), None);
+    }
+}
+
+#[cfg(test)]
+mod ssh_process_tests {
+    use super::{is_ssh_process, is_ssh_process_name};
+
+    #[test]
+    fn detects_ssh_processes_on_nonstandard_ports() {
+        assert!(is_ssh_process_name("sshd"));
+        assert!(is_ssh_process_name("/usr/sbin/sshd"));
+        assert!(is_ssh_process_name("dropbear_multi"));
+        assert!(is_ssh_process("sshd", None));
+        assert!(is_ssh_process("user-process", Some("sshd")));
+        assert!(!is_ssh_process_name("nginx"));
+        assert!(!is_ssh_process("nginx", Some("nginx")));
     }
 }

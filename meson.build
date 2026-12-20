@@ -1,7 +1,7 @@
 project(
   'secure-profiled',
   'rust',
-  version: '1.4.1-rc.6',
+  version: '1.4.1-rc.8',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
 )
@@ -18,6 +18,7 @@ systemd_system_unit_dir = prefix / 'lib/systemd/system'
 systemd_user_unit_dir = prefix / 'lib/systemd/user'
 tmpfiles_dir = prefix / 'lib/tmpfiles.d'
 profiles_install_dir = prefix / 'lib/secure-profiled/profiles'
+vendor_trusted_keys_dir = datadir / 'secure-profiled/trusted-keys.d'
 dbus_policy_dir = datadir / 'dbus-1/system.d'
 dbus_service_dir = datadir / 'dbus-1/system-services'
 polkit_action_dir = datadir / 'polkit-1/actions'
@@ -132,6 +133,38 @@ install_data(
   'profiles/cis-server-l2.toml',
   install_dir: profiles_install_dir,
 )
+
+# Optional repository-bundled signing key(s) and detached profile signatures.
+# Automatically installed once keys/*.pub and profiles/*.toml.sig are added.
+bundled_pub_keys_cmd = run_command(
+  sh, '-c',
+  'for f in "$1"/keys/*.pub; do [ -f "$f" ] && printf "keys/%s\n" "$(basename "$f")"; done; true',
+  'sh', meson.project_source_root(),
+  check: false,
+)
+bundled_pub_keys = bundled_pub_keys_cmd.stdout().strip() != '' ? bundled_pub_keys_cmd.stdout().strip().split('\n') : []
+if bundled_pub_keys.length() > 0
+  install_data(
+    bundled_pub_keys,
+    install_dir: vendor_trusted_keys_dir,
+    install_mode: 'rw-r--r--',
+  )
+endif
+
+bundled_profile_sigs_cmd = run_command(
+  sh, '-c',
+  'for f in "$1"/profiles/*.toml.sig; do [ -f "$f" ] && printf "profiles/%s\n" "$(basename "$f")"; done; true',
+  'sh', meson.project_source_root(),
+  check: false,
+)
+bundled_profile_sigs = bundled_profile_sigs_cmd.stdout().strip() != '' ? bundled_profile_sigs_cmd.stdout().strip().split('\n') : []
+if bundled_profile_sigs.length() > 0
+  install_data(
+    bundled_profile_sigs,
+    install_dir: profiles_install_dir,
+    install_mode: 'rw-r--r--',
+  )
+endif
 
 install_data(
   'systemd/secure-profiled.service',

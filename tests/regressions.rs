@@ -89,6 +89,54 @@ fn dangerous_kernel_sysctl_keys_are_rejected() {
 }
 
 #[test]
+fn insecure_network_sysctl_values_are_rejected() {
+    let (_tmp, cfg) = env();
+    let check = |name: &str, key: &str, value: &str| {
+        fs::write(
+            cfg.etc_profiles_dir.join(format!("{}.toml", name)),
+            format!(
+                "[meta]\nname = \"{}\"\n[kernel.sysctl]\n\"{}\" = {}\n",
+                name, key, value
+            ),
+        )
+        .unwrap();
+        build_loader(&cfg).load_resolved(name)
+    };
+
+    assert!(check("bad-forward", "net.ipv4.ip_forward", "1").is_err());
+    assert!(check(
+        "bad-redirect",
+        "net.ipv4.conf.all.accept_redirects",
+        "\" 1 \""
+    )
+    .is_err());
+    assert!(check(
+        "bad-forward-range",
+        "net.ipv6.conf.all.forwarding",
+        "{ one_of = [0, 1] }"
+    )
+    .is_err());
+    assert!(check("bad-rp-filter", "net.ipv4.conf.all.rp_filter", "0").is_err());
+
+    assert!(check("good-forward", "net.ipv4.ip_forward", "0").is_ok());
+    assert!(check("good-ra", "net.ipv6.conf.all.accept_ra", "1").is_ok());
+    assert!(check("good-rp-filter", "net.ipv4.conf.all.rp_filter", "2").is_ok());
+}
+
+#[test]
+fn dry_run_rejects_system_and_independent_writable_paths() {
+    let (_tmp, mut cfg) = env();
+    assert!(cfg.validate_dry_run_paths().is_ok());
+
+    cfg.etc_profiles_dir = PathBuf::from("/etc/secure-profiled/profiles");
+    assert!(cfg.validate_dry_run_paths().is_err());
+
+    cfg.etc_profiles_dir = _tmp.path().join("etc-profiles");
+    cfg.run_root = PathBuf::from("/tmp/../etc");
+    assert!(cfg.validate_dry_run_paths().is_err());
+}
+
+#[test]
 fn profile_hash_is_deterministic() {
     let (_tmp, cfg) = env();
     let loader = build_loader(&cfg);

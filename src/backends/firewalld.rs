@@ -150,7 +150,7 @@ impl FirewalldBackend {
                 || paths.ops.is_unit_active("ssh.service").await
                 || paths.ops.is_unit_active("sshd.socket").await;
             let remote_ssh_session = paths.ops.has_active_remote_ssh_session().await;
-            let ssh_listening = paths.ops.is_tcp_port_listening(22).await;
+            let ssh_listening = paths.ops.has_ssh_listener().await;
 
             if remote_ssh_session || ssh_unit_active || ssh_listening {
                 let reason = if remote_ssh_session {

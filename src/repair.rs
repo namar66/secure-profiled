@@ -432,6 +432,9 @@ pub async fn run_repair(
     paths: &SystemPaths,
     opts: &RepairOptions,
 ) -> Result<RepairReport> {
+    if opts.has_mutations() {
+        paths.validate_dry_run_roots()?;
+    }
     let _lock = if opts.has_mutations() {
         Some(acquire_state_lock(&cfg.state_dir)?)
     } else {

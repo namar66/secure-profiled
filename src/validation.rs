@@ -509,6 +509,17 @@ pub fn validate_sysctl_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+fn rule_allows_numeric_value(rule: &SysctlRule, value: i64) -> bool {
+    match rule {
+        SysctlRule::ExactStr(s) => s
+            .trim()
+            .parse::<i64>()
+            .map(|actual| actual == value)
+            .unwrap_or(false),
+        _ => rule.is_compliant(&value.to_string()),
+    }
+}
+
 fn validate_sysctl_rule(key: &str, rule: &SysctlRule) -> Result<()> {
     if let SysctlRule::OneOf { one_of } = rule {
         if one_of.is_empty() {
@@ -518,6 +529,23 @@ fn validate_sysctl_rule(key: &str, rule: &SysctlRule) -> Result<()> {
     let raw = rule.target_string();
     if raw.is_empty() || raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
         bail!("Invalid value for sysctl key '{}'", key);
+    }
+
+    let requires_zero = matches!(
+        key,
+        "net.ipv4.ip_forward" | "net.ipv6.conf.all.forwarding" | "net.ipv6.conf.default.forwarding"
+    ) || key.ends_with(".accept_redirects")
+        || key.ends_with(".secure_redirects")
+        || key.ends_with(".accept_source_route")
+        || key.ends_with(".send_redirects");
+    if requires_zero && rule_allows_numeric_value(rule, 1) {
+        bail!("Sysctl key '{}' must not enable insecure value '1'", key);
+    }
+    if key.ends_with(".rp_filter") && rule_allows_numeric_value(rule, 0) {
+        bail!(
+            "Sysctl key '{}' must not disable reverse-path filtering",
+            key
+        );
     }
     Ok(())
 }

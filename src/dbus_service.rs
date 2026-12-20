@@ -83,24 +83,24 @@ impl SecureProfileService {
     }
 
     fn ensure_persistent_mutation_allowed(&self) -> Result<(), fdo::Error> {
-        if self.session_bus {
-            if self.cfg.etc_root == std::path::Path::new("/etc") {
-                return Err(fdo::Error::AccessDenied(
-                    "Refusing persistent /etc write in --session-bus dry-run mode".to_string(),
-                ));
-            }
-            if self.cfg.run_root == std::path::Path::new("/run")
-                || self.cfg.state_dir == std::path::Path::new("/var/lib/secure-profiled")
-            {
-                return Err(fdo::Error::AccessDenied(
-                    "Refusing persistent system write in --session-bus dry-run mode".to_string(),
-                ));
-            }
-        }
-        Ok(())
+        let result = if self.session_bus {
+            self.cfg.validate_session_bus_paths()
+        } else {
+            self.cfg.validate_dry_run_paths()
+        };
+        result.map_err(|e| fdo::Error::AccessDenied(e.to_string()))
     }
 
     async fn sync_facts_file(&self) {
+        let path_result = if self.session_bus {
+            self.cfg.validate_session_bus_paths()
+        } else {
+            self.cfg.validate_dry_run_paths()
+        };
+        if let Err(e) = path_result {
+            warn!("Skipping facts update in dry-run mode: {}", e);
+            return;
+        }
         let facts_out = default_facts_path(&self.cfg.run_root);
         if self.cfg.facts_export {
             let mgr = self.tx_manager.read().await;
@@ -142,15 +142,13 @@ impl SecureProfileService {
         }
     }
 
-    async fn emit_tx_event(&self, event: &str, profile_name: &str, tx_id: &str) {
+    async fn emit_tx_event(&self, event: &str) {
         let Some(conn) = self.conn.get() else {
             return;
         };
         if let Ok(iface_ref) = conn.object_server().interface::<_, Self>(OBJECT_PATH).await {
             let emitter = iface_ref.signal_emitter();
-            Self::transaction_event(emitter, event, profile_name, tx_id)
-                .await
-                .ok();
+            Self::transaction_event(emitter, event).await.ok();
         }
     }
 
@@ -207,7 +205,7 @@ impl SecureProfileService {
             drop(prev);
             if was_drifted {
                 self.invalidate_read_caches().await;
-                self.emit_tx_event("drift_cleared", &active, "").await;
+                self.emit_tx_event("drift_cleared").await;
                 self.sync_facts_file().await;
             }
             return Ok(());
@@ -231,7 +229,6 @@ impl SecureProfileService {
         self.invalidate_read_caches().await;
 
         let drift_count = u32::try_from(drifted.len()).unwrap_or(u32::MAX);
-        let summary_json = serde_json::to_string(&drifted)?;
         self.tx_manager.read().await.audit_logger().append(
             &AuditActor::system("drift-monitor"),
             "drift_detected",
@@ -252,9 +249,7 @@ impl SecureProfileService {
         if let Some(conn) = self.conn.get() {
             if let Ok(iface_ref) = conn.object_server().interface::<_, Self>(OBJECT_PATH).await {
                 let emitter = iface_ref.signal_emitter();
-                Self::drift_detected(emitter, &active, drift_count, &summary_json)
-                    .await
-                    .ok();
+                Self::drift_detected(emitter, drift_count).await.ok();
             }
         }
         self.sync_facts_file().await;
@@ -284,20 +279,10 @@ impl SecureProfileService {
     }
 
     #[zbus(signal)]
-    async fn drift_detected(
-        emitter: &SignalEmitter<'_>,
-        profile_name: &str,
-        drift_count: u32,
-        drift_items_json: &str,
-    ) -> zbus::Result<()>;
+    async fn drift_detected(emitter: &SignalEmitter<'_>, drift_count: u32) -> zbus::Result<()>;
 
     #[zbus(signal)]
-    async fn transaction_event(
-        emitter: &SignalEmitter<'_>,
-        event: &str,
-        profile_name: &str,
-        transaction_id: &str,
-    ) -> zbus::Result<()>;
+    async fn transaction_event(emitter: &SignalEmitter<'_>, event: &str) -> zbus::Result<()>;
 
     pub async fn list_profiles(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<Vec<String>> {
         if !self.session_bus {
@@ -863,7 +848,7 @@ impl SecureProfileService {
         }
 
         self.invalidate_read_caches().await;
-        self.emit_tx_event("profile_saved", &profile_name, "").await;
+        self.emit_tx_event("profile_saved").await;
         Ok(target_path.to_string_lossy().to_string())
     }
 
@@ -903,8 +888,7 @@ impl SecureProfileService {
         self.emit_state_changed().await;
 
         let pending = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        self.emit_tx_event("applied", &profile_name, &pending.transaction_id)
-            .await;
+        self.emit_tx_event("applied").await;
         Ok(pending.transaction_id)
     }
 
@@ -940,8 +924,7 @@ impl SecureProfileService {
 
         let active = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
         *self.last_drift_fingerprint.lock().await = None;
-        self.emit_tx_event("confirmed", &active, &expected_tx_id)
-            .await;
+        self.emit_tx_event("confirmed").await;
         Ok(active)
     }
 
@@ -977,7 +960,7 @@ impl SecureProfileService {
 
         let tx_id = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
         *self.last_drift_fingerprint.lock().await = None;
-        self.emit_tx_event("rolled_back", "", &tx_id).await;
+        self.emit_tx_event("rolled_back").await;
         Ok(tx_id)
     }
 }

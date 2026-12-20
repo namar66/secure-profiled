@@ -461,6 +461,7 @@ async fn main() -> Result<()> {
         dry_run_mode: cli.session_bus,
         enable_watchdog: !cli.no_watchdog && !cli.session_bus,
     };
+    cfg.validate_dry_run_paths()?;
 
     if let Commands::Keygen {
         private_key,

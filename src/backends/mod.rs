@@ -70,6 +70,17 @@ impl SystemPaths {
             ops: Arc::new(LiveSystemOps),
         }
     }
+
+    pub fn validate_dry_run_roots(&self) -> Result<()> {
+        if !self.dry_run_mode {
+            return Ok(());
+        }
+        crate::ensure_dry_run_paths_allowed([
+            ("state_dir", self.state_dir.as_path()),
+            ("run_root", self.run_root.as_path()),
+            ("etc_root", self.etc_root.as_path()),
+        ])
+    }
 }
 
 #[async_trait]

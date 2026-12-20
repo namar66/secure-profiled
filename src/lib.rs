@@ -23,7 +23,7 @@ use crate::signing::SignaturePolicy;
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn default_signature_policy() -> SignaturePolicy {
@@ -136,6 +136,81 @@ pub struct AppConfig {
     pub etc_root: PathBuf,
     pub dry_run_mode: bool,
     pub enable_watchdog: bool,
+}
+
+pub(crate) fn ensure_dry_run_paths_allowed<'a, I>(paths: I) -> Result<()>
+where
+    I: IntoIterator<Item = (&'a str, &'a Path)>,
+{
+    for (label, path) in paths {
+        if is_forbidden_dry_run_path(path) {
+            let etc_path = path.starts_with("/etc")
+                || std::fs::canonicalize(path)
+                    .map(|resolved| resolved.starts_with("/etc"))
+                    .unwrap_or(false);
+            if etc_path {
+                bail!(
+                    "Refusing persistent /etc write in --session-bus dry-run mode: {} resolves to {}",
+                    label,
+                    path.display()
+                );
+            }
+            bail!(
+                "Refusing persistent system write in --session-bus dry-run mode: {} resolves to {}",
+                label,
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_forbidden_dry_run_path(path: &Path) -> bool {
+    if path.is_relative()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+        let real_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        path.file_name()
+            .map(|name| real_parent.join(name))
+            .unwrap_or(real_parent)
+    });
+    [
+        "/etc",
+        "/run",
+        "/var/lib",
+        "/usr/lib/secure-profiled",
+        "/usr/share/secure-profiled",
+        "/usr/local/etc",
+        "/usr/local/var",
+    ]
+    .iter()
+    .any(|root| resolved.starts_with(Path::new(root)))
+}
+
+impl AppConfig {
+    pub fn validate_dry_run_paths(&self) -> Result<()> {
+        if !self.dry_run_mode {
+            return Ok(());
+        }
+        self.validate_session_bus_paths()
+    }
+
+    pub fn validate_session_bus_paths(&self) -> Result<()> {
+        ensure_dry_run_paths_allowed([
+            ("etc_root", self.etc_root.as_path()),
+            ("run_root", self.run_root.as_path()),
+            ("state_dir", self.state_dir.as_path()),
+            ("etc_profiles_dir", self.etc_profiles_dir.as_path()),
+            ("signatures_dir", self.signatures_dir.as_path()),
+            ("trusted_keys_dir", self.trusted_keys_dir.as_path()),
+        ])
+    }
 }
 
 impl Default for AppConfig {

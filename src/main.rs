@@ -109,6 +109,7 @@ async fn main() -> Result<()> {
         dry_run_mode: args.session_bus,
         enable_watchdog: !args.session_bus,
     };
+    cfg.validate_dry_run_paths()?;
 
     if cfg.signature_policy == SignaturePolicy::Off {
         warn!(
