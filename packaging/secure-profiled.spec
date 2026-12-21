@@ -3,8 +3,8 @@
 %endif
 
 Name:           secure-profiled
-Version:        1.4.1
-Release:        1%{?dist}
+Version:        1.5.0
+Release:        0.3.rc3%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -161,6 +161,54 @@ done
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Mon Dec 21 2026 Martin (namar66) - 1.5.0-0.3.rc3
+- Apply rc.2 audit patch (patch-mistral-1.5.0-rc2.2.txt):
+  - Confine all dry-run output paths (keygen, sign, import-oscap,
+    suggest-profile, wizard, export-facts, support-bundle, D-Bus) to
+    /tmp, /var/tmp, and /dev/shm via validate_dry_run_output_path() and
+    expand dry-run denylist roots.
+  - Refuse online --auto-confirm when pending_reboot or
+    pending_reboot_reasons are set (and fail closed on status check error).
+  - Normalize all SysctlRule variants in validate_sysctl_rule(), block
+    range rules on curated enum keys, and align sysctl_catalog.rs choices.
+  - Enable allow_user_interaction=true on D-Bus read/audit Polkit checks.
+  - Make SSH anti-lockout fail-safe when /proc/net/tcp* cannot be read or
+    socket owners are unknown, and expand protected system units.
+  - Mask boot_id and pending_reboot_boot_id in support-bundle --redact.
+  - Distinguish NotFound from read errors in offline wizard save.
+  - Pin GitHub Actions to commit SHAs, pin cargo-audit 0.23.0, and add
+    --locked to CI clippy/test steps.
+
+* Mon Dec 21 2026 Martin (namar66) - 1.5.0-0.2.rc2
+- Apply rc.1 audit fixes:
+  - SSH anti-lockout (src/sys_ops.rs): distinguish SSH server executables
+    (sshd, sshd-session, sshd-auth, dropbear, dropbear_multi) from the ssh
+    client via trusted /proc/<pid>/exe and ssh_server_listen_ports().
+  - Transaction recovery (src/transaction.rs): preserve snapshots when
+    save_state() fails on watchdog arm failure and propagate save_state()
+    errors on RECOVERY_REQUIRED.
+  - D-Bus SaveCustomProfile (src/dbus_service.rs): distinguish NotFound
+    from I/O read errors before overwriting existing custom profiles.
+  - Sysctl catalog & validation: add per-choice `irreversible` metadata
+    and enforce allowed choice sets in validate_sysctl_rule().
+  - CLI --auto-confirm: refuse automatic confirmation when one-way or
+    reboot-pending changes are applied (offline path).
+  - KDE & Cockpit builders: invalidate stale TOML previews on input edits
+    and remove silent fallback on invalid numeric sysctl values in Cockpit.
+  - Update SECURITY.md to 1.5.x and clarify default `warn` signature policy.
+
+* Mon Dec 21 2026 Martin (namar66) - 1.5.0-0.1.rc1
+- Promote 1.5.0-alpha.1 through alpha.7 to 1.5.0-rc.1.
+- Add curated 42-key sysctl catalog (src/sysctl_catalog.rs), D-Bus
+  GetSysctlCatalog(), CLI `sysctl-catalog`, and interactive catalog
+  selection in `secureprofilectl wizard`.
+- Add Profile Builder tab in KDE GUI with dynamic firewalld zone lookup
+  and human-readable Repair Scan summary with raw JSON toggle.
+- Integrate sysctl catalog and dynamic firewalld zones into Cockpit,
+  and fix initial Limited Access D-Bus proxy race condition.
+- Update README.md to use `cargo test --locked` and note scripted CLI
+  wizard usage in man/secureprofilectl.1.
+
 * Sun Dec 20 2026 Martin (namar66) - 1.4.1-1
 - Release 1.4.1 consolidating rc.1-rc.9 (zbus 6.7.0, transaction/firewalld
   hardening, trust-anchor checks, semantic sysctl.d audit, dry-run path

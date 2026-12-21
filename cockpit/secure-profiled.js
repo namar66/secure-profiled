@@ -12,6 +12,18 @@
   let currentPendingTxId = "";
   let pendingDeadlineMs = 0;
   let countdownTimer = null;
+  let sysctlCatalog = [];
+  const selectedSysctlOverrides = {};
+  let wizardPreviewDirty = true;
+
+  function markWizardDirty() {
+    wizardPreviewDirty = true;
+    const notesEl = document.getElementById("wiz-notes");
+    const outEl = document.getElementById("wiz-toml-output");
+    if (notesEl && outEl && outEl.value.trim()) {
+      notesEl.textContent = "Preview outdated — click 'Scan Host & Preview TOML' or 'Save Profile to /etc' to regenerate.";
+    }
+  }
 
   function updateCountdownBadge() {
     const badge = document.getElementById("tx-countdown");
@@ -87,6 +99,11 @@
       resetClient();
     }
     await manager.wait();
+    if (typeof manager.ListProfiles !== "function") {
+      // Retry once in case initial introspection raced with admin permission resolution.
+      resetClient();
+      await manager.wait();
+    }
     if (!listenersBound) {
       manager.addEventListener("DriftDetected", (_ev, count) => {
         showBanner("Drift detected (" + count + " control(s)).", false, false);
@@ -158,7 +175,30 @@
     }
   }
 
+  async function loadFirewallZones() {
+    const datalist = document.getElementById("wiz-zone-list");
+    if (!datalist || typeof cockpit.spawn !== "function") return;
+    try {
+      const out = await cockpit.spawn(["firewall-cmd", "--get-zones"], { err: "ignore" });
+      const zones = (out || "").trim().split(/\s+/).filter(Boolean);
+      if (zones.length > 0) {
+        datalist.innerHTML = "";
+        for (const z of zones) {
+          const opt = document.createElement("option");
+          opt.value = z;
+          datalist.appendChild(opt);
+        }
+      }
+    } catch (_e) {
+      // Keep static fallback zone list when firewalld is inactive or unavailable.
+    }
+  }
+
   async function refreshAll() {
+    if (adminPerm && adminPerm.allowed === null) {
+      // Wait for initial permission check to settle so we don't flash a false error banner.
+      return;
+    }
     if (adminPerm && adminPerm.allowed === false) {
       document.getElementById("active-profile-name").textContent = "<locked — Limited Access>";
       showBanner(
@@ -381,8 +421,137 @@
       check_secure_boot: secureBoot,
       harden_units: unitsRaw ? unitsRaw.split(",").map(s => s.trim()).filter(Boolean) : [],
       unit_strictness: "balanced",
-      probe_units: false
+      probe_units: false,
+      sysctl_overrides: Object.assign({}, selectedSysctlOverrides)
     };
+  }
+
+  function renderWizardCatalog() {
+    const tbody = document.getElementById("wiz-cat-tbody");
+    if (!tbody) return;
+    const cat = (document.getElementById("wiz-cat-select") || { value: "all" }).value;
+    const filtered = sysctlCatalog.filter(e => cat === "all" || e.category === cat);
+    tbody.innerHTML = "";
+    if (filtered.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.textContent = sysctlCatalog.length === 0
+        ? "Catalog not loaded yet. Click 'Load Catalog'."
+        : "No entries in this category.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const entry of filtered) {
+      const tr = document.createElement("tr");
+      const tdUse = document.createElement("td");
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = Object.prototype.hasOwnProperty.call(selectedSysctlOverrides, entry.key);
+      tdUse.appendChild(chk);
+
+      const tdCat = document.createElement("td");
+      tdCat.textContent = entry.category || "";
+
+      const tdKey = document.createElement("td");
+      const code = document.createElement("code");
+      code.textContent = entry.key;
+      tdKey.appendChild(code);
+      if (entry.one_way_lock) {
+        const lock = document.createElement("span");
+        lock.className = "badge badge-warn";
+        lock.style.marginLeft = "0.35rem";
+        lock.textContent = "ONE-WAY";
+        tdKey.appendChild(lock);
+      }
+
+      const tdVal = document.createElement("td");
+      const choices = Array.isArray(entry.choices) ? entry.choices : [];
+      let valEl;
+      if (choices.length > 0) {
+        valEl = document.createElement("select");
+        valEl.style.width = "auto";
+        valEl.style.maxWidth = "220px";
+        for (const ch of choices) {
+          const opt = document.createElement("option");
+          opt.value = String(ch.value);
+          opt.textContent = ch.value + " — " + ch.label;
+          valEl.appendChild(opt);
+        }
+      } else {
+        valEl = document.createElement("input");
+        valEl.type = "number";
+        valEl.style.width = "90px";
+      }
+      valEl.value = chk.checked ? String(selectedSysctlOverrides[entry.key]) : String(entry.recommended || "0");
+      tdVal.appendChild(valEl);
+
+      const parseVal = () => {
+        const raw = String(valEl.value || "").trim();
+        if (!/^-?\d+$/.test(raw)) {
+          showBanner("Invalid integer value '" + raw + "' for " + entry.key + ".", false, false);
+          return null;
+        }
+        const n = Number(raw);
+        if (!Number.isSafeInteger(n)) {
+          showBanner("Value out of safe integer range for " + entry.key + ".", false, false);
+          return null;
+        }
+        return n;
+      };
+      chk.addEventListener("change", () => {
+        if (chk.checked) {
+          const parsed = parseVal();
+          if (parsed === null) {
+            chk.checked = false;
+            return;
+          }
+          selectedSysctlOverrides[entry.key] = parsed;
+        } else {
+          delete selectedSysctlOverrides[entry.key];
+        }
+        markWizardDirty();
+      });
+      valEl.addEventListener("change", () => {
+        if (chk.checked) {
+          const parsed = parseVal();
+          if (parsed === null) {
+            chk.checked = false;
+            delete selectedSysctlOverrides[entry.key];
+            return;
+          }
+          selectedSysctlOverrides[entry.key] = parsed;
+          markWizardDirty();
+        }
+      });
+
+      const tdDesc = document.createElement("td");
+      tdDesc.textContent = entry.note ? entry.description + " (" + entry.note + ")" : (entry.description || "");
+
+      tr.append(tdUse, tdCat, tdKey, tdVal, tdDesc);
+      tbody.appendChild(tr);
+    }
+  }
+
+  const btnLoadCat = document.getElementById("btn-wiz-load-cat");
+  if (btnLoadCat) {
+    btnLoadCat.addEventListener("click", () => withButtonBusy("btn-wiz-load-cat", async () => {
+      clearBanner();
+      try {
+        const proxy = await ensureManagerReady();
+        const raw = await proxy.GetSysctlCatalog();
+        const parsed = JSON.parse(raw);
+        sysctlCatalog = Array.isArray(parsed) ? parsed : [];
+        renderWizardCatalog();
+      } catch (err) {
+        handleActionError("Failed loading sysctl catalog", err);
+      }
+    }));
+  }
+  const catSelect = document.getElementById("wiz-cat-select");
+  if (catSelect) {
+    catSelect.addEventListener("change", renderWizardCatalog);
   }
 
   document.getElementById("btn-wiz-preview").addEventListener("click", () => withButtonBusy("btn-wiz-preview", async () => {
@@ -398,6 +567,7 @@
       const rep = JSON.parse(raw);
       document.getElementById("wiz-preview-box").classList.remove("hidden");
       document.getElementById("wiz-toml-output").value = rep.rendered_profile_toml;
+      wizardPreviewDirty = false;
       const notesEl = document.getElementById("wiz-notes");
       notesEl.textContent = (rep.warnings.concat(rep.notes)).join(" | ");
       showBanner("Generated profile preview for '" + rep.name + "'. Review and click 'Save Profile to /etc'.", true, false);
@@ -416,11 +586,12 @@
         return;
       }
       let tomlText = document.getElementById("wiz-toml-output").value;
-      if (!tomlText.trim()) {
+      if (wizardPreviewDirty || !tomlText.trim()) {
         const spec = collectWizardSpec();
         const raw = await proxy.SuggestWizardProfile(JSON.stringify(spec));
         const rep = JSON.parse(raw);
         tomlText = rep.rendered_profile_toml;
+        wizardPreviewDirty = false;
         document.getElementById("wiz-preview-box").classList.remove("hidden");
         document.getElementById("wiz-toml-output").value = tomlText;
       }
@@ -433,6 +604,16 @@
     }
   }));
 
+  for (const wid of ["wiz-name", "wiz-role", "wiz-inherits", "wiz-zone", "wiz-services", "wiz-units", "wiz-containers", "wiz-secure-boot"]) {
+    const el = document.getElementById(wid);
+    if (el) {
+      el.addEventListener("change", markWizardDirty);
+      el.addEventListener("input", markWizardDirty);
+    }
+  }
   resetClient();
-  refreshAll();
+  loadFirewallZones();
+  if (!adminPerm || adminPerm.allowed !== null) {
+    refreshAll();
+  }
 })();

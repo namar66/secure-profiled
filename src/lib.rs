@@ -11,6 +11,7 @@ pub mod profile;
 pub mod repair;
 pub mod signing;
 pub mod sys_ops;
+pub mod sysctl_catalog;
 pub mod transaction;
 pub mod validation;
 
@@ -165,52 +166,73 @@ where
     Ok(())
 }
 
-pub(crate) fn is_forbidden_dry_run_path(path: &Path) -> bool {
+const DRY_RUN_TEMP_ROOTS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
+
+fn resolve_dry_run_path(path: &Path) -> Option<PathBuf> {
     if path.is_relative()
         || path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return true;
+        return None;
     }
-    let resolved = match std::fs::canonicalize(path) {
-        Ok(p) => p,
-        Err(_) => {
-            let mut current = path;
-            let mut suffix = Vec::new();
-            loop {
-                match std::fs::canonicalize(current) {
-                    Ok(mut base) => {
-                        for part in suffix.into_iter().rev() {
-                            base.push(part);
-                        }
-                        break base;
-                    }
-                    Err(_) => {
-                        let Some(name) = current.file_name() else {
-                            return true;
-                        };
-                        suffix.push(name.to_os_string());
-                        let Some(parent) = current.parent() else {
-                            return true;
-                        };
-                        current = parent;
-                    }
+    let mut current = path;
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::canonicalize(current) {
+            Ok(mut base) => {
+                for part in suffix.into_iter().rev() {
+                    base.push(part);
                 }
+                return Some(base);
+            }
+            Err(_) => {
+                let name = current.file_name()?;
+                suffix.push(name.to_os_string());
+                current = current.parent()?;
             }
         }
+    }
+}
+
+fn is_dry_run_temp_path(path: &Path) -> bool {
+    DRY_RUN_TEMP_ROOTS
+        .iter()
+        .any(|root| path.starts_with(Path::new(root)))
+}
+
+pub(crate) fn is_forbidden_dry_run_path(path: &Path) -> bool {
+    let Some(resolved) = resolve_dry_run_path(path) else {
+        return true;
     };
+    if is_dry_run_temp_path(&resolved) {
+        return false;
+    }
+    if resolved == Path::new("/") {
+        return true;
+    }
     [
-        "/etc",
-        "/run",
-        "/var/lib",
-        "/usr/lib/secure-profiled",
-        "/usr/share/secure-profiled",
-        "/usr/local/etc",
-        "/usr/local/var",
+        "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root",
+        "/run", "/sbin", "/sys", "/usr", "/var",
     ]
     .iter()
     .any(|root| resolved.starts_with(Path::new(root)))
+}
+
+pub fn validate_dry_run_output_path(path: &Path) -> Result<()> {
+    let Some(resolved) = resolve_dry_run_path(path) else {
+        bail!(
+            "Refusing invalid dry-run output path: {} must be absolute and contain no '..' components",
+            path.display()
+        );
+    };
+    if !is_dry_run_temp_path(&resolved) {
+        bail!(
+            "Refusing persistent write in dry-run mode: {} resolves outside /tmp, /var/tmp, and /dev/shm",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 impl AppConfig {

@@ -1,4 +1,4 @@
-.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.4.1" "User Commands"
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.5.0-rc.3" "User Commands"
 .SH NAME
 secureprofilectl \- declarative security profile CLI for secure-profiled
 .SH SYNOPSIS
@@ -58,7 +58,7 @@ Generate a compressed \fI.tar.gz\fR diagnostic archive containing \fBdoctor\fR, 
 Inspect \fBsystemd-analyze security\fR for \fIUNIT\fR, optionally probe sandboxing directives in \fI/run\fR, and output TOML overrides.
 .TP
 .B wizard \fR[\fB--name\fR \fINAME\fR] [\fB--role\fR \fIserver|workstation\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--probe-units\fR] [\fB--sign\fR] [\fB--non-interactive\fR]
-Interactive step-by-step wizard to scan host capabilities, probe service sandboxing directives, save a custom profile to \fI/etc/secure-profiled/profiles/\fR, and optionally sign it.
+Build a custom profile from host capabilities, optional service sandbox probing, and \fIsysctl\fR overrides, save it to \fI/etc/secure-profiled/profiles/\fR, and optionally sign it. The CLI \fBwizard\fR is primarily intended for scripted \fB--non-interactive\fR usage; for interactive editing and browsing the \fIsysctl\fR catalog, use \fBsecure-profiled-kde\fR or the Cockpit web console.
 .TP
 .B import-oscap \fIREPORT.XML\fR [\fB--name\fR \fINAME\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--include-passed\fR] [\fB--test-result-id\fR \fIID\fR] [\fB--out\fR \fIPATH\fR] [\fB--json\fR]
 Heuristically map supported failed (or all) XCCDF rules from an OpenSCAP ARF / TestResult XML report into a validated TOML security profile (partial mapping, not full SCAP compliance).

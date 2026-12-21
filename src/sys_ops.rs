@@ -208,13 +208,88 @@ pub trait SystemOps: Send + Sync {
     async fn firewalld_remove_permanent_service(&self, zone: &str, service: &str) -> Result<()>;
 }
 
-fn is_ssh_process_name(name: &str) -> bool {
+/// SSH *server* executables. The `ssh` client is deliberately not listed: an outgoing session
+/// (or an `ssh -L` forward) is not remote administrative access to this host. OpenSSH >= 9.8
+/// serves accepted connections from `sshd-session`/`sshd-auth`, not from `sshd` itself.
+fn is_ssh_server_exe_name(name: &str) -> bool {
     let basename = name.rsplit('/').next().unwrap_or(name);
-    matches!(basename, "sshd" | "ssh" | "dropbear" | "dropbear_multi")
+    matches!(
+        basename,
+        "sshd" | "sshd-session" | "sshd-auth" | "dropbear" | "dropbear_multi"
+    )
 }
 
-fn is_ssh_process(comm: &str, exe: Option<&str>) -> bool {
-    exe.is_some_and(is_ssh_process_name) || is_ssh_process_name(comm)
+/// Local TCP ports on which a (root-owned) SSH server executable is listening. Identity comes
+/// from the trusted `/proc/<pid>/exe` basename only; `comm` can be set by any user with prctl.
+fn ssh_server_listen_ports(
+    inode_procs: &HashMap<u64, (String, Option<String>)>,
+) -> std::collections::HashSet<u16> {
+    let mut ports = std::collections::HashSet::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for line in content.lines().skip(1) {
+            let cols: Vec<_> = line.split_whitespace().collect();
+            if cols.len() < 10 || cols[3] != "0A" {
+                continue;
+            }
+            let Some((_, port_hex)) = cols[1].split_once(':') else {
+                continue;
+            };
+            let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+                continue;
+            };
+            let server_owned = cols[9]
+                .parse::<u64>()
+                .ok()
+                .and_then(|ino| inode_procs.get(&ino))
+                .is_some_and(|(_, exe)| exe.as_deref().is_some_and(is_ssh_server_exe_name));
+            if port != 0 && server_owned {
+                ports.insert(port);
+            }
+        }
+    }
+    ports
+}
+
+fn tcp_listener_has_unknown_owner(inode_procs: &HashMap<u64, (String, Option<String>)>) -> bool {
+    let mut saw_tcp_table = false;
+    let mut read_failed = false;
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(content) = fs::read_to_string(path) else {
+            read_failed = true;
+            continue;
+        };
+        saw_tcp_table = true;
+        for line in content.lines().skip(1) {
+            let cols: Vec<_> = line.split_whitespace().collect();
+            if cols.len() < 4 || cols[3] != "0A" {
+                continue;
+            }
+            let Some((_, port_hex)) = cols[1].split_once(':') else {
+                return true;
+            };
+            let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+                return true;
+            };
+            if port == 0 {
+                continue;
+            }
+            if cols.len() < 10 {
+                return true;
+            }
+            let verified_owner = cols[9]
+                .parse::<u64>()
+                .ok()
+                .and_then(|ino| inode_procs.get(&ino))
+                .is_some_and(|(_, exe)| exe.is_some());
+            if !verified_owner {
+                return true;
+            }
+        }
+    }
+    read_failed || !saw_tcp_table
 }
 
 /// Production implementation talking to `/proc/sys`, `systemctl`, `restorecon`, and system D-Bus.
@@ -529,9 +604,10 @@ impl SystemOps for LiveSystemOps {
 
     async fn has_active_remote_ssh_session(&self) -> bool {
         let inode_procs = map_socket_inodes_to_processes();
+        let server_ports = ssh_server_listen_ports(&inode_procs);
         let check_proc_tcp = |path: &str, is_v6: bool| -> bool {
             let Ok(content) = fs::read_to_string(path) else {
-                return false;
+                return true;
             };
             content.lines().skip(1).any(|line| {
                 let cols: Vec<_> = line.split_whitespace().collect();
@@ -543,17 +619,20 @@ impl SystemOps for LiveSystemOps {
                 };
                 let local_port = u16::from_str_radix(local_port_hex, 16).ok();
                 let inode = cols.get(9).and_then(|v| v.parse::<u64>().ok());
-                let ssh_owned = inode
-                    .and_then(|ino| inode_procs.get(&ino))
-                    .is_some_and(|(comm, exe)| is_ssh_process(comm, exe.as_deref()));
-                if local_port != Some(22) && !ssh_owned {
-                    return false;
-                }
+                let proc_info = inode.and_then(|ino| inode_procs.get(&ino));
+                let ssh_server_owned = proc_info
+                    .is_some_and(|(_, exe)| exe.as_deref().is_some_and(is_ssh_server_exe_name));
+                let owner_unknown =
+                    proc_info.is_none() || proc_info.and_then(|(_, exe)| exe.as_deref()).is_none();
+                let server_port = local_port.is_some_and(|p| p == 22 || server_ports.contains(&p));
                 let Some((rem_ip_hex, _)) = cols[2].split_once(':') else {
                     return false;
                 };
                 let (_rem_addr, is_lo) = decode_proc_net_addr(rem_ip_hex, is_v6);
-                !is_lo
+                if is_lo {
+                    return false;
+                }
+                server_port || ssh_server_owned || owner_unknown
             })
         };
         check_proc_tcp("/proc/net/tcp", false) || check_proc_tcp("/proc/net/tcp6", true)
@@ -567,10 +646,17 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn has_ssh_listener(&self) -> bool {
-        self.listening_ports().await.iter().any(|p| {
-            p.protocol == "tcp"
-                && (p.port == 22 || p.process.as_deref().is_some_and(is_ssh_process_name))
-        })
+        if self
+            .listening_ports()
+            .await
+            .iter()
+            .any(|p| p.protocol == "tcp" && p.port == 22)
+        {
+            return true;
+        }
+        let inode_procs = map_socket_inodes_to_processes();
+        !ssh_server_listen_ports(&inode_procs).is_empty()
+            || tcp_listener_has_unknown_owner(&inode_procs)
     }
 
     async fn listening_ports(&self) -> Vec<ListeningPort> {
@@ -1092,16 +1178,24 @@ mod ipv6_mapped_loopback_tests {
 
 #[cfg(test)]
 mod ssh_process_tests {
-    use super::{is_ssh_process, is_ssh_process_name};
+    use super::is_ssh_server_exe_name;
 
     #[test]
-    fn detects_ssh_processes_on_nonstandard_ports() {
-        assert!(is_ssh_process_name("sshd"));
-        assert!(is_ssh_process_name("/usr/sbin/sshd"));
-        assert!(is_ssh_process_name("dropbear_multi"));
-        assert!(is_ssh_process("sshd", None));
-        assert!(is_ssh_process("user-process", Some("sshd")));
-        assert!(!is_ssh_process_name("nginx"));
-        assert!(!is_ssh_process("nginx", Some("nginx")));
+    fn detects_ssh_server_executables() {
+        assert!(is_ssh_server_exe_name("sshd"));
+        assert!(is_ssh_server_exe_name("/usr/sbin/sshd"));
+        assert!(is_ssh_server_exe_name("sshd-session"));
+        assert!(is_ssh_server_exe_name("/usr/libexec/openssh/sshd-auth"));
+        assert!(is_ssh_server_exe_name("dropbear"));
+        assert!(is_ssh_server_exe_name("dropbear_multi"));
+    }
+
+    #[test]
+    fn ignores_ssh_clients_and_unrelated_processes() {
+        assert!(!is_ssh_server_exe_name("ssh"));
+        assert!(!is_ssh_server_exe_name("/usr/bin/ssh"));
+        assert!(!is_ssh_server_exe_name("sshfs"));
+        assert!(!is_ssh_server_exe_name("nginx"));
+        assert!(!is_ssh_server_exe_name(""));
     }
 }

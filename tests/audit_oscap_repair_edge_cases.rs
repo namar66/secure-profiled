@@ -607,6 +607,9 @@ fn rc3_validation_and_signing_hardening_checks() {
     assert!(is_protected_system_unit("firewalld.service"));
     assert!(is_protected_system_unit("NetworkManager.service"));
     assert!(is_protected_system_unit("secure-profile-audit.service"));
+    assert!(is_protected_system_unit("systemd-sysctl.service"));
+    assert!(is_protected_system_unit("systemd-tmpfiles-setup.service"));
+    assert!(is_protected_system_unit("sshd-session.service"));
 
     // Signing refuses symlink private keys and unsupported detached signature versions
     let key = tmp.path().join("admin.key");

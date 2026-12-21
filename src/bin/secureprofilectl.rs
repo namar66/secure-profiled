@@ -175,6 +175,15 @@ impl ColorMode {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// List curated sysctl parameters with categories, descriptions, and valid choices
+    SysctlCatalog {
+        /// Optional category filter (kernel, network, fs, vm, advanced)
+        #[arg(long)]
+        category: Option<String>,
+        /// Output catalog as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List available security profiles
     List,
     /// Show active profile and pending transactions
@@ -468,6 +477,10 @@ async fn main() -> Result<()> {
         public_key,
     } = &cli.command
     {
+        if cfg.dry_run_mode {
+            secure_profiled::validate_dry_run_output_path(private_key)?;
+            secure_profiled::validate_dry_run_output_path(public_key)?;
+        }
         let fp = if cli.offline {
             let res = generate_keypair(private_key, public_key)?;
             AuditLogger::new(cfg.state_dir.clone()).append(
@@ -516,6 +529,9 @@ async fn main() -> Result<()> {
             };
             let target_sig =
                 detached_sig_target(&toml_path, &cfg.profiles_dir, &cfg.signatures_dir);
+            if cfg.dry_run_mode {
+                secure_profiled::validate_dry_run_output_path(&target_sig)?;
+            }
             let sig_path = sign_profile_to_sig_path(&toml_path, private_key, &target_sig)?;
             AuditLogger::new(cfg.state_dir.clone()).append(
                 &AuditActor::current_process("offline-cli"),
@@ -636,6 +652,9 @@ async fn main() -> Result<()> {
         };
         let imp = import_oscap_arf_file(&cfg, report, &opts)?;
         if let Some(out_path) = out {
+            if cfg.dry_run_mode {
+                secure_profiled::validate_dry_run_output_path(out_path)?;
+            }
             if let Ok(meta) = std::fs::symlink_metadata(out_path) {
                 if meta.file_type().is_symlink() {
                     bail!(
@@ -701,6 +720,9 @@ async fn main() -> Result<()> {
         );
         let report = suggest_profile(&cfg, &paths, name, *role, inherits).await?;
         if let Some(out_path) = out {
+            if cfg.dry_run_mode {
+                secure_profiled::validate_dry_run_output_path(out_path)?;
+            }
             if let Ok(meta) = std::fs::symlink_metadata(out_path) {
                 if meta.file_type().is_symlink() {
                     bail!(
@@ -773,6 +795,46 @@ async fn main() -> Result<()> {
         .await;
     }
 
+    if let Commands::SysctlCatalog { category, json } = &cli.command {
+        use secure_profiled::sysctl_catalog::{sysctl_catalog_filtered, SysctlCategory};
+        let cat = match category.as_deref() {
+            None => None,
+            Some("kernel") => Some(SysctlCategory::Kernel),
+            Some("network") => Some(SysctlCategory::Network),
+            Some("fs") => Some(SysctlCategory::Fs),
+            Some("vm") => Some(SysctlCategory::Vm),
+            Some("advanced") => Some(SysctlCategory::Advanced),
+            Some(other) => bail!(
+                "Unknown category '{}' (expected: kernel, network, fs, vm, advanced)",
+                other
+            ),
+        };
+        let entries = sysctl_catalog_filtered(cat);
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        } else {
+            for e in entries {
+                let lock = if e.one_way_lock {
+                    " [ONE-WAY LOCK]"
+                } else {
+                    ""
+                };
+                println!(
+                    "[{:?}] {} (rec: {}){}",
+                    e.category, e.key, e.recommended, lock
+                );
+                println!("    {}", e.description);
+                for ch in &e.choices {
+                    println!("      - {} : {}", ch.value, ch.label);
+                }
+                if let Some(n) = &e.note {
+                    println!("      Note: {}", n);
+                }
+            }
+        }
+        return Ok(());
+    }
+
     if let Commands::Completions { shell } = &cli.command {
         print_completions(*shell);
         return Ok(());
@@ -835,10 +897,7 @@ async fn main() -> Result<()> {
         if *if_enabled && !cfg.facts_export {
             if !*stdout {
                 if cfg.dry_run_mode {
-                    secure_profiled::ensure_dry_run_paths_allowed([(
-                        "facts_output",
-                        out_path.as_path(),
-                    )])?;
+                    secure_profiled::validate_dry_run_output_path(&out_path)?;
                 }
                 remove_stale_facts_file(&out_path);
             }
@@ -1033,6 +1092,48 @@ async fn main() -> Result<()> {
             }
             let tx_id = proxy.apply_profile(&profile, timeout.unwrap_or(0)).await?;
             if auto_confirm {
+                let post_state = match proxy.get_status().await {
+                    Ok(raw) => match serde_json::from_str::<ActiveState>(&raw) {
+                        Ok(state) => state,
+                        Err(status_err) => {
+                            if let Err(rb_err) = proxy.rollback(&tx_id).await {
+                                bail!(
+                                    "Auto-confirm status parsing failed ({}) AND rollback of tx '{}' failed ({})",
+                                    status_err, tx_id, rb_err
+                                );
+                            }
+                            bail!(
+                                "Auto-confirm status parsing failed ({}); rolled back tx '{}'",
+                                status_err,
+                                tx_id
+                            );
+                        }
+                    },
+                    Err(status_err) => {
+                        if let Err(rb_err) = proxy.rollback(&tx_id).await {
+                            bail!(
+                                "Auto-confirm status check failed ({}) AND rollback of tx '{}' failed ({})",
+                                status_err, tx_id, rb_err
+                            );
+                        }
+                        bail!(
+                            "Auto-confirm status check failed ({}); rolled back tx '{}'",
+                            status_err,
+                            tx_id
+                        );
+                    }
+                };
+                if post_state.pending_reboot || !post_state.pending_reboot_reasons.is_empty() {
+                    let reasons = if post_state.pending_reboot_reasons.is_empty() {
+                        "pending reboot".to_string()
+                    } else {
+                        post_state.pending_reboot_reasons.join("; ")
+                    };
+                    bail!(
+                        "Refusing --auto-confirm because one-way kernel locks or reboot-pending changes were applied ({}) (tx '{}'). Confirm or roll back manually.",
+                        reasons, tx_id
+                    );
+                }
                 match proxy.confirm(&tx_id).await {
                     Ok(active) => {
                         println!(
@@ -1086,6 +1187,7 @@ async fn main() -> Result<()> {
         | Commands::ImportOscap { .. }
         | Commands::SuggestProfile { .. }
         | Commands::Wizard { .. }
+        | Commands::SysctlCatalog { .. }
         | Commands::Completions { .. } => {
             unreachable!()
         }
@@ -1544,6 +1646,22 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                 .begin_apply_with_actor(&prof, &canonical, sha256, timeout, &actor)
                 .await?;
             if auto_confirm {
+                let post_state = mgr.load_state()?;
+                if post_state.pending_reboot || !post_state.pending_reboot_reasons.is_empty() {
+                    let reasons = if post_state.pending_reboot_reasons.is_empty() {
+                        "pending reboot".to_string()
+                    } else {
+                        post_state.pending_reboot_reasons.join("; ")
+                    };
+                    eprintln!(
+                        "Warning: transaction '{}' includes one-way/reboot-pending changes ({}); run 'secureprofilectl confirm --transaction {}' manually to persist.",
+                        pending.transaction_id, reasons, pending.transaction_id
+                    );
+                    bail!(
+                        "Refusing --auto-confirm because one-way kernel locks or reboot-pending changes were applied (tx '{}'). Confirm or roll back manually.",
+                        pending.transaction_id
+                    );
+                }
                 let active = match mgr
                     .confirm_with_actor(Some(&pending.transaction_id), &actor)
                     .await
@@ -1652,6 +1770,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
         | Commands::ImportOscap { .. }
         | Commands::SuggestProfile { .. }
         | Commands::Wizard { .. }
+        | Commands::SysctlCatalog { .. }
         | Commands::Completions { .. } => {
             unreachable!()
         }
@@ -1896,6 +2015,7 @@ fn print_history(entries: &[AuditLogEntry], as_json: bool) -> Result<()> {
 struct RedactConfig {
     usernames: Vec<String>,
     hostnames: Vec<String>,
+    boot_id: Option<String>,
 }
 
 impl RedactConfig {
@@ -1955,9 +2075,15 @@ impl RedactConfig {
         }
         hostnames.sort_by_key(|h| std::cmp::Reverse(h.len()));
 
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
         Self {
             usernames,
             hostnames,
+            boot_id,
         }
     }
 }
@@ -2174,6 +2300,9 @@ fn redact_support_text_inner(
         for host in &cfg.hostnames {
             s = replace_whole_word(&s, host, "<REDACTED_HOST>", preserve_json_keys);
         }
+        if let Some(boot_id) = &cfg.boot_id {
+            s = replace_whole_word(&s, boot_id, "<REDACTED_BOOT_ID>", preserve_json_keys);
+        }
         for user in &cfg.usernames {
             s = replace_whole_word(&s, user, "<REDACTED_USER>", preserve_json_keys);
         }
@@ -2203,6 +2332,8 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "api_key"
             | "authorization"
             | "private_key"
+            | "boot_id"
+            | "pending_reboot_boot_id"
             | "credential"
             | "credentials"
     )
@@ -2306,8 +2437,17 @@ async fn run_support_bundle(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let ts_tag = secure_profiled::audit_log::format_epoch_iso8601(now).replace(':', "");
-    let out_path = output_opt
-        .unwrap_or_else(|| PathBuf::from(format!("secure-profiled-support-{}.tar.gz", ts_tag)));
+    let out_path = output_opt.unwrap_or_else(|| {
+        let name = format!("secure-profiled-support-{}.tar.gz", ts_tag);
+        if cfg.dry_run_mode {
+            PathBuf::from("/tmp").join(name)
+        } else {
+            PathBuf::from(name)
+        }
+    });
+    if cfg.dry_run_mode {
+        secure_profiled::validate_dry_run_output_path(&out_path)?;
+    }
 
     // Atomically create a 0700 staging directory via `mkdtemp` (RAII auto-cleaned on drop)
     let stage_temp = tempfile::Builder::new()
@@ -2326,8 +2466,12 @@ async fn run_support_bundle(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "unknown".to_string());
     let os_rel = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .unwrap_or_else(|_| "unknown".to_string());
+    let boot_id = if redact {
+        "<REDACTED>".to_string()
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap_or_else(|_| "unknown".to_string())
+    };
     let pkg_ver = resolve_system_bin("rpm")
         .and_then(|bin| {
             Command::new(bin)
@@ -2965,6 +3109,86 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
         args.probe_units
     };
 
+    let mut sysctl_overrides: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
+    if interactive
+        && prompt_yes_no(
+            "11. Add custom sysctl overrides from the curated catalog?",
+            false,
+        )?
+    {
+        use secure_profiled::sysctl_catalog::{sysctl_catalog_filtered, SysctlCategory};
+        loop {
+            let cat_raw = prompt_line(
+                "    Category (kernel, network, fs, vm, advanced, or empty to finish)",
+                "",
+            )?;
+            let cat = match cat_raw.trim().to_ascii_lowercase().as_str() {
+                "" => break,
+                "kernel" => SysctlCategory::Kernel,
+                "network" => SysctlCategory::Network,
+                "fs" => SysctlCategory::Fs,
+                "vm" => SysctlCategory::Vm,
+                "advanced" => SysctlCategory::Advanced,
+                other => {
+                    println!("    Unknown category '{}'.", other);
+                    continue;
+                }
+            };
+            let entries = sysctl_catalog_filtered(Some(cat));
+            for (idx, e) in entries.iter().enumerate() {
+                let lock = if e.one_way_lock {
+                    " [ONE-WAY LOCK]"
+                } else {
+                    ""
+                };
+                println!(
+                    "    {:2}. {} (rec: {}){}",
+                    idx + 1,
+                    e.key,
+                    e.recommended,
+                    lock
+                );
+                println!("        {}", e.description);
+            }
+            let pick_raw = prompt_line(
+                "    Select number to configure (or empty to choose another category)",
+                "",
+            )?;
+            if pick_raw.trim().is_empty() {
+                continue;
+            }
+            let Ok(num) = pick_raw.trim().parse::<usize>() else {
+                println!("    Invalid number.");
+                continue;
+            };
+            if num == 0 || num > entries.len() {
+                println!("    Number out of range.");
+                continue;
+            }
+            let entry = &entries[num - 1];
+            if !entry.choices.is_empty() {
+                println!("    Choices for {}:", entry.key);
+                for ch in &entry.choices {
+                    println!("      - {} : {}", ch.value, ch.label);
+                }
+            }
+            if let Some(note) = &entry.note {
+                println!("    Note: {}", note);
+            }
+            let val_raw = prompt_line(&format!("    Value for {}", entry.key), &entry.recommended)?;
+            match val_raw.trim().parse::<i64>() {
+                Ok(v) => {
+                    sysctl_overrides.insert(entry.key.clone(), v);
+                    println!("    Added {} = {}", entry.key, v);
+                }
+                Err(_) => {
+                    println!("    Value must be an integer; skipped.");
+                }
+            }
+        }
+    }
+
     let spec = WizardSpec {
         name: profile_name.clone(),
         description,
@@ -2981,6 +3205,7 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
         unit_strictness: args.strictness,
         probe_units,
         test_cmd: args.test_cmd,
+        sysctl_overrides,
     };
 
     let report = build_wizard_profile(cfg, &paths, &spec).await?;
@@ -3005,6 +3230,17 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
     let target_path = args
         .out
         .unwrap_or_else(|| cfg.etc_profiles_dir.join(format!("{}.toml", profile_name)));
+    if cfg.dry_run_mode {
+        secure_profiled::validate_dry_run_output_path(&target_path)?;
+        if should_sign {
+            let target_sig = secure_profiled::signing::detached_sig_target(
+                &target_path,
+                &cfg.profiles_dir,
+                &cfg.signatures_dir,
+            );
+            secure_profiled::validate_dry_run_output_path(&target_sig)?;
+        }
+    }
 
     let saved_via_dbus = if !offline && target_path.parent() == Some(cfg.etc_profiles_dir.as_path())
     {
@@ -3073,7 +3309,15 @@ async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Resu
                 "Refusing to save profile with --sign because signing key cannot be loaded"
             })?;
         }
-        let previous_content = std::fs::read_to_string(&target_path).ok();
+        let previous_content = match std::fs::read_to_string(&target_path) {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed reading existing profile {}", target_path.display())
+                });
+            }
+        };
         if let Err(e) = secure_profiled::backends::atomic_write_synced(
             &target_path,
             &report.rendered_profile_toml,
@@ -3161,6 +3405,27 @@ mod support_bundle_tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn support_bundle_redact_masks_boot_identifiers() {
+        let rcfg = RedactConfig {
+            usernames: Vec::new(),
+            hostnames: Vec::new(),
+            boot_id: Some("boot-one".to_string()),
+        };
+        let redacted = redact_support_json(
+            r#"{"boot_id":"boot-one","pending_reboot_boot_id":"boot-two","status":"ok"}"#,
+            &rcfg,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(parsed["boot_id"], "<REDACTED>");
+        assert_eq!(parsed["pending_reboot_boot_id"], "<REDACTED>");
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(
+            redact_support_text("boot-one", &rcfg, false),
+            "<REDACTED_BOOT_ID>"
+        );
+    }
+
+    #[test]
     fn support_bundle_refuses_symlink_output_and_preserves_target() {
         let tmp = tempfile::TempDir::new().unwrap();
         let stage = tmp.path().join("stage");
@@ -3202,6 +3467,7 @@ mod support_bundle_tests {
                 "workstation01.corp.local".to_string(),
                 "workstation01".to_string(),
             ],
+            boot_id: None,
         };
         let raw = concat!(
             "host=workstation01.corp.local short=workstation01 user=alice path=/home/alice/.config\n",

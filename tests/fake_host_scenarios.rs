@@ -2431,6 +2431,7 @@ async fn wizard_builds_probes_and_saves_tailored_server_and_workstation_profiles
         unit_strictness: AdvisorStrictness::Strict,
         probe_units: true,
         test_cmd: None,
+        sysctl_overrides: Default::default(),
     };
 
     let report = build_wizard_profile(&cfg, &paths, &spec).await.unwrap();

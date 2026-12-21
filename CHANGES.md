@@ -2,6 +2,67 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.5.0-rc.3` (2026-12-21)
+
+Audit hardening release applying `patch-mistral-1.5.0-rc2.2.txt`:
+
+- **Dry-Run Output Confinement (`src/lib.rs`, `src/facts.rs`, `src/dbus_service.rs`, `src/bin/secureprofilectl.rs`):**
+  - Added `validate_dry_run_output_path()` confining dry-run outputs (`keygen`, `sign`, `import-oscap --out`, `suggest-profile --out`, `wizard --out`, `export-facts`, `support-bundle`, and D-Bus write methods) strictly to `/tmp`, `/var/tmp`, and `/dev/shm` after symlink resolution.
+  - Expanded `is_forbidden_dry_run_path()` to reject `/bin`, `/boot`, `/dev`, `/etc`, `/home`, `/lib`, `/lib64`, `/opt`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr`, and `/var` outside temp roots.
+- **Online `--auto-confirm` Guard (`src/bin/secureprofilectl.rs`):**
+  - Checked `GetStatus()` after `apply_profile()` and refused automatic confirmation when `pending_reboot` or `pending_reboot_reasons` are set (rolling back on status check/parse failures).
+- **Sysctl Validation & Catalog Alignment (`src/validation.rs`, `src/sysctl_catalog.rs`):**
+  - Normalized all `SysctlRule` variants (`ExactInt`, `ExactBool`, `ExactStr`, `Min`, `Max`, `OneOf`) in `rule_allows_numeric_value()` and rejected `Min`/`Max` range rules on curated enum keys (`kernel.sysrq`, `fs.protected_*`, `net.ipv4.tcp_rfc1337`, `net.ipv4.icmp_echo_ignore_broadcasts`, etc.).
+  - Removed disallowed `0` choices for `net.ipv4.tcp_rfc1337`, `net.core.bpf_jit_harden`, and `net.ipv4.icmp_echo_ignore_broadcasts` from `src/sysctl_catalog.rs`.
+- **Polkit, SSH Fail-Safe & Protected Units (`src/dbus_service.rs`, `src/sys_ops.rs`, `src/validation.rs`):**
+  - Switched `allow_user_interaction` to `true` on D-Bus read/audit Polkit checks so non-`wheel` active users can complete authentication directly.
+  - Made SSH anti-lockout fail-safe on unreadable `/proc/net/tcp*` and unknown socket owners (`tcp_listener_has_unknown_owner()`).
+  - Added `sshd-session`/`sshd-auth`, `systemd-sysctl.service`, `systemd-sysusers.service`, `systemd-tmpfiles-setup.service`, `systemd-modules-load.service`, `systemd-networkd-wait-online.service`, and `systemd-udev-trigger.service` to protected units.
+- **Support Bundle, Offline Wizard & CI (`src/bin/secureprofilectl.rs`, `.github/workflows/ci.yml`):**
+  - Masked `boot_id` and `pending_reboot_boot_id` in `support-bundle --redact`.
+  - Distinguished `ErrorKind::NotFound` from read errors in offline `wizard` save.
+  - Pinned GitHub Actions to commit SHAs, pinned `cargo-audit --version 0.23.0`, and added `--locked` to CI `clippy`/`test`.
+
+## `1.5.0-rc.2` (2026-12-21)
+
+Audit hardening release addressing findings from the `1.5.0-rc.1` security reviews:
+
+- **SSH Server Anti-Lockout (`src/sys_ops.rs`):**
+  - Applied `secure-profiled-v150-rc1-fixes.patch`: replaced `is_ssh_process_name()` with `is_ssh_server_exe_name()` (`sshd`, `sshd-session`, `sshd-auth`, `dropbear`, `dropbear_multi`), dropping the `ssh` client so outgoing SSH sessions and `ssh -L` forwards are no longer treated as remote admin sessions.
+  - Added `ssh_server_listen_ports()` relying on trusted `/proc/<pid>/exe` rather than spoofable `comm`.
+- **Transaction & Save Recovery (`src/transaction.rs`, `src/dbus_service.rs`):**
+  - Preserved transaction snapshots if `save_state()` fails after a watchdog arm failure.
+  - Propagated `save_state()` failures when persisting `RECOVERY_REQUIRED` in `revert_after_concurrent_rollback_unlocked()`.
+  - Distinguished `ErrorKind::NotFound` from read errors when loading `previous_content` in `SaveCustomProfile()` so failed reads never delete an existing profile on signing rollback.
+- **Sysctl Catalog, Validation & `--auto-confirm` (`src/sysctl_catalog.rs`, `src/validation.rs`, `src/bin/secureprofilectl.rs`):**
+  - Added per-choice `irreversible: bool` on `SysctlChoice` (`ptrace_scope=3`, `unprivileged_bpf_disabled=1`, `kexec_load_disabled=1`, `modules_disabled=1`).
+  - Enforced allowed choice sets in `validate_sysctl_rule()` for curated enum/boolean keys.
+  - Refused offline `--auto-confirm` when `pending_reboot_reasons` is non-empty so one-way locks require explicit confirmation.
+- **KDE GUI & Cockpit Profile Builders (`kde/secure-profiled-kde`, `cockpit/secure-profiled.js`):**
+  - Tracked dirty state on input changes so clicking *Save* after editing regenerates TOML instead of saving a stale preview.
+  - Replaced silent fallback to `entry.recommended` in Cockpit's `parseVal()` with strict integer validation and an error banner.
+- **Security Documentation (`SECURITY.md`):**
+  - Updated supported version table to `1.5.x` and explicitly noted that default `signature_policy = warn` logs warnings without blocking tampered profiles.
+
+## `1.5.0-rc.1` (2026-12-21)
+
+First release candidate of the `1.5.0` cycle consolidating all changes from `1.5.0-alpha.1` through `1.5.0-alpha.7`:
+
+- **Curated `sysctl` Catalog (`src/sysctl_catalog.rs`, `src/dbus_service.rs`, `src/bin/secureprofilectl.rs`):**
+  - Added a 42-key curated `sysctl` catalog grouped across 5 categories (`kernel`, `network`, `fs`, `vm`, `advanced`) with descriptions, recommended values, allowed choices, validator notes, and `[ONE-WAY LOCK]` flags.
+  - Exposed the catalog over D-Bus via `GetSysctlCatalog()` and CLI via `secureprofilectl sysctl-catalog [--category <cat>] [--json]`.
+  - Extended `WizardSpec` with `sysctl_overrides` and added an interactive catalog step in `secureprofilectl wizard`.
+- **KDE Plasma GUI (`kde/secure-profiled-kde`, `tests/test_kde_frontend.py`):**
+  - Added the **Profile Builder** tab backed by `GetSysctlCatalog()`, `SuggestWizardProfile()`, and `SaveCustomProfile()`, including an editable **Firewall zone** dropdown populated dynamically via `firewall-cmd --get-zones` (with static defaults as fallback).
+  - Formatted **Repair Scan** output as a human-readable summary (`format_repair_report()`) with a **Show raw JSON** toggle and **Refresh Scan** button, plus a unit test in `tests/test_kde_frontend.py`.
+- **Cockpit Web Console (`cockpit/index.html`, `cockpit/secure-profiled.js`):**
+  - Integrated the **Sysctl Overrides Catalog** table and dynamic `firewall-cmd --get-zones` `<datalist>` into the Custom Profile Wizard.
+  - Fixed the initial *Limited Access* D-Bus proxy race condition on page load by retrying introspection once and waiting for `adminPerm.allowed` to resolve.
+- **Documentation & Build Consistency (`README.md`, `man/secureprofilectl.1`, `man/secure-profiled.8`):**
+  - Updated `README.md` test instructions from `cargo test` to `cargo test --locked`.
+  - Documented in `man/secureprofilectl.1` that CLI `wizard` is primarily intended for scripted `--non-interactive` usage.
+  - Note: `net.core.bpf_jit_harden` handling in `desktop-gaming` and splitting `ports` from `sysctl` remain deferred to `1.6.0`.
+
 ## `1.4.1` (2026-12-20)
 
 Stable release consolidating all changes from `1.4.1-rc.1` through `1.4.1-rc.9`:

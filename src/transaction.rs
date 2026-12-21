@@ -564,6 +564,7 @@ impl TransactionManager {
         if let Err(e) = self.arm_external_watchdog(&tx_id, timeout).await {
             let _lock = self.acquire_lock().await?;
             let mut state = self.load_and_reconcile_locked()?;
+            let mut state_cleared = true;
             if state
                 .pending_transaction
                 .as_ref()
@@ -571,9 +572,18 @@ impl TransactionManager {
                 == Some(tx_id.as_str())
             {
                 state.pending_transaction = None;
-                self.save_state(&state).ok();
+                if let Err(save_err) = self.save_state(&state) {
+                    state_cleared = false;
+                    warn!(
+                        tx_id = %tx_id,
+                        error = %save_err,
+                        "Failed clearing pending_transaction after watchdog arm failure; preserving snapshot"
+                    );
+                }
             }
-            fs::remove_dir_all(self.state_dir.join("snapshots").join(&tx_id)).ok();
+            if state_cleared {
+                fs::remove_dir_all(self.state_dir.join("snapshots").join(&tx_id)).ok();
+            }
             bail!(
                 "Refusing to apply profile because rollback watchdog failed to arm: {}",
                 e
@@ -1046,7 +1056,26 @@ impl TransactionManager {
                 reason: Some(reason.clone()),
                 timestamp_epoch_secs: Self::now_epoch_secs(),
             });
-            self.save_state(&state).ok();
+            if let Err(save_err) = self.save_state(&state) {
+                self.audit_logger().append(
+                    actor,
+                    "rollback",
+                    target_profile,
+                    Some(tx_id),
+                    "failed",
+                    Some(format!(
+                        "Rollback failed: {}; recovery state persistence failed: {}",
+                        reason, save_err
+                    )),
+                );
+                self.prune_old_snapshots(Some(tx_id));
+                return anyhow::anyhow!(
+                    "CRITICAL: rollback of '{}' failed ({}) and RECOVERY_REQUIRED could not be persisted ({})",
+                    tx_id,
+                    reason,
+                    save_err
+                );
+            }
             self.audit_logger().append(
                 actor,
                 "rollback",

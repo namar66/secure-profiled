@@ -1144,6 +1144,8 @@ pub struct WizardSpec {
     pub probe_units: bool,
     #[serde(default)]
     pub test_cmd: Option<String>,
+    #[serde(default)]
+    pub sysctl_overrides: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1301,6 +1303,13 @@ pub async fn build_wizard_profile(
                     .to_string(),
             );
         }
+    }
+
+    for (k, v) in &spec.sysctl_overrides {
+        profile
+            .kernel
+            .sysctl
+            .insert(k.clone(), SysctlRule::ExactInt(*v));
     }
 
     if let Some(sb) = spec.check_secure_boot {

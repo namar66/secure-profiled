@@ -91,6 +91,18 @@ impl SecureProfileService {
         result.map_err(|e| fdo::Error::AccessDenied(e.to_string()))
     }
 
+    fn ensure_dry_run_output_allowed(
+        &self,
+        label: &str,
+        path: &std::path::Path,
+    ) -> fdo::Result<()> {
+        if self.session_bus || self.cfg.dry_run_mode {
+            crate::validate_dry_run_output_path(path)
+                .map_err(|e| fdo::Error::AccessDenied(format!("{}: {}", label, e)))?;
+        }
+        Ok(())
+    }
+
     async fn sync_facts_file(&self) {
         let path_result = if self.session_bus {
             self.cfg.validate_session_bus_paths()
@@ -284,10 +296,21 @@ impl SecureProfileService {
     #[zbus(signal)]
     async fn transaction_event(emitter: &SignalEmitter<'_>, event: &str) -> zbus::Result<()>;
 
+    pub async fn get_sysctl_catalog(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let catalog = crate::sysctl_catalog::sysctl_catalog();
+        serde_json::to_string_pretty(&catalog).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
     pub async fn list_profiles(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<Vec<String>> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -299,7 +322,7 @@ impl SecureProfileService {
     pub async fn get_capabilities(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -319,7 +342,7 @@ impl SecureProfileService {
     pub async fn get_status(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -338,7 +361,7 @@ impl SecureProfileService {
     ) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -357,7 +380,7 @@ impl SecureProfileService {
     pub async fn get_posture(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -396,7 +419,7 @@ impl SecureProfileService {
     ) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -415,7 +438,7 @@ impl SecureProfileService {
     pub async fn repair_scan(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -444,7 +467,7 @@ impl SecureProfileService {
     pub async fn audit(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -469,7 +492,7 @@ impl SecureProfileService {
     pub async fn trigger_drift_check(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<u32> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, false)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_AUDIT, true)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -539,6 +562,8 @@ impl SecureProfileService {
             check_parent_confined(&p, self.cfg.trusted_keys_dir.as_path(), "Public key")?;
             p
         };
+        self.ensure_dry_run_output_allowed("Private key", &priv_p)?;
+        self.ensure_dry_run_output_allowed("Public key", &pub_p)?;
         let actor = self.caller_actor(&hdr).await?;
         let fp = {
             let _mut_guard = self.mutation_lock.lock().await;
@@ -610,6 +635,7 @@ impl SecureProfileService {
             let _mut_guard = self.mutation_lock.lock().await;
             let target_sig =
                 detached_sig_target(&toml_path, &self.cfg.profiles_dir, &self.cfg.signatures_dir);
+            self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
             let sig_path = sign_profile_to_sig_path(&toml_path, &priv_p, &target_sig)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             if !self.cfg.dry_run_mode {
@@ -736,6 +762,7 @@ impl SecureProfileService {
             .cfg
             .etc_profiles_dir
             .join(format!("{}.toml", profile_name));
+        self.ensure_dry_run_output_allowed("Profile", &target_path)?;
         let mut signed_note = String::new();
 
         {
@@ -781,7 +808,17 @@ impl SecureProfileService {
                 })?;
             }
 
-            let previous_content = std::fs::read_to_string(&target_path).ok();
+            let previous_content = match std::fs::read_to_string(&target_path) {
+                Ok(content) => Some(content),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(fdo::Error::Failed(format!(
+                        "Failed reading existing profile '{}': {}",
+                        target_path.display(),
+                        e
+                    )));
+                }
+            };
             atomic_write_synced(&target_path, &toml_content)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
 
@@ -795,6 +832,7 @@ impl SecureProfileService {
                     &self.cfg.profiles_dir,
                     &self.cfg.signatures_dir,
                 );
+                self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
                 let sig_path = match sign_profile_to_sig_path(&target_path, &priv_p, &target_sig) {
                     Ok(p) => p,
                     Err(e) => {

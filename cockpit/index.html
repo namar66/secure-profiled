@@ -118,7 +118,15 @@
         <div>
           <div class="form-row">
             <label for="wiz-zone">Firewall Default Zone (optional override)</label>
-            <input id="wiz-zone" type="text" placeholder="e.g. home, public, drop">
+            <input id="wiz-zone" type="text" list="wiz-zone-list" placeholder="empty = inherit (or home, public, drop)">
+            <datalist id="wiz-zone-list">
+              <option value="drop"></option>
+              <option value="block"></option>
+              <option value="public"></option>
+              <option value="home"></option>
+              <option value="work"></option>
+              <option value="internal"></option>
+            </datalist>
           </div>
           <div class="form-row">
             <label for="wiz-services">Open Firewall Services (comma-separated)</label>
@@ -143,6 +151,30 @@
           <input id="wiz-sign" type="checkbox">
           Sign profile with <code>/etc/secure-profiled/signing.key</code>
         </label>
+      </div>
+      <div class="form-row" style="margin-top:0.75rem;">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem;margin-bottom:0.4rem;">
+          <label for="wiz-cat-select" style="margin:0;">Sysctl Overrides Catalog</label>
+          <select id="wiz-cat-select" style="width:auto;">
+            <option value="all">All categories</option>
+            <option value="kernel">kernel</option>
+            <option value="network">network</option>
+            <option value="fs">fs</option>
+            <option value="vm">vm</option>
+            <option value="advanced">advanced</option>
+          </select>
+          <button id="btn-wiz-load-cat" class="btn btn-secondary" type="button">Load Catalog</button>
+        </div>
+        <div class="table-wrap" style="max-height:280px;overflow-y:auto;border:1px solid #d2d2d2;border-radius:4px;">
+          <table class="data-table">
+            <thead>
+              <tr><th>Use</th><th>Category</th><th>Key</th><th>Value</th><th>Description / Notes</th></tr>
+            </thead>
+            <tbody id="wiz-cat-tbody">
+              <tr><td colspan="5" style="color:#666;">Click "Load Catalog" to browse curated sysctl overrides.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
       <div class="button-row">
         <button id="btn-wiz-preview" class="btn btn-secondary" type="button">Scan Host &amp; Preview TOML</button>

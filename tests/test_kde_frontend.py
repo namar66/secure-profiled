@@ -119,6 +119,36 @@ class TestKdeFrontend(unittest.TestCase):
         self.assertIn('default_zone = "drop"', t_fw)
         self.assertIn('"firewalld.default_zone" = "Strict public Wi-Fi isolation"', t_fw)
 
+    def test_format_repair_report_renders_readable_summary_and_findings(self) -> None:
+        raw = json.dumps({
+            "state": "ok",
+            "audit_log": "ok",
+            "firewalld_manifest": "ok",
+            "signatures": "warn",
+            "active_profile": "desktop-gaming",
+            "recovery_required": False,
+            "pending_transaction_id": None,
+            "repairable": False,
+            "snapshots": [],
+            "orphaned_tmp_files": [],
+            "orphaned_dirty_markers": [],
+            "orphaned_watchdogs": [],
+            "findings": [
+                {
+                    "component": "signatures",
+                    "status": "warn",
+                    "message": "Unsigned custom profile",
+                    "suggested_action": "sudo secureprofilectl sign custom",
+                }
+            ],
+            "suggested_actions": ["Run sudo secureprofilectl --offline repair --fix-safe"],
+        })
+        out = kde_mod.format_repair_report(raw)
+        self.assertIn("Active profile     : desktop-gaming", out)
+        self.assertIn("signatures         : WARN", out)
+        self.assertIn("[WARN] signatures: Unsigned custom profile", out)
+        self.assertIn("sudo secureprofilectl --offline repair --fix-safe", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

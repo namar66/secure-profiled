@@ -284,7 +284,7 @@ pub async fn export_host_facts_file_with_paths(
 ) -> Result<HostSecurityFacts> {
     paths.validate_dry_run_roots()?;
     if paths.dry_run_mode {
-        crate::ensure_dry_run_paths_allowed([("facts_output", out_path)])?;
+        crate::validate_dry_run_output_path(out_path)?;
     }
     let facts = collect_host_facts_with_paths(cfg, tx_mgr, paths).await?;
     let json = format!("{}\n", serde_json::to_string_pretty(&facts)?);

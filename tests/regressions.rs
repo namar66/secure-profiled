@@ -117,10 +117,40 @@ fn insecure_network_sysctl_values_are_rejected() {
     )
     .is_err());
     assert!(check("bad-rp-filter", "net.ipv4.conf.all.rp_filter", "0").is_err());
+    assert!(check("bad-bpf-string", "net.core.bpf_jit_harden", "\"0\"").is_err());
+    assert!(check("bad-bpf-bool", "kernel.unprivileged_bpf_disabled", "false").is_err());
+    assert!(check(
+        "bad-bpf-range",
+        "kernel.unprivileged_bpf_disabled",
+        "{ max = 0 }"
+    )
+    .is_err());
+    assert!(check("bad-aslr-range", "kernel.randomize_va_space", "{ min = 1 }").is_err());
+    assert!(check("bad-rfc1337", "net.ipv4.tcp_rfc1337", "0").is_err());
+    assert!(check(
+        "bad-icmp-broadcast",
+        "net.ipv4.icmp_echo_ignore_broadcasts",
+        "0"
+    )
+    .is_err());
 
     assert!(check("good-forward", "net.ipv4.ip_forward", "0").is_ok());
     assert!(check("good-ra", "net.ipv6.conf.all.accept_ra", "1").is_ok());
     assert!(check("good-rp-filter", "net.ipv4.conf.all.rp_filter", "2").is_ok());
+    assert!(check("good-mmap-range", "vm.mmap_min_addr", "{ min = 65536 }").is_ok());
+    assert!(check("good-map-range", "vm.max_map_count", "{ min = 1048576 }").is_ok());
+    assert!(check(
+        "good-namespace-range",
+        "user.max_user_namespaces",
+        "{ max = 64 }"
+    )
+    .is_ok());
+    assert!(check(
+        "good-userfaultfd-bool",
+        "vm.unprivileged_userfaultfd",
+        "false"
+    )
+    .is_ok());
 }
 
 #[test]
@@ -132,6 +162,13 @@ fn dry_run_rejects_system_and_independent_writable_paths() {
     assert!(cfg.validate_dry_run_paths().is_err());
 
     cfg.etc_profiles_dir = _tmp.path().join("etc-profiles");
+    for path in [
+        "/", "/usr", "/boot", "/sys", "/proc", "/root", "/home", "/var/log",
+    ] {
+        cfg.run_root = PathBuf::from(path);
+        assert!(cfg.validate_dry_run_paths().is_err(), "accepted {}", path);
+    }
+
     cfg.run_root = PathBuf::from("/tmp/../etc");
     assert!(cfg.validate_dry_run_paths().is_err());
 
@@ -150,6 +187,37 @@ fn dry_run_rejects_system_and_independent_writable_paths() {
     std::os::unix::fs::symlink("/var/lib", &link_varlib).unwrap();
     cfg.run_root = link_varlib.join("nonexistent/state");
     assert!(cfg.validate_dry_run_paths().is_err());
+}
+
+#[test]
+fn dry_run_output_paths_are_confined_to_temporary_roots() {
+    let tmp = TempDir::new().unwrap();
+    let nested = tmp.path().join("nested/output.toml");
+    assert!(secure_profiled::validate_dry_run_output_path(&nested).is_ok());
+
+    for path in [
+        "/",
+        "/etc/secure-profiled/profiles/test.toml",
+        "/usr/lib/secure-profiled/profiles/test.toml",
+        "/boot/test.toml",
+        "/sys/test.toml",
+        "/proc/test.toml",
+        "/root/test.toml",
+        "/home/test.toml",
+        "/var/log/test.toml",
+        "relative/output.toml",
+        "/tmp/../etc/output.toml",
+    ] {
+        assert!(
+            secure_profiled::validate_dry_run_output_path(PathBuf::from(path).as_path()).is_err(),
+            "unexpectedly accepted {}",
+            path
+        );
+    }
+
+    let link = tmp.path().join("link-etc");
+    std::os::unix::fs::symlink("/etc", &link).unwrap();
+    assert!(secure_profiled::validate_dry_run_output_path(&link.join("output.toml")).is_err());
 }
 
 #[test]
@@ -215,16 +283,18 @@ fn base_profile_accepts_locked_and_default_bpf_values() {
 fn child_sysctl_rule_replaces_parent_rule_instead_of_mixing_shapes() {
     let (_tmp, cfg) = env();
     fs::write(
-        cfg.etc_profiles_dir.join("strict-bpf.toml"),
-        "[meta]\nname = \"strict-bpf\"\ninherits = \"base\"\n[kernel.sysctl]\n\"kernel.unprivileged_bpf_disabled\" = { max = 0 }\n",
+        cfg.etc_profiles_dir.join("strict-rp-filter.toml"),
+        "[meta]\nname = \"strict-rp-filter\"\ninherits = \"base\"\n[kernel.sysctl]\n\"net.ipv4.conf.all.rp_filter\" = { min = 2 }\n",
     )
     .unwrap();
-    let (p, _, _) = build_loader(&cfg).load_resolved("strict-bpf").unwrap();
-    let rule = &p.kernel.sysctl["kernel.unprivileged_bpf_disabled"];
-    assert!(rule.is_compliant("0"));
+    let (p, _, _) = build_loader(&cfg)
+        .load_resolved("strict-rp-filter")
+        .unwrap();
+    let rule = &p.kernel.sysctl["net.ipv4.conf.all.rp_filter"];
+    assert!(rule.is_compliant("2"));
     assert!(
-        !rule.is_compliant("2"),
-        "child's max rule must win over the parent's rule"
+        !rule.is_compliant("1"),
+        "child's min rule must win over the parent's rule"
     );
 }
 

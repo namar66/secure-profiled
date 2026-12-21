@@ -172,8 +172,20 @@ fn directive_enabled(value: &toml::Value) -> bool {
 pub fn is_ssh_unit_name(unit: &str) -> bool {
     matches!(
         unit,
-        "sshd.service" | "ssh.service" | "sshd@.service" | "ssh@.service"
-    ) || (unit.ends_with(".service") && (unit.starts_with("sshd@") || unit.starts_with("ssh@")))
+        "sshd.service"
+            | "ssh.service"
+            | "sshd@.service"
+            | "ssh@.service"
+            | "sshd-session.service"
+            | "sshd-auth.service"
+            | "dropbear.service"
+            | "dropbear@.service"
+    ) || (unit.ends_with(".service")
+        && (unit.starts_with("sshd@")
+            || unit.starts_with("ssh@")
+            || unit.starts_with("sshd-session@")
+            || unit.starts_with("sshd-auth@")
+            || unit.starts_with("dropbear@")))
 }
 
 pub fn is_protected_system_unit(unit: &str) -> bool {
@@ -194,6 +206,16 @@ pub fn is_protected_system_unit(unit: &str) -> bool {
             | "NetworkManager.service"
             | "systemd-journald.service"
             | "systemd-logind.service"
+            | "systemd-networkd.service"
+            | "systemd-networkd-wait-online.service"
+            | "systemd-udevd.service"
+            | "systemd-udev-trigger.service"
+            | "systemd-sysctl.service"
+            | "systemd-sysusers.service"
+            | "systemd-tmpfiles-setup.service"
+            | "systemd-modules-load.service"
+            | "sshd-session.service"
+            | "sshd-auth.service"
             | "secure-profiled.service"
             | "secure-profile-audit.service"
     )
@@ -511,12 +533,16 @@ pub fn validate_sysctl_key(key: &str) -> Result<()> {
 
 fn rule_allows_numeric_value(rule: &SysctlRule, value: i64) -> bool {
     match rule {
-        SysctlRule::ExactStr(s) => s
+        SysctlRule::ExactInt(actual) => *actual == value,
+        SysctlRule::ExactBool(actual) => i64::from(*actual) == value,
+        SysctlRule::ExactStr(actual) => actual
             .trim()
             .parse::<i64>()
             .map(|actual| actual == value)
             .unwrap_or(false),
-        _ => rule.is_compliant(&value.to_string()),
+        SysctlRule::Min { min } => *min <= value,
+        SysctlRule::Max { max } => *max >= value,
+        SysctlRule::OneOf { one_of } => one_of.contains(&value),
     }
 }
 
@@ -546,6 +572,89 @@ fn validate_sysctl_rule(key: &str, rule: &SysctlRule) -> Result<()> {
             "Sysctl key '{}' must not disable reverse-path filtering",
             key
         );
+    }
+    if key == "kernel.randomize_va_space" && rule_allows_numeric_value(rule, 0) {
+        bail!("Sysctl key 'kernel.randomize_va_space' must not disable ASLR (value '0')");
+    }
+    if key == "fs.suid_dumpable" && rule_allows_numeric_value(rule, 2) {
+        bail!("Sysctl key 'fs.suid_dumpable' must not enable insecure value '2' (suidsafe)");
+    }
+    if key == "net.ipv4.tcp_syncookies" && rule_allows_numeric_value(rule, 0) {
+        bail!("Sysctl key 'net.ipv4.tcp_syncookies' must not disable SYN cookies (value '0')");
+    }
+    if key == "kernel.kptr_restrict" && rule_allows_numeric_value(rule, 0) {
+        bail!("Sysctl key 'kernel.kptr_restrict' must not expose kernel pointers (value '0')");
+    }
+    if key == "kernel.dmesg_restrict" && rule_allows_numeric_value(rule, 0) {
+        bail!("Sysctl key 'kernel.dmesg_restrict' must not allow unrestricted dmesg (value '0')");
+    }
+    let catalog_allowed: Option<&[i64]> = match key {
+        "kernel.kptr_restrict" => Some(&[1, 2]),
+        "kernel.dmesg_restrict" => Some(&[1]),
+        "kernel.randomize_va_space" => Some(&[1, 2]),
+        "kernel.yama.ptrace_scope" => Some(&[1, 2, 3]),
+        "kernel.perf_event_paranoid" => Some(&[2, 3]),
+        "kernel.unprivileged_bpf_disabled" => Some(&[1, 2]),
+        "kernel.kexec_load_disabled" => Some(&[0, 1]),
+        "kernel.modules_disabled" => Some(&[0, 1]),
+        "kernel.sysrq" => Some(&[0, 176]),
+        "fs.suid_dumpable" => Some(&[0, 1]),
+        "fs.protected_symlinks" => Some(&[1]),
+        "fs.protected_hardlinks" => Some(&[1]),
+        "fs.protected_fifos" => Some(&[1, 2]),
+        "fs.protected_regular" => Some(&[1, 2]),
+        "net.ipv4.tcp_syncookies" => Some(&[1]),
+        "net.ipv4.tcp_rfc1337" => Some(&[1]),
+        "net.ipv4.icmp_echo_ignore_broadcasts" => Some(&[1]),
+        "net.core.bpf_jit_harden" => Some(&[1, 2]),
+        "vm.unprivileged_userfaultfd" => Some(&[0, 1]),
+        _ => None,
+    };
+    if let Some(allowed_vals) = catalog_allowed {
+        let disallowed = match rule {
+            SysctlRule::ExactInt(v) => {
+                if allowed_vals.contains(v) {
+                    None
+                } else {
+                    Some(*v)
+                }
+            }
+            SysctlRule::ExactBool(v) => {
+                let value = i64::from(*v);
+                if allowed_vals.contains(&value) {
+                    None
+                } else {
+                    Some(value)
+                }
+            }
+            SysctlRule::ExactStr(s) => {
+                let Ok(value) = s.trim().parse::<i64>() else {
+                    bail!("Sysctl key '{}' requires a numeric value", key);
+                };
+                if allowed_vals.contains(&value) {
+                    None
+                } else {
+                    Some(value)
+                }
+            }
+            SysctlRule::OneOf { one_of } => {
+                one_of.iter().copied().find(|v| !allowed_vals.contains(v))
+            }
+            SysctlRule::Min { .. } | SysctlRule::Max { .. } => {
+                bail!(
+                    "Range rules are not allowed for curated sysctl key '{}'; use an exact value or one_of",
+                    key
+                );
+            }
+        };
+        if let Some(bad) = disallowed {
+            bail!(
+                "Sysctl key '{}' value '{}' is outside allowed choices {:?}",
+                key,
+                bad,
+                allowed_vals
+            );
+        }
     }
     Ok(())
 }

@@ -6,3 +6,14 @@ polkit.addRule(function(action, subject) {
         return polkit.Result.YES;
     }
 });
+
+// Allow active local members of wheel to read status/posture/audit without repeated prompts;
+// other local users and non-local sessions require admin authentication.
+polkit.addRule(function(action, subject) {
+    if ((action.id === "io.github.namar66.SecureProfile1.read" ||
+         action.id === "io.github.namar66.SecureProfile1.audit") &&
+        subject.local && subject.active &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});
