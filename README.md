@@ -66,12 +66,15 @@ secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `offline` | `false` | Build offline using vendored Cargo crates (`vendor/`) |
+| `oscap` | `true` | Build the `secure-profiled` daemon with OpenSCAP import support (`quick-xml`); `false` builds only the daemon with `--no-default-features` (the CLI keeps `import-oscap`) |
 | `signature_policy` | `warn` | Default detached Ed25519 signature verification policy (`off`, `warn`, `enforce`) |
 | `facts_export` | `true` | Enable automatic export of `/run/secure-profiled/facts.json` (`true` / `false`) |
 | `facts_mode` | `0640` | Octal file permissions for `facts.json` (default: `0640`; e.g. `0640`, `0600`, `0644`) |
 | `facts_group` | `""` | Optional group owner for `facts.json` (e.g. `osquery` or `wheel`) |
 
 All four policy/facts defaults can also be overridden at runtime via CLI flags (`--signature-policy`, `--facts-export`, `--facts-mode`, `--facts-group`) on both `secure-profiled` and `secureprofilectl`.
+
+RPM builds additionally accept `--without oscap` (see `packaging/secure-profiled.spec`) to build the `secure-profiled` daemon without OpenSCAP support while the CLI keeps `import-oscap`.
 
 ```bash
 # 1. Static analysis and full unit + FakeHost integration test suite
