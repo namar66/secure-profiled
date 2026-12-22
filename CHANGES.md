@@ -2,6 +2,10 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## Unreleased
+
+- **D-Bus interaction separation (`src/dbus_service.rs`, CLI, KDE, Cockpit):** Added quiet/interactive read variants while preserving the existing Polkit actions and fail-closed authorization. Background KDE/Cockpit posture polling uses `GetPostureQuiet`; explicit CLI reads use interactive variants; transaction status checks and notifier polling remain quiet. Older daemons are rejected explicitly rather than silently falling back to interactive polling.
+
 ## `1.5.0` (2026-12-22)
 
 Stable release consolidating all features and audit hardening from `1.5.0-alpha.1` through `1.5.0-rc.4` (only two `rustfmt` line-wrapping adjustments since `1.5.0-rc.4`):

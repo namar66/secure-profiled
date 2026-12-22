@@ -539,12 +539,12 @@ pub(crate) async fn run_support_bundle(
                         dbus_audit_saved = true;
                     }
                 }
-                match proxy.get_status().await {
+                match proxy.get_status_interactive().await {
                     Ok(raw) => serde_json::from_str::<ActiveState>(&raw).with_context(|| {
                         "Daemon returned malformed status JSON for support bundle"
                     })?,
                     Err(e) => {
-                        bundle_warnings.push(format!("D-Bus GetStatus failed: {}", e));
+                        bundle_warnings.push(format!("D-Bus GetStatusInteractive failed: {}", e));
                         match mgr.load_state() {
                             Ok(st) => st,
                             Err(le) => {

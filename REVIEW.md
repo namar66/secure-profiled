@@ -16,6 +16,8 @@ This document defines architecture invariants, security requirements, and intent
 
 ### D-Bus & Polkit Authorization
 - Every D-Bus method must enforce its matching Polkit action (`POLKIT_ACTION_READ`, `.audit`, `.wizard`, `.apply`, `.confirm`, `.rollback`, `.sign`, `.manage-keys`).
+- Read methods are split by interaction, not by a client-controlled global flag: `ListProfiles`, `GetCapabilities`, `GetStatus`, and `GetPostureQuiet` use `allow_user_interaction=false`; `ListProfilesInteractive`, `GetCapabilitiesInteractive`, `GetStatusInteractive`, and the compatibility method `GetPosture` use `true`. Every variant uses the same `.read` action and remains fail-closed.
+- Background clients must use quiet variants and must never fall back to an interactive method when a quiet variant is unavailable. New clients require a matching daemon and must surface version-skew errors explicitly. Apply/confirm/rollback status reads and the notifier remain on quiet `GetStatus`.
 - Keep `org.freedesktop.DBus.Properties` restricted to `user="root"` in `dbus/io.github.namar66.SecureProfile1.conf`.
 - Broadcast signals (`DriftDetected`, `TransactionEvent`) must not carry sensitive payloads such as profile names, transaction IDs, or drift JSON. Clients (such as `secure-profile-notifier`) must re-sync state via `GetStatus()`.
 - Note: if a D-Bus signal signature changes, remember that already running `secure-profile-notifier.service` user instances must be restarted to match.
