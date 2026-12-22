@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use secure_profiled::audit_log::parse_since_duration;
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+#[cfg(feature = "oscap")]
 use secure_profiled::oscap::{import_oscap_arf_str, parse_oscap_xml_results, OscapImportOptions};
 use secure_profiled::repair::{detect_profile_from_etc, run_repair, CheckHealth, RepairOptions};
 use secure_profiled::sys_ops::{ListeningPort, SystemOps};
@@ -207,6 +208,7 @@ fn validation_rejects_dot_unit_trailing_backslash_and_whitespace_in_non_path_arr
     .is_ok());
 }
 
+#[cfg(feature = "oscap")]
 #[test]
 fn oscap_parser_handles_cdata_numeric_entities_multiple_results_and_sysctl_suffixes() {
     let tmp = TempDir::new().unwrap();
@@ -879,8 +881,10 @@ async fn rc2_audit_fixes_critical_optional_targets_oscap_nesting_and_selinux_pro
         );
     }
 
-    // 2. Nested <result> inside <check>/<message> must not shadow direct <xccdf:result>
-    let nested_xml = r#"<xccdf:TestResult id="tr-nested">
+    #[cfg(feature = "oscap")]
+    {
+        // 2. Nested <result> inside <check>/<message> must not shadow direct <xccdf:result>
+        let nested_xml = r#"<xccdf:TestResult id="tr-nested">
       <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_kptr_restrict">
         <xccdf:check>
           <xccdf:check-content-ref name="c1"/>
@@ -890,19 +894,20 @@ async fn rc2_audit_fixes_critical_optional_targets_oscap_nesting_and_selinux_pro
         <xccdf:result>fail</xccdf:result>
       </xccdf:rule-result>
     </xccdf:TestResult>"#;
-    let parsed_nested = parse_oscap_xml_results(nested_xml).unwrap();
-    assert_eq!(parsed_nested.len(), 1);
-    assert_eq!(parsed_nested[0].result, "fail");
+        let parsed_nested = parse_oscap_xml_results(nested_xml).unwrap();
+        assert_eq!(parsed_nested.len(), 1);
+        assert_eq!(parsed_nested[0].result, "fail");
 
-    // 3. Orphan <rule-result> without wrapping <TestResult> works in single pass
-    let orphan_xml = r#"<root>
+        // 3. Orphan <rule-result> without wrapping <TestResult> works in single pass
+        let orphan_xml = r#"<root>
       <rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_sysrq">
         <result>fail</result>
       </rule-result>
     </root>"#;
-    let parsed_orphan = parse_oscap_xml_results(orphan_xml).unwrap();
-    assert_eq!(parsed_orphan.len(), 1);
-    assert_eq!(parsed_orphan[0].result, "fail");
+        let parsed_orphan = parse_oscap_xml_results(orphan_xml).unwrap();
+        assert_eq!(parsed_orphan.len(), 1);
+        assert_eq!(parsed_orphan[0].result, "fail");
+    }
 
     // 4. SystemCapabilities::probe_with_ops uses ops.selinux_enforce() deterministically
     let tmp = TempDir::new().unwrap();

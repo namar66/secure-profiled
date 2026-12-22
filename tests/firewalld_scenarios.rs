@@ -1,0 +1,571 @@
+mod fake_host_common;
+
+use fake_host_common::{setup_host_env, FakeHost};
+use secure_profiled::backends::AuditStatus;
+use secure_profiled::{build_loader, build_tx_manager_with_ops};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+#[tokio::test]
+async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+
+    // 1. Apply and confirm desktop-gaming (zone = home, open_services = ["steam-streaming"])
+    let (gaming, g_toml, g_sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx1 = mgr
+        .begin_apply(&gaming, &g_toml, g_sha, Some(30))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+
+    assert_eq!(host.inner.lock().unwrap().fw_default_zone, "home");
+    assert!(host.inner.lock().unwrap().fw_permanent_zones["home"].contains("steam-streaming"));
+
+    // 2. Switch to server-hardened (zone = drop, open_services = ["ssh"]) and confirm:
+    //    - `ssh` must be added to `drop` BEFORE `set_default_zone("drop")`.
+    //    - `steam-streaming` must be removed from permanent zone `home`.
+    host.inner.lock().unwrap().fw_events.clear();
+    let (server, s_toml, s_sha) = loader.load_resolved("server-hardened").unwrap();
+    let tx2 = mgr
+        .begin_apply(&server, &s_toml, s_sha, Some(60))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
+
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "drop");
+        assert!(st.fw_permanent_zones["drop"].contains("ssh"));
+        assert!(
+            !st.fw_permanent_zones["home"].contains("steam-streaming"),
+            "steam-streaming must be removed from previous permanent zone 'home'"
+        );
+        let add_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e.starts_with("add_runtime:drop:ssh:"))
+            .expect("ssh added to drop");
+        let switch_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e == "set_default_zone:drop")
+            .expect("default zone switched to drop");
+        assert!(
+            add_idx < switch_idx,
+            "ssh must be enabled in 'drop' before switching default_zone (events: {:?})",
+            st.fw_events
+        );
+    }
+
+    // 3. Failure safety: if adding a required service fails when switching back, default_zone
+    //    must never be switched to an unconfigured zone.
+    host.inner.lock().unwrap().fail_fw_add_service = Some("steam-streaming".to_string());
+    let (gaming2, g_toml2, g_sha2) = loader.load_resolved("desktop-gaming").unwrap();
+    assert!(mgr
+        .begin_apply(&gaming2, &g_toml2, g_sha2, Some(30))
+        .await
+        .is_err());
+    assert_eq!(
+        host.inner.lock().unwrap().fw_default_zone,
+        "drop",
+        "failed add_service must abort before switching default_zone"
+    );
+}
+
+#[tokio::test]
+async fn anti_lockout_preserves_active_ssh_and_cockpit_across_zone_switches() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.insert("sshd.service".to_string());
+        st.active_units.insert("cockpit.socket".to_string());
+        st.has_remote_ssh_session = true;
+        st.listening_ports.insert(22);
+        st.listening_ports.insert(9090);
+    }
+
+    // Profile switches to strict `drop` zone without listing `ssh` or `cockpit` in `open_services`.
+    // Because `preserve_ssh = true` and `preserve_cockpit = true` default to true, both must be
+    // added to `drop` BEFORE `set_default_zone("drop")`.
+    fs::write(
+        cfg.etc_profiles_dir.join("lockdown-auto-mgmt.toml"),
+        r#"
+[meta]
+name = "lockdown-auto-mgmt"
+inherits = "base"
+
+[network.firewall]
+required = true
+default_zone = "drop"
+open_services = []
+"#,
+    )
+    .unwrap();
+
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, toml_str, sha) = loader.load_resolved("lockdown-auto-mgmt").unwrap();
+    assert!(prof.network.firewall.preserve_ssh);
+    assert!(prof.network.firewall.preserve_cockpit);
+
+    // 1. Apply runtime first (before confirm) and verify rollback restores everything cleanly
+    let tx_rb = mgr
+        .begin_apply(&prof, &toml_str, sha.clone(), Some(30))
+        .await
+        .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "drop");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(st.fw_runtime_zones["drop"].contains("cockpit"));
+        let switch_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e == "set_default_zone:drop")
+            .unwrap();
+        let ssh_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e.starts_with("add_runtime:drop:ssh:"))
+            .unwrap();
+        let cockpit_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e.starts_with("add_runtime:drop:cockpit:"))
+            .unwrap();
+        assert!(ssh_idx < switch_idx && cockpit_idx < switch_idx);
+    }
+    mgr.rollback(Some(&tx_rb.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert!(!st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(!st.fw_runtime_zones["drop"].contains("cockpit"));
+    }
+
+    // 2. Apply and confirm -> both `ssh` and `cockpit` must be persisted permanently in `drop`
+    let tx_ok = mgr
+        .begin_apply(&prof, &toml_str, sha, Some(30))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx_ok.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(st.fw_permanent_zones["drop"].contains("ssh"));
+        assert!(st.fw_permanent_zones["drop"].contains("cockpit"));
+    }
+    let audit = mgr.audit(&prof).await.unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|i| i.status == AuditStatus::Drift)
+            .count(),
+        0
+    );
+
+    // 3. Explicit opt-out: `preserve_cockpit = false` closes cockpit while keeping `ssh` open
+    fs::write(
+        cfg.etc_profiles_dir.join("lockdown-no-cockpit.toml"),
+        r#"
+[meta]
+name = "lockdown-no-cockpit"
+inherits = "base"
+
+[network.firewall]
+required = true
+default_zone = "drop"
+open_services = []
+preserve_cockpit = false
+"#,
+    )
+    .unwrap();
+    let (prof2, toml2, sha2) = loader.load_resolved("lockdown-no-cockpit").unwrap();
+    let tx2 = mgr
+        .begin_apply(&prof2, &toml2, sha2, Some(30))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(st.fw_permanent_zones["drop"].contains("ssh"));
+        assert!(
+            !st.fw_permanent_zones["drop"].contains("cockpit"),
+            "cockpit must be closed when preserve_cockpit = false"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// firewalld: services that are already enabled must survive confirm untouched
+// ---------------------------------------------------------------------------------------------
+
+/// `ssh` is already enabled (runtime + permanent) in the `drop` zone that `server-hardened` selects.
+fn host_with_ssh_already_in_drop() -> (TempDir, secure_profiled::AppConfig, FakeHost) {
+    let (tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fw_runtime_zones
+            .get_mut("drop")
+            .unwrap()
+            .insert("ssh".to_string());
+        st.fw_permanent_zones
+            .get_mut("drop")
+            .unwrap()
+            .insert("ssh".to_string());
+    }
+    (tmp, cfg, host)
+}
+
+#[tokio::test]
+async fn confirm_never_removes_an_already_enabled_firewalld_service() {
+    let (_tmp, cfg, host) = host_with_ssh_already_in_drop();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (p, t, s) = build_loader(&cfg).load_resolved("server-hardened").unwrap();
+    let tx = mgr.begin_apply(&p, &t, s, Some(60)).await.unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    let st = host.inner.lock().unwrap();
+    assert!(
+        !st.fw_events.iter().any(|e| e == "remove_runtime:drop:ssh"),
+        "ssh was needlessly removed from the runtime zone: {:?}",
+        st.fw_events
+    );
+    assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+    assert!(st.fw_permanent_zones["drop"].contains("ssh"));
+}
+
+#[tokio::test]
+async fn failed_confirm_does_not_leave_ssh_disabled_in_the_zone() {
+    let (_tmp, cfg, host) = host_with_ssh_already_in_drop();
+    // Remove `ssh` from permanent `drop` so `persist_confirmed` actually invokes add_permanent_service.
+    host.inner
+        .lock()
+        .unwrap()
+        .fw_permanent_zones
+        .get_mut("drop")
+        .unwrap()
+        .remove("ssh");
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (p, t, s) = build_loader(&cfg).load_resolved("server-hardened").unwrap();
+    let tx = mgr.begin_apply(&p, &t, s, Some(60)).await.unwrap();
+
+    // firewalld rejects permanent persistence right before confirm completes.
+    host.inner.lock().unwrap().fail_fw_add_permanent = Some("ssh".to_string());
+    assert!(
+        mgr.confirm(Some(&tx.transaction_id)).await.is_err(),
+        "confirm must report failure when permanent ssh persistence fails"
+    );
+
+    let st = host.inner.lock().unwrap();
+    assert!(
+        st.fw_runtime_zones["drop"].contains("ssh"),
+        "ssh must still be enabled in 'drop' after failed confirm rollback (events: {:?})",
+        st.fw_events
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// firewalld permanent ownership & rollback on failed confirm
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn preexisting_permanent_firewalld_service_is_preserved_across_profile_switches() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        // Admin previously enabled `http` permanently in `drop`, even though runtime `drop` lacks it
+        st.fw_permanent_zones
+            .get_mut("drop")
+            .unwrap()
+            .insert("http".to_string());
+    }
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    // 1. Apply and confirm `server-hardened` (zone = drop)
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+
+    // 2. Switch to `desktop-gaming` (zone = home) -> `http` in `drop` must remain untouched
+    let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
+
+    let st = host.inner.lock().unwrap();
+    assert!(
+        st.fw_permanent_zones["drop"].contains("http"),
+        "preexisting permanent service 'http' must never be removed when switching profiles"
+    );
+}
+
+#[tokio::test]
+async fn rollback_reverts_permanent_firewalld_services() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+    assert!(host.inner.lock().unwrap().fw_permanent_zones["drop"].contains("ssh"));
+
+    // Simulate a subsequent `apply` followed by `rollback`: `ssh` in `drop` was preexisting
+    // before the second transaction and must stay intact.
+    let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
+    mgr.rollback(Some(&tx2.transaction_id)).await.unwrap();
+
+    let st = host.inner.lock().unwrap();
+    assert!(st.fw_permanent_zones["drop"].contains("ssh"));
+    assert!(!st.fw_permanent_zones["home"].contains("steam-streaming"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// fail-closed firewalld rollback, posture live-firewall check, and last_transaction
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn failed_firewalld_permanent_rollback_enters_recovery_required() {
+    use secure_profiled::transaction::TransactionOutcome;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    // 1. Apply and confirm `server-hardened` (`ssh` added permanently to `drop`)
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+
+    // 2. Apply `desktop-gaming`, then cause `confirm` to fail in `SysctlBackend` AFTER
+    //    `FirewalldBackend::persist_confirmed` already added `steam-streaming` permanently to `home`,
+    //    while `firewalld_remove_permanent_service("home", "steam-streaming")` also fails during rollback.
+    let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
+
+    struct PermGuard(PathBuf);
+    impl Drop for PermGuard {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).ok();
+        }
+    }
+    let sysctl_dir = cfg.etc_root.join("sysctl.d");
+    fs::set_permissions(&sysctl_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let _perm_guard = PermGuard(sysctl_dir.clone());
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fail_fw_remove_permanent = Some("steam-streaming".to_string());
+    }
+
+    let confirm_res = mgr.confirm(Some(&tx2.transaction_id)).await;
+    drop(_perm_guard);
+
+    assert!(
+        confirm_res.is_err(),
+        "confirm + rollback must fail closed when firewalld permanent revert fails"
+    );
+
+    let state = mgr.load_state().unwrap();
+    assert!(state.recovery_required);
+    let last = state.last_transaction.expect("last_transaction recorded");
+    assert_eq!(last.outcome, TransactionOutcome::RollbackFailed);
+    assert!(last
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("steam-streaming"));
+}
+
+#[tokio::test]
+async fn corrupted_firewalld_manifest_fails_closed() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+    let loader = build_loader(&cfg);
+
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::write(
+        cfg.state_dir.join("firewalld-owned.json"),
+        "{corrupted-json",
+    )
+    .unwrap();
+
+    let (desk, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let err = mgr
+        .begin_apply(&desk, &toml, sha, Some(30))
+        .await
+        .expect_err("corrupted firewalld-owned.json must fail closed");
+    assert!(
+        err.to_string()
+            .contains("Corrupted firewalld ownership manifest"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[tokio::test]
+async fn firewalld_rollback_restores_default_zone_before_removing_services() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    // Enable active remote SSH session so `ssh` is added to `drop` during `server-hardened`
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.has_remote_ssh_session = true;
+    }
+
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+
+    // Clear recorded events before rollback so we inspect exact rollback ordering
+    host.inner.lock().unwrap().fw_events.clear();
+    mgr.rollback(Some(&tx1.transaction_id)).await.unwrap();
+
+    let events = host.inner.lock().unwrap().fw_events.clone();
+    let zone_idx = events
+        .iter()
+        .position(|e| e == "set_default_zone:FedoraWorkstation")
+        .expect("default zone must be restored");
+    if let Some(rem_idx) = events.iter().position(|e| e == "remove_runtime:drop:ssh") {
+        assert!(
+            zone_idx < rem_idx,
+            "default zone must be restored BEFORE removing ssh from drop: {:?}",
+            events
+        );
+    }
+}
+
+#[tokio::test]
+async fn firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.has_remote_ssh_session = true;
+    }
+
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+
+    // Inject failure when restoring the initial default zone during rollback
+    {
+        let mut st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "drop");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        st.fail_fw_set_default_zone = Some("FedoraWorkstation".to_string());
+    }
+
+    let rb_err = mgr.rollback(Some(&tx.transaction_id)).await.unwrap_err();
+    assert!(
+        rb_err.to_string().contains("RECOVERY_REQUIRED"),
+        "expected RECOVERY_REQUIRED error, got: {rb_err}"
+    );
+
+    let st = host.inner.lock().unwrap();
+    assert_eq!(st.fw_default_zone, "drop");
+    assert!(
+        st.fw_runtime_zones["drop"].contains("ssh"),
+        "ssh must remain allowed in active 'drop' zone when restoring previous zone fails"
+    );
+}
+
+#[tokio::test]
+async fn firewalld_rollback_preserves_active_ssh_and_cockpit_in_same_default_zone() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        // Initial default zone is `FedoraWorkstation` without `ssh` or `cockpit`
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"));
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
+        st.has_remote_ssh_session = true;
+        st.active_units.insert("cockpit.socket".to_string());
+        st.listening_ports.insert(9090);
+    }
+
+    // Target profile keeps the SAME default zone (`FedoraWorkstation`) without listing ssh/cockpit
+    fs::write(
+        cfg.etc_profiles_dir.join("same-zone-mgmt.toml"),
+        r#"
+[meta]
+name = "same-zone-mgmt"
+inherits = "base"
+
+[network.firewall]
+required = true
+default_zone = "FedoraWorkstation"
+open_services = ["mdns"]
+"#,
+    )
+    .unwrap();
+
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, toml_str, sha) = loader.load_resolved("same-zone-mgmt").unwrap();
+
+    let tx1 = mgr
+        .begin_apply(&prof, &toml_str, sha.clone(), Some(30))
+        .await
+        .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"));
+        assert!(st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
+        assert!(st.fw_runtime_zones["FedoraWorkstation"].contains("mdns"));
+    }
+
+    // Roll back while remote SSH & Cockpit are still active -> ssh & cockpit stay open, mdns removed
+    mgr.rollback(Some(&tx1.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert!(
+            st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"),
+            "active remote SSH session must not be severed on same-zone rollback"
+        );
+        assert!(
+            st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"),
+            "active Cockpit console must not be severed on same-zone rollback"
+        );
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("mdns"));
+    }
+
+    // Simulate a clean host state where SSH & Cockpit sessions are no longer active
+    // (even if sshd.service remains enabled so apply temporarily opens ssh):
+    // rolling back in the same zone removes ssh & cockpit cleanly.
+    fs::remove_file(cfg.state_dir.join("firewalld-owned.json")).ok();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fw_runtime_zones
+            .get_mut("FedoraWorkstation")
+            .unwrap()
+            .clear();
+        st.has_remote_ssh_session = false;
+        st.active_units.insert("sshd.service".to_string());
+        st.active_units.remove("cockpit.socket");
+        st.listening_ports.remove(&9090);
+    }
+    let tx2 = mgr
+        .begin_apply(&prof, &toml_str, sha, Some(30))
+        .await
+        .unwrap();
+    assert!(
+        host.inner.lock().unwrap().fw_runtime_zones["FedoraWorkstation"].contains("ssh"),
+        "apply should temporarily open ssh while sshd.service is active"
+    );
+    mgr.rollback(Some(&tx2.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"));
+        assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
+    }
+}

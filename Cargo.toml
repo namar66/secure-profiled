@@ -11,11 +11,15 @@ path = "src/main.rs"
 
 [[bin]]
 name = "secureprofilectl"
-path = "src/bin/secureprofilectl.rs"
+path = "src/bin/secureprofilectl/main.rs"
 
 [[bin]]
 name = "secure-profile-notifier"
 path = "src/bin/secure_profile_notifier.rs"
+
+[features]
+default = ["oscap"]
+oscap = ["dep:quick-xml"]
 
 [dependencies]
 anyhow = "1.0"
@@ -25,7 +29,7 @@ clap_complete = "4.5"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 fs2 = "0.4"
-quick-xml = "0.41"
+quick-xml = { version = "0.41", optional = true }
 tempfile = "3.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

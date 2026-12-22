@@ -217,6 +217,12 @@ install_data(
 )
 
 install_data(
+  'kde/helpers.py',
+  install_dir: datadir / 'secure-profiled/kde',
+  install_mode: 'rw-r--r--',
+)
+
+install_data(
   'cockpit/manifest.json',
   'cockpit/index.html',
   'cockpit/secure-profiled.css',

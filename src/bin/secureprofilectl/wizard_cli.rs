@@ -1,0 +1,607 @@
+use anyhow::{bail, Context, Result};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use zbus::Connection;
+
+use crate::SecureProfileManagerProxy;
+use secure_profiled::advisor::{
+    build_wizard_profile, detect_installed_wizard_units, suggest_profile, AdvisorRole,
+    AdvisorStrictness, WizardSpec,
+};
+use secure_profiled::audit_log::{AuditActor, AuditLogger};
+use secure_profiled::backends::SystemPaths;
+use secure_profiled::capabilities::SystemCapabilities;
+use secure_profiled::signing::{detached_sig_target, sign_profile_to_sig_path};
+use secure_profiled::{build_loader, AppConfig};
+
+use super::is_dbus_unreachable_error;
+
+pub(crate) struct WizardCliArgs {
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) role: Option<AdvisorRole>,
+    pub(crate) inherits: Option<String>,
+    pub(crate) zone: Option<String>,
+    pub(crate) services: Option<String>,
+    pub(crate) containers: Option<bool>,
+    pub(crate) secure_boot: Option<bool>,
+    pub(crate) units: Option<String>,
+    pub(crate) strictness: AdvisorStrictness,
+    pub(crate) probe_units: bool,
+    pub(crate) test_cmd: Option<String>,
+    pub(crate) sign: bool,
+    pub(crate) out: Option<PathBuf>,
+    pub(crate) non_interactive: bool,
+    pub(crate) json: bool,
+}
+
+fn prompt_line(prompt: &str, default_val: &str) -> Result<String> {
+    use std::io::Write;
+    if default_val.is_empty() {
+        eprint!("{}: ", prompt);
+    } else {
+        eprint!("{} [{}]: ", prompt, default_val);
+    }
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        Ok(default_val.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+    let hint = if default_yes { "Y/n" } else { "y/N" };
+    let ans = prompt_line(&format!("{} ({})", prompt, hint), "")?;
+    if ans.is_empty() {
+        return Ok(default_yes);
+    }
+    match ans.to_ascii_lowercase().as_str() {
+        "y" | "yes" | "1" | "true" => Ok(true),
+        "n" | "no" | "0" | "false" => Ok(false),
+        _ => Ok(default_yes),
+    }
+}
+
+pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Result<()> {
+    let paths = SystemPaths::live(
+        cfg.state_dir.clone(),
+        cfg.run_root.clone(),
+        cfg.etc_root.clone(),
+        cfg.dry_run_mode,
+    );
+    let loader = build_loader(cfg);
+    let available_profiles = loader.list_profiles().unwrap_or_default();
+    let caps = SystemCapabilities::probe(cfg).await;
+    let installed_units = detect_installed_wizard_units(&cfg.etc_root);
+
+    let detected_desktop = installed_units.iter().any(|u| {
+        matches!(
+            u.as_str(),
+            "cups.service" | "avahi-daemon.service" | "bluetooth.service"
+        )
+    });
+    let default_role = args.role.unwrap_or(if detected_desktop {
+        AdvisorRole::Workstation
+    } else {
+        AdvisorRole::Server
+    });
+
+    let interactive = !args.non_interactive && std::io::stdin().is_terminal();
+
+    if interactive {
+        eprintln!("=== secure-profiled Interactive Profile Creation Wizard ===");
+        eprintln!(
+            "Host scan: kernel {}, SELinux={}, SecureBoot={:?}, firewalld={}, resolved={}",
+            caps.kernel_release,
+            caps.selinux.status,
+            caps.boot.secure_boot,
+            caps.firewalld.available,
+            caps.resolved.available
+        );
+        if !available_profiles.is_empty() {
+            eprintln!(
+                "Available parent profiles: {}",
+                available_profiles.join(", ")
+            );
+        }
+        eprintln!();
+    }
+
+    let default_name = args.name.clone().unwrap_or_else(|| match default_role {
+        AdvisorRole::Server => "custom-server".to_string(),
+        AdvisorRole::Workstation => "custom-workstation".to_string(),
+    });
+    let profile_name = if interactive && args.name.is_none() {
+        prompt_line("1. Profile name ([a-zA-Z0-9_-])", &default_name)?
+    } else {
+        default_name
+    };
+    secure_profiled::profile::ProfileLoader::validate_profile_name(&profile_name)?;
+
+    let role = if interactive && args.role.is_none() {
+        let def_str = match default_role {
+            AdvisorRole::Server => "server",
+            AdvisorRole::Workstation => "workstation",
+        };
+        let ans = prompt_line("2. Target host role (server/workstation)", def_str)?;
+        match ans.trim().to_ascii_lowercase().as_str() {
+            "workstation" | "desktop" | "w" => AdvisorRole::Workstation,
+            "server" | "s" => AdvisorRole::Server,
+            other => bail!(
+                "Invalid role '{}': expected 'server' or 'workstation'",
+                other
+            ),
+        }
+    } else {
+        default_role
+    };
+
+    let default_inherits = args.inherits.clone().unwrap_or_else(|| match role {
+        AdvisorRole::Server => {
+            if available_profiles.iter().any(|p| p == "cis-server-l1") {
+                "cis-server-l1".to_string()
+            } else {
+                "base".to_string()
+            }
+        }
+        AdvisorRole::Workstation => {
+            if available_profiles.iter().any(|p| p == "cis-workstation-l1") {
+                "cis-workstation-l1".to_string()
+            } else {
+                "base".to_string()
+            }
+        }
+    });
+    let inherits = if interactive && args.inherits.is_none() {
+        prompt_line("3. Parent profile to inherit from", &default_inherits)?
+    } else {
+        default_inherits
+    };
+
+    let description = if interactive && args.description.is_none() {
+        let def_desc = format!("Custom {:?} profile created by wizard", role);
+        let ans = prompt_line("4. Description", &def_desc)?;
+        Some(ans)
+    } else {
+        args.description
+    };
+
+    // Baseline host suggestion for zone & open_services defaults
+    let baseline = suggest_profile(cfg, &paths, &profile_name, role, &inherits).await?;
+    let baseline_prof: secure_profiled::profile::Profile =
+        toml::from_str(&baseline.rendered_profile_toml)?;
+
+    let default_zone = args.zone.clone().unwrap_or_else(|| {
+        baseline_prof
+            .network
+            .firewall
+            .default_zone
+            .clone()
+            .unwrap_or_else(|| {
+                if role == AdvisorRole::Server {
+                    "drop".to_string()
+                } else {
+                    "public".to_string()
+                }
+            })
+    });
+    let firewall_zone = if interactive && args.zone.is_none() {
+        Some(prompt_line("5. Default firewalld zone", &default_zone)?)
+    } else {
+        args.zone
+    };
+
+    let default_svcs_csv = args
+        .services
+        .clone()
+        .unwrap_or_else(|| baseline_prof.network.firewall.open_services.join(","));
+    let services_csv = if interactive && args.services.is_none() {
+        prompt_line(
+            "6. Open firewalld services (comma-separated, empty for inherited)",
+            &default_svcs_csv,
+        )?
+    } else {
+        default_svcs_csv
+    };
+    let open_services: Option<Vec<String>> = if services_csv.trim().is_empty() {
+        if interactive && args.services.is_none() {
+            None
+        } else {
+            Some(Vec::new())
+        }
+    } else {
+        Some(
+            services_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+    };
+
+    let default_containers = args.containers.unwrap_or(role == AdvisorRole::Workstation);
+    let containers_or_flatpak = if interactive && args.containers.is_none() {
+        Some(prompt_yes_no(
+            "7. Allow rootless containers (Podman/Docker), Flatpak, or Steam namespaces?",
+            default_containers,
+        )?)
+    } else {
+        args.containers
+    };
+
+    let default_sb = args
+        .secure_boot
+        .unwrap_or(role == AdvisorRole::Server && caps.boot.secure_boot == Some(true));
+    let check_secure_boot = if interactive && args.secure_boot.is_none() {
+        Some(prompt_yes_no(
+            "8. Audit UEFI Secure Boot enabled (check_secure_boot)?",
+            default_sb,
+        )?)
+    } else {
+        args.secure_boot
+    };
+
+    let normalize_unit_item = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.contains('.') || t.starts_with('@') {
+            t.to_string()
+        } else {
+            format!("{}.service", t)
+        }
+    };
+
+    let mut harden_units: Vec<String> = if let Some(u_csv) = &args.units {
+        u_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_unit_item)
+            .collect()
+    } else if interactive && !installed_units.is_empty() {
+        let mut active_candidates = Vec::new();
+        let mut inactive_candidates = Vec::new();
+        for u in &installed_units {
+            if paths.ops.is_unit_active(u).await {
+                active_candidates.push(u.clone());
+            } else {
+                inactive_candidates.push(u.clone());
+            }
+        }
+        if !active_candidates.is_empty() {
+            eprintln!(
+                "Detected active candidate services: {}",
+                active_candidates.join(", ")
+            );
+        }
+        if !inactive_candidates.is_empty() {
+            eprintln!(
+                "Detected inactive candidate services (static analysis only): {}",
+                inactive_candidates.join(", ")
+            );
+        }
+        let default_units = if active_candidates.is_empty() {
+            "none".to_string()
+        } else {
+            active_candidates.join(",")
+        };
+        let ans = prompt_line(
+            "9. Services to sandbox (comma-separated, or 'none')",
+            &default_units,
+        )?;
+        if ans.eq_ignore_ascii_case("none") || ans.trim().is_empty() {
+            Vec::new()
+        } else {
+            ans.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_unit_item)
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    harden_units.sort();
+    harden_units.dedup();
+
+    let probe_units = if interactive && !harden_units.is_empty() && !args.probe_units {
+        prompt_yes_no(
+            "10. Run live /run sandbox probe on selected units to verify compatibility?",
+            !cfg.dry_run_mode,
+        )?
+    } else {
+        args.probe_units
+    };
+
+    let mut sysctl_overrides: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
+    if interactive
+        && prompt_yes_no(
+            "11. Add custom sysctl overrides from the curated catalog?",
+            false,
+        )?
+    {
+        use secure_profiled::sysctl_catalog::{sysctl_catalog_filtered, SysctlCategory};
+        loop {
+            let cat_raw = prompt_line(
+                "    Category (kernel, network, fs, vm, advanced, or empty to finish)",
+                "",
+            )?;
+            let cat = match cat_raw.trim().to_ascii_lowercase().as_str() {
+                "" => break,
+                "kernel" => SysctlCategory::Kernel,
+                "network" => SysctlCategory::Network,
+                "fs" => SysctlCategory::Fs,
+                "vm" => SysctlCategory::Vm,
+                "advanced" => SysctlCategory::Advanced,
+                other => {
+                    println!("    Unknown category '{}'.", other);
+                    continue;
+                }
+            };
+            let entries = sysctl_catalog_filtered(Some(cat));
+            for (idx, e) in entries.iter().enumerate() {
+                let lock = if e.one_way_lock {
+                    " [ONE-WAY LOCK]"
+                } else {
+                    ""
+                };
+                println!(
+                    "    {:2}. {} (rec: {}){}",
+                    idx + 1,
+                    e.key,
+                    e.recommended,
+                    lock
+                );
+                println!("        {}", e.description);
+            }
+            let pick_raw = prompt_line(
+                "    Select number to configure (or empty to choose another category)",
+                "",
+            )?;
+            if pick_raw.trim().is_empty() {
+                continue;
+            }
+            let Ok(num) = pick_raw.trim().parse::<usize>() else {
+                println!("    Invalid number.");
+                continue;
+            };
+            if num == 0 || num > entries.len() {
+                println!("    Number out of range.");
+                continue;
+            }
+            let entry = &entries[num - 1];
+            if !entry.choices.is_empty() {
+                println!("    Choices for {}:", entry.key);
+                for ch in &entry.choices {
+                    println!("      - {} : {}", ch.value, ch.label);
+                }
+            }
+            if let Some(note) = &entry.note {
+                println!("    Note: {}", note);
+            }
+            let val_raw = prompt_line(&format!("    Value for {}", entry.key), &entry.recommended)?;
+            match val_raw.trim().parse::<i64>() {
+                Ok(v) => {
+                    sysctl_overrides.insert(entry.key.clone(), v);
+                    println!("    Added {} = {}", entry.key, v);
+                }
+                Err(_) => {
+                    println!("    Value must be an integer; skipped.");
+                }
+            }
+        }
+    }
+
+    let spec = WizardSpec {
+        name: profile_name.clone(),
+        description,
+        role,
+        inherits,
+        firewall_zone,
+        open_services,
+        dnssec: None,
+        dns_over_tls: None,
+        multicast_dns: None,
+        containers_or_flatpak,
+        check_secure_boot,
+        harden_units,
+        unit_strictness: args.strictness,
+        probe_units,
+        test_cmd: args.test_cmd,
+        sysctl_overrides,
+    };
+
+    let report = build_wizard_profile(cfg, &paths, &spec).await?;
+
+    let priv_key_path = cfg.etc_root.join("secure-profiled/signing.key");
+    let key_accessible = if offline {
+        std::fs::File::open(&priv_key_path).is_ok()
+    } else {
+        priv_key_path.exists()
+    };
+    let should_sign = if args.sign {
+        true
+    } else if interactive && key_accessible {
+        prompt_yes_no(
+            "11. Sign generated profile with /etc/secure-profiled/signing.key?",
+            true,
+        )?
+    } else {
+        false
+    };
+
+    let target_path = args
+        .out
+        .unwrap_or_else(|| cfg.etc_profiles_dir.join(format!("{}.toml", profile_name)));
+    if cfg.dry_run_mode {
+        secure_profiled::validate_dry_run_output_path(&target_path)?;
+        if should_sign {
+            let target_sig = secure_profiled::signing::detached_sig_target(
+                &target_path,
+                &cfg.profiles_dir,
+                &cfg.signatures_dir,
+            );
+            secure_profiled::validate_dry_run_output_path(&target_sig)?;
+        }
+    }
+
+    let saved_via_dbus = if !offline && target_path.parent() == Some(cfg.etc_profiles_dir.as_path())
+    {
+        let conn = if cfg.dry_run_mode {
+            Connection::session().await
+        } else {
+            Connection::system().await
+        };
+        if let Ok(c) = conn {
+            if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
+                match proxy
+                    .save_custom_profile(&profile_name, &report.rendered_profile_toml, should_sign)
+                    .await
+                {
+                    Ok(saved) => {
+                        if !args.json {
+                            eprintln!("Saved profile via daemon to {}", saved);
+                        }
+                        true
+                    }
+                    Err(e) if !is_dbus_unreachable_error(&e) => {
+                        return Err(anyhow::Error::from(e)).with_context(|| {
+                            format!(
+                                "D-Bus SaveCustomProfile refused saving '{}'; not falling back to direct file write",
+                                profile_name
+                            )
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Warning: secure-profiled D-Bus daemon is unreachable ({}); falling back to direct file write.",
+                            e
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !saved_via_dbus {
+        if report.rendered_profile_toml.len() > 256 * 1024 {
+            bail!("Generated profile TOML exceeds maximum allowed size (256 KiB)");
+        }
+        let writing_into_etc_profiles =
+            target_path.parent() == Some(cfg.etc_profiles_dir.as_path());
+        if writing_into_etc_profiles
+            && cfg
+                .profiles_dir
+                .join(format!("{}.toml", profile_name))
+                .exists()
+        {
+            bail!(
+                "Profile name '{}' belongs to a vendor profile and cannot be overridden",
+                profile_name
+            );
+        }
+        if should_sign {
+            secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
+                "Refusing to save profile with --sign because signing key cannot be loaded"
+            })?;
+        }
+        let previous_content = match std::fs::read_to_string(&target_path) {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed reading existing profile {}", target_path.display())
+                });
+            }
+        };
+        if let Err(e) = secure_profiled::backends::atomic_write_synced(
+            &target_path,
+            &report.rendered_profile_toml,
+        ) {
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
+                    target_path.display()
+                )
+            });
+        }
+        if !cfg.dry_run_mode {
+            paths.ops.restorecon(&target_path).await;
+        }
+        let mut detail = format!("Saved {}", target_path.display());
+        if should_sign {
+            let target_sig =
+                detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
+            let sig_p = match sign_profile_to_sig_path(&target_path, &priv_key_path, &target_sig) {
+                Ok(p) => p,
+                Err(e) => {
+                    let revert_err = match previous_content {
+                        Some(prev) => {
+                            secure_profiled::backends::atomic_write_synced(&target_path, &prev)
+                                .err()
+                        }
+                        None => std::fs::remove_file(&target_path).err().map(Into::into),
+                    };
+                    if let Some(re) = revert_err {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Signing failed and reverting {} also failed: {}",
+                                target_path.display(),
+                                re
+                            )
+                        });
+                    }
+                    return Err(e).with_context(|| "Signing failed; reverted saved profile write");
+                }
+            };
+            detail.push_str(&format!(" (signed -> {})", sig_p.display()));
+        } else {
+            let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
+            if let Err(e) = std::fs::remove_file(&stale_sig) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "Warning: failed removing stale signature {}: {}",
+                        stale_sig.display(),
+                        e
+                    );
+                }
+            }
+        }
+        AuditLogger::new(cfg.state_dir.clone()).append(
+            &AuditActor::current_process("offline-cli"),
+            "wizard_save",
+            &profile_name,
+            None,
+            "success",
+            Some(detail),
+        );
+        if !args.json {
+            eprintln!("Saved profile to {}", target_path.display());
+        }
+    }
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for w in &report.warnings {
+            eprintln!("WARNING: {}", w);
+        }
+        for n in &report.notes {
+            eprintln!("INFO: {}", n);
+        }
+        println!("{}", report.rendered_profile_toml);
+    }
+
+    Ok(())
+}

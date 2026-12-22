@@ -4,6 +4,7 @@ pub mod backends;
 pub mod capabilities;
 pub mod dbus_service;
 pub mod facts;
+#[cfg(feature = "oscap")]
 pub mod oscap;
 pub mod polkit;
 pub mod posture;

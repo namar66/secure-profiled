@@ -1,0 +1,672 @@
+mod fake_host_common;
+
+use fake_host_common::setup_host_env;
+use secure_profiled::backends::{AuditStatus, SystemPaths};
+use secure_profiled::capabilities::SystemCapabilities;
+use secure_profiled::posture::{evaluate_posture, evaluate_posture_report, PostureStatus};
+use secure_profiled::{build_loader, build_tx_manager_with_ops};
+use std::fs;
+use std::sync::Arc;
+
+#[tokio::test]
+async fn resolved_audit_and_posture_reflect_live_dbus_overrides() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+
+    let (server, s_toml, s_sha) = loader.load_resolved("server-hardened").unwrap();
+    let tx = mgr
+        .begin_apply(&server, &s_toml, s_sha, Some(60))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    // Simulate systemd-resolved picking up the configured values
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.resolved_props
+            .insert("DNSSEC".to_string(), "yes".to_string());
+        st.resolved_props
+            .insert("DNSOverTLS".to_string(), "yes".to_string());
+        st.resolved_props
+            .insert("LLMNR".to_string(), "no".to_string());
+        st.resolved_props
+            .insert("MulticastDNS".to_string(), "no".to_string());
+    }
+
+    let clean_audit = mgr.audit(&server).await.unwrap();
+    assert_eq!(
+        clean_audit
+            .iter()
+            .filter(|i| i.status == AuditStatus::Drift)
+            .count(),
+        0
+    );
+
+    // Now simulate a rogue higher-priority drop-in overriding DNSSEC=no at runtime
+    host.inner
+        .lock()
+        .unwrap()
+        .resolved_props
+        .insert("DNSSEC".to_string(), "no".to_string());
+
+    let drifted_audit = mgr.audit(&server).await.unwrap();
+    let dnssec_drift = drifted_audit
+        .iter()
+        .find(|i| i.subsystem == "resolved" && i.key == "DNSSEC")
+        .expect("live DNSSEC audit item");
+    assert_eq!(dnssec_drift.status, AuditStatus::Drift);
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let posture = evaluate_posture(&paths, Some(&server)).await.unwrap();
+    let dnssec_posture = posture
+        .iter()
+        .find(|i| i.subsystem == "resolved" && i.key == "DNSSEC")
+        .unwrap();
+    assert_eq!(dnssec_posture.status, PostureStatus::Vulnerable);
+}
+
+#[tokio::test]
+async fn failed_health_check_triggers_automatic_rollback_before_confirm() {
+    let (_tmp, cfg, host) = setup_host_env();
+    // Simulate a profile that enforces strict DNSSEC=yes + verify_dns_host on a network
+    // whose upstream resolver breaks DNSSEC (SERVFAIL).
+    fs::write(
+        cfg.etc_profiles_dir.join("strict-dns-checked.toml"),
+        r#"
+[meta]
+name = "strict-dns-checked"
+inherits = "base"
+
+[network.resolved]
+required = true
+dnssec = "yes"
+
+[checks]
+verify_default_route = true
+verify_dns_host = "fedoraproject.org"
+"#,
+    )
+    .unwrap();
+
+    host.inner.lock().unwrap().dns_fails_when_dnssec_strict = true;
+
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, toml_str, sha) = loader.load_resolved("strict-dns-checked").unwrap();
+
+    let err = mgr
+        .begin_apply(&prof, &toml_str, sha, Some(30))
+        .await
+        .expect_err("DNS health check failure must abort apply and roll back");
+    assert!(err.to_string().contains("fedoraproject.org"));
+
+    // Transaction must be cleanly rolled back: no pending transaction, /run drop-in removed,
+    // and live resolved DNSSEC reverted back to `allow-downgrade`.
+    let state = mgr.load_state().unwrap();
+    assert!(state.pending_transaction.is_none());
+    assert!(!state.recovery_required);
+    assert!(!cfg
+        .run_root
+        .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf")
+        .exists());
+    assert_eq!(
+        host.inner
+            .lock()
+            .unwrap()
+            .resolved_props
+            .get("DNSSEC")
+            .map(String::as_str),
+        Some("allow-downgrade")
+    );
+
+    // Also verify missing default route triggers immediate rollback
+    host.inner.lock().unwrap().dns_fails_when_dnssec_strict = false;
+    host.inner.lock().unwrap().has_default_route = false;
+
+    let err_route = mgr
+        .begin_apply(&prof, &toml_str, "sha-route".to_string(), Some(30))
+        .await
+        .expect_err("missing default route must abort apply and roll back");
+    assert!(err_route.to_string().contains("default route"));
+    assert!(mgr.load_state().unwrap().pending_transaction.is_none());
+}
+
+#[tokio::test]
+async fn posture_evaluates_listening_ports_and_weighted_scores() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.insert("sshd.service".to_string());
+        st.listening_ports.insert(22);
+        st.listening_ports.insert(8080); // unexpected non-loopback port
+    }
+
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (server, s_toml, s_sha) = loader.load_resolved("server-hardened").unwrap();
+    let tx = mgr
+        .begin_apply(&server, &s_toml, s_sha, Some(60))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.resolved_props
+            .insert("DNSSEC".to_string(), "yes".to_string());
+        st.resolved_props
+            .insert("DNSOverTLS".to_string(), "yes".to_string());
+        st.resolved_props
+            .insert("LLMNR".to_string(), "no".to_string());
+        st.resolved_props
+            .insert("MulticastDNS".to_string(), "no".to_string());
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+
+    let rep1 = evaluate_posture_report(&paths, Some(&server))
+        .await
+        .unwrap();
+    let p_lo = rep1
+        .items
+        .iter()
+        .find(|i| i.subsystem == "ports" && i.key == "tcp/5432")
+        .unwrap();
+    assert_eq!(p_lo.status, PostureStatus::Secured);
+
+    let p_ssh = rep1
+        .items
+        .iter()
+        .find(|i| i.subsystem == "ports" && i.key == "tcp/22")
+        .unwrap();
+    assert_eq!(p_ssh.status, PostureStatus::Expected);
+
+    let p_8080 = rep1
+        .items
+        .iter()
+        .find(|i| i.subsystem == "ports" && i.key == "tcp/8080")
+        .unwrap();
+    assert_eq!(p_8080.status, PostureStatus::Vulnerable);
+    assert!(rep1.summary.profile_score.unwrap() < 100);
+    assert!(rep1.summary.baseline_score <= rep1.summary.profile_score);
+
+    // Close the unexpected external port 8080 -> profile_score reaches 100/100!
+    host.inner.lock().unwrap().listening_ports.remove(&8080);
+    let rep2 = evaluate_posture_report(&paths, Some(&server))
+        .await
+        .unwrap();
+    assert_eq!(rep2.summary.vulnerable, 0);
+    assert_eq!(rep2.summary.profile_score, Some(100));
+}
+
+#[tokio::test]
+async fn posture_marks_profile_port_vulnerable_when_missing_from_live_firewalld() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fw_default_zone = "home".to_string();
+        // Profile `desktop-gaming` allows `kdeconnect` (1716), but live firewalld `home` lacks it
+        st.fw_runtime_zones.get_mut("home").unwrap().clear();
+    }
+
+    let loader = build_loader(&cfg);
+    let (gaming, _, _) = loader.load_resolved("desktop-gaming").unwrap();
+
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.listening_ports.insert(1716);
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+
+    let rep = evaluate_posture_report(&paths, Some(&gaming))
+        .await
+        .unwrap();
+    let kde = rep
+        .items
+        .iter()
+        .find(|i| i.subsystem == "ports" && i.key == "tcp/1716")
+        .unwrap();
+    assert_eq!(
+        kde.status,
+        PostureStatus::Vulnerable,
+        "port permitted in profile but absent from live firewalld must not be EXPECTED"
+    );
+}
+
+#[tokio::test]
+async fn transitioning_to_profile_without_resolved_removes_old_managed_dropin() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+    let loader = build_loader(&cfg);
+
+    // 1. Apply and confirm `base` (configures systemd-resolved)
+    let (base, t1, s1) = loader.load_resolved("base").unwrap();
+    let tx1 = mgr.begin_apply(&base, &t1, s1, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+    let managed_resolved = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
+    assert!(managed_resolved.exists());
+
+    // 2. Create a profile without any `[network.resolved]` settings
+    let no_res_toml = r#"
+[meta]
+name = "no-resolved"
+description = "Profile without resolved configuration"
+rollback_timeout = 30
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = 1
+"#;
+    fs::write(cfg.etc_profiles_dir.join("no-resolved.toml"), no_res_toml).unwrap();
+    let (no_res, t2, s2) = loader.load_resolved("no-resolved").unwrap();
+
+    // Verify R-01: runtime apply immediately removes stale /etc drop-in and rollback restores it
+    let tx_rb = mgr
+        .begin_apply(&no_res, &t2, s2.clone(), Some(30))
+        .await
+        .unwrap();
+    assert!(
+        !managed_resolved.exists(),
+        "stale 80-secure-profiled-managed.conf must be removed immediately during runtime apply"
+    );
+    mgr.rollback(Some(&tx_rb.transaction_id)).await.unwrap();
+    assert!(
+        managed_resolved.exists(),
+        "rollback must restore previous 80-secure-profiled-managed.conf"
+    );
+
+    // Confirming permanently removes the stale drop-in
+    let tx2 = mgr.begin_apply(&no_res, &t2, s2, Some(30)).await.unwrap();
+    assert!(!managed_resolved.exists());
+    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
+    assert!(
+        !managed_resolved.exists(),
+        "stale 80-secure-profiled-managed.conf must remain removed after confirm"
+    );
+}
+
+#[tokio::test]
+async fn posture_marks_manually_opened_firewall_port_vulnerable_when_not_in_profile() {
+    use secure_profiled::posture::{evaluate_posture_report, PostureStatus};
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    let (base, t1, s1) = loader.load_resolved("base").unwrap();
+    let tx1 = mgr.begin_apply(&base, &t1, s1, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+
+    // Manually open `http` in firewalld runtime zone `public` without adding it to `base.toml`
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fw_runtime_zones
+            .entry("public".to_string())
+            .or_default()
+            .insert("http".to_string());
+        st.listening_ports.insert(80);
+    }
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let rep = evaluate_posture_report(&paths, Some(&base)).await.unwrap();
+    let http_item = rep
+        .items
+        .iter()
+        .find(|i| i.subsystem == "ports" && i.key == "tcp/80")
+        .expect("tcp/80 present");
+    assert_eq!(http_item.status, PostureStatus::Vulnerable);
+}
+
+// ---------------------------------------------------------------------------------------------
+// v1.1.0-rc.5 regression tests: idempotent retry after failed rollback reload,
+// advisor --probe failure recovery, concurrent audit.jsonl rotation, and live unit property drift
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn units_and_resolved_rollback_retry_is_idempotent_after_failed_reload() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+
+    let unit_dir = cfg.etc_root.join("systemd/system");
+    fs::create_dir_all(&unit_dir).unwrap();
+    fs::write(unit_dir.join("nginx.service"), "").unwrap();
+    let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
+    let tx = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+
+    // Simulate `systemctl daemon-reload` failing during the first rollback attempt
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fail_systemctl_subcommand = Some("daemon-reload".to_string());
+    }
+    let err = mgr
+        .rollback(Some(&tx.transaction_id))
+        .await
+        .expect_err("first rollback must fail on daemon-reload and enter RECOVERY_REQUIRED");
+    assert!(err.to_string().contains("RECOVERY_REQUIRED"));
+    assert!(mgr.load_state().unwrap().recovery_required);
+
+    // Clear the transient systemctl fault and retry rollback: even though the drop-in files
+    // were already unlinked during attempt #1, dirty markers must trigger daemon-reload + restart.
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fail_systemctl_subcommand = None;
+        st.systemctl_calls.clear();
+    }
+    mgr.rollback(Some(&tx.transaction_id))
+        .await
+        .expect("second rollback retry must succeed and clear RECOVERY_REQUIRED");
+    assert!(!mgr.load_state().unwrap().recovery_required);
+
+    let calls = host.inner.lock().unwrap().systemctl_calls.clone();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == &vec!["daemon-reload".to_string()]),
+        "retry must still run daemon-reload: {:?}",
+        calls
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == &vec!["try-restart".to_string(), "nginx.service".to_string()]),
+        "retry must still restart nginx.service via units-dirty marker: {:?}",
+        calls
+    );
+}
+
+#[test]
+fn ipv4_mapped_ipv6_loopback_addr_is_classified_as_loopback() {
+    let addr: std::net::Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
+    assert!(addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+    let ext: std::net::Ipv6Addr = "::ffff:192.0.2.10".parse().unwrap();
+    assert!(!ext.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+}
+
+#[tokio::test]
+async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doctor_posture_and_audit(
+) {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.secure_boot = Some(false);
+        st.tpm_present = true;
+        st.lockdown_mode = Some("none".to_string());
+        st.iommu_enabled = Some(false);
+        st.kernel_cmdline = Some(
+            "BOOT_IMAGE=/vmlinuz-7.3 ro root=UUID=1234 mitigations=off enforcing=0 lockdown=none"
+                .to_string(),
+        );
+        st.cpu_vulnerabilities.insert(
+            "spectre_v2".to_string(),
+            "Mitigation: PTE Inversion; VMX: conditional cache flushes, SMT vulnerable".to_string(),
+        );
+        st.cpu_vulnerabilities
+            .insert("meltdown".to_string(), "Not affected".to_string());
+    }
+
+    // 1. doctor (`SystemCapabilities::probe_with_ops`) surfaces cmdline flags & vulnerable CPU mitigations
+    let caps = SystemCapabilities::probe_with_ops(&cfg, &host).await;
+    assert!(caps.boot.uefi);
+    assert_eq!(caps.boot.secure_boot, Some(false));
+    assert!(caps.boot.tpm_present);
+    assert_eq!(caps.boot.lockdown_mode.as_deref(), Some("none"));
+    assert_eq!(caps.boot.iommu_enabled, Some(false));
+    assert_eq!(caps.boot.cmdline_warnings.len(), 3);
+    assert_eq!(caps.boot.vulnerable_cpu_mitigations.len(), 1);
+    assert!(caps
+        .warnings
+        .iter()
+        .any(|w| w.contains("CPU speculative execution mitigations")));
+    assert!(caps
+        .warnings
+        .iter()
+        .any(|w| w.contains("non-enforcing permissive mode")));
+
+    // 2. posture flags secure_boot, kernel_lockdown, cmdline_hardening, cpu_mitigations, and iommu as VULNERABLE
+    let loader = build_loader(&cfg);
+    let (cis_l1, canon_cis, sha_cis) = loader.load_resolved("cis-server-l1").unwrap();
+    assert!(cis_l1.meta.check_secure_boot);
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let report = evaluate_posture_report(&paths, Some(&cis_l1))
+        .await
+        .unwrap();
+    for key in [
+        "secure_boot",
+        "kernel_lockdown",
+        "cmdline_hardening",
+        "cpu_mitigations",
+        "iommu",
+    ] {
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.key == key)
+            .unwrap_or_else(|| panic!("missing posture item '{}'", key));
+        assert_eq!(
+            item.status,
+            PostureStatus::Vulnerable,
+            "key '{}' should be VULNERABLE",
+            key
+        );
+    }
+
+    // 3. audit reports firmware-passive/secure_boot DRIFT when cis-server-l1 is active and Secure Boot is off
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    mgr.begin_apply(&cis_l1, &canon_cis, sha_cis, Some(30))
+        .await
+        .unwrap();
+    mgr.confirm(None).await.unwrap();
+    let audit_items = mgr.audit(&cis_l1).await.unwrap();
+    let sb_audit = audit_items
+        .iter()
+        .find(|i| i.subsystem == "firmware-passive" && i.key == "secure_boot")
+        .expect("missing firmware-passive secure_boot audit item");
+    assert_eq!(sb_audit.status, AuditStatus::Drift);
+    assert_eq!(sb_audit.actual, "disabled");
+
+    // 4. Switching to desktop-gaming documents Secure Boot trade-off -> posture marks secure_boot EXPECTED
+    let (gaming, _, _) = loader.load_resolved("desktop-gaming").unwrap();
+    assert!(!gaming.meta.check_secure_boot);
+    let gaming_report = evaluate_posture_report(&paths, Some(&gaming))
+        .await
+        .unwrap();
+    let gaming_sb = gaming_report
+        .items
+        .iter()
+        .find(|i| i.subsystem == "firmware" && i.key == "secure_boot")
+        .unwrap();
+    assert_eq!(gaming_sb.status, PostureStatus::Expected);
+
+    // 5. Enabling Secure Boot + integrity lockdown + clean cmdline + IOMMU -> SECURED & audit PASS
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.secure_boot = Some(true);
+        st.lockdown_mode = Some("integrity".to_string());
+        st.iommu_enabled = Some(true);
+        st.kernel_cmdline =
+            Some("BOOT_IMAGE=/vmlinuz-7.3 ro root=UUID=1234 rhgb quiet".to_string());
+        st.cpu_vulnerabilities.insert(
+            "spectre_v2".to_string(),
+            "Mitigation: Enhanced IBRS".to_string(),
+        );
+    }
+    let clean_report = evaluate_posture_report(&paths, Some(&cis_l1))
+        .await
+        .unwrap();
+    for key in [
+        "secure_boot",
+        "kernel_lockdown",
+        "cmdline_hardening",
+        "cpu_mitigations",
+        "iommu",
+    ] {
+        let item = clean_report.items.iter().find(|i| i.key == key).unwrap();
+        assert_eq!(
+            item.status,
+            PostureStatus::Secured,
+            "key '{}' should be SECURED",
+            key
+        );
+    }
+    let clean_audit = mgr.audit(&cis_l1).await.unwrap();
+    let sb_pass = clean_audit
+        .iter()
+        .find(|i| i.subsystem == "firmware-passive" && i.key == "secure_boot")
+        .unwrap();
+    assert_eq!(sb_pass.status, AuditStatus::Pass);
+}
+
+#[test]
+fn iommu_passthrough_and_candidate_profile_validation_behave_securely() {
+    use secure_profiled::capabilities::cmdline_has_iommu_passthrough;
+
+    assert!(cmdline_has_iommu_passthrough(
+        "BOOT_IMAGE=/vmlinuz ro iommu=pt quiet"
+    ));
+    assert!(!cmdline_has_iommu_passthrough(
+        "BOOT_IMAGE=/vmlinuz ro intel_iommu=on quiet"
+    ));
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    let loader = build_loader(&cfg);
+    let bad_toml = r#"
+[meta]
+name = "broken-child"
+inherits = "nonexistent-parent"
+"#;
+    assert!(loader
+        .validate_candidate_profile("broken-child", bad_toml)
+        .is_err());
+}
+
+#[tokio::test]
+async fn resolved_extended_options_render_reset_dns_and_detect_shadowing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let res_conf_dir = cfg.etc_root.join("systemd");
+    let dropin_dir = res_conf_dir.join("resolved.conf.d");
+    fs::create_dir_all(&dropin_dir).unwrap();
+    fs::set_permissions(&dropin_dir, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(
+        res_conf_dir.join("resolved.conf"),
+        "[Resolve]\nDNS=8.8.8.8\nCache=yes\n",
+    )
+    .unwrap();
+
+    let prof_toml = r#"
+[meta]
+name = "resolved-ext-live"
+description = "Extended systemd-resolved options test"
+inherits = "base"
+
+[network.resolved]
+resolve_unicast_single_label = "no"
+cache = "no-negative"
+cache_from_localhost = "no"
+read_etc_hosts = "yes"
+dns_stub_listener = "no"
+dns = ["9.9.9.9#dns.quad9.net"]
+fallback_dns = []
+"#;
+    fs::write(
+        cfg.etc_profiles_dir.join("resolved-ext-live.toml"),
+        prof_toml,
+    )
+    .unwrap();
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host));
+    let (prof, canon, sha) = build_loader(&cfg)
+        .load_resolved("resolved-ext-live")
+        .unwrap();
+    let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    let managed_path = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
+    assert_eq!(
+        fs::metadata(&dropin_dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::metadata(&managed_path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let managed = fs::read_to_string(&managed_path).unwrap();
+    assert!(managed.contains("ResolveUnicastSingleLabel=no\n"));
+    assert!(managed.contains("Cache=no-negative\n"));
+    assert!(managed.contains("CacheFromLocalhost=no\n"));
+    assert!(managed.contains("ReadEtcHosts=yes\n"));
+    assert!(managed.contains("DNSStubListener=no\n"));
+    assert!(managed.contains("DNS=\nDNS=9.9.9.9#dns.quad9.net\n"));
+    assert!(managed.contains("FallbackDNS=\n"));
+
+    let clean_audit = mgr.audit(&prof).await.unwrap();
+    assert_eq!(
+        clean_audit
+            .iter()
+            .filter(|i| i.status == AuditStatus::Drift)
+            .count(),
+        0
+    );
+    assert!(clean_audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "DNS"
+        && i.actual == "9.9.9.9#dns.quad9.net"
+        && i.status == AuditStatus::Pass));
+    assert!(clean_audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "FallbackDNS"
+        && i.actual.is_empty()
+        && i.status == AuditStatus::Pass));
+
+    let override_file = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/99-override.conf");
+    fs::write(
+        &override_file,
+        "[Resolve]\nResolveUnicastSingleLabel=yes\nDNS=1.1.1.1\n",
+    )
+    .unwrap();
+    let drifted_audit = mgr.audit(&prof).await.unwrap();
+    assert!(drifted_audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "ResolveUnicastSingleLabel"
+        && i.actual == "yes"
+        && i.status == AuditStatus::Drift));
+    assert!(drifted_audit.iter().any(|i| i.subsystem == "resolved"
+        && i.key == "DNS"
+        && i.actual == "9.9.9.9#dns.quad9.net 1.1.1.1"
+        && i.status == AuditStatus::Drift));
+}
