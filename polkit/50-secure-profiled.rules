@@ -7,13 +7,16 @@ polkit.addRule(function(action, subject) {
     }
 });
 
-// Allow active local members of wheel to read status/posture/audit without repeated prompts;
-// other local users and non-local sessions require admin authentication.
+// Allow active local members of the distribution admin group (wheel on
+// Fedora/RHEL, sudo on Debian/Ubuntu) to read status/posture/audit without
+// repeated prompts; other local users and non-local sessions require admin
+// authentication. For other group layouts, override locally in
+// /etc/polkit-1/rules.d/ (see SECURITY.md).
 polkit.addRule(function(action, subject) {
     if ((action.id === "io.github.namar66.SecureProfile1.read" ||
          action.id === "io.github.namar66.SecureProfile1.audit") &&
         subject.local && subject.active &&
-        subject.isInGroup("wheel")) {
+        (subject.isInGroup("wheel") || subject.isInGroup("sudo"))) {
         return polkit.Result.YES;
     }
 });

@@ -77,6 +77,21 @@ if host_machine.cpu_family() == 'x86_64'
 endif
 default_rustflags = ' '.join(hardening_rustflags)
 
+oscap_enabled = get_option('oscap')
+cargo_build_script = 'RUSTFLAGS="${RUSTFLAGS:-} $4" '
+if oscap_enabled
+  cargo_build_script += 'cargo build --release ' + cargo_extra_flags + ' --manifest-path "$1" --target-dir "$2"'
+else
+  cargo_build_script += 'cargo build --release ' + cargo_extra_flags + ' --no-default-features --bin secure-profiled --manifest-path "$1" --target-dir "$2" && '
+  cargo_build_script += 'RUSTFLAGS="${RUSTFLAGS:-} $4" cargo build --release ' + cargo_extra_flags + ' --bin secureprofilectl --bin secure-profile-notifier --manifest-path "$1" --target-dir "$2"'
+endif
+cargo_build_script += ' && cp "$2/release/secure-profiled" "$3/secure-profiled" && '
+cargo_build_script += 'cp "$2/release/secureprofilectl" "$3/secureprofilectl" && '
+cargo_build_script += 'cp "$2/release/secure-profile-notifier" "$3/secure-profile-notifier" && '
+cargo_build_script += '"$3/secureprofilectl" completions bash > "$3/secureprofilectl.bash" && '
+cargo_build_script += '"$3/secureprofilectl" completions zsh > "$3/_secureprofilectl" && '
+cargo_build_script += '"$3/secureprofilectl" completions fish > "$3/secureprofilectl.fish"'
+
 custom_target(
   'cargo-build',
   output: ['secure-profiled', 'secureprofilectl', 'secure-profile-notifier', 'secureprofilectl.bash', '_secureprofilectl', 'secureprofilectl.fish'],
@@ -85,13 +100,7 @@ custom_target(
   env: cargo_build_env,
   command: [
     'sh', '-c',
-    'RUSTFLAGS="${RUSTFLAGS:-} $4" cargo build --release ' + cargo_extra_flags + ' --manifest-path "$1" --target-dir "$2" && '
-    + 'cp "$2/release/secure-profiled" "$3/secure-profiled" && '
-    + 'cp "$2/release/secureprofilectl" "$3/secureprofilectl" && '
-    + 'cp "$2/release/secure-profile-notifier" "$3/secure-profile-notifier" && '
-    + '"$3/secureprofilectl" completions bash > "$3/secureprofilectl.bash" && '
-    + '"$3/secureprofilectl" completions zsh > "$3/_secureprofilectl" && '
-    + '"$3/secureprofilectl" completions fish > "$3/secureprofilectl.fish"',
+    cargo_build_script,
     'sh',
     cargo_manifest,
     cargo_target_dir,

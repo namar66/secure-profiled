@@ -1173,12 +1173,14 @@ async fn main() -> Result<()> {
         | Commands::Sign { .. }
         | Commands::Verify { .. }
         | Commands::AnalyzeUnit { .. }
-        #[cfg(feature = "oscap")]
-        | Commands::ImportOscap { .. }
         | Commands::SuggestProfile { .. }
         | Commands::Wizard { .. }
         | Commands::SysctlCatalog { .. }
         | Commands::Completions { .. } => {
+            unreachable!()
+        }
+        #[cfg(feature = "oscap")]
+        Commands::ImportOscap { .. } => {
             unreachable!()
         }
     }
@@ -1614,12 +1616,14 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
         | Commands::Sign { .. }
         | Commands::Verify { .. }
         | Commands::AnalyzeUnit { .. }
-        #[cfg(feature = "oscap")]
-        | Commands::ImportOscap { .. }
         | Commands::SuggestProfile { .. }
         | Commands::Wizard { .. }
         | Commands::SysctlCatalog { .. }
         | Commands::Completions { .. } => {
+            unreachable!()
+        }
+        #[cfg(feature = "oscap")]
+        Commands::ImportOscap { .. } => {
             unreachable!()
         }
     }

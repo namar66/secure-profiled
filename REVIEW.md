@@ -41,6 +41,7 @@ This document defines architecture invariants, security requirements, and intent
 - **Managed `/etc` drop-ins retained on package removal:** Intentional on `dnf remove secure-profiled` so active hardening policies are not silently reverted during replacement or removal.
 - **`net.mptcp.enabled = 0` in `profiles/base.toml`:** Intentional default inherited by all curated profiles; users needing MPTCP override it in a derived profile or `overrides.d`.
 - **Default `signature_policy = "warn"`:** Intentional for `1.4.x` so local custom profiles continue working while vendor signatures (`keys/namar66-2026.pub`, `profiles/*.toml.sig`) are verified.
+- **`src/advisor/` compiled without a feature flag:** Intentional; `advisor` has no `oscap` dependency and is shared by the daemon's D-Bus `SuggestWizardProfile` and the CLI wizard, so it stays in all feature configurations (only `src/oscap.rs` and the CLI `import-oscap` command are gated behind `feature = "oscap"`).
 
 ## 3. Required Verification Checklist
 

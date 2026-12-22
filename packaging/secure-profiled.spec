@@ -24,6 +24,11 @@ Requires:       polkit
 Requires:       policycoreutils
 Recommends:     firewalld
 
+# OpenSCAP (quick-xml) support in the secure-profiled daemon build.
+# The CLI always keeps import-oscap; --without oscap builds only the daemon
+# with --no-default-features (meson -Doscap=false).
+%bcond_without oscap
+
 %description
 Declarative security profile orchestrator for systemd-based Linux systems
 supporting transactional two-phase apply (runtime -> confirm / dead-man-switch
@@ -79,7 +84,11 @@ EOF
 
 %build
 %set_build_flags
-%meson -Doffline=true
+%if %{with oscap}
+%meson -Doffline=true -Doscap=true
+%else
+%meson -Doffline=true -Doscap=false
+%endif
 %meson_build
 
 %install
