@@ -187,6 +187,14 @@ fn resolve_dry_run_path(path: &Path) -> Option<PathBuf> {
                 return Some(base);
             }
             Err(_) => {
+                // Reject dangling symlinks (or unreadable path components) instead of walking
+                // past them to a safe-looking parent like `/tmp`.
+                match std::fs::symlink_metadata(current) {
+                    Ok(meta) if meta.file_type().is_symlink() => return None,
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
                 let name = current.file_name()?;
                 suffix.push(name.to_os_string());
                 current = current.parent()?;

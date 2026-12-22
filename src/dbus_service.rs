@@ -310,7 +310,7 @@ impl SecureProfileService {
     pub async fn list_profiles(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<Vec<String>> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -322,7 +322,7 @@ impl SecureProfileService {
     pub async fn get_capabilities(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
@@ -342,7 +342,7 @@ impl SecureProfileService {
     pub async fn get_status(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }

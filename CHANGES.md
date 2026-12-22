@@ -2,6 +2,34 @@
 
 All notable changes to `secure-profiled` are documented in this file.
 
+## `1.5.0` (2026-12-22)
+
+Stable release consolidating all features and audit hardening from `1.5.0-alpha.1` through `1.5.0-rc.4` (only two `rustfmt` line-wrapping adjustments since `1.5.0-rc.4`):
+
+- **Curated `sysctl` Catalog & Profile Builder (`src/sysctl_catalog.rs`, `src/dbus_service.rs`, `src/advisor.rs`, `kde/`, `cockpit/`):**
+  - Added a 42-key curated `sysctl` catalog across 5 categories (`kernel`, `network`, `fs`, `vm`, `advanced`) with per-choice `irreversible` metadata, validator notes, D-Bus `GetSysctlCatalog()`, CLI `sysctl-catalog`, and integration in `secureprofilectl wizard`, KDE GUI **Profile Builder**, and Cockpit **Custom Profile Wizard**.
+  - Added dynamic `firewall-cmd --get-zones` lookup (with static fallback) in KDE and Cockpit, human-readable **Repair Scan** summary with raw JSON toggle in KDE, stale-preview invalidation on edits in both GUIs, and strict integer validation in Cockpit.
+- **Security & Audit Hardening:**
+  - Confined all dry-run output paths to `/tmp`, `/var/tmp`, and `/dev/shm` via `validate_dry_run_output_path()`, expanded denylist roots, and rejected dangling symlinks in `resolve_dry_run_path()`.
+  - Distinguished SSH server executables (`sshd`, `sshd-session`, `sshd-auth`, `dropbear`, `dropbear_multi`) from the `ssh` client via trusted `/proc/<pid>/exe`, handled missing `/proc/net/tcp6` (`ipv6.disable=1`), and limited unknown-owner matching to inbound connections on unknown non-loopback listeners.
+  - Enforced allowed choice sets and normalized all `SysctlRule` variants in `validate_sysctl_rule()`, refused both offline and online `--auto-confirm` when one-way/reboot-pending changes are applied, preserved snapshots / propagated `save_state()` failures on `RECOVERY_REQUIRED`, distinguished `NotFound` from read errors in `SaveCustomProfile()` and offline wizard save, restored `allow_user_interaction = false` on background Polkit polling (`list_profiles`, `get_capabilities`, `get_status`), masked `boot_id` / `pending_reboot_boot_id` in `support-bundle --redact`, updated `SECURITY.md` to `1.5.x` with explicit `warn` policy note, and pinned CI GitHub Actions & `cargo-audit 0.23.0` with `--locked`.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked` (115/115), `tests/test_kde_frontend.py`, `scripts/e2e-podman-smoke.sh` (6/6), `scripts/e2e-resolved-rollback.sh`, and live Fedora 45 VM matrix (11/11 profiles, 0 drift; `developer-workstation` verified individually after `cups.service` rate-limit).
+
+## `1.5.0-rc.4` (2026-12-22)
+
+Audit hardening release addressing the final `1.5.0-rc.3` findings:
+
+- **SSH Anti-Lockout Precision (`src/sys_ops.rs`):**
+  - Applied `secure-profiled-v150-rc3-fixes.patch`: introduced `ProcTcpTable::{Present,Absent,Unreadable}` so a missing `/proc/net/tcp6` (e.g. `ipv6.disable=1`) is treated as an empty table instead of triggering persistent SSH exposure.
+  - Replaced `tcp_listener_has_unknown_owner()` with `tcp_tables_unreadable()` for `has_ssh_listener()` and `unknown_owner_listen_ports()` so unattributable sockets only count as potential SSH sessions on inbound connections to unknown non-loopback listeners.
+  - Added `tcp_table_tests` unit tests verifying `tcp_listen_entries()`.
+- **Polkit Polling Behavior (`src/dbus_service.rs`):**
+  - Restored `allow_user_interaction = false` on background polling methods (`list_profiles`, `get_capabilities`, `get_status`) so non-`wheel` users do not receive repeated authentication prompts during periodic refreshes.
+- **Dangling Symlink Dry-Run Fix (`src/lib.rs`, `tests/regressions.rs`):**
+  - Updated `resolve_dry_run_path()` to inspect `symlink_metadata()` before stepping to a parent directory when `canonicalize()` fails, rejecting dangling symlinks and non-`NotFound` errors instead of resolving to a safe ancestor like `/tmp`.
+  - Added regression tests covering dangling symlinks targeting `/etc`, `/var/lib`, and `/run`.
+
 ## `1.5.0-rc.3` (2026-12-21)
 
 Audit hardening release applying `patch-mistral-1.5.0-rc2.2.txt`:

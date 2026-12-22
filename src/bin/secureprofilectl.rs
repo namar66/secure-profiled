@@ -2002,7 +2002,7 @@ fn print_history(entries: &[AuditLogEntry], as_json: bool) -> Result<()> {
     );
     println!("--------------------------------------------------------------------------------------------------------------");
     for e in entries {
-        let user_col = format!("{} ({})", e.user, "REDACTED");
+        let user_col = format!("{} ({})", e.user, e.uid);
         let detail_col = e.detail.as_deref().unwrap_or("-");
         println!(
             "{:<22} {:<14} {:<12} {:<15} {:<20} {:<10} {}",

@@ -253,43 +253,92 @@ fn ssh_server_listen_ports(
     ports
 }
 
-fn tcp_listener_has_unknown_owner(inode_procs: &HashMap<u64, (String, Option<String>)>) -> bool {
-    let mut saw_tcp_table = false;
-    let mut read_failed = false;
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(content) = fs::read_to_string(path) else {
-            read_failed = true;
+enum ProcTcpTable {
+    Present(String),
+    /// The table does not exist (e.g. `/proc/net/tcp6` with `ipv6.disable=1`).
+    Absent,
+    /// The table exists but could not be read, so nothing can be said about it.
+    Unreadable,
+}
+
+fn read_proc_tcp_table(path: &str) -> ProcTcpTable {
+    match fs::read_to_string(path) {
+        Ok(content) => ProcTcpTable::Present(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProcTcpTable::Absent,
+        Err(_) => ProcTcpTable::Unreadable,
+    }
+}
+
+/// True when the TCP socket tables cannot be inspected, so SSH presence cannot be ruled out.
+/// A missing IPv6 table is not a failure: the IPv6 stack is simply disabled.
+fn tcp_tables_unreadable() -> bool {
+    matches!(
+        read_proc_tcp_table("/proc/net/tcp"),
+        ProcTcpTable::Absent | ProcTcpTable::Unreadable
+    ) || matches!(
+        read_proc_tcp_table("/proc/net/tcp6"),
+        ProcTcpTable::Unreadable
+    )
+}
+
+struct TcpListenEntry {
+    port: u16,
+    loopback: bool,
+    inode: Option<u64>,
+}
+
+/// Parses LISTEN (`0A`) rows of a `/proc/net/tcp*` table; rows with port 0 are skipped.
+fn tcp_listen_entries(content: &str, is_v6: bool) -> Vec<TcpListenEntry> {
+    let mut entries = Vec::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<_> = line.split_whitespace().collect();
+        if cols.len() < 4 || cols[3] != "0A" {
+            continue;
+        }
+        let Some((addr_hex, port_hex)) = cols[1].split_once(':') else {
             continue;
         };
-        saw_tcp_table = true;
-        for line in content.lines().skip(1) {
-            let cols: Vec<_> = line.split_whitespace().collect();
-            if cols.len() < 4 || cols[3] != "0A" {
+        let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let (_addr, loopback) = decode_proc_net_addr(addr_hex, is_v6);
+        entries.push(TcpListenEntry {
+            port,
+            loopback,
+            inode: cols.get(9).and_then(|v| v.parse::<u64>().ok()),
+        });
+    }
+    entries
+}
+
+/// Non-loopback TCP listener ports whose owner could not be attributed to a trusted
+/// executable (containers, untrusted install paths). An inbound connection to such a port may
+/// be a remote SSH session served from an environment we cannot see into.
+fn unknown_owner_listen_ports(
+    inode_procs: &HashMap<u64, (String, Option<String>)>,
+) -> std::collections::HashSet<u16> {
+    let mut ports = std::collections::HashSet::new();
+    for (path, is_v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+        let ProcTcpTable::Present(content) = read_proc_tcp_table(path) else {
+            continue;
+        };
+        for entry in tcp_listen_entries(&content, is_v6) {
+            if entry.loopback {
                 continue;
             }
-            let Some((_, port_hex)) = cols[1].split_once(':') else {
-                return true;
-            };
-            let Ok(port) = u16::from_str_radix(port_hex, 16) else {
-                return true;
-            };
-            if port == 0 {
-                continue;
-            }
-            if cols.len() < 10 {
-                return true;
-            }
-            let verified_owner = cols[9]
-                .parse::<u64>()
-                .ok()
+            let known = entry
+                .inode
                 .and_then(|ino| inode_procs.get(&ino))
                 .is_some_and(|(_, exe)| exe.is_some());
-            if !verified_owner {
-                return true;
+            if !known {
+                ports.insert(entry.port);
             }
         }
     }
-    read_failed || !saw_tcp_table
+    ports
 }
 
 /// Production implementation talking to `/proc/sys`, `systemctl`, `restorecon`, and system D-Bus.
@@ -605,9 +654,14 @@ impl SystemOps for LiveSystemOps {
     async fn has_active_remote_ssh_session(&self) -> bool {
         let inode_procs = map_socket_inodes_to_processes();
         let server_ports = ssh_server_listen_ports(&inode_procs);
+        let unknown_ports = unknown_owner_listen_ports(&inode_procs);
         let check_proc_tcp = |path: &str, is_v6: bool| -> bool {
-            let Ok(content) = fs::read_to_string(path) else {
-                return true;
+            let content = match read_proc_tcp_table(path) {
+                ProcTcpTable::Present(content) => content,
+                // IPv6 disabled (ipv6.disable=1): there is nothing to inspect.
+                ProcTcpTable::Absent if is_v6 => return false,
+                // Cannot inspect the table: fail safe and protect SSH.
+                ProcTcpTable::Absent | ProcTcpTable::Unreadable => return true,
             };
             content.lines().skip(1).any(|line| {
                 let cols: Vec<_> = line.split_whitespace().collect();
@@ -632,7 +686,11 @@ impl SystemOps for LiveSystemOps {
                 if is_lo {
                     return false;
                 }
-                server_port || ssh_server_owned || owner_unknown
+                // An unattributable owner only counts for inbound connections, i.e. when the
+                // local port is a non-loopback listener we could not attribute either.
+                let unknown_inbound =
+                    owner_unknown && local_port.is_some_and(|p| unknown_ports.contains(&p));
+                server_port || ssh_server_owned || unknown_inbound
             })
         };
         check_proc_tcp("/proc/net/tcp", false) || check_proc_tcp("/proc/net/tcp6", true)
@@ -655,8 +713,7 @@ impl SystemOps for LiveSystemOps {
             return true;
         }
         let inode_procs = map_socket_inodes_to_processes();
-        !ssh_server_listen_ports(&inode_procs).is_empty()
-            || tcp_listener_has_unknown_owner(&inode_procs)
+        !ssh_server_listen_ports(&inode_procs).is_empty() || tcp_tables_unreadable()
     }
 
     async fn listening_ports(&self) -> Vec<ListeningPort> {
@@ -1197,5 +1254,29 @@ mod ssh_process_tests {
         assert!(!is_ssh_server_exe_name("sshfs"));
         assert!(!is_ssh_server_exe_name("nginx"));
         assert!(!is_ssh_server_exe_name(""));
+    }
+}
+
+#[cfg(test)]
+mod tcp_table_tests {
+    use super::tcp_listen_entries;
+
+    const SAMPLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 23456 1 0000000000000000 100 0 0 10 0\n   2: 0A00A8C0:C350 0100A8C0:0016 01 00000000:00000000 00:00000000 00000000  1000        0 34567 1 0000000000000000 20 4 30 10 -1\n   3: 00000000:0000 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 45678 1 0000000000000000 100 0 0 10 0\n";
+
+    #[test]
+    fn parses_only_listening_rows_with_nonzero_port() {
+        let entries = tcp_listen_entries(SAMPLE, false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].port, 22);
+        assert!(!entries[0].loopback);
+        assert_eq!(entries[0].inode, Some(12345));
+        assert_eq!(entries[1].port, 631);
+        assert!(entries[1].loopback);
+    }
+
+    #[test]
+    fn established_outbound_rows_are_not_listeners() {
+        let entries = tcp_listen_entries(SAMPLE, false);
+        assert!(entries.iter().all(|e| e.port != 0xC350));
     }
 }

@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.5.0
-Release:        0.3.rc3%{?dist}
+Release:        1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -161,6 +161,25 @@ done
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog
+* Tue Dec 22 2026 Martin (namar66) - 1.5.0-1
+- Stable release 1.5.0 consolidating alpha.1-alpha.7 and rc.1-rc.4.
+- Apply rustfmt adjustments in src/sys_ops.rs and tests/regressions.rs.
+- Verified: cargo fmt --check, cargo clippy -D warnings, cargo test
+  --locked (115/115), Podman systemd E2E (6/6), e2e-resolved-rollback,
+  and live Fedora 45 VM matrix (11/11 profiles, 0 drift).
+
+* Tue Dec 22 2026 Martin (namar66) - 1.5.0-0.4.rc4
+- Apply rc.3 audit fixes (secure-profiled-v150-rc3-fixes.patch):
+  - SSH anti-lockout (src/sys_ops.rs): distinguish Absent vs Unreadable
+    /proc/net/tcp* tables (handling ipv6.disable=1 cleanly), restrict
+    unknown-owner session matching to inbound connections on unknown
+    non-loopback listeners, and add tcp_table_tests.
+  - Polkit (src/dbus_service.rs): restore allow_user_interaction=false on
+    polling methods (list_profiles, get_capabilities, get_status).
+- Fix dangling symlink bypass in resolve_dry_run_path() (src/lib.rs) by
+  checking symlink_metadata() on missing path components before walking
+  to parent directories, with regression tests in tests/regressions.rs.
+
 * Mon Dec 21 2026 Martin (namar66) - 1.5.0-0.3.rc3
 - Apply rc.2 audit patch (patch-mistral-1.5.0-rc2.2.txt):
   - Confine all dry-run output paths (keygen, sign, import-oscap,

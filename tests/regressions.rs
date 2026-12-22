@@ -218,6 +218,24 @@ fn dry_run_output_paths_are_confined_to_temporary_roots() {
     let link = tmp.path().join("link-etc");
     std::os::unix::fs::symlink("/etc", &link).unwrap();
     assert!(secure_profiled::validate_dry_run_output_path(&link.join("output.toml")).is_err());
+
+    for (name, target) in [
+        ("dangling-etc", "/etc/secure-profiled-nonexistent-dir"),
+        (
+            "dangling-var-lib",
+            "/var/lib/secure-profiled-nonexistent-dir",
+        ),
+        ("dangling-run", "/run/secure-profiled-nonexistent-dir"),
+    ] {
+        let dlink = tmp.path().join(name);
+        std::os::unix::fs::symlink(target, &dlink).unwrap();
+        assert!(
+            secure_profiled::validate_dry_run_output_path(&dlink.join("output.toml")).is_err(),
+            "unexpectedly accepted dangling symlink {} -> {}",
+            dlink.display(),
+            target
+        );
+    }
 }
 
 #[test]
