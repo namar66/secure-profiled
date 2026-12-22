@@ -1,7 +1,7 @@
 mod fake_host_common;
 
 use fake_host_common::setup_host_env;
-use secure_profiled::backends::{AuditStatus, SystemPaths};
+use secure_profiled::backends::{AuditStatus, SubsystemBackend, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::posture::{evaluate_posture, evaluate_posture_report, PostureStatus};
 use secure_profiled::{build_loader, build_tx_manager_with_ops};
@@ -251,6 +251,57 @@ async fn posture_marks_profile_port_vulnerable_when_missing_from_live_firewalld(
         PostureStatus::Vulnerable,
         "port permitted in profile but absent from live firewalld must not be EXPECTED"
     );
+}
+
+#[tokio::test]
+async fn desktop_gaming_bpf_jit_hardening_stays_visible_without_profile_override() {
+    use secure_profiled::backends::sysctl::SysctlBackend;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let loader = build_loader(&cfg);
+    let (gaming, _, _) = loader.load_resolved("desktop-gaming").unwrap();
+    let key = "net.core.bpf_jit_harden";
+    assert!(!gaming.kernel.sysctl.contains_key(key));
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    for (live, expected) in [
+        ("0", PostureStatus::Vulnerable),
+        ("1", PostureStatus::Vulnerable),
+        ("2", PostureStatus::Secured),
+    ] {
+        host.inner
+            .lock()
+            .unwrap()
+            .proc_sys
+            .insert(key.to_string(), live.to_string());
+        let report = evaluate_posture_report(&paths, Some(&gaming))
+            .await
+            .unwrap();
+        let item = report
+            .items
+            .iter()
+            .find(|item| item.subsystem == "sysctl" && item.key == key)
+            .unwrap();
+        assert_eq!(
+            item.status, expected,
+            "unexpected posture for {key}={live}: {:?}",
+            item.status
+        );
+    }
+
+    let backend = SysctlBackend;
+    let diff = backend.diff(&gaming, &paths).await.unwrap();
+    assert!(!diff.iter().any(|item| item.key == key));
+    let audit = backend.audit(&gaming, &paths).await.unwrap();
+    assert!(!audit
+        .iter()
+        .any(|item| item.subsystem == "sysctl" && item.key == key));
 }
 
 #[tokio::test]

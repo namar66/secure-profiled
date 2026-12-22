@@ -6,6 +6,7 @@ All notable changes to `secure-profiled` are documented in this file.
 
 - **D-Bus interaction separation (`src/dbus_service.rs`, CLI, KDE, Cockpit):** Added quiet/interactive read variants while preserving the existing Polkit actions and fail-closed authorization. Background KDE/Cockpit posture polling uses `GetPostureQuiet`; explicit CLI reads use interactive variants; transaction status checks and notifier polling remain quiet. Older daemons are rejected explicitly rather than silently falling back to interactive polling.
 - **Legacy sysctl validation (`src/validation.rs`, `src/profile.rs`):** Separated strict candidate/save/import validation from loading older profiles. Safe legacy range rules can load with a warning when their target value is allowed; exact/`OneOf` catalog violations and all unsafe values remain fatal.
+- **`desktop-gaming` BPF decision:** Kept the vendor-signed profile unchanged. Regression coverage now documents that diff/apply/audit do not force `net.core.bpf_jit_harden`, while posture keeps live `0`/`1` visible as `VULNERABLE` and `2` as `SECURED`.
 
 ## `1.5.0` (2026-12-22)
 
