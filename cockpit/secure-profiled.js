@@ -211,10 +211,15 @@
 
     try {
       const proxy = await ensureManagerReady();
+      if (typeof proxy.GetPostureQuiet !== "function") {
+        throw new Error(
+          "Connected secure-profiled daemon does not support GetPostureQuiet; update and restart secure-profiled before using this client."
+        );
+      }
       const [profiles, statusRaw, postureRaw] = await Promise.all([
         proxy.ListProfiles(),
         proxy.GetStatus(),
-        proxy.GetPosture()
+        proxy.GetPostureQuiet()
       ]);
 
       const status = JSON.parse(statusRaw);

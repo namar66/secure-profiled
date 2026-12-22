@@ -267,6 +267,123 @@ impl SecureProfileService {
         self.sync_facts_file().await;
         Ok(())
     }
+    async fn list_profiles_with_interaction(
+        &self,
+        hdr: Header<'_>,
+        allow_user_interaction: bool,
+    ) -> fdo::Result<Vec<String>> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(
+                self.bus_conn()?,
+                sender,
+                POLKIT_ACTION_READ,
+                allow_user_interaction,
+            )
+            .await
+            .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        self.loader
+            .list_profiles()
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn get_capabilities_with_interaction(
+        &self,
+        hdr: Header<'_>,
+        allow_user_interaction: bool,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(
+                self.bus_conn()?,
+                sender,
+                POLKIT_ACTION_READ,
+                allow_user_interaction,
+            )
+            .await
+            .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let mut cache = self.last_capabilities_cache.lock().await;
+        if let Some((ts, ref cached_json)) = *cache {
+            if ts.elapsed() < READ_CACHE_TTL {
+                return Ok(cached_json.clone());
+            }
+        }
+        let caps = SystemCapabilities::probe(&self.cfg).await;
+        let rendered =
+            serde_json::to_string_pretty(&caps).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        *cache = Some((std::time::Instant::now(), rendered.clone()));
+        Ok(rendered)
+    }
+
+    async fn get_status_with_interaction(
+        &self,
+        hdr: Header<'_>,
+        allow_user_interaction: bool,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(
+                self.bus_conn()?,
+                sender,
+                POLKIT_ACTION_READ,
+                allow_user_interaction,
+            )
+            .await
+            .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let mgr = self.tx_manager.read().await;
+        let mut state = mgr
+            .load_state()
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        state.signature_policy = Some(self.cfg.signature_policy);
+        serde_json::to_string_pretty(&state).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn get_posture_with_interaction(
+        &self,
+        hdr: Header<'_>,
+        allow_user_interaction: bool,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(
+                self.bus_conn()?,
+                sender,
+                POLKIT_ACTION_READ,
+                allow_user_interaction,
+            )
+            .await
+            .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let mut cache = self.last_posture_cache.lock().await;
+        if let Some((ts, ref cached_json)) = *cache {
+            if ts.elapsed() < READ_CACHE_TTL {
+                return Ok(cached_json.clone());
+            }
+        }
+        let active_name = {
+            let mgr = self.tx_manager.read().await;
+            mgr.load_state().ok().and_then(|s| s.active_profile)
+        };
+        let active_profile = active_name
+            .as_deref()
+            .and_then(|name| self.loader.load_resolved(name).ok().map(|(p, _, _)| p));
+        let paths = SystemPaths::live(
+            self.cfg.state_dir.clone(),
+            self.cfg.run_root.clone(),
+            self.cfg.etc_root.clone(),
+            self.cfg.dry_run_mode,
+        );
+        let report = evaluate_posture_report(&paths, active_profile.as_ref())
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let rendered =
+            serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        *cache = Some((std::time::Instant::now(), rendered.clone()));
+        Ok(rendered)
+    }
 }
 
 #[interface(name = "io.github.namar66.SecureProfile1.Manager")]
@@ -308,50 +425,36 @@ impl SecureProfileService {
     }
 
     pub async fn list_profiles(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<Vec<String>> {
-        if !self.session_bus {
-            let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
-                .await
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
-        }
-        self.loader
-            .list_profiles()
-            .map_err(|e| fdo::Error::Failed(e.to_string()))
+        self.list_profiles_with_interaction(hdr, false).await
+    }
+
+    pub async fn list_profiles_interactive(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<Vec<String>> {
+        self.list_profiles_with_interaction(hdr, true).await
     }
 
     pub async fn get_capabilities(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
-        if !self.session_bus {
-            let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
-                .await
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
-        }
-        let mut cache = self.last_capabilities_cache.lock().await;
-        if let Some((ts, ref cached_json)) = *cache {
-            if ts.elapsed() < READ_CACHE_TTL {
-                return Ok(cached_json.clone());
-            }
-        }
-        let caps = SystemCapabilities::probe(&self.cfg).await;
-        let rendered =
-            serde_json::to_string_pretty(&caps).map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        *cache = Some((std::time::Instant::now(), rendered.clone()));
-        Ok(rendered)
+        self.get_capabilities_with_interaction(hdr, false).await
+    }
+
+    pub async fn get_capabilities_interactive(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<String> {
+        self.get_capabilities_with_interaction(hdr, true).await
     }
 
     pub async fn get_status(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
-        if !self.session_bus {
-            let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, false)
-                .await
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
-        }
-        let mgr = self.tx_manager.read().await;
-        let mut state = mgr
-            .load_state()
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        state.signature_policy = Some(self.cfg.signature_policy);
-        serde_json::to_string_pretty(&state).map_err(|e| fdo::Error::Failed(e.to_string()))
+        self.get_status_with_interaction(hdr, false).await
+    }
+
+    pub async fn get_status_interactive(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<String> {
+        self.get_status_with_interaction(hdr, true).await
     }
 
     pub async fn get_history(
@@ -378,38 +481,11 @@ impl SecureProfileService {
     }
 
     pub async fn get_posture(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
-        if !self.session_bus {
-            let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_READ, true)
-                .await
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
-        }
-        let mut cache = self.last_posture_cache.lock().await;
-        if let Some((ts, ref cached_json)) = *cache {
-            if ts.elapsed() < READ_CACHE_TTL {
-                return Ok(cached_json.clone());
-            }
-        }
-        let active_name = {
-            let mgr = self.tx_manager.read().await;
-            mgr.load_state().ok().and_then(|s| s.active_profile)
-        };
-        let active_profile = active_name
-            .as_deref()
-            .and_then(|name| self.loader.load_resolved(name).ok().map(|(p, _, _)| p));
-        let paths = SystemPaths::live(
-            self.cfg.state_dir.clone(),
-            self.cfg.run_root.clone(),
-            self.cfg.etc_root.clone(),
-            self.cfg.dry_run_mode,
-        );
-        let report = evaluate_posture_report(&paths, active_profile.as_ref())
-            .await
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        let rendered =
-            serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        *cache = Some((std::time::Instant::now(), rendered.clone()));
-        Ok(rendered)
+        self.get_posture_with_interaction(hdr, true).await
+    }
+
+    pub async fn get_posture_quiet(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<String> {
+        self.get_posture_with_interaction(hdr, false).await
     }
 
     pub async fn diff(

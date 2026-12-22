@@ -46,8 +46,11 @@ use zbus::{proxy, Connection};
 )]
 trait SecureProfileManager {
     fn list_profiles(&self) -> zbus::Result<Vec<String>>;
+    fn list_profiles_interactive(&self) -> zbus::Result<Vec<String>>;
     fn get_capabilities(&self) -> zbus::Result<String>;
+    fn get_capabilities_interactive(&self) -> zbus::Result<String>;
     fn get_status(&self) -> zbus::Result<String>;
+    fn get_status_interactive(&self) -> zbus::Result<String>;
     fn get_history(&self, since_secs: u64) -> zbus::Result<String>;
     fn diff(&self, profile_name: &str) -> zbus::Result<String>;
     fn repair_scan(&self) -> zbus::Result<String>;
@@ -874,15 +877,15 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::List => {
-            for p in proxy.list_profiles().await? {
+            for p in proxy.list_profiles_interactive().await? {
                 println!("{}", p);
             }
         }
         Commands::Status => {
-            println!("{}", proxy.get_status().await?);
+            println!("{}", proxy.get_status_interactive().await?);
         }
         Commands::RecoveryStatus { json } => {
-            let raw = proxy.get_status().await?;
+            let raw = proxy.get_status_interactive().await?;
             let state: ActiveState = serde_json::from_str(&raw)?;
             print_recovery_status(&state, json)?;
         }
@@ -1071,7 +1074,7 @@ async fn run_doctor(cfg: &AppConfig, offline: bool, as_json: bool) -> Result<()>
         };
         match conn {
             Ok(c) => match SecureProfileManagerProxy::new(&c).await {
-                Ok(proxy) => match proxy.get_capabilities().await {
+                Ok(proxy) => match proxy.get_capabilities_interactive().await {
                     Ok(raw) => serde_json::from_str::<SystemCapabilities>(&raw)?,
                     Err(e) if !is_dbus_unreachable_error(&e) => {
                         return Err(e.into());
@@ -1214,7 +1217,10 @@ async fn query_daemon_active_profile(
     let proxy = SecureProfileManagerProxy::new(&conn)
         .await
         .map_err(|e| e.to_string())?;
-    let raw = proxy.get_status().await.map_err(|e| e.to_string())?;
+    let raw = proxy
+        .get_status_interactive()
+        .await
+        .map_err(|e| e.to_string())?;
     let state: ActiveState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     Ok(state.active_profile)
 }

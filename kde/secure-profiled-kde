@@ -505,7 +505,7 @@ def try_pyqt6() -> bool:
         def refresh_all(self, refresh_repair: bool = False) -> None:
             try:
                 status = json.loads(bus_call("GetStatus", timeout=10))
-                posture = json.loads(bus_call("GetPosture", timeout=10))
+                posture = json.loads(bus_call("GetPostureQuiet", timeout=10))
                 raw_list = bus_call("ListProfiles", timeout=10)
                 profiles = list(raw_list) if isinstance(raw_list, list) else []
             except Exception as exc:
