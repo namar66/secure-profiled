@@ -9,7 +9,7 @@ use display::{
 };
 use signing_cli::{run_keygen, run_sign, run_verify};
 use support_bundle::run_support_bundle;
-use wizard_cli::{run_wizard, WizardCliArgs};
+use wizard_cli::{run_sysctl_catalog, run_wizard, WizardCliArgs};
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -705,43 +705,7 @@ async fn main() -> Result<()> {
     }
 
     if let Commands::SysctlCatalog { category, json } = &cli.command {
-        use secure_profiled::sysctl_catalog::{sysctl_catalog_filtered, SysctlCategory};
-        let cat = match category.as_deref() {
-            None => None,
-            Some("kernel") => Some(SysctlCategory::Kernel),
-            Some("network") => Some(SysctlCategory::Network),
-            Some("fs") => Some(SysctlCategory::Fs),
-            Some("vm") => Some(SysctlCategory::Vm),
-            Some("advanced") => Some(SysctlCategory::Advanced),
-            Some(other) => bail!(
-                "Unknown category '{}' (expected: kernel, network, fs, vm, advanced)",
-                other
-            ),
-        };
-        let entries = sysctl_catalog_filtered(cat);
-        if *json {
-            println!("{}", serde_json::to_string_pretty(&entries)?);
-        } else {
-            for e in entries {
-                let lock = if e.one_way_lock {
-                    " [ONE-WAY LOCK]"
-                } else {
-                    ""
-                };
-                println!(
-                    "[{:?}] {} (rec: {}){}",
-                    e.category, e.key, e.recommended, lock
-                );
-                println!("    {}", e.description);
-                for ch in &e.choices {
-                    println!("      - {} : {}", ch.value, ch.label);
-                }
-                if let Some(n) = &e.note {
-                    println!("      Note: {}", n);
-                }
-            }
-        }
-        return Ok(());
+        return run_sysctl_catalog(category.as_deref(), *json);
     }
 
     if let Commands::Completions { shell } = &cli.command {

@@ -16,6 +16,47 @@ use secure_profiled::{build_loader, AppConfig};
 
 use super::is_dbus_unreachable_error;
 
+pub(crate) fn run_sysctl_catalog(category: Option<&str>, json: bool) -> Result<()> {
+    use secure_profiled::sysctl_catalog::{sysctl_catalog_filtered, SysctlCategory};
+
+    let cat = match category {
+        None => None,
+        Some("kernel") => Some(SysctlCategory::Kernel),
+        Some("network") => Some(SysctlCategory::Network),
+        Some("fs") => Some(SysctlCategory::Fs),
+        Some("vm") => Some(SysctlCategory::Vm),
+        Some("advanced") => Some(SysctlCategory::Advanced),
+        Some(other) => bail!(
+            "Unknown category '{}' (expected: kernel, network, fs, vm, advanced)",
+            other
+        ),
+    };
+    let entries = sysctl_catalog_filtered(cat);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        for e in entries {
+            let lock = if e.one_way_lock {
+                " [ONE-WAY LOCK]"
+            } else {
+                ""
+            };
+            println!(
+                "[{:?}] {} (rec: {}){}",
+                e.category, e.key, e.recommended, lock
+            );
+            println!("    {}", e.description);
+            for ch in &e.choices {
+                println!("      - {} : {}", ch.value, ch.label);
+            }
+            if let Some(n) = &e.note {
+                println!("      Note: {}", n);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct WizardCliArgs {
     pub(crate) name: Option<String>,
     pub(crate) description: Option<String>,
