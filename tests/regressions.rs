@@ -2,6 +2,7 @@
 
 use secure_profiled::backends::firewalld::FirewalldBackend;
 use secure_profiled::backends::SystemPaths;
+use secure_profiled::profile::SysctlRule;
 use secure_profiled::validation::{is_irreversible_sysctl, validate_profile, validate_sysctl_key};
 use secure_profiled::{build_loader, AppConfig};
 use std::collections::HashSet;
@@ -125,7 +126,6 @@ fn insecure_network_sysctl_values_are_rejected() {
         "{ max = 0 }"
     )
     .is_err());
-    assert!(check("bad-aslr-range", "kernel.randomize_va_space", "{ min = 1 }").is_err());
     assert!(check("bad-rfc1337", "net.ipv4.tcp_rfc1337", "0").is_err());
     assert!(check(
         "bad-icmp-broadcast",
@@ -295,6 +295,96 @@ fn base_profile_accepts_locked_and_default_bpf_values() {
         "2",
         "never write the one-way value by default"
     );
+}
+
+#[test]
+fn legacy_range_rules_load_but_strict_candidate_validation_rejects_them() {
+    let (_tmp, cfg) = env();
+    for (name, key, rule) in [
+        (
+            "legacy-aslr-range",
+            "kernel.randomize_va_space",
+            "{ min = 1 }",
+        ),
+        (
+            "legacy-kexec-range",
+            "kernel.kexec_load_disabled",
+            "{ max = 1 }",
+        ),
+    ] {
+        let raw = format!(
+            "[meta]\nname = \"{}\"\n[kernel.sysctl]\n\"{}\" = {}\n",
+            name, key, rule
+        );
+        fs::write(cfg.etc_profiles_dir.join(format!("{}.toml", name)), &raw).unwrap();
+        let loader = build_loader(&cfg);
+        let (profile, _, _) = loader
+            .load_resolved(name)
+            .unwrap_or_else(|e| panic!("legacy profile {name} failed to load: {e:#}"));
+        assert!(matches!(
+            profile.kernel.sysctl[key],
+            SysctlRule::Min { .. } | SysctlRule::Max { .. }
+        ));
+        let parsed: secure_profiled::profile::Profile = toml::from_str(&raw).unwrap();
+        assert!(validate_profile(&parsed).is_err());
+        let err = loader.validate_candidate_profile(name, &raw).unwrap_err();
+        assert!(
+            err.to_string().contains("Range rules are not allowed"),
+            "strict candidate validation accepted {name}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn legacy_range_compatibility_preserves_sysctl_safety_floor() {
+    let (_tmp, cfg) = env();
+    for (name, key, rule) in [
+        (
+            "legacy-aslr-target",
+            "kernel.randomize_va_space",
+            "{ min = 3 }",
+        ),
+        (
+            "legacy-aslr-zero",
+            "kernel.randomize_va_space",
+            "{ max = 2 }",
+        ),
+        ("legacy-bpf-zero", "net.core.bpf_jit_harden", "{ max = 2 }"),
+        (
+            "legacy-unprivileged-bpf-zero",
+            "kernel.unprivileged_bpf_disabled",
+            "{ max = 2 }",
+        ),
+        (
+            "legacy-ptrace-zero",
+            "kernel.yama.ptrace_scope",
+            "{ max = 3 }",
+        ),
+        (
+            "legacy-perf-zero",
+            "kernel.perf_event_paranoid",
+            "{ max = 3 }",
+        ),
+        ("legacy-fifos-zero", "fs.protected_fifos", "{ max = 2 }"),
+        ("legacy-rfc1337-zero", "net.ipv4.tcp_rfc1337", "{ max = 1 }"),
+        (
+            "legacy-icmp-zero",
+            "net.ipv4.icmp_echo_ignore_broadcasts",
+            "{ max = 1 }",
+        ),
+        ("legacy-sysrq-range", "kernel.sysrq", "{ max = 176 }"),
+        ("legacy-sysrq-exact", "kernel.sysrq", "1"),
+    ] {
+        let raw = format!(
+            "[meta]\nname = \"{}\"\n[kernel.sysctl]\n\"{}\" = {}\n",
+            name, key, rule
+        );
+        fs::write(cfg.etc_profiles_dir.join(format!("{}.toml", name)), raw).unwrap();
+        assert!(
+            build_loader(&cfg).load_resolved(name).is_err(),
+            "unsafe or non-compatible rule was accepted for {name}: {key} = {rule}"
+        );
+    }
 }
 
 #[test]
