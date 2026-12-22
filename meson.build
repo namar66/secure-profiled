@@ -227,6 +227,7 @@ install_data(
 
 install_data(
   'kde/helpers.py',
+  'kde/builder_tab.py',
   install_dir: datadir / 'secure-profiled/kde',
   install_mode: 'rw-r--r--',
 )

@@ -169,6 +169,7 @@ done
 %{_bindir}/secure-profiled-kde
 %dir %{_datadir}/secure-profiled/kde
 %{_datadir}/secure-profiled/kde/helpers.py
+%{_datadir}/secure-profiled/kde/builder_tab.py
 %{_datadir}/applications/io.github.namar66.SecureProfile1.kde.desktop
 
 %changelog

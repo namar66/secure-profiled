@@ -1,4 +1,5 @@
 mod display;
+mod signing_cli;
 mod support_bundle;
 mod wizard_cli;
 
@@ -6,8 +7,9 @@ use display::{
     print_audit, print_completions, print_diff, print_history, print_posture,
     print_recovery_status, print_repair_report, ColorMode,
 };
+use signing_cli::{run_keygen, run_sign, run_verify};
 use support_bundle::run_support_bundle;
-use wizard_cli::{run_wizard, WizardCliArgs};
+use wizard_cli::{run_sysctl_catalog, run_wizard, WizardCliArgs};
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -15,7 +17,7 @@ use clap_complete::Shell;
 use secure_profiled::advisor::{
     analyze_unit, suggest_profile, AdvisorRole, AdvisorStrictness, ProbeOutcome, UnitProbeOptions,
 };
-use secure_profiled::audit_log::{parse_since_duration, AuditActor, AuditLogEntry, AuditLogger};
+use secure_profiled::audit_log::{parse_since_duration, AuditActor, AuditLogEntry};
 use secure_profiled::backends::{AuditItem, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::facts::{
@@ -27,9 +29,7 @@ use secure_profiled::posture::{evaluate_posture_report, PostureStatus};
 use secure_profiled::repair::{
     partition_unverified_audit_items, run_repair, RepairOptions, RepairReport,
 };
-use secure_profiled::signing::{
-    detached_sig_target, generate_keypair, sign_profile_to_sig_path, SignaturePolicy,
-};
+use secure_profiled::signing::SignaturePolicy;
 use secure_profiled::transaction::ActiveState;
 use secure_profiled::{
     build_loader, build_tx_manager, default_facts_export, default_facts_group,
@@ -465,39 +465,7 @@ async fn main() -> Result<()> {
         public_key,
     } = &cli.command
     {
-        if cfg.dry_run_mode {
-            secure_profiled::validate_dry_run_output_path(private_key)?;
-            secure_profiled::validate_dry_run_output_path(public_key)?;
-        }
-        let fp = if cli.offline {
-            let res = generate_keypair(private_key, public_key)?;
-            AuditLogger::new(cfg.state_dir.clone()).append(
-                &AuditActor::current_process("offline-cli"),
-                "keygen",
-                "<keys>",
-                None,
-                "success",
-                Some(format!("Generated keypair {}", res)),
-            );
-            res
-        } else {
-            let conn = if cli.session_bus {
-                Connection::session().await?
-            } else {
-                Connection::system().await?
-            };
-            let proxy = SecureProfileManagerProxy::new(&conn).await?;
-            proxy
-                .generate_keypair(
-                    &private_key.to_string_lossy(),
-                    &public_key.to_string_lossy(),
-                )
-                .await?
-        };
-        println!("Generated Ed25519 signing keypair (key_id: {})", fp);
-        println!("  - private key : {}", private_key.display());
-        println!("  - public key  : {}", public_key.display());
-        return Ok(());
+        return run_keygen(&cfg, cli.offline, cli.session_bus, private_key, public_key).await;
     }
 
     if let Commands::Sign {
@@ -505,55 +473,7 @@ async fn main() -> Result<()> {
         private_key,
     } = &cli.command
     {
-        if cli.offline {
-            let candidate = PathBuf::from(profile);
-            let explicit_path =
-                (profile.contains('/') || profile.ends_with(".toml")) && candidate.is_file();
-            let toml_path = if explicit_path {
-                candidate
-            } else {
-                let loader = build_loader(&cfg);
-                loader.find_profile_file_public(profile)?
-            };
-            let target_sig =
-                detached_sig_target(&toml_path, &cfg.profiles_dir, &cfg.signatures_dir);
-            if cfg.dry_run_mode {
-                secure_profiled::validate_dry_run_output_path(&target_sig)?;
-            }
-            let sig_path = sign_profile_to_sig_path(&toml_path, private_key, &target_sig)?;
-            AuditLogger::new(cfg.state_dir.clone()).append(
-                &AuditActor::current_process("offline-cli"),
-                "sign",
-                profile,
-                None,
-                "success",
-                Some(format!("Signed -> {}", sig_path.display())),
-            );
-            println!("Signed {} -> {}", toml_path.display(), sig_path.display());
-        } else {
-            let conn = if cli.session_bus {
-                Connection::session().await?
-            } else {
-                Connection::system().await?
-            };
-            let candidate = PathBuf::from(profile);
-            let explicit_path =
-                (profile.contains('/') || profile.ends_with(".toml")) && candidate.is_file();
-            let target_arg = if explicit_path {
-                std::fs::canonicalize(&candidate)
-                    .unwrap_or(candidate)
-                    .to_string_lossy()
-                    .to_string()
-            } else {
-                profile.clone()
-            };
-            let proxy = SecureProfileManagerProxy::new(&conn).await?;
-            let sig_path = proxy
-                .sign_profile(&target_arg, &private_key.to_string_lossy())
-                .await?;
-            println!("Signed '{}' -> {}", profile, sig_path);
-        }
-        return Ok(());
+        return run_sign(&cfg, cli.offline, cli.session_bus, profile, private_key).await;
     }
 
     if let Commands::AnalyzeUnit {
@@ -785,43 +705,7 @@ async fn main() -> Result<()> {
     }
 
     if let Commands::SysctlCatalog { category, json } = &cli.command {
-        use secure_profiled::sysctl_catalog::{sysctl_catalog_filtered, SysctlCategory};
-        let cat = match category.as_deref() {
-            None => None,
-            Some("kernel") => Some(SysctlCategory::Kernel),
-            Some("network") => Some(SysctlCategory::Network),
-            Some("fs") => Some(SysctlCategory::Fs),
-            Some("vm") => Some(SysctlCategory::Vm),
-            Some("advanced") => Some(SysctlCategory::Advanced),
-            Some(other) => bail!(
-                "Unknown category '{}' (expected: kernel, network, fs, vm, advanced)",
-                other
-            ),
-        };
-        let entries = sysctl_catalog_filtered(cat);
-        if *json {
-            println!("{}", serde_json::to_string_pretty(&entries)?);
-        } else {
-            for e in entries {
-                let lock = if e.one_way_lock {
-                    " [ONE-WAY LOCK]"
-                } else {
-                    ""
-                };
-                println!(
-                    "[{:?}] {} (rec: {}){}",
-                    e.category, e.key, e.recommended, lock
-                );
-                println!("    {}", e.description);
-                for ch in &e.choices {
-                    println!("      - {} : {}", ch.value, ch.label);
-                }
-                if let Some(n) = &e.note {
-                    println!("      Note: {}", n);
-                }
-            }
-        }
-        return Ok(());
+        return run_sysctl_catalog(category.as_deref(), *json);
     }
 
     if let Commands::Completions { shell } = &cli.command {
@@ -830,19 +714,7 @@ async fn main() -> Result<()> {
     }
 
     if let Commands::Verify { profile, json } = &cli.command {
-        let loader = build_loader(&cfg);
-        let rep = loader.verify_profile_signatures(profile)?;
-        if *json {
-            println!("{}", serde_json::to_string_pretty(&rep)?);
-        } else {
-            println!(
-                "OK: Verified Ed25519 signatures for '{}' ({} file(s), key_ids: {})",
-                rep.profile,
-                rep.checked_files.len(),
-                rep.key_ids.join(", ")
-            );
-        }
-        return Ok(());
+        return run_verify(&cfg, profile, *json);
     }
 
     if let Commands::Lint { profile } = &cli.command {
