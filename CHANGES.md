@@ -8,6 +8,7 @@ All notable changes to `secure-profiled` are documented in this file.
 - **Legacy sysctl validation (`src/validation.rs`, `src/profile.rs`):** Separated strict candidate/save/import validation from loading older profiles. Safe legacy range rules can load with a warning when their target value is allowed; exact/`OneOf` catalog violations and all unsafe values remain fatal.
 - **`desktop-gaming` BPF decision:** Kept the vendor-signed profile unchanged. Regression coverage now documents that diff/apply/audit do not force `net.core.bpf_jit_harden`, while posture keeps live `0`/`1` visible as `VULNERABLE` and `2` as `SECURED`.
 - **Ports domain separation (`src/ports.rs`, `src/posture/ports.rs`):** Moved `ListeningPort`, posture service mapping, and listening-socket evaluation into dedicated modules. Preserved the `sys_ops::ListeningPort` re-export, posture behavior, advisor mapping, and all signed profile files.
+- **Wizard parent-rule semantics (`src/advisor/wizard.rs`):** Compliant `sysctl_overrides` of parent `OneOf`/`Min`/`Max` rules now emit an explicit warning before narrowing them to `ExactInt`; values outside the effective inherited rule are rejected. Exact parent replacement is unchanged, with regression coverage across multiple inheritance levels.
 
 ## `1.5.0` (2026-12-22)
 

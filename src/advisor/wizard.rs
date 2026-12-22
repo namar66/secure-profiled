@@ -9,7 +9,7 @@ use crate::profile::{
 };
 use crate::validation::validate_profile;
 use crate::{build_loader, AppConfig};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -489,6 +489,32 @@ pub async fn build_wizard_profile(
     }
 
     for (k, v) in &spec.sysctl_overrides {
+        if let Some(parent_rule) = parent_prof
+            .as_ref()
+            .and_then(|parent| parent.kernel.sysctl.get(k))
+        {
+            if matches!(
+                parent_rule,
+                SysctlRule::OneOf { .. } | SysctlRule::Min { .. } | SysctlRule::Max { .. }
+            ) {
+                if !parent_rule.is_compliant(&v.to_string()) {
+                    bail!(
+                        "Sysctl override '{}'={} is outside inherited rule '{}' from profile '{}'; choose a compliant value or edit the parent profile explicitly",
+                        k,
+                        v,
+                        parent_rule.display_expected(),
+                        spec.inherits
+                    );
+                }
+                warnings.push(format!(
+                    "Sysctl override '{}'={} narrows inherited rule '{}' from profile '{}' to ExactInt; review that this restriction is intentional",
+                    k,
+                    v,
+                    parent_rule.display_expected(),
+                    spec.inherits
+                ));
+            }
+        }
         profile
             .kernel
             .sysctl
