@@ -7,6 +7,7 @@ pub mod facts;
 #[cfg(feature = "oscap")]
 pub mod oscap;
 pub mod polkit;
+pub mod ports;
 pub mod posture;
 pub mod profile;
 pub mod repair;
