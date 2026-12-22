@@ -106,7 +106,21 @@ pub fn is_additive_list_directive(directive: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SysctlValidationMode {
+    Strict,
+    LegacyLoad,
+}
+
 pub fn validate_profile(profile: &Profile) -> Result<()> {
+    validate_profile_with_mode(profile, SysctlValidationMode::Strict)
+}
+
+pub(crate) fn validate_profile_for_load(profile: &Profile) -> Result<()> {
+    validate_profile_with_mode(profile, SysctlValidationMode::LegacyLoad)
+}
+
+fn validate_profile_with_mode(profile: &Profile, mode: SysctlValidationMode) -> Result<()> {
     ProfileLoader::validate_profile_name(&profile.meta.name)?;
 
     if profile.meta.rollback_timeout < 5 || profile.meta.rollback_timeout > 3600 {
@@ -124,7 +138,7 @@ pub fn validate_profile(profile: &Profile) -> Result<()> {
 
     for (key, rule) in &profile.kernel.sysctl {
         validate_sysctl_key(key)?;
-        validate_sysctl_rule(key, rule)?;
+        validate_sysctl_rule(&profile.meta.name, key, rule, mode)?;
     }
 
     for target in profile
@@ -546,7 +560,12 @@ fn rule_allows_numeric_value(rule: &SysctlRule, value: i64) -> bool {
     }
 }
 
-fn validate_sysctl_rule(key: &str, rule: &SysctlRule) -> Result<()> {
+fn validate_sysctl_rule(
+    profile_name: &str,
+    key: &str,
+    rule: &SysctlRule,
+    mode: SysctlValidationMode,
+) -> Result<()> {
     if let SysctlRule::OneOf { one_of } = rule {
         if one_of.is_empty() {
             bail!("one_of for sysctl key '{}' must not be empty", key);
@@ -587,6 +606,26 @@ fn validate_sysctl_rule(key: &str, rule: &SysctlRule) -> Result<()> {
     }
     if key == "kernel.dmesg_restrict" && rule_allows_numeric_value(rule, 0) {
         bail!("Sysctl key 'kernel.dmesg_restrict' must not allow unrestricted dmesg (value '0')");
+    }
+    let requires_nonzero = matches!(
+        key,
+        "kernel.yama.ptrace_scope"
+            | "kernel.unprivileged_bpf_disabled"
+            | "fs.protected_symlinks"
+            | "fs.protected_hardlinks"
+            | "fs.protected_fifos"
+            | "fs.protected_regular"
+            | "net.core.bpf_jit_harden"
+            | "net.ipv4.tcp_rfc1337"
+            | "net.ipv4.icmp_echo_ignore_broadcasts"
+    );
+    if requires_nonzero && rule_allows_numeric_value(rule, 0) {
+        bail!("Sysctl key '{}' must not allow insecure value '0'", key);
+    }
+    if key == "kernel.perf_event_paranoid"
+        && (rule_allows_numeric_value(rule, 0) || rule_allows_numeric_value(rule, 1))
+    {
+        bail!("Sysctl key 'kernel.perf_event_paranoid' must not allow values below '2'");
     }
     let catalog_allowed: Option<&[i64]> = match key {
         "kernel.kptr_restrict" => Some(&[1, 2]),
@@ -641,10 +680,29 @@ fn validate_sysctl_rule(key: &str, rule: &SysctlRule) -> Result<()> {
                 one_of.iter().copied().find(|v| !allowed_vals.contains(v))
             }
             SysctlRule::Min { .. } | SysctlRule::Max { .. } => {
-                bail!(
-                    "Range rules are not allowed for curated sysctl key '{}'; use an exact value or one_of",
-                    key
-                );
+                let legacy_target =
+                    if mode == SysctlValidationMode::LegacyLoad && key != "kernel.sysrq" {
+                        rule.target_string()
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|value| allowed_vals.contains(value))
+                    } else {
+                        None
+                    };
+                if legacy_target.is_some() {
+                    tracing::warn!(
+                        "Loading legacy sysctl range rule for profile '{}': '{}' = {}; strict save/import validation will reject it",
+                        profile_name,
+                        key,
+                        rule.display_expected()
+                    );
+                    None
+                } else {
+                    bail!(
+                        "Range rules are not allowed for curated sysctl key '{}'; use an exact value or one_of",
+                        key
+                    );
+                }
             }
         };
         if let Some(bad) = disallowed {

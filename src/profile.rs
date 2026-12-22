@@ -1,5 +1,5 @@
 use crate::signing::{enforce_policy_on_loaded_with_sig_dirs, SignaturePolicy, VerificationReport};
-use crate::validation::validate_profile;
+use crate::validation::{validate_profile, validate_profile_for_load};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -495,7 +495,7 @@ impl ProfileLoader {
 
         apply_target_removals(&mut profile.services.hardening);
 
-        validate_profile(&profile)?;
+        validate_profile_for_load(&profile)?;
 
         let canonical_toml = toml::to_string(&profile)?;
         let mut hasher = Sha256::new();
