@@ -1,6 +1,7 @@
 mod firmware;
 mod proc_net;
 
+pub use crate::ports::ListeningPort;
 pub use firmware::{parse_lockdown_mode, parse_secure_boot_efivar_bytes};
 pub use proc_net::trusted_system_exe_basename;
 use proc_net::{
@@ -11,7 +12,6 @@ use proc_net::{
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,15 +106,6 @@ trait AuditResolvedManager {
         family: i32,
         flags: u64,
     ) -> zbus::Result<(Vec<(i32, i32, Vec<u8>)>, String, u64)>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ListeningPort {
-    pub protocol: String,
-    pub port: u16,
-    pub bind_addr: String,
-    pub is_loopback: bool,
-    pub process: Option<String>,
 }
 
 /// Narrow OS/D-Bus adapter separating pure orchestration logic from host side effects.
