@@ -8,6 +8,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+fn override_spec(
+    name: &str,
+    inherits: &str,
+    key: &str,
+    value: i64,
+) -> secure_profiled::advisor::WizardSpec {
+    let mut sysctl_overrides = BTreeMap::new();
+    sysctl_overrides.insert(key.to_string(), value);
+    secure_profiled::advisor::WizardSpec {
+        name: name.to_string(),
+        role: secure_profiled::advisor::AdvisorRole::Workstation,
+        inherits: inherits.to_string(),
+        sysctl_overrides,
+        ..Default::default()
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // advisor: systemd-analyze security parsing, SSH lockout safety, and live --probe fallback
 // ---------------------------------------------------------------------------------------------
@@ -405,6 +422,165 @@ async fn wizard_builds_probes_and_saves_tailored_server_and_workstation_profiles
         Some("full"),
         "wizard --probe-units must fall back from ProtectSystem=strict to full"
     );
+}
+
+#[tokio::test]
+async fn wizard_oneof_override_warns_about_exact_int_narrowing() {
+    use secure_profiled::advisor::build_wizard_profile;
+    use secure_profiled::profile::{Profile, SysctlRule};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let key = "kernel.unprivileged_bpf_disabled";
+    let spec = override_spec("oneof-child", "base", key, 1);
+    let report = build_wizard_profile(&cfg, &paths, &spec).await.unwrap();
+    assert!(
+        report.warnings.iter().any(|warning| {
+            warning.contains(key) && warning.contains("narrows") && warning.contains("ExactInt")
+        }),
+        "missing explicit OneOf narrowing warning: {:?}",
+        report.warnings
+    );
+
+    let child: Profile = toml::from_str(&report.rendered_profile_toml).unwrap();
+    assert!(matches!(
+        child.kernel.sysctl.get(key),
+        Some(SysctlRule::ExactInt(1))
+    ));
+    fs::write(
+        cfg.etc_profiles_dir.join("oneof-child.toml"),
+        &report.rendered_profile_toml,
+    )
+    .unwrap();
+    let (resolved, _, _) = build_loader(&cfg).load_resolved("oneof-child").unwrap();
+    assert!(matches!(
+        resolved.kernel.sysctl.get(key),
+        Some(SysctlRule::ExactInt(1))
+    ));
+}
+
+#[tokio::test]
+async fn wizard_rejects_override_outside_effective_parent_oneof() {
+    use secure_profiled::advisor::build_wizard_profile;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    fs::write(
+        cfg.etc_profiles_dir.join("oneof-grandparent.toml"),
+        r#"
+[meta]
+name = "oneof-grandparent"
+inherits = "base"
+
+[kernel.sysctl]
+"kernel.unprivileged_bpf_disabled" = { one_of = [2] }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        cfg.etc_profiles_dir.join("oneof-parent.toml"),
+        r#"
+[meta]
+name = "oneof-parent"
+inherits = "oneof-grandparent"
+"#,
+    )
+    .unwrap();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let key = "kernel.unprivileged_bpf_disabled";
+    let spec = override_spec("oneof-outside", "oneof-parent", key, 1);
+    let err = build_wizard_profile(&cfg, &paths, &spec)
+        .await
+        .expect_err("override outside the effective parent OneOf must be rejected");
+    let message = format!("{err:#}");
+    assert!(message.contains("outside inherited rule"), "{message}");
+    assert!(message.contains(key), "{message}");
+    assert!(message.contains("one of [2]"), "{message}");
+}
+
+#[tokio::test]
+async fn wizard_range_overrides_warn_only_when_compliant() {
+    use secure_profiled::advisor::build_wizard_profile;
+    use secure_profiled::profile::{Profile, SysctlRule};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    fs::write(
+        cfg.etc_profiles_dir.join("range-parent.toml"),
+        r#"
+[meta]
+name = "range-parent"
+inherits = "base"
+
+[kernel.sysctl]
+"user.max_user_namespaces" = { min = 20000 }
+"#,
+    )
+    .unwrap();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let key = "user.max_user_namespaces";
+    let compliant = override_spec("range-child-ok", "range-parent", key, 25000);
+    let report = build_wizard_profile(&cfg, &paths, &compliant)
+        .await
+        .unwrap();
+    assert!(report
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(key) && warning.contains("narrows")));
+    let child: Profile = toml::from_str(&report.rendered_profile_toml).unwrap();
+    assert!(matches!(
+        child.kernel.sysctl.get(key),
+        Some(SysctlRule::ExactInt(25000))
+    ));
+
+    let outside = override_spec("range-child-outside", "range-parent", key, 15000);
+    let err = build_wizard_profile(&cfg, &paths, &outside)
+        .await
+        .expect_err("override below the parent minimum must be rejected");
+    assert!(format!("{err:#}").contains("outside inherited rule"));
+}
+
+#[tokio::test]
+async fn wizard_exact_parent_replacement_does_not_emit_narrowing_warning() {
+    use secure_profiled::advisor::build_wizard_profile;
+    use secure_profiled::profile::{Profile, SysctlRule};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let key = "kernel.kptr_restrict";
+    let spec = override_spec("exact-child", "base", key, 2);
+    let report = build_wizard_profile(&cfg, &paths, &spec).await.unwrap();
+    assert!(!report
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(key) && warning.contains("narrows")));
+    let child: Profile = toml::from_str(&report.rendered_profile_toml).unwrap();
+    assert!(matches!(
+        child.kernel.sysctl.get(key),
+        Some(SysctlRule::ExactInt(2))
+    ));
 }
 
 #[tokio::test]
