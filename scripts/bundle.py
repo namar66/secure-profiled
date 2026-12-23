@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 EXCLUDE_DIRS = {".git", "target", "build", "vendor", "__pycache__"}
-EXCLUDE_FILES = {".DS_Store"}
+EXCLUDE_FILES = {".DS_Store", "logo.jpeg"}
 
 EXT_LANG = {
     ".rs": "rust",
@@ -46,7 +46,7 @@ def cmd_pack(src_dir: Path, out_file: Path) -> None:
     for dirpath, dirnames, filenames in os.walk(src_dir):
         dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDE_DIRS)
         for fname in sorted(filenames):
-            if fname in EXCLUDE_FILES or fname.endswith((".swp", ".rs.bk")):
+            if fname in EXCLUDE_FILES or fname.endswith((".swp", ".rs.bk", "-bundle.md")):
                 continue
             collected.append(Path(dirpath) / fname)
 
@@ -65,21 +65,24 @@ def cmd_pack(src_dir: Path, out_file: Path) -> None:
             content = _f.read()
         fence = fence_for(content)
         lang = lang_for(fpath)
-        body = content if (not content or content.endswith("\n")) else content + "\n"
-        lines.append(f"## `{rel}`\n\n{fence}{lang}\n{body}{fence}\n\n---\n\n")
+        no_eof_newline = bool(content) and not content.endswith(("\n", "\r"))
+        body = content + "\n" if no_eof_newline else content
+        marker = " no-eof-newline" if no_eof_newline else ""
+        lines.append(f"## `{rel}`\n\n{fence}{lang}{marker}\n{body}{fence}\n\n---\n\n")
 
     with out_file.open("w", encoding="utf-8", newline="") as _f:
-        _f.write("".join(lines))
+        _f.write("".join(lines).removesuffix("\n"))
     print(f"Zabaleno {len(collected)} souborů -> {out_file}")
 
 
 def cmd_unpack(bundle_file: Path, out_dir: Path) -> None:
     out_dir = out_dir.resolve()
     header_re = re.compile(r"^##\s+`([^`]+)`\s*$")
-    open_fence_re = re.compile(r"^(`{3,})([a-zA-Z0-9_-]*)\s*$")
+    open_fence_re = re.compile(r"^(`{3,})([a-zA-Z0-9_-]*)(?:\s+(no-eof-newline))?\s*$")
 
     current_rel: str | None = None
     fence_len = 0
+    no_eof_newline = False
     buf: list[str] = []
     written = 0
 
@@ -97,10 +100,13 @@ def cmd_unpack(bundle_file: Path, out_dir: Path) -> None:
                 m_open = open_fence_re.match(stripped)
                 if m_open:
                     fence_len = len(m_open.group(1))
+                    no_eof_newline = m_open.group(3) is not None
                     buf = []
         else:
             if stripped.startswith("`" * fence_len) and stripped.strip("`") == "":
                 assert current_rel is not None
+                if no_eof_newline and buf and buf[-1].endswith("\n"):
+                    buf[-1] = buf[-1][:-1]
                 target = (out_dir / current_rel).resolve()
                 if out_dir not in target.parents and target != out_dir:
                     raise ValueError(f"Neplatná cesta mimo cílový adresář: {current_rel}")
@@ -110,6 +116,7 @@ def cmd_unpack(bundle_file: Path, out_dir: Path) -> None:
                 written += 1
                 current_rel = None
                 fence_len = 0
+                no_eof_newline = False
                 buf = []
             else:
                 buf.append(raw_line)
