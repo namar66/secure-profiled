@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.5.x` | Yes (active maintenance) |
+| `1.6.x` | Yes (active development) |
+| `1.5.x` | Yes (security maintenance) |
 | `< 1.5.0` | No — please upgrade |
 
 ## Reporting a Vulnerability
