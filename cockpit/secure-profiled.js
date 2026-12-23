@@ -1,3 +1,33 @@
+const SecureProfileOneWay = (() => {
+  function irreversibleSysctlSelections(catalog, selected) {
+    const entries = new Map((Array.isArray(catalog) ? catalog : []).map(entry => [String(entry.key), entry]));
+    const selections = [];
+    for (const [key, value] of Object.entries(selected || {})) {
+      const entry = entries.get(key);
+      if (!entry) continue;
+      const choices = Array.isArray(entry.choices) ? entry.choices : [];
+      const choice = choices.find(ch => String(ch.value) === String(value) && ch.irreversible === true);
+      if (choice) {
+        selections.push({ key: key, value: value, label: String(choice.label || "") });
+      }
+    }
+    return selections;
+  }
+
+  function formatOneWaySelection(selection) {
+    const label = String(selection.label || "").trim();
+    const detail = label ? " — " + label : "";
+    return selection.key + "=" + selection.value + detail + "; lowering this value requires a reboot.";
+  }
+
+  return { irreversibleSysctlSelections, formatOneWaySelection };
+})();
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = SecureProfileOneWay;
+}
+
+if (typeof document !== "undefined") {
 (function () {
   "use strict";
 
@@ -16,7 +46,36 @@
   const selectedSysctlOverrides = {};
   let wizardPreviewDirty = true;
 
+  function selectedOneWayValues() {
+    return SecureProfileOneWay.irreversibleSysctlSelections(
+      sysctlCatalog,
+      selectedSysctlOverrides
+    );
+  }
+
+  function updateOneWayWarning() {
+    const warningEl = document.getElementById("wiz-one-way-warning");
+    if (!warningEl) return;
+    const lines = selectedOneWayValues().map(SecureProfileOneWay.formatOneWaySelection);
+    warningEl.textContent = lines.length > 0
+      ? "ONE-WAY selection until reboot: " + lines.join(" | ")
+      : "";
+    warningEl.classList.toggle("hidden", lines.length === 0);
+  }
+
+  function confirmOneWayOverrides() {
+    const selections = selectedOneWayValues();
+    if (selections.length === 0) return true;
+    const details = selections.map(SecureProfileOneWay.formatOneWaySelection).join("\n");
+    return window.confirm(
+      "The selected overrides include one-way kernel values:\n\n" + details +
+      "\n\nApplying these values can prevent lowering them until reboot; " +
+      "a profile rollback does not undo the kernel lock.\n\nSave this profile anyway?"
+    );
+  }
+
   function markWizardDirty() {
+    updateOneWayWarning();
     wizardPreviewDirty = true;
     const notesEl = document.getElementById("wiz-notes");
     const outEl = document.getElementById("wiz-toml-output");
@@ -438,6 +497,7 @@
     const filtered = sysctlCatalog.filter(e => cat === "all" || e.category === cat);
     tbody.innerHTML = "";
     if (filtered.length === 0) {
+      updateOneWayWarning();
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.colSpan = 5;
@@ -467,7 +527,7 @@
         const lock = document.createElement("span");
         lock.className = "badge badge-warn";
         lock.style.marginLeft = "0.35rem";
-        lock.textContent = "ONE-WAY";
+        lock.textContent = "ONE-WAY VALUE";
         tdKey.appendChild(lock);
       }
 
@@ -537,6 +597,7 @@
       tr.append(tdUse, tdCat, tdKey, tdVal, tdDesc);
       tbody.appendChild(tr);
     }
+    updateOneWayWarning();
   }
 
   const btnLoadCat = document.getElementById("btn-wiz-load-cat");
@@ -599,7 +660,10 @@
         wizardPreviewDirty = false;
         document.getElementById("wiz-preview-box").classList.remove("hidden");
         document.getElementById("wiz-toml-output").value = tomlText;
+        document.getElementById("wiz-notes").textContent =
+          (rep.warnings.concat(rep.notes)).join(" | ");
       }
+      if (!confirmOneWayOverrides()) return;
       const sign = document.getElementById("wiz-sign").checked;
       const savedPath = await proxy.SaveCustomProfile(name, tomlText, sign);
       showBanner("Saved custom profile '" + name + "' to " + savedPath + ".", true, false);
@@ -622,3 +686,4 @@
     refreshAll();
   }
 })();
+}

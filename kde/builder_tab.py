@@ -1,7 +1,12 @@
 import json
 from typing import Any
 
-from helpers import bus_call, detect_firewalld_zones
+from helpers import (
+    bus_call,
+    detect_firewalld_zones,
+    format_one_way_selection,
+    irreversible_sysctl_selections,
+)
 
 
 def create_profile_builder_mixin():
@@ -99,6 +104,12 @@ def create_profile_builder_mixin():
             self.bld_catalog_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
             b_layout.addWidget(self.bld_catalog_table, 1)
 
+            self.bld_one_way_label = QLabel("")
+            self.bld_one_way_label.setWordWrap(True)
+            self.bld_one_way_label.setStyleSheet("color: #c97a00; font-weight: bold;")
+            self.bld_one_way_label.setVisible(False)
+            b_layout.addWidget(self.bld_one_way_label)
+
             bld_btn_row = QHBoxLayout()
             btn_bld_preview = QPushButton(QIcon.fromTheme("document-preview"), "Scan && Preview TOML")
             btn_bld_preview.clicked.connect(self.on_builder_preview)
@@ -157,7 +168,7 @@ def create_profile_builder_mixin():
                 use_chk.setChecked(key in self.bld_selected_values)
 
                 cat_item = QTableWidgetItem(str(entry.get("category", "")))
-                key_label = f"{key} [ONE-WAY]" if entry.get("one_way_lock") else key
+                key_label = f"{key} [ONE-WAY VALUE]" if entry.get("one_way_lock") else key
                 key_item = QTableWidgetItem(key_label)
                 if entry.get("one_way_lock"):
                     key_item.setForeground(QColor("#c97a00"))
@@ -229,8 +240,21 @@ def create_profile_builder_mixin():
                 self.bld_catalog_table.setItem(row, 2, key_item)
                 self.bld_catalog_table.setCellWidget(row, 3, val_combo)
                 self.bld_catalog_table.setItem(row, 4, desc_item)
+            self.update_builder_one_way_warnings()
+
+        def update_builder_one_way_warnings(self) -> None:
+            selections = irreversible_sysctl_selections(
+                self.sysctl_catalog,
+                self.bld_selected_values,
+            )
+            lines = [format_one_way_selection(selection) for selection in selections]
+            self.bld_one_way_label.setText(
+                "ONE-WAY selection until reboot:\n" + "\n".join(lines) if lines else ""
+            )
+            self.bld_one_way_label.setVisible(bool(lines))
 
         def _mark_builder_dirty(self, *_args: Any) -> None:
+            self.update_builder_one_way_warnings()
             self.bld_preview_dirty = True
             if self.bld_toml_edit.toPlainText().strip():
                 self.bld_notes_label.setText("Preview outdated — click 'Scan & Preview TOML' or 'Save' to regenerate.")
@@ -271,6 +295,29 @@ def create_profile_builder_mixin():
             except Exception as exc:
                 QMessageBox.critical(self, "Profile Builder Preview Failed", str(exc))
 
+        def _confirm_builder_one_way(self) -> bool:
+            selections = irreversible_sysctl_selections(
+                self.sysctl_catalog,
+                self.bld_selected_values,
+            )
+            if not selections:
+                return True
+            details = "\n".join(
+                format_one_way_selection(selection) for selection in selections
+            )
+            reply = QMessageBox.question(
+                self,
+                "One-Way Sysctl Override",
+                "The selected overrides include one-way kernel values:\n\n"
+                f"{details}\n\n"
+                "Applying these values can prevent lowering them until reboot; "
+                "a profile rollback does not undo the kernel lock.\n\n"
+                "Save this profile anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return reply == QMessageBox.StandardButton.Yes
+
         def on_builder_save(self) -> None:
             name = self.bld_name_edit.text().strip()
             if not name:
@@ -284,6 +331,8 @@ def create_profile_builder_mixin():
                 toml_text = self.bld_toml_edit.toPlainText()
                 if not toml_text.strip():
                     return
+            if not self._confirm_builder_one_way():
+                return
             sign_after = self.bld_sign_chk.isChecked()
             try:
                 saved_path = bus_call(

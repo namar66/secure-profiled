@@ -50,7 +50,7 @@ jobs:
           fi
 
   extras:
-    name: Scripts, XML/JSON & KDE Frontend
+    name: Scripts, XML/JSON & Frontends
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -60,10 +60,11 @@ jobs:
         run: |
           python3 -m json.tool cockpit/manifest.json > /dev/null
           python3 -c 'import xml.etree.ElementTree as ET; ET.parse("polkit/io.github.namar66.SecureProfile1.policy"); ET.parse("dbus/io.github.namar66.SecureProfile1.conf")'
-      - name: Compile & test KDE frontend
+      - name: Compile & test KDE/Cockpit frontends
         run: |
-          python3 -m py_compile kde/secure-profiled-kde
+          python3 -m py_compile kde/secure-profiled-kde kde/builder_tab.py kde/helpers.py
           python3 tests/test_kde_frontend.py
+          node tests/test_cockpit_frontend.js
 
   supply-chain:
     name: Dependency Audit & Deny
