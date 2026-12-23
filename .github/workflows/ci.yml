@@ -67,6 +67,8 @@ jobs:
           node tests/test_cockpit_frontend.js
       - name: Test live matrix CUPS handling with fake system binaries
         run: python3 tests/test_live_matrix_cups.py
+      - name: Test Markdown bundle roundtrip
+        run: python3 tests/test_bundle.py
 
   supply-chain:
     name: Dependency Audit & Deny
