@@ -101,6 +101,7 @@ async fn check_profile(name: &str) -> Result<String> {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };

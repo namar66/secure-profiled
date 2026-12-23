@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -91,6 +91,14 @@ pub fn key_fingerprint(vk: &VerifyingKey) -> String {
 /// public key would invalidate every existing signature) and creates the private key atomically
 /// with mode 0600, so it is never readable by other users, even briefly.
 pub fn generate_keypair(priv_out: &Path, pub_out: &Path) -> Result<String> {
+    generate_keypair_with_root(priv_out, pub_out, None)
+}
+
+pub fn generate_keypair_with_root(
+    priv_out: &Path,
+    pub_out: &Path,
+    dry_run_root: Option<&Path>,
+) -> Result<String> {
     for path in [priv_out, pub_out] {
         if fs::symlink_metadata(path).is_ok() {
             bail!(
@@ -100,10 +108,10 @@ pub fn generate_keypair(priv_out: &Path, pub_out: &Path) -> Result<String> {
         }
     }
     if let Some(parent) = priv_out.parent() {
-        fs::create_dir_all(parent)?;
+        crate::dry_run::create_dir_all_with_root(dry_run_root, parent)?;
     }
     if let Some(parent) = pub_out.parent() {
-        fs::create_dir_all(parent)?;
+        crate::dry_run::create_dir_all_with_root(dry_run_root, parent)?;
     }
     let signing_key = SigningKey::generate(&mut OsRng);
     let verifying_key = signing_key.verifying_key();
@@ -116,28 +124,21 @@ pub fn generate_keypair(priv_out: &Path, pub_out: &Path) -> Result<String> {
         encode_hex(verifying_key.as_bytes())
     );
 
-    let mut priv_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(priv_out)
+    let mut priv_file = crate::dry_run::create_new_with_root(dry_run_root, priv_out, 0o600)
         .with_context(|| format!("Failed creating private key {}", priv_out.display()))?;
     priv_file
         .write_all(format!("{}\n", priv_hex).as_bytes())
         .and_then(|()| priv_file.sync_all())
         .with_context(|| format!("Failed writing private key to {}", priv_out.display()))?;
 
-    let pub_result = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(pub_out)
-        .and_then(|mut f| {
+    let pub_result =
+        crate::dry_run::create_new_with_root(dry_run_root, pub_out, 0o644).and_then(|mut f| {
             f.write_all(pub_content.as_bytes())
                 .and_then(|()| f.sync_all())
+                .map_err(Into::into)
         });
     if let Err(e) = pub_result {
-        fs::remove_file(priv_out).ok();
+        crate::dry_run::remove_file_with_root(dry_run_root, priv_out).ok();
         return Err(e)
             .with_context(|| format!("Failed writing public key to {}", pub_out.display()));
     }
@@ -333,6 +334,15 @@ pub fn sign_profile_to_sig_path(
     priv_key_path: &Path,
     sig_file: &Path,
 ) -> Result<PathBuf> {
+    sign_profile_to_sig_path_with_root(toml_path, priv_key_path, sig_file, None)
+}
+
+pub fn sign_profile_to_sig_path_with_root(
+    toml_path: &Path,
+    priv_key_path: &Path,
+    sig_file: &Path,
+    dry_run_root: Option<&Path>,
+) -> Result<PathBuf> {
     let sk = load_signing_key(priv_key_path)?;
     let vk = sk.verifying_key();
     let payload = fs::read(toml_path)
@@ -352,9 +362,10 @@ pub fn sign_profile_to_sig_path(
         signature_hex: encode_hex(&sig.to_bytes()),
     };
 
-    crate::backends::atomic_write_synced(
+    crate::backends::atomic_write_synced_and_root(
         sig_file,
         &(serde_json::to_string_pretty(&detached)? + "\n"),
+        dry_run_root,
     )
     .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
     Ok(sig_file.to_path_buf())

@@ -13,6 +13,11 @@ use tempfile::TempDir;
 fn setup_test_env() -> (TempDir, AppConfig) {
     let tmp = TempDir::new().expect("create tempdir");
     let root = tmp.path();
+    fs::set_permissions(
+        root,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
 
     let cfg = AppConfig {
         profiles_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles"),
@@ -27,6 +32,7 @@ fn setup_test_env() -> (TempDir, AppConfig) {
         state_dir: root.join("state"),
         run_root: root.join("run"),
         etc_root: root.join("etc"),
+        dry_run_root: root.to_path_buf(),
         dry_run_mode: true,
         enable_watchdog: false,
     };
@@ -182,6 +188,7 @@ async fn test_posture_distinguishes_expected_from_vulnerable() {
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         true,
     );
 
@@ -316,6 +323,7 @@ async fn test_failed_rollback_enters_recovery_required() {
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         true,
     );
     let mgr = TransactionManager::new(

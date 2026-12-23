@@ -1,13 +1,12 @@
 use super::{
-    atomic_write_synced, atomic_write_synced_with_mode, relabel_if_selinux, AuditItem, AuditStatus,
-    BackendOutcome, DiffItem, SubsystemBackend, SystemPaths,
+    atomic_write_synced_and_root, atomic_write_synced_with_mode_and_root, relabel_if_selinux,
+    AuditItem, AuditStatus, BackendOutcome, DiffItem, SubsystemBackend, SystemPaths,
 };
 use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -187,10 +186,11 @@ impl ResolvedBackend {
     }
 
     fn mark_dirty(paths: &SystemPaths) -> Result<()> {
-        atomic_write_synced(
+        atomic_write_synced_and_root(
             &Self::dirty_marker_path(paths),
             "1
 ",
+            paths.dry_run_root_opt(),
         )
     }
 
@@ -199,7 +199,11 @@ impl ResolvedBackend {
     }
 
     fn clear_dirty(paths: &SystemPaths) {
-        fs::remove_file(Self::dirty_marker_path(paths)).ok();
+        crate::dry_run::remove_file_with_root(
+            paths.dry_run_root_opt(),
+            Self::dirty_marker_path(paths),
+        )
+        .ok();
     }
 
     async fn is_available(paths: &SystemPaths) -> bool {
@@ -212,15 +216,22 @@ impl ResolvedBackend {
     /// Writes a `systemd-resolved` drop-in with explicit `0644` file permissions and ensures
     /// its `resolved.conf.d` parent directory is `0755` so the unprivileged `systemd-resolve`
     /// daemon user can always read it even under a restrictive process `umask`.
-    fn write_dropin(target: &Path, content: &str) -> Result<()> {
-        atomic_write_synced_with_mode(target, content, Some(0o644), None)?;
+    fn write_dropin(paths: &SystemPaths, target: &Path, content: &str) -> Result<()> {
+        atomic_write_synced_with_mode_and_root(
+            target,
+            content,
+            Some(0o644),
+            None,
+            paths.dry_run_root_opt(),
+        )?;
         if let Some(parent) = target.parent() {
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).with_context(|| {
-                format!(
-                    "Failed setting 0755 permissions on systemd-resolved drop-in directory {}",
-                    parent.display()
-                )
-            })?;
+            crate::dry_run::set_dir_permissions_with_root(paths.dry_run_root_opt(), parent, 0o755)
+                .with_context(|| {
+                    format!(
+                        "Failed setting 0755 permissions on systemd-resolved drop-in directory {}",
+                        parent.display()
+                    )
+                })?;
         }
         Ok(())
     }
@@ -534,9 +545,17 @@ impl SubsystemBackend for ResolvedBackend {
         // Always snapshot existing `/etc` drop-in and write a marker so rollback is idempotent
         let etc_file = paths.etc_root.join(MANAGED_REL);
         if etc_file.exists() {
-            fs::copy(&etc_file, snap_dir.join("resolved-etc.conf"))?;
+            crate::dry_run::copy_with_root(
+                paths.dry_run_root_opt(),
+                &etc_file,
+                snap_dir.join("resolved-etc.conf"),
+            )?;
         }
-        atomic_write_synced(&snap_dir.join("resolved-snapshot.flag"), "1\n")?;
+        atomic_write_synced_and_root(
+            &snap_dir.join("resolved-snapshot.flag"),
+            "1\n",
+            paths.dry_run_root_opt(),
+        )?;
         Ok(())
     }
 
@@ -558,24 +577,26 @@ impl SubsystemBackend for ResolvedBackend {
             let mut changed = false;
             if run_pending.exists() {
                 Self::mark_dirty(paths)?;
-                fs::remove_file(&run_pending).with_context(|| {
-                    format!("Failed removing pending drop-in {}", run_pending.display())
-                })?;
+                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_pending)
+                    .with_context(|| {
+                        format!("Failed removing pending drop-in {}", run_pending.display())
+                    })?;
                 if let Some(parent) = run_pending.parent() {
-                    fs::remove_dir(parent).ok();
+                    crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
                 changed = true;
             }
             if etc_file.exists() {
                 Self::mark_dirty(paths)?;
-                fs::remove_file(&etc_file).with_context(|| {
-                    format!(
-                        "Failed removing stale managed drop-in {}",
-                        etc_file.display()
-                    )
-                })?;
+                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &etc_file)
+                    .with_context(|| {
+                        format!(
+                            "Failed removing stale managed drop-in {}",
+                            etc_file.display()
+                        )
+                    })?;
                 if let Some(parent) = etc_file.parent() {
-                    fs::remove_dir(parent).ok();
+                    crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
                 changed = true;
             }
@@ -601,7 +622,7 @@ impl SubsystemBackend for ResolvedBackend {
             return Ok(BackendOutcome::default());
         }
         Self::mark_dirty(paths)?;
-        Self::write_dropin(&run_pending, &Self::render(profile))?;
+        Self::write_dropin(paths, &run_pending, &Self::render(profile))?;
         Self::reload_resolved(paths).await?;
         Self::clear_dirty(paths);
         Ok(BackendOutcome::default())
@@ -626,24 +647,26 @@ impl SubsystemBackend for ResolvedBackend {
             let mut changed = false;
             if run_pending.exists() {
                 Self::mark_dirty(paths)?;
-                fs::remove_file(&run_pending).with_context(|| {
-                    format!("Failed removing pending drop-in {}", run_pending.display())
-                })?;
+                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_pending)
+                    .with_context(|| {
+                        format!("Failed removing pending drop-in {}", run_pending.display())
+                    })?;
                 if let Some(parent) = run_pending.parent() {
-                    fs::remove_dir(parent).ok();
+                    crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
                 changed = true;
             }
             if etc_file.exists() {
                 Self::mark_dirty(paths)?;
-                fs::remove_file(&etc_file).with_context(|| {
-                    format!(
-                        "Failed removing stale managed drop-in {}",
-                        etc_file.display()
-                    )
-                })?;
+                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &etc_file)
+                    .with_context(|| {
+                        format!(
+                            "Failed removing stale managed drop-in {}",
+                            etc_file.display()
+                        )
+                    })?;
                 if let Some(parent) = etc_file.parent() {
-                    fs::remove_dir(parent).ok();
+                    crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
                 changed = true;
             }
@@ -666,15 +689,16 @@ impl SubsystemBackend for ResolvedBackend {
             return Ok(BackendOutcome::default());
         }
         Self::mark_dirty(paths)?;
-        Self::write_dropin(&etc_file, &Self::render(profile))?;
+        Self::write_dropin(paths, &etc_file, &Self::render(profile))?;
         relabel_if_selinux(paths, &etc_file).await;
 
         if run_pending.exists() {
-            fs::remove_file(&run_pending).with_context(|| {
-                format!("Failed removing pending drop-in {}", run_pending.display())
-            })?;
+            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_pending)
+                .with_context(|| {
+                    format!("Failed removing pending drop-in {}", run_pending.display())
+                })?;
             if let Some(parent) = run_pending.parent() {
-                fs::remove_dir(parent).ok();
+                crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
             }
         }
         Self::reload_resolved(paths).await?;
@@ -692,9 +716,9 @@ impl SubsystemBackend for ResolvedBackend {
         let mut changed = Self::is_dirty(paths);
         let run_pending = paths.run_root.join(PENDING_REL);
         if run_pending.exists() {
-            fs::remove_file(&run_pending)?;
+            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_pending)?;
             if let Some(parent) = run_pending.parent() {
-                fs::remove_dir(parent).ok();
+                crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
             }
             changed = true;
         }
@@ -703,14 +727,14 @@ impl SubsystemBackend for ResolvedBackend {
         if etc_bak.exists() {
             let orig = fs::read_to_string(&etc_bak)?;
             if fs::read_to_string(&etc_file).ok().as_deref() != Some(orig.as_str()) {
-                Self::write_dropin(&etc_file, &orig)?;
+                Self::write_dropin(paths, &etc_file, &orig)?;
                 relabel_if_selinux(paths, &etc_file).await;
                 changed = true;
             }
         } else if etc_file.exists() {
-            fs::remove_file(&etc_file)?;
+            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &etc_file)?;
             if let Some(parent) = etc_file.parent() {
-                fs::remove_dir(parent).ok();
+                crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
             }
             changed = true;
         }

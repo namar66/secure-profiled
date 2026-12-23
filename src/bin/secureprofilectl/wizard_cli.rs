@@ -11,7 +11,7 @@ use secure_profiled::advisor::{
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
-use secure_profiled::signing::{detached_sig_target, sign_profile_to_sig_path};
+use secure_profiled::signing::{detached_sig_target, sign_profile_to_sig_path_with_root};
 use secure_profiled::{build_loader, AppConfig};
 
 use super::is_dbus_unreachable_error;
@@ -112,6 +112,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         cfg.dry_run_mode,
     );
     let loader = build_loader(cfg);
@@ -479,14 +480,14 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         .out
         .unwrap_or_else(|| cfg.etc_profiles_dir.join(format!("{}.toml", profile_name)));
     if cfg.dry_run_mode {
-        secure_profiled::validate_dry_run_output_path(&target_path)?;
+        cfg.validate_dry_run_output_path(&target_path)?;
         if should_sign {
             let target_sig = secure_profiled::signing::detached_sig_target(
                 &target_path,
                 &cfg.profiles_dir,
                 &cfg.signatures_dir,
             );
-            secure_profiled::validate_dry_run_output_path(&target_sig)?;
+            cfg.validate_dry_run_output_path(&target_sig)?;
         }
     }
 
@@ -566,9 +567,10 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                 });
             }
         };
-        if let Err(e) = secure_profiled::backends::atomic_write_synced(
+        if let Err(e) = secure_profiled::backends::atomic_write_synced_and_root(
             &target_path,
             &report.rendered_profile_toml,
+            cfg.dry_run_root_opt(),
         ) {
             return Err(e).with_context(|| {
                 format!(
@@ -584,15 +586,26 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         if should_sign {
             let target_sig =
                 detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
-            let sig_p = match sign_profile_to_sig_path(&target_path, &priv_key_path, &target_sig) {
+            let sig_p = match sign_profile_to_sig_path_with_root(
+                &target_path,
+                &priv_key_path,
+                &target_sig,
+                cfg.dry_run_root_opt(),
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     let revert_err = match previous_content {
-                        Some(prev) => {
-                            secure_profiled::backends::atomic_write_synced(&target_path, &prev)
-                                .err()
-                        }
-                        None => std::fs::remove_file(&target_path).err().map(Into::into),
+                        Some(prev) => secure_profiled::backends::atomic_write_synced_and_root(
+                            &target_path,
+                            &prev,
+                            cfg.dry_run_root_opt(),
+                        )
+                        .err(),
+                        None => secure_profiled::dry_run::remove_file_with_root(
+                            cfg.dry_run_root_opt(),
+                            &target_path,
+                        )
+                        .err(),
                     };
                     if let Some(re) = revert_err {
                         return Err(e).with_context(|| {
@@ -609,8 +622,14 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             detail.push_str(&format!(" (signed -> {})", sig_p.display()));
         } else {
             let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
-            if let Err(e) = std::fs::remove_file(&stale_sig) {
-                if e.kind() != std::io::ErrorKind::NotFound {
+            if let Err(e) =
+                secure_profiled::dry_run::remove_file_with_root(cfg.dry_run_root_opt(), &stale_sig)
+            {
+                if !e.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                }) {
                     eprintln!(
                         "Warning: failed removing stale signature {}: {}",
                         stale_sig.display(),
@@ -619,7 +638,11 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                 }
             }
         }
-        AuditLogger::new(cfg.state_dir.clone()).append(
+        AuditLogger::with_dry_run_root(
+            cfg.state_dir.clone(),
+            cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
+        )
+        .append(
             &AuditActor::current_process("offline-cli"),
             "wizard_save",
             &profile_name,

@@ -1,6 +1,6 @@
 use super::{
-    atomic_write_synced, AuditItem, AuditStatus, BackendOutcome, DiffItem, SubsystemBackend,
-    SystemPaths,
+    atomic_write_synced_and_root, AuditItem, AuditStatus, BackendOutcome, DiffItem,
+    SubsystemBackend, SystemPaths,
 };
 use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
@@ -72,7 +72,11 @@ impl FirewalldBackend {
 
     fn save_manifest(paths: &SystemPaths, manifest: &FirewallManifest) -> Result<()> {
         let p = Self::manifest_path(paths);
-        atomic_write_synced(&p, &serde_json::to_string_pretty(manifest)?)
+        atomic_write_synced_and_root(
+            &p,
+            &serde_json::to_string_pretty(manifest)?,
+            paths.dry_run_root_opt(),
+        )
     }
 
     /// Strictly parses and validates `firewalld-owned.json` using the exact backend schema.
@@ -501,9 +505,10 @@ impl SubsystemBackend for FirewalldBackend {
                         target_zone_preexisting_services: Vec::new(),
                         target_zone_preexisting_permanent_services: Vec::new(),
                     };
-                    atomic_write_synced(
+                    atomic_write_synced_and_root(
                         &snap_dir.join("firewalld.json"),
                         &serde_json::to_string_pretty(&snap)?,
+                        paths.dry_run_root_opt(),
                     )?;
                 }
             }
@@ -554,9 +559,10 @@ impl SubsystemBackend for FirewalldBackend {
             target_zone_preexisting_services,
             target_zone_preexisting_permanent_services,
         };
-        atomic_write_synced(
+        atomic_write_synced_and_root(
             &snap_dir.join("firewalld.json"),
             &serde_json::to_string_pretty(&snap)?,
+            paths.dry_run_root_opt(),
         )?;
         Ok(())
     }

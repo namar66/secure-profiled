@@ -156,6 +156,11 @@ impl SystemOps for MockSystemOps {
 }
 
 fn test_cfg(root: &Path) -> AppConfig {
+    fs::set_permissions(
+        root,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     let cfg = AppConfig {
         profiles_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles"),
         etc_profiles_dir: root.join("etc-profiles"),
@@ -165,6 +170,7 @@ fn test_cfg(root: &Path) -> AppConfig {
         state_dir: root.join("state"),
         run_root: root.join("run"),
         etc_root: root.join("etc"),
+        dry_run_root: root.to_path_buf(),
         dry_run_mode: false,
         enable_watchdog: false,
         ..AppConfig::default()
@@ -289,6 +295,7 @@ async fn repair_blocks_mutating_recovery_when_state_corrupt_and_watchdog_active(
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(mock.clone()),
     };
@@ -412,6 +419,7 @@ async fn rc3_repair_safety_force_sig_policy_and_dry_run_guards() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(mock.clone()),
     };
@@ -530,6 +538,7 @@ async fn rc3_rebuild_firewalld_manifest_preserves_preexisting_admin_service() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(mock.clone()),
     };
@@ -646,6 +655,7 @@ async fn rc3_save_custom_profile_reverts_when_signing_key_missing_and_facts_mode
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(mock.clone()),
     };
@@ -693,6 +703,7 @@ async fn rc6_repair_watchdog_fail_closed_dirty_unsupported_and_manifest_schema()
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(mock.clone()),
     };

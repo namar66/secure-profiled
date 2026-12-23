@@ -1,6 +1,6 @@
 use super::{
-    atomic_write_synced, relabel_if_selinux, AuditItem, AuditStatus, BackendOutcome, DiffItem,
-    SubsystemBackend, SystemPaths,
+    atomic_write_synced_and_root, relabel_if_selinux, AuditItem, AuditStatus, BackendOutcome,
+    DiffItem, SubsystemBackend, SystemPaths,
 };
 use crate::profile::{Profile, SysctlRule};
 use crate::validation::is_irreversible_sysctl;
@@ -321,14 +321,19 @@ impl SubsystemBackend for SysctlBackend {
                 live_values.insert(key.clone(), val);
             }
         }
-        fs::write(
+        crate::dry_run::write_with_root(
+            paths.dry_run_root_opt(),
             snap_dir.join("sysctl-live.json"),
             serde_json::to_string_pretty(&live_values)?,
         )?;
 
         let etc_file = paths.etc_root.join(MANAGED_REL);
         if etc_file.exists() {
-            fs::copy(&etc_file, snap_dir.join("sysctl-etc.conf"))?;
+            crate::dry_run::copy_with_root(
+                paths.dry_run_root_opt(),
+                &etc_file,
+                snap_dir.join("sysctl-etc.conf"),
+            )?;
         }
         Ok(())
     }
@@ -341,7 +346,11 @@ impl SubsystemBackend for SysctlBackend {
     ) -> Result<BackendOutcome> {
         let mut outcome = BackendOutcome::default();
         let run_pending = paths.run_root.join(PENDING_REL);
-        atomic_write_synced(&run_pending, &Self::render_effective(profile, paths))?;
+        atomic_write_synced_and_root(
+            &run_pending,
+            &Self::render_effective(profile, paths),
+            paths.dry_run_root_opt(),
+        )?;
 
         let mut deferred_irreversible: Vec<(String, String, String)> = Vec::new();
 
@@ -394,12 +403,16 @@ impl SubsystemBackend for SysctlBackend {
         _snap_dir: &Path,
     ) -> Result<BackendOutcome> {
         let etc_file = paths.etc_root.join(MANAGED_REL);
-        atomic_write_synced(&etc_file, &Self::render_effective(profile, paths))?;
+        atomic_write_synced_and_root(
+            &etc_file,
+            &Self::render_effective(profile, paths),
+            paths.dry_run_root_opt(),
+        )?;
         relabel_if_selinux(paths, &etc_file).await;
 
         let run_pending = paths.run_root.join(PENDING_REL);
         if run_pending.exists() {
-            fs::remove_file(run_pending).ok();
+            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), run_pending).ok();
         }
         Ok(BackendOutcome::default())
     }
@@ -408,7 +421,7 @@ impl SubsystemBackend for SysctlBackend {
         let mut outcome = BackendOutcome::default();
         let run_pending = paths.run_root.join(PENDING_REL);
         if run_pending.exists() {
-            fs::remove_file(run_pending)?;
+            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), run_pending)?;
         }
 
         let etc_file = paths.etc_root.join(MANAGED_REL);
@@ -416,11 +429,11 @@ impl SubsystemBackend for SysctlBackend {
         if etc_bak.exists() {
             let orig = fs::read_to_string(&etc_bak)?;
             if fs::read_to_string(&etc_file).ok().as_deref() != Some(orig.as_str()) {
-                atomic_write_synced(&etc_file, &orig)?;
+                atomic_write_synced_and_root(&etc_file, &orig, paths.dry_run_root_opt())?;
                 relabel_if_selinux(paths, &etc_file).await;
             }
         } else if etc_file.exists() {
-            fs::remove_file(&etc_file)?;
+            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &etc_file)?;
         }
 
         let live_bak = snap_dir.join("sysctl-live.json");

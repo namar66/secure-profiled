@@ -4,7 +4,9 @@ use zbus::Connection;
 
 use crate::SecureProfileManagerProxy;
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
-use secure_profiled::signing::{detached_sig_target, generate_keypair, sign_profile_to_sig_path};
+use secure_profiled::signing::{
+    detached_sig_target, generate_keypair_with_root, sign_profile_to_sig_path_with_root,
+};
 use secure_profiled::{build_loader, AppConfig};
 
 pub(crate) async fn run_keygen(
@@ -15,12 +17,16 @@ pub(crate) async fn run_keygen(
     public_key: &Path,
 ) -> Result<()> {
     if cfg.dry_run_mode {
-        secure_profiled::validate_dry_run_output_path(private_key)?;
-        secure_profiled::validate_dry_run_output_path(public_key)?;
+        cfg.validate_dry_run_output_path(private_key)?;
+        cfg.validate_dry_run_output_path(public_key)?;
     }
     let fp = if offline {
-        let res = generate_keypair(private_key, public_key)?;
-        AuditLogger::new(cfg.state_dir.clone()).append(
+        let res = generate_keypair_with_root(private_key, public_key, cfg.dry_run_root_opt())?;
+        AuditLogger::with_dry_run_root(
+            cfg.state_dir.clone(),
+            cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
+        )
+        .append(
             &AuditActor::current_process("offline-cli"),
             "keygen",
             "<keys>",
@@ -68,10 +74,19 @@ pub(crate) async fn run_sign(
         };
         let target_sig = detached_sig_target(&toml_path, &cfg.profiles_dir, &cfg.signatures_dir);
         if cfg.dry_run_mode {
-            secure_profiled::validate_dry_run_output_path(&target_sig)?;
+            cfg.validate_dry_run_output_path(&target_sig)?;
         }
-        let sig_path = sign_profile_to_sig_path(&toml_path, private_key, &target_sig)?;
-        AuditLogger::new(cfg.state_dir.clone()).append(
+        let sig_path = sign_profile_to_sig_path_with_root(
+            &toml_path,
+            private_key,
+            &target_sig,
+            cfg.dry_run_root_opt(),
+        )?;
+        AuditLogger::with_dry_run_root(
+            cfg.state_dir.clone(),
+            cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
+        )
+        .append(
             &AuditActor::current_process("offline-cli"),
             "sign",
             profile,

@@ -64,6 +64,7 @@ async fn advisor_analyzes_unit_and_falls_back_on_strict_protect_system_probe() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -182,6 +183,7 @@ async fn critical_recovery_units_and_vendor_strict_chronyd_are_guarded() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -370,6 +372,7 @@ async fn wizard_builds_probes_and_saves_tailored_server_and_workstation_profiles
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host.clone()),
     };
@@ -434,6 +437,7 @@ async fn wizard_oneof_override_warns_about_exact_int_narrowing() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -495,6 +499,7 @@ inherits = "oneof-grandparent"
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -531,6 +536,7 @@ inherits = "base"
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -566,6 +572,7 @@ async fn wizard_exact_parent_replacement_does_not_emit_narrowing_warning() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };

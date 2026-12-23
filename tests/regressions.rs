@@ -13,6 +13,11 @@ use tempfile::TempDir;
 fn env() -> (TempDir, AppConfig) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
+    fs::set_permissions(
+        root,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     let cfg = AppConfig {
         profiles_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles"),
         etc_profiles_dir: root.join("etc-profiles"),
@@ -26,6 +31,7 @@ fn env() -> (TempDir, AppConfig) {
         state_dir: root.join("state"),
         run_root: root.join("run"),
         etc_root: root.join("etc"),
+        dry_run_root: root.to_path_buf(),
         dry_run_mode: true,
         enable_watchdog: false,
     };
@@ -192,8 +198,13 @@ fn dry_run_rejects_system_and_independent_writable_paths() {
 #[test]
 fn dry_run_output_paths_are_confined_to_temporary_roots() {
     let tmp = TempDir::new().unwrap();
+    fs::set_permissions(
+        tmp.path(),
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     let nested = tmp.path().join("nested/output.toml");
-    assert!(secure_profiled::validate_dry_run_output_path(&nested).is_ok());
+    assert!(secure_profiled::validate_dry_run_output_path(tmp.path(), &nested).is_ok());
 
     for path in [
         "/",
@@ -209,7 +220,11 @@ fn dry_run_output_paths_are_confined_to_temporary_roots() {
         "/tmp/../etc/output.toml",
     ] {
         assert!(
-            secure_profiled::validate_dry_run_output_path(PathBuf::from(path).as_path()).is_err(),
+            secure_profiled::validate_dry_run_output_path(
+                tmp.path(),
+                PathBuf::from(path).as_path()
+            )
+            .is_err(),
             "unexpectedly accepted {}",
             path
         );
@@ -217,7 +232,10 @@ fn dry_run_output_paths_are_confined_to_temporary_roots() {
 
     let link = tmp.path().join("link-etc");
     std::os::unix::fs::symlink("/etc", &link).unwrap();
-    assert!(secure_profiled::validate_dry_run_output_path(&link.join("output.toml")).is_err());
+    assert!(
+        secure_profiled::validate_dry_run_output_path(tmp.path(), &link.join("output.toml"))
+            .is_err()
+    );
 
     for (name, target) in [
         ("dangling-etc", "/etc/secure-profiled-nonexistent-dir"),
@@ -230,7 +248,8 @@ fn dry_run_output_paths_are_confined_to_temporary_roots() {
         let dlink = tmp.path().join(name);
         std::os::unix::fs::symlink(target, &dlink).unwrap();
         assert!(
-            secure_profiled::validate_dry_run_output_path(&dlink.join("output.toml")).is_err(),
+            secure_profiled::validate_dry_run_output_path(tmp.path(), &dlink.join("output.toml"))
+                .is_err(),
             "unexpectedly accepted dangling symlink {} -> {}",
             dlink.display(),
             target
@@ -413,6 +432,7 @@ fn firewalld_manifest_lives_in_persistent_state_dir() {
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         true,
     );
     let manifest = FirewalldBackend::manifest_path(&paths);
@@ -801,7 +821,13 @@ fn resolved_parser_respects_resolve_section_boundaries() {
     )
     .unwrap();
 
-    let paths = SystemPaths::live(tmp.path().join("state"), run_root, etc_root, true);
+    let paths = SystemPaths::live(
+        tmp.path().join("state"),
+        run_root,
+        etc_root,
+        tmp.path().to_path_buf(),
+        true,
+    );
     let parsed = ResolvedBackend::read_config_hierarchy(&paths);
     assert_eq!(parsed.get("DNSSEC").map(String::as_str), Some("yes"));
     assert_eq!(

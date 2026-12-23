@@ -3,7 +3,9 @@ use clap::{ArgAction, Parser};
 use secure_profiled::audit_log::AuditActor;
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
-use secure_profiled::facts::{default_facts_path, export_host_facts_file, remove_stale_facts_file};
+use secure_profiled::facts::{
+    default_facts_path, export_host_facts_file, remove_stale_facts_file_with_root,
+};
 use secure_profiled::signing::SignaturePolicy;
 use secure_profiled::{
     build_loader, build_tx_manager, default_facts_export, default_facts_group,
@@ -64,6 +66,9 @@ struct Args {
     #[arg(long, default_value = "/etc")]
     etc_root: PathBuf,
 
+    #[arg(long, help = "Private 0700 root for all session-bus dry-run paths")]
+    dry_run_root: Option<PathBuf>,
+
     /// Periodic background drift check interval in seconds (0 disables background monitor)
     #[arg(long, default_value_t = 300)]
     drift_interval_secs: u64,
@@ -106,6 +111,9 @@ async fn main() -> Result<()> {
         state_dir: args.state_dir,
         run_root: args.run_root,
         etc_root: args.etc_root,
+        dry_run_root: args
+            .dry_run_root
+            .unwrap_or_else(secure_profiled::dry_run::default_dry_run_root),
         dry_run_mode: args.session_bus,
         enable_watchdog: !args.session_bus,
     };
@@ -194,7 +202,7 @@ async fn main() -> Result<()> {
                 );
             }
         } else {
-            remove_stale_facts_file(&facts_out);
+            remove_stale_facts_file_with_root(&facts_out, probe_cfg.dry_run_root_opt());
         }
     });
 

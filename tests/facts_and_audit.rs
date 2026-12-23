@@ -496,6 +496,7 @@ async fn exports_fleetdm_facts_json_and_supports_idempotent_auto_confirm() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host.clone()),
     };
@@ -591,6 +592,7 @@ async fn facts_reports_state_corruption_and_unsupported_audit_controls_accuratel
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host.clone()),
     };
@@ -639,6 +641,7 @@ async fn facts_surfaces_missing_active_profile_and_empty_audit_accurately() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host.clone()),
     };
@@ -704,6 +707,7 @@ async fn facts_export_respects_custom_mode_and_can_be_disabled() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -766,6 +770,7 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };

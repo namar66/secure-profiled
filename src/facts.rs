@@ -1,5 +1,5 @@
 use crate::audit_log::format_epoch_iso8601;
-use crate::backends::{atomic_write_synced_with_mode, AuditStatus, SystemPaths};
+use crate::backends::{atomic_write_synced_with_mode_and_root, AuditStatus, SystemPaths};
 use crate::capabilities::SystemCapabilities;
 use crate::posture::{evaluate_posture_report, PostureStatus};
 use crate::signing::SignaturePolicy;
@@ -77,6 +77,7 @@ pub async fn collect_host_facts(
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         cfg.dry_run_mode,
     );
     collect_host_facts_with_paths(cfg, tx_mgr, &paths).await
@@ -259,14 +260,21 @@ pub async fn export_host_facts_file(
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         cfg.dry_run_mode,
     );
     export_host_facts_file_with_paths(cfg, tx_mgr, &paths, out_path).await
 }
 
 pub fn remove_stale_facts_file(out_path: &Path) {
-    if let Err(e) = std::fs::remove_file(out_path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
+    remove_stale_facts_file_with_root(out_path, None);
+}
+
+pub fn remove_stale_facts_file_with_root(out_path: &Path, dry_run_root: Option<&Path>) {
+    if let Err(e) = crate::dry_run::remove_file_with_root(dry_run_root, out_path) {
+        if e.downcast_ref::<std::io::Error>()
+            .is_none_or(|error| error.kind() != std::io::ErrorKind::NotFound)
+        {
             tracing::warn!(
                 "Failed removing stale facts file {}: {}",
                 out_path.display(),
@@ -284,7 +292,7 @@ pub async fn export_host_facts_file_with_paths(
 ) -> Result<HostSecurityFacts> {
     paths.validate_dry_run_roots()?;
     if paths.dry_run_mode {
-        crate::validate_dry_run_output_path(out_path)?;
+        cfg.validate_dry_run_output_path(out_path)?;
     }
     let facts = collect_host_facts_with_paths(cfg, tx_mgr, paths).await?;
     let json = format!("{}\n", serde_json::to_string_pretty(&facts)?);
@@ -294,8 +302,15 @@ pub async fn export_host_facts_file_with_paths(
     let out_owned = out_path.to_path_buf();
     let mode = cfg.facts_mode;
     let group = cfg.facts_group.clone();
+    let dry_run_root = paths.dry_run_root_opt().map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
-        atomic_write_synced_with_mode(&out_owned, &json, Some(mode), group.as_deref())
+        atomic_write_synced_with_mode_and_root(
+            &out_owned,
+            &json,
+            Some(mode),
+            group.as_deref(),
+            dry_run_root.as_deref(),
+        )
     })
     .await
     .map_err(|e| anyhow::anyhow!("Host facts write task failed: {}", e))?

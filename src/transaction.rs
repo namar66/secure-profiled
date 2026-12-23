@@ -1,6 +1,6 @@
 use crate::audit_log::{AuditActor, AuditLogEntry, AuditLogger};
 use crate::backends::{
-    atomic_write_synced, AuditItem, AuditStatus, DiffItem, SubsystemBackend, SystemPaths,
+    atomic_write_synced_and_root, AuditItem, AuditStatus, DiffItem, SubsystemBackend, SystemPaths,
 };
 use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
@@ -113,7 +113,11 @@ impl TransactionManager {
     }
 
     fn ensure_state_dirs(&self) -> Result<()> {
-        fs::create_dir_all(self.state_dir.join("snapshots")).with_context(|| {
+        crate::dry_run::create_dir_all_with_root(
+            self.paths.dry_run_root_opt(),
+            self.state_dir.join("snapshots"),
+        )
+        .with_context(|| {
             format!(
                 "Failed creating state directory {}",
                 self.state_dir.display()
@@ -125,9 +129,11 @@ impl TransactionManager {
     async fn acquire_lock(&self) -> Result<File> {
         self.ensure_state_dirs()?;
         let lock_path = self.state_dir.join("state.lock");
+        let dry_run_root = self.paths.dry_run_root_opt().map(Path::to_path_buf);
         tokio::task::spawn_blocking(move || -> Result<File> {
-            let file = File::create(&lock_path)
-                .with_context(|| format!("Failed opening lock file {}", lock_path.display()))?;
+            let file =
+                crate::dry_run::create_lock_with_root(dry_run_root.as_deref(), &lock_path, 0o600)
+                    .with_context(|| format!("Failed opening lock file {}", lock_path.display()))?;
             file.lock_exclusive()
                 .with_context(|| "Failed acquiring exclusive state lock")?;
             Ok(file)
@@ -224,7 +230,7 @@ impl TransactionManager {
     fn save_state(&self, state: &ActiveState) -> Result<()> {
         self.ensure_state_dirs()?;
         let content = serde_json::to_string_pretty(state)?;
-        atomic_write_synced(&self.state_file(), &content)
+        atomic_write_synced_and_root(&self.state_file(), &content, self.paths.dry_run_root_opt())
     }
 
     fn prune_old_snapshots(&self, preserve_tx_id: Option<&str>) {
@@ -251,7 +257,8 @@ impl TransactionManager {
         dirs.sort_by_key(|(m, _)| *m);
         if dirs.len() > 10 {
             for (_, old_dir) in &dirs[..dirs.len() - 10] {
-                fs::remove_dir_all(old_dir).ok();
+                crate::dry_run::remove_dir_all_with_root(self.paths.dry_run_root_opt(), old_dir)
+                    .ok();
             }
         }
     }
@@ -410,7 +417,10 @@ impl TransactionManager {
     }
 
     pub fn audit_logger(&self) -> AuditLogger {
-        AuditLogger::new(self.state_dir.clone())
+        AuditLogger::with_dry_run_root(
+            self.state_dir.clone(),
+            self.paths.dry_run_root_opt().map(Path::to_path_buf),
+        )
     }
 
     pub fn read_audit_history(&self, since_secs: Option<u64>) -> Result<Vec<AuditLogEntry>> {
@@ -544,15 +554,23 @@ impl TransactionManager {
             }
 
             let snap_dir = self.state_dir.join("snapshots").join(&tx_id);
-            fs::create_dir_all(&snap_dir)?;
-            fs::write(snap_dir.join("resolved-profile.toml"), canonical_toml)?;
+            crate::dry_run::create_dir_all_with_root(self.paths.dry_run_root_opt(), &snap_dir)?;
+            crate::dry_run::write_with_root(
+                self.paths.dry_run_root_opt(),
+                snap_dir.join("resolved-profile.toml"),
+                canonical_toml,
+            )?;
 
             for backend in &self.backends {
                 if let Err(e) = backend
                     .capture_snapshot(profile, &self.paths, &snap_dir)
                     .await
                 {
-                    fs::remove_dir_all(&snap_dir).ok();
+                    crate::dry_run::remove_dir_all_with_root(
+                        self.paths.dry_run_root_opt(),
+                        &snap_dir,
+                    )
+                    .ok();
                     return Err(e);
                 }
             }
@@ -582,7 +600,11 @@ impl TransactionManager {
                 }
             }
             if state_cleared {
-                fs::remove_dir_all(self.state_dir.join("snapshots").join(&tx_id)).ok();
+                crate::dry_run::remove_dir_all_with_root(
+                    self.paths.dry_run_root_opt(),
+                    self.state_dir.join("snapshots").join(&tx_id),
+                )
+                .ok();
             }
             bail!(
                 "Refusing to apply profile because rollback watchdog failed to arm: {}",

@@ -1,9 +1,8 @@
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -80,11 +79,22 @@ pub struct AuditLogEntry {
 
 pub struct AuditLogger {
     state_dir: PathBuf,
+    dry_run_root: Option<PathBuf>,
 }
 
 impl AuditLogger {
     pub fn new(state_dir: PathBuf) -> Self {
-        Self { state_dir }
+        Self {
+            state_dir,
+            dry_run_root: None,
+        }
+    }
+
+    pub fn with_dry_run_root(state_dir: PathBuf, dry_run_root: Option<PathBuf>) -> Self {
+        Self {
+            state_dir,
+            dry_run_root,
+        }
     }
 
     pub fn log_path(&self) -> PathBuf {
@@ -104,16 +114,10 @@ impl AuditLogger {
     }
 
     fn acquire_audit_lock(&self) -> Result<File> {
-        fs::create_dir_all(&self.state_dir)
+        crate::dry_run::create_dir_all_with_root(self.dry_run_root.as_deref(), &self.state_dir)
             .with_context(|| format!("Failed creating state dir {}", self.state_dir.display()))?;
         let lp = self.lock_path();
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(&lp)
+        let file = crate::dry_run::open_lock_with_root(self.dry_run_root.as_deref(), &lp, 0o600)
             .with_context(|| format!("Failed opening audit lock {}", lp.display()))?;
         file.lock_exclusive()
             .with_context(|| "Failed acquiring exclusive audit log lock")?;
@@ -151,7 +155,11 @@ impl AuditLogger {
                     let src = self.backup_log_path_n(idx);
                     if src.exists() {
                         let dst = self.backup_log_path_n(idx + 1);
-                        if let Err(e) = fs::rename(&src, &dst) {
+                        if let Err(e) = crate::dry_run::rename_with_root(
+                            self.dry_run_root.as_deref(),
+                            &src,
+                            &dst,
+                        ) {
                             warn!(
                                 "Failed rotating audit backup {} -> {}: {}",
                                 src.display(),
@@ -162,7 +170,9 @@ impl AuditLogger {
                     }
                 }
                 let bak = self.backup_log_path_n(1);
-                if let Err(e) = fs::rename(&path, &bak) {
+                if let Err(e) =
+                    crate::dry_run::rename_with_root(self.dry_run_root.as_deref(), &path, &bak)
+                {
                     warn!(
                         "Failed rotating audit log {} -> {}: {}",
                         path.display(),
@@ -188,12 +198,9 @@ impl AuditLogger {
         };
 
         let line = serde_json::to_string(&entry)? + "\n";
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("Failed opening audit journal {}", path.display()))?;
+        let mut file =
+            crate::dry_run::open_append_with_root(self.dry_run_root.as_deref(), &path, 0o600)
+                .with_context(|| format!("Failed opening audit journal {}", path.display()))?;
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
         info!(
