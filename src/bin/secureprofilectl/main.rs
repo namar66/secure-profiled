@@ -21,7 +21,8 @@ use secure_profiled::audit_log::{parse_since_duration, AuditActor, AuditLogEntry
 use secure_profiled::backends::{AuditItem, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::facts::{
-    collect_host_facts, default_facts_path, export_host_facts_file, remove_stale_facts_file,
+    collect_host_facts, default_facts_path, export_host_facts_file,
+    remove_stale_facts_file_with_root,
 };
 #[cfg(feature = "oscap")]
 use secure_profiled::oscap::{import_oscap_arf_file, OscapImportOptions};
@@ -158,6 +159,13 @@ struct Cli {
     /// Persistent configuration root directory
     #[arg(long, global = true, default_value = "/etc")]
     etc_root: PathBuf,
+
+    #[arg(
+        long,
+        global = true,
+        help = "Private 0700 root for all session-bus dry-run paths"
+    )]
+    dry_run_root: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -458,6 +466,9 @@ async fn main() -> Result<()> {
         state_dir: cli.state_dir,
         run_root: cli.run_root,
         etc_root: cli.etc_root,
+        dry_run_root: cli
+            .dry_run_root
+            .unwrap_or_else(secure_profiled::dry_run::default_dry_run_root),
         dry_run_mode: cli.session_bus,
         enable_watchdog: !cli.no_watchdog && !cli.session_bus,
     };
@@ -491,6 +502,7 @@ async fn main() -> Result<()> {
             cfg.state_dir.clone(),
             cfg.run_root.clone(),
             cfg.etc_root.clone(),
+            cfg.dry_run_root.clone(),
             cfg.dry_run_mode,
         );
         let opts = UnitProbeOptions {
@@ -565,7 +577,7 @@ async fn main() -> Result<()> {
         let imp = import_oscap_arf_file(&cfg, report, &opts)?;
         if let Some(out_path) = out {
             if cfg.dry_run_mode {
-                secure_profiled::validate_dry_run_output_path(out_path)?;
+                cfg.validate_dry_run_output_path(out_path)?;
             }
             if let Ok(meta) = std::fs::symlink_metadata(out_path) {
                 if meta.file_type().is_symlink() {
@@ -575,7 +587,11 @@ async fn main() -> Result<()> {
                     );
                 }
             }
-            secure_profiled::backends::atomic_write_synced(out_path, &imp.rendered_profile_toml)?;
+            secure_profiled::backends::atomic_write_synced_and_root(
+                out_path,
+                &imp.rendered_profile_toml,
+                cfg.dry_run_root_opt(),
+            )?;
         }
         if *json {
             println!("{}", serde_json::to_string_pretty(&imp)?);
@@ -628,12 +644,13 @@ async fn main() -> Result<()> {
             cfg.state_dir.clone(),
             cfg.run_root.clone(),
             cfg.etc_root.clone(),
+            cfg.dry_run_root.clone(),
             cfg.dry_run_mode,
         );
         let report = suggest_profile(&cfg, &paths, name, *role, inherits).await?;
         if let Some(out_path) = out {
             if cfg.dry_run_mode {
-                secure_profiled::validate_dry_run_output_path(out_path)?;
+                cfg.validate_dry_run_output_path(out_path)?;
             }
             if let Ok(meta) = std::fs::symlink_metadata(out_path) {
                 if meta.file_type().is_symlink() {
@@ -643,9 +660,10 @@ async fn main() -> Result<()> {
                     );
                 }
             }
-            secure_profiled::backends::atomic_write_synced(
+            secure_profiled::backends::atomic_write_synced_and_root(
                 out_path,
                 &report.rendered_profile_toml,
+                cfg.dry_run_root_opt(),
             )?;
             eprintln!("Wrote suggested profile to {}", out_path.display());
         }
@@ -761,9 +779,9 @@ async fn main() -> Result<()> {
         if *if_enabled && !cfg.facts_export {
             if !*stdout {
                 if cfg.dry_run_mode {
-                    secure_profiled::validate_dry_run_output_path(&out_path)?;
+                    cfg.validate_dry_run_output_path(&out_path)?;
                 }
-                remove_stale_facts_file(&out_path);
+                remove_stale_facts_file_with_root(&out_path, cfg.dry_run_root_opt());
             }
             return Ok(());
         }
@@ -848,6 +866,7 @@ async fn main() -> Result<()> {
             cfg.state_dir.clone(),
             cfg.run_root.clone(),
             cfg.etc_root.clone(),
+            cfg.dry_run_root.clone(),
             cfg.dry_run_mode,
         );
         let report = run_repair(&cfg, &mgr, &paths, &opts).await?;
@@ -1269,6 +1288,7 @@ async fn run_posture(
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         cfg.dry_run_mode,
     );
 
@@ -1349,7 +1369,10 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                                         );
                                     }
                                 } else {
-                                    remove_stale_facts_file(&facts_out);
+                                    remove_stale_facts_file_with_root(
+                                        &facts_out,
+                                        cfg.dry_run_root_opt(),
+                                    );
                                 }
                                 println!(
                                     "Profile '{}' is already active and compliant (0 drift); no changes applied.",
@@ -1423,7 +1446,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                         );
                     }
                 } else {
-                    remove_stale_facts_file(&facts_out);
+                    remove_stale_facts_file_with_root(&facts_out, cfg.dry_run_root_opt());
                 }
                 println!(
                     "Applied and auto-confirmed offline profile '{}' (tx: {}) -> persisted to /etc.",
@@ -1454,7 +1477,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                     );
                 }
             } else {
-                remove_stale_facts_file(&facts_out);
+                remove_stale_facts_file_with_root(&facts_out, cfg.dry_run_root_opt());
             }
             println!("Confirmed offline. Active profile: {}", active);
         }
@@ -1481,7 +1504,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                     );
                 }
             } else {
-                remove_stale_facts_file(&facts_out);
+                remove_stale_facts_file_with_root(&facts_out, cfg.dry_run_root_opt());
             }
             println!("Rolled back offline transaction: {}", tx_id);
         }

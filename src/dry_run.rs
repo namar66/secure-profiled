@@ -1,0 +1,989 @@
+use anyhow::{bail, Context, Result};
+use rustix::fs as rx;
+use rustix::process::{geteuid, Gid, Uid};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+const TEMP_PARENTS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
+const DIR_FLAGS: rx::OFlags = rx::OFlags::RDONLY
+    .union(rx::OFlags::DIRECTORY)
+    .union(rx::OFlags::CLOEXEC)
+    .union(rx::OFlags::NOFOLLOW);
+
+#[derive(Clone, Debug)]
+pub struct DryRunRoot {
+    path: PathBuf,
+    uid: Uid,
+    file: Arc<File>,
+}
+
+pub fn default_dry_run_root() -> PathBuf {
+    default_dry_run_root_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), geteuid())
+}
+
+fn default_dry_run_root_from(runtime_dir: Option<&OsStr>, uid: Uid) -> PathBuf {
+    if let Some(runtime_dir) = runtime_dir {
+        let runtime_dir = PathBuf::from(runtime_dir);
+        if valid_absolute_path(&runtime_dir) {
+            return runtime_dir.join("secure-profiled");
+        }
+    }
+    PathBuf::from("/tmp").join(format!("secure-profiled-{}", uid.as_raw()))
+}
+
+fn resolve_flags() -> rx::ResolveFlags {
+    rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS
+}
+
+fn valid_absolute_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.components().all(|component| {
+            matches!(
+                component,
+                Component::RootDir | Component::CurDir | Component::Normal(_)
+            )
+        })
+}
+
+fn path_components(path: &Path) -> Result<Vec<OsString>> {
+    path.components()
+        .map(|component| match component {
+            Component::Normal(value) => Ok(value.to_os_string()),
+            Component::CurDir => Ok(OsString::new()),
+            _ => bail!("Invalid path component in '{}'", path.display()),
+        })
+        .filter(|component| !matches!(component, Ok(value) if value.is_empty()))
+        .collect()
+}
+
+fn root_parent(path: &Path) -> Result<(PathBuf, OsString)> {
+    if !valid_absolute_path(path) {
+        bail!(
+            "Dry-run root '{}' must be absolute and contain no '..' components",
+            path.display()
+        );
+    }
+    let name = path
+        .file_name()
+        .map(OsStr::to_os_string)
+        .with_context(|| format!("Dry-run root '{}' has no final component", path.display()))?;
+    let parent = path
+        .parent()
+        .map(Path::to_path_buf)
+        .with_context(|| format!("Dry-run root '{}' has no parent", path.display()))?;
+    Ok((parent, name))
+}
+
+fn validate_no_symlink_ancestors(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        let meta = fs::symlink_metadata(ancestor)
+            .with_context(|| format!("Failed inspecting '{}'", ancestor.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("Refusing symlink in dry-run path '{}'", ancestor.display());
+        }
+    }
+    Ok(())
+}
+
+fn validate_parent(parent: &Path, uid: Uid, runtime_dir: Option<&OsStr>) -> Result<()> {
+    validate_no_symlink_ancestors(parent)?;
+    let meta = fs::symlink_metadata(parent)
+        .with_context(|| format!("Failed inspecting dry-run parent '{}'", parent.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("Dry-run parent '{}' is not a directory", parent.display());
+    }
+    let mode = meta.permissions().mode();
+    if TEMP_PARENTS.iter().any(|root| parent == Path::new(root)) {
+        if mode & 0o1000 == 0 {
+            bail!(
+                "Dry-run parent '{}' must have the sticky bit set",
+                parent.display()
+            );
+        }
+        return Ok(());
+    }
+    if runtime_dir.map(Path::new) == Some(parent) {
+        if meta.uid() != uid.as_raw() || mode & 0o7777 != 0o700 {
+            bail!(
+                "XDG_RUNTIME_DIR '{}' must be owned by UID {} with mode 0700",
+                parent.display(),
+                uid.as_raw()
+            );
+        }
+        return Ok(());
+    }
+    bail!(
+        "Dry-run root parent '{}' is not an approved temporary or XDG runtime directory",
+        parent.display()
+    )
+}
+
+fn validate_root_file(file: &File, path: &Path, uid: Uid) -> Result<()> {
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed inspecting dry-run root '{}'", path.display()))?;
+    let mode = meta.permissions().mode();
+    if !meta.file_type().is_dir() || meta.uid() != uid.as_raw() || mode & 0o7777 != 0o700 {
+        bail!(
+            "Dry-run root '{}' must be a directory owned by UID {} with mode 0700 (actual UID {}, mode {:04o}, directory {})",
+            path.display(),
+            uid.as_raw(),
+            meta.uid(),
+            mode & 0o7777,
+            meta.file_type().is_dir()
+        );
+    }
+    Ok(())
+}
+
+fn validate_nested_dir(file: &File, path: &Path, uid: Uid) -> Result<()> {
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed inspecting dry-run directory '{}'", path.display()))?;
+    if !meta.file_type().is_dir()
+        || meta.uid() != uid.as_raw()
+        || meta.permissions().mode() & 0o022 != 0
+    {
+        bail!(
+            "Dry-run directory '{}' must be owned by UID {} and not group/world-writable",
+            path.display(),
+            uid.as_raw()
+        );
+    }
+    Ok(())
+}
+
+fn open_absolute_dir(path: &Path) -> Result<File> {
+    if !valid_absolute_path(path) {
+        bail!(
+            "Dry-run directory '{}' must be absolute and contain no '..'",
+            path.display()
+        );
+    }
+    let mut current = File::from(rx::openat(rx::CWD, "/", DIR_FLAGS, rx::Mode::empty())?);
+    let relative = path.strip_prefix("/")?;
+    for component in path_components(relative)? {
+        let fd = rx::openat2(
+            &current,
+            component,
+            DIR_FLAGS,
+            rx::Mode::empty(),
+            resolve_flags(),
+        )
+        .with_context(|| format!("Failed opening dry-run directory '{}'", path.display()))?;
+        current = File::from(fd);
+    }
+    Ok(current)
+}
+
+impl DryRunRoot {
+    pub fn create(path: &Path) -> Result<Self> {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+        Self::create_with_runtime_dir(path, runtime_dir.as_deref())
+    }
+
+    fn create_with_runtime_dir(path: &Path, runtime_dir: Option<&OsStr>) -> Result<Self> {
+        let uid = geteuid();
+        let (parent, name) = root_parent(path)?;
+        validate_parent(&parent, uid, runtime_dir)?;
+        let parent_file = open_absolute_dir(&parent)?;
+        let created = match rx::mkdirat(&parent_file, &name, rx::Mode::from_raw_mode(0o700)) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed creating dry-run root '{}'", path.display()))
+            }
+        };
+        let fd = rx::openat2(
+            &parent_file,
+            &name,
+            DIR_FLAGS,
+            rx::Mode::empty(),
+            resolve_flags(),
+        )
+        .with_context(|| format!("Failed opening dry-run root '{}'", path.display()))?;
+        let file = File::from(fd);
+        if created {
+            rx::fchmod(&file, rx::Mode::from_raw_mode(0o700))
+                .with_context(|| format!("Failed setting mode 0700 on '{}'", path.display()))?;
+        }
+        Self::from_file(path, uid, file)
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+        Self::open_with_runtime_dir(path, runtime_dir.as_deref())
+    }
+
+    fn open_with_runtime_dir(path: &Path, runtime_dir: Option<&OsStr>) -> Result<Self> {
+        let uid = geteuid();
+        let (parent, name) = root_parent(path)?;
+        validate_parent(&parent, uid, runtime_dir)?;
+        let parent_file = open_absolute_dir(&parent)?;
+        let fd = rx::openat2(
+            &parent_file,
+            &name,
+            DIR_FLAGS,
+            rx::Mode::empty(),
+            resolve_flags(),
+        )
+        .with_context(|| format!("Failed opening dry-run root '{}'", path.display()))?;
+        Self::from_file(path, uid, File::from(fd))
+    }
+
+    fn from_file(path: &Path, uid: Uid, file: File) -> Result<Self> {
+        validate_root_file(&file, path, uid)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            uid,
+            file: Arc::new(file),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn open_directory(&self, path: &Path) -> Result<File> {
+        self.validate_path(path)?;
+        let relative = self.relative_path(path)?;
+        let components = path_components(&relative)?;
+        self.open_dir(&components, false)
+    }
+
+    pub fn read_dir_names(&self, path: &Path) -> Result<Vec<OsString>> {
+        let directory = self.open_directory(path)?;
+        let mut names = Vec::new();
+        for entry in rx::Dir::read_from(&directory)? {
+            let entry = entry?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if name != OsStr::new(".") && name != OsStr::new("..") {
+                names.push(name.to_os_string());
+            }
+        }
+        Ok(names)
+    }
+
+    pub fn relative_path(&self, path: &Path) -> Result<PathBuf> {
+        if !valid_absolute_path(path) {
+            bail!(
+                "Dry-run path '{}' must be absolute and contain no '..' components",
+                path.display()
+            );
+        }
+        let relative = path.strip_prefix(&self.path).with_context(|| {
+            format!(
+                "Dry-run path '{}' escapes root '{}'",
+                path.display(),
+                self.path.display()
+            )
+        })?;
+        path_components(relative)?;
+        Ok(relative.to_path_buf())
+    }
+
+    pub fn validate_path(&self, path: &Path) -> Result<()> {
+        let relative = self.relative_path(path)?;
+        let components = path_components(&relative)?;
+        let mut current = self.path.clone();
+        for (index, component) in components.iter().enumerate() {
+            current.push(component);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        bail!("Refusing symlink in dry-run path '{}'", current.display());
+                    }
+                    if meta.uid() != self.uid.as_raw() || meta.permissions().mode() & 0o022 != 0 {
+                        bail!(
+                            "Dry-run path '{}' must be owned by UID {} and not group/world-writable",
+                            current.display(),
+                            self.uid.as_raw()
+                        );
+                    }
+                    if index + 1 < components.len() && !meta.file_type().is_dir() {
+                        bail!(
+                            "Dry-run path component '{}' is not a directory",
+                            current.display()
+                        );
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed inspecting dry-run path '{}'", current.display())
+                    })
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn target_parts(&self, path: &Path) -> Result<(Vec<OsString>, OsString)> {
+        let relative = self.relative_path(path)?;
+        let name = relative
+            .file_name()
+            .map(OsStr::to_os_string)
+            .with_context(|| format!("Dry-run target '{}' has no file name", path.display()))?;
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        Ok((path_components(parent)?, name))
+    }
+
+    fn open_dir(&self, components: &[OsString], create: bool) -> Result<File> {
+        let mut current = self
+            .file
+            .try_clone()
+            .context("Failed cloning dry-run root descriptor")?;
+        for component in components {
+            let opened = rx::openat2(
+                &current,
+                component,
+                DIR_FLAGS,
+                rx::Mode::empty(),
+                resolve_flags(),
+            );
+            let fd = match opened {
+                Ok(fd) => fd,
+                Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+                    rx::mkdirat(&current, component, rx::Mode::from_raw_mode(0o755)).with_context(
+                        || {
+                            format!(
+                                "Failed creating dry-run directory component '{}'",
+                                Path::new(component).display()
+                            )
+                        },
+                    )?;
+                    rx::openat2(
+                        &current,
+                        component,
+                        DIR_FLAGS,
+                        rx::Mode::empty(),
+                        resolve_flags(),
+                    )?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let next = File::from(fd);
+            validate_nested_dir(&next, &self.path.join(component), self.uid)?;
+            current = next;
+        }
+        Ok(current)
+    }
+
+    fn open_file(
+        &self,
+        path: &Path,
+        flags: rx::OFlags,
+        mode: u32,
+        create_parent: bool,
+    ) -> Result<File> {
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, create_parent)?;
+        let fd = rx::openat2(
+            &parent,
+            &name,
+            flags,
+            rx::Mode::from_raw_mode(mode),
+            resolve_flags(),
+        )
+        .with_context(|| format!("Failed opening dry-run file '{}'", path.display()))?;
+        let file = File::from(fd);
+        let meta = file
+            .metadata()
+            .with_context(|| format!("Failed inspecting dry-run file '{}'", path.display()))?;
+        if !meta.file_type().is_file()
+            || meta.uid() != self.uid.as_raw()
+            || meta.permissions().mode() & 0o022 != 0
+        {
+            bail!(
+                "Dry-run file '{}' must be a regular file owned by UID {} and not group/world-writable",
+                path.display(),
+                self.uid.as_raw()
+            );
+        }
+        Ok(file)
+    }
+
+    pub fn create_dir_all(&self, path: &Path) -> Result<()> {
+        self.validate_path(path)?;
+        let relative = self.relative_path(path)?;
+        let components = path_components(&relative)?;
+        self.open_dir(&components, true)?;
+        Ok(())
+    }
+
+    pub fn set_dir_permissions(&self, path: &Path, mode: u32) -> Result<()> {
+        self.validate_path(path)?;
+        let relative = self.relative_path(path)?;
+        let components = path_components(&relative)?;
+        let directory = self.open_dir(&components, false)?;
+        directory.set_permissions(fs::Permissions::from_mode(mode))?;
+        Ok(())
+    }
+
+    pub fn create_new(&self, path: &Path, mode: u32) -> Result<File> {
+        self.open_file(
+            path,
+            rx::OFlags::WRONLY
+                | rx::OFlags::CREATE
+                | rx::OFlags::EXCL
+                | rx::OFlags::CLOEXEC
+                | rx::OFlags::NOFOLLOW,
+            mode,
+            true,
+        )
+    }
+
+    pub fn open_lock(&self, path: &Path, mode: u32) -> Result<File> {
+        self.open_file(
+            path,
+            rx::OFlags::RDWR | rx::OFlags::CREATE | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
+            mode,
+            true,
+        )
+    }
+
+    pub fn open_append(&self, path: &Path, mode: u32) -> Result<File> {
+        self.open_file(
+            path,
+            rx::OFlags::WRONLY
+                | rx::OFlags::CREATE
+                | rx::OFlags::APPEND
+                | rx::OFlags::CLOEXEC
+                | rx::OFlags::NOFOLLOW,
+            mode,
+            true,
+        )
+    }
+
+    pub fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<()> {
+        let mut file = self.open_file(
+            path,
+            rx::OFlags::WRONLY | rx::OFlags::CREATE | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
+            mode,
+            true,
+        )?;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub fn read_file(&self, path: &Path) -> Result<(Vec<u8>, u32)> {
+        let mut file = self.open_file(
+            path,
+            rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
+            0,
+            false,
+        )?;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)?;
+        Ok((content, mode))
+    }
+
+    pub fn atomic_write(
+        &self,
+        path: &Path,
+        content: &[u8],
+        mode: Option<u32>,
+        group: Option<&str>,
+    ) -> Result<()> {
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, true)?;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = OsString::from(".");
+        temp_name.push(&name);
+        temp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+        let initial_mode = mode.unwrap_or(0o644);
+        let fd = rx::openat2(
+            &parent,
+            &temp_name,
+            rx::OFlags::WRONLY
+                | rx::OFlags::CREATE
+                | rx::OFlags::EXCL
+                | rx::OFlags::CLOEXEC
+                | rx::OFlags::NOFOLLOW,
+            rx::Mode::from_raw_mode(initial_mode),
+            resolve_flags(),
+        )?;
+        let mut file = File::from(fd);
+        let write_result = (|| -> Result<()> {
+            file.write_all(content)?;
+            if let Some(group) = group {
+                let gid = resolve_group(group)?;
+                rx::fchown(&file, None, Some(gid))?;
+            }
+            if let Some(mode) = mode {
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(error);
+        }
+        if let Err(error) = rx::renameat(&parent, &temp_name, &parent, &name) {
+            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(error.into());
+        }
+        parent.sync_all()?;
+        Ok(())
+    }
+
+    pub fn copy_file(&self, source: &Path, target: &Path) -> Result<u64> {
+        let (content, mode) = self.read_file(source)?;
+        let written = u64::try_from(content.len()).with_context(|| "Dry-run copy is too large")?;
+        self.atomic_write(target, &content, Some(mode), None)?;
+        Ok(written)
+    }
+
+    pub fn rename(&self, source: &Path, target: &Path) -> Result<()> {
+        self.rename_between(source, self, target)
+    }
+
+    pub fn rename_between(&self, source: &Path, target_root: &Self, target: &Path) -> Result<()> {
+        self.validate_path(source)?;
+        target_root.validate_path(target)?;
+        let (source_parent_components, source_name) = self.target_parts(source)?;
+        let (target_parent_components, target_name) = target_root.target_parts(target)?;
+        let source_parent = self.open_dir(&source_parent_components, false)?;
+        let target_parent = target_root.open_dir(&target_parent_components, false)?;
+        rx::renameat(&source_parent, &source_name, &target_parent, &target_name)?;
+        Ok(())
+    }
+
+    pub fn remove_file(&self, path: &Path) -> Result<()> {
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, false)?;
+        rx::unlinkat(&parent, &name, rx::AtFlags::empty())?;
+        Ok(())
+    }
+
+    pub fn remove_dir(&self, path: &Path) -> Result<()> {
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, false)?;
+        rx::unlinkat(&parent, &name, rx::AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    pub fn remove_dir_all(&self, path: &Path) -> Result<()> {
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, false)?;
+        let fd = rx::openat2(
+            &parent,
+            &name,
+            DIR_FLAGS,
+            rx::Mode::empty(),
+            resolve_flags(),
+        )?;
+        let directory = File::from(fd);
+        remove_dir_contents(&directory)?;
+        drop(directory);
+        rx::unlinkat(&parent, &name, rx::AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+}
+
+fn remove_dir_contents(directory: &File) -> Result<()> {
+    for entry in rx::Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name == OsStr::new(".") || name == OsStr::new("..") {
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            let fd = rx::openat2(
+                directory,
+                name,
+                DIR_FLAGS,
+                rx::Mode::empty(),
+                resolve_flags(),
+            )?;
+            let child = File::from(fd);
+            remove_dir_contents(&child)?;
+            drop(child);
+            rx::unlinkat(directory, name, rx::AtFlags::REMOVEDIR)?;
+        } else {
+            rx::unlinkat(directory, name, rx::AtFlags::empty())?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_group(group: &str) -> Result<Gid> {
+    for binary in ["/usr/bin/getent", "/bin/getent"] {
+        if !Path::new(binary).exists() {
+            continue;
+        }
+        let output = Command::new(binary)
+            .arg("group")
+            .arg(group)
+            .output()
+            .with_context(|| format!("Failed resolving group '{}'", group))?;
+        if output.status.success() {
+            let stdout = String::from_utf8(output.stdout)
+                .with_context(|| format!("Group '{}' returned non-UTF-8 data", group))?;
+            let gid = stdout
+                .lines()
+                .next()
+                .and_then(|line| line.split(':').nth(2))
+                .ok_or_else(|| anyhow::anyhow!("Group '{}' returned invalid data", group))?
+                .parse::<u32>()
+                .with_context(|| format!("Group '{}' returned an invalid GID", group))?;
+            return Ok(Gid::from_raw(gid));
+        }
+    }
+    bail!("Group '{}' was not found", group)
+}
+
+pub fn read_dir_names_with_root(
+    root: Option<&Path>,
+    path: impl AsRef<Path>,
+) -> Result<Vec<OsString>> {
+    let path = path.as_ref();
+    match root {
+        Some(root) => DryRunRoot::open(root)?.read_dir_names(path),
+        None => fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.file_name()).map_err(Into::into))
+            .collect(),
+    }
+}
+
+pub fn create_dir_all_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    match root {
+        Some(root) => DryRunRoot::open(root)?.create_dir_all(path),
+        None => fs::create_dir_all(path).map_err(Into::into),
+    }
+}
+
+pub fn set_dir_permissions_with_root(
+    root: Option<&Path>,
+    path: impl AsRef<Path>,
+    mode: u32,
+) -> Result<()> {
+    let path = path.as_ref();
+    match root {
+        Some(root) => DryRunRoot::open(root)?.set_dir_permissions(path, mode),
+        None => fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(Into::into),
+    }
+}
+
+pub fn write_with_root(
+    root: Option<&Path>,
+    path: impl AsRef<Path>,
+    content: impl AsRef<[u8]>,
+) -> Result<()> {
+    let path = path.as_ref();
+    let content = content.as_ref();
+    match root {
+        Some(root) => DryRunRoot::open(root)?.write_file(path, content, 0o644),
+        None => fs::write(path, content).map_err(Into::into),
+    }
+}
+
+pub fn copy_with_root(
+    root: Option<&Path>,
+    source: impl AsRef<Path>,
+    target: impl AsRef<Path>,
+) -> Result<u64> {
+    let source = source.as_ref();
+    let target = target.as_ref();
+    match root {
+        Some(root) => DryRunRoot::open(root)?.copy_file(source, target),
+        None => fs::copy(source, target).map_err(Into::into),
+    }
+}
+
+pub fn rename_with_root(root: Option<&Path>, source: &Path, target: &Path) -> Result<()> {
+    match root {
+        Some(root) => DryRunRoot::open(root)?.rename(source, target),
+        None => fs::rename(source, target).map_err(Into::into),
+    }
+}
+
+pub fn rename_between_with_root(
+    source_root: Option<&Path>,
+    target_root: Option<&Path>,
+    source: &Path,
+    target: &Path,
+) -> Result<()> {
+    match (source_root, target_root) {
+        (Some(source_root), Some(target_root)) => DryRunRoot::open(source_root)?.rename_between(
+            source,
+            &DryRunRoot::open(target_root)?,
+            target,
+        ),
+        (None, None) => fs::rename(source, target).map_err(Into::into),
+        _ => bail!("Support bundle source and target must both use the same dry-run mode"),
+    }
+}
+
+pub fn remove_file_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    match root {
+        Some(root) => DryRunRoot::open(root)?.remove_file(path),
+        None => fs::remove_file(path).map_err(Into::into),
+    }
+}
+
+pub fn remove_dir_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    match root {
+        Some(root) => DryRunRoot::open(root)?.remove_dir(path),
+        None => fs::remove_dir(path).map_err(Into::into),
+    }
+}
+
+pub fn remove_dir_all_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    match root {
+        Some(root) => DryRunRoot::open(root)?.remove_dir_all(path),
+        None => fs::remove_dir_all(path).map_err(Into::into),
+    }
+}
+
+pub fn create_new_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Result<File> {
+    match root {
+        Some(root) => DryRunRoot::open(root)?.create_new(path, mode),
+        None => OpenOptionsExt::mode(fs::OpenOptions::new().write(true).create_new(true), mode)
+            .open(path)
+            .map_err(Into::into),
+    }
+}
+
+pub fn open_lock_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Result<File> {
+    match root {
+        Some(root) => DryRunRoot::open(root)?.open_lock(path, mode),
+        None => OpenOptionsExt::mode(
+            fs::OpenOptions::new().read(true).write(true).create(true),
+            mode,
+        )
+        .open(path)
+        .map_err(Into::into),
+    }
+}
+
+pub fn create_lock_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Result<File> {
+    match root {
+        Some(root) => DryRunRoot::open(root)?.open_lock(path, mode),
+        None => File::create(path).map_err(Into::into),
+    }
+}
+
+pub fn open_append_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Result<File> {
+    match root {
+        Some(root) => DryRunRoot::open(root)?.open_append(path, mode),
+        None => OpenOptionsExt::mode(fs::OpenOptions::new().create(true).append(true), mode)
+            .open(path)
+            .map_err(Into::into),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn private_temp() -> TempDir {
+        let temp = TempDir::new().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        temp
+    }
+
+    #[test]
+    fn root_rejects_permissive_mode_and_wrong_uid() {
+        let temp = TempDir::new().unwrap();
+        for mode in [0o755, 0o770, 0o707] {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).unwrap();
+            assert!(DryRunRoot::create(temp.path()).is_err());
+        }
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root = DryRunRoot::create(temp.path()).unwrap();
+        let meta = fs::metadata(temp.path()).unwrap();
+        assert!(validate_root_file(
+            &root.file,
+            temp.path(),
+            Uid::from_raw(root.uid.as_raw() + 1)
+        )
+        .is_err());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn root_must_be_direct_child_of_approved_parent() {
+        let temp = TempDir::new().unwrap();
+        assert!(DryRunRoot::create(&temp.path().join("nested")).is_err());
+    }
+
+    #[test]
+    fn operations_reject_symlinks_and_escape() {
+        let root_temp = private_temp();
+        let outside = TempDir::new().unwrap();
+        let root = DryRunRoot::create(root_temp.path()).unwrap();
+        let link = root_temp.path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        assert!(root
+            .atomic_write(&link.join("escaped"), b"bad", None, None)
+            .is_err());
+        assert!(!outside.path().join("escaped").exists());
+        assert!(root
+            .write_file(&root_temp.path().join("../escaped"), b"bad", 0o644)
+            .is_err());
+        assert!(root
+            .write_file(&outside.path().join("escaped"), b"bad", 0o644)
+            .is_err());
+        let victim = outside.path().join("victim");
+        fs::write(&victim, b"unchanged").unwrap();
+        let file_link = root_temp.path().join("file-link");
+        std::os::unix::fs::symlink(&victim, &file_link).unwrap();
+        assert!(root.atomic_write(&file_link, b"bad", None, None).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
+        assert!(!outside.path().join("escaped").exists());
+    }
+
+    #[test]
+    fn descriptor_operations_roundtrip() {
+        let temp = private_temp();
+        let root = DryRunRoot::create(temp.path()).unwrap();
+        let target = temp.path().join("a/b/value.txt");
+        root.atomic_write(&target, b"one", Some(0o640), None)
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"one");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let renamed = temp.path().join("a/b/renamed.txt");
+        root.rename(&target, &renamed).unwrap();
+        let copied = temp.path().join("a/c/copied.txt");
+        root.copy_file(&renamed, &copied).unwrap();
+        assert_eq!(fs::read(&copied).unwrap(), b"one");
+        root.remove_dir_all(&temp.path().join("a")).unwrap();
+        assert!(!temp.path().join("a").exists());
+        assert!(root.read_file(&temp.path().join("missing/child")).is_err());
+        assert!(!temp.path().join("missing").exists());
+
+        let lock_path = temp.path().join("audit.lock");
+        drop(root.open_lock(&lock_path, 0o600).unwrap());
+        let mut append = root.open_append(&lock_path, 0o600).unwrap();
+        std::io::Write::write_all(&mut append, b"first\n").unwrap();
+        drop(append);
+        let mut append = root.open_append(&lock_path, 0o600).unwrap();
+        std::io::Write::write_all(&mut append, b"second\n").unwrap();
+        drop(append);
+        assert_eq!(root.read_file(&lock_path).unwrap().0, b"first\nsecond\n");
+    }
+
+    #[test]
+    fn rename_between_roots_uses_descriptors() {
+        let source_temp = private_temp();
+        let target_temp = private_temp();
+        let source_root = DryRunRoot::create(source_temp.path()).unwrap();
+        let target_root = DryRunRoot::create(target_temp.path()).unwrap();
+        let source = source_temp.path().join("source");
+        let target = target_temp.path().join("nested/target");
+        source_root.write_file(&source, b"payload", 0o640).unwrap();
+        target_root
+            .create_dir_all(target.parent().unwrap())
+            .unwrap();
+        source_root
+            .rename_between(&source, &target_root, &target)
+            .unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn open_root_descriptor_survives_path_replacement() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        let root_temp = private_temp();
+        let outside = private_temp();
+        let root_path = root_temp.path().to_path_buf();
+        let moved_path = root_path.with_extension(format!("moved-{}", uuid::Uuid::new_v4()));
+        let _cleanup = Cleanup(moved_path.clone());
+        let root = DryRunRoot::create(&root_path).unwrap();
+        root.create_dir_all(&root_path.join("dir")).unwrap();
+        fs::create_dir(outside.path().join("dir")).unwrap();
+        fs::rename(&root_path, &moved_path).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &root_path).unwrap();
+
+        let target = root_path.join("dir/value");
+        root.atomic_write(&target, b"safe", None, None).unwrap();
+        assert_eq!(fs::read(moved_path.join("dir/value")).unwrap(), b"safe");
+        assert!(!outside.path().join("dir/value").exists());
+        assert!(DryRunRoot::open(&root_path).is_err());
+    }
+
+    #[test]
+    fn runtime_dir_is_validated_and_home_is_not_trusted() {
+        let runtime = private_temp();
+        let runtime_root = runtime.path().join("secure-profiled");
+        DryRunRoot::create_with_runtime_dir(&runtime_root, Some(runtime.path().as_os_str()))
+            .unwrap();
+        assert!(
+            DryRunRoot::open_with_runtime_dir(&runtime_root, Some(runtime.path().as_os_str()),)
+                .is_ok()
+        );
+
+        let permissive = TempDir::new().unwrap();
+        fs::set_permissions(permissive.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(DryRunRoot::create_with_runtime_dir(
+            &permissive.path().join("secure-profiled"),
+            Some(permissive.path().as_os_str()),
+        )
+        .is_err());
+        fs::set_permissions(permissive.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate_parent(
+            permissive.path(),
+            Uid::from_raw(geteuid().as_raw() + 1),
+            Some(permissive.path().as_os_str()),
+        )
+        .is_err());
+
+        let home = private_temp();
+        assert!(
+            DryRunRoot::create_with_runtime_dir(&home.path().join("secure-profiled"), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn default_root_uses_runtime_dir_or_uid_fallback() {
+        let uid = geteuid();
+        assert_eq!(
+            default_dry_run_root_from(Some(OsStr::new("/run/user/1000")), uid),
+            PathBuf::from("/run/user/1000/secure-profiled")
+        );
+        assert_eq!(
+            default_dry_run_root_from(None, uid),
+            PathBuf::from(format!("/tmp/secure-profiled-{}", uid.as_raw()))
+        );
+        assert_eq!(
+            default_dry_run_root_from(Some(OsStr::new("relative")), uid),
+            PathBuf::from(format!("/tmp/secure-profiled-{}", uid.as_raw()))
+        );
+    }
+}

@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zbus::Connection;
 
 use crate::{build_tx_manager, SecureProfileManagerProxy};
@@ -387,6 +387,53 @@ fn redact_support_json(input: &str, cfg: &RedactConfig) -> String {
     redact_support_text_inner(input, cfg, true, true)
 }
 
+struct SupportBundleStage {
+    parent: PathBuf,
+    dry_run_root: Option<PathBuf>,
+    _live_temp: Option<tempfile::TempDir>,
+}
+
+impl SupportBundleStage {
+    fn create(cfg: &AppConfig) -> Result<Self> {
+        if cfg.dry_run_mode {
+            let parent = cfg
+                .dry_run_root
+                .join(format!(".secure-profiled-bundle-{}", uuid::Uuid::new_v4()));
+            secure_profiled::dry_run::create_dir_all_with_root(cfg.dry_run_root_opt(), &parent)?;
+            let stage = Self {
+                parent,
+                dry_run_root: Some(cfg.dry_run_root.clone()),
+                _live_temp: None,
+            };
+            secure_profiled::dry_run::set_dir_permissions_with_root(
+                cfg.dry_run_root_opt(),
+                &stage.parent,
+                0o700,
+            )?;
+            Ok(stage)
+        } else {
+            let live_temp = tempfile::Builder::new()
+                .prefix("secure-profiled-bundle-")
+                .tempdir()
+                .with_context(|| "Failed creating secure temporary directory for support bundle")?;
+            let parent = live_temp.path().to_path_buf();
+            Ok(Self {
+                parent,
+                dry_run_root: None,
+                _live_temp: Some(live_temp),
+            })
+        }
+    }
+}
+
+impl Drop for SupportBundleStage {
+    fn drop(&mut self) {
+        if let Some(root) = self.dry_run_root.as_deref() {
+            secure_profiled::dry_run::remove_dir_all_with_root(Some(root), &self.parent).ok();
+        }
+    }
+}
+
 pub(crate) async fn run_support_bundle(
     cfg: &AppConfig,
     offline: bool,
@@ -394,7 +441,6 @@ pub(crate) async fn run_support_bundle(
     redact: bool,
 ) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::process::Command;
 
     let redact_cfg = if redact {
@@ -403,31 +449,30 @@ pub(crate) async fn run_support_bundle(
         None
     };
 
-    let write_private_file =
-        |path: &std::path::Path, bytes: &[u8], mode: RedactMode| -> Result<()> {
-            let owned;
-            let payload: &[u8] = if let Some(ref rcfg) = redact_cfg {
-                let text = String::from_utf8_lossy(bytes);
-                let redacted = match mode {
-                    RedactMode::Json => redact_support_json(&text, rcfg),
-                    RedactMode::Log => redact_support_text(&text, rcfg, true),
-                    RedactMode::Text => redact_support_text(&text, rcfg, false),
-                };
-                owned = redacted.into_bytes();
-                &owned
-            } else {
-                bytes
+    let write_private_file = |path: &std::path::Path,
+                              bytes: &[u8],
+                              mode: RedactMode,
+                              dry_run_root: Option<&std::path::Path>|
+     -> Result<()> {
+        let owned;
+        let payload: &[u8] = if let Some(ref rcfg) = redact_cfg {
+            let text = String::from_utf8_lossy(bytes);
+            let redacted = match mode {
+                RedactMode::Json => redact_support_json(&text, rcfg),
+                RedactMode::Log => redact_support_text(&text, rcfg, true),
+                RedactMode::Text => redact_support_text(&text, rcfg, false),
             };
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .with_context(|| format!("Failed creating private file {}", path.display()))?;
-            f.write_all(payload)?;
-            f.sync_all()?;
-            Ok(())
+            owned = redacted.into_bytes();
+            &owned
+        } else {
+            bytes
         };
+        let mut f = secure_profiled::dry_run::create_new_with_root(dry_run_root, path, 0o600)
+            .with_context(|| format!("Failed creating private file {}", path.display()))?;
+        f.write_all(payload)?;
+        f.sync_all()?;
+        Ok(())
+    };
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -437,24 +482,25 @@ pub(crate) async fn run_support_bundle(
     let out_path = output_opt.unwrap_or_else(|| {
         let name = format!("secure-profiled-support-{}.tar.gz", ts_tag);
         if cfg.dry_run_mode {
-            PathBuf::from("/tmp").join(name)
+            cfg.dry_run_root.join(name)
         } else {
             PathBuf::from(name)
         }
     });
     if cfg.dry_run_mode {
-        secure_profiled::validate_dry_run_output_path(&out_path)?;
+        cfg.validate_dry_run_output_path(&out_path)?;
     }
 
-    // Atomically create a 0700 staging directory via `mkdtemp` (RAII auto-cleaned on drop)
-    let stage_temp = tempfile::Builder::new()
-        .prefix("secure-profiled-bundle-")
-        .tempdir()
-        .with_context(|| "Failed creating secure temporary directory for support bundle")?;
-    let stage_parent = stage_temp.path();
+    let stage = SupportBundleStage::create(cfg)?;
+    let stage_parent = stage.parent.as_path();
+    let stage_root = cfg.dry_run_root_opt().map(Path::to_path_buf);
     let bundle_dir = stage_parent.join("secure-profiled-support");
-    std::fs::create_dir(&bundle_dir)?;
-    std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o700))?;
+    secure_profiled::dry_run::create_dir_all_with_root(stage_root.as_deref(), &bundle_dir)?;
+    secure_profiled::dry_run::set_dir_permissions_with_root(
+        stage_root.as_deref(),
+        &bundle_dir,
+        0o700,
+    )?;
 
     // 1. Host metadata
     let uname = resolve_system_bin("uname")
@@ -492,6 +538,7 @@ pub(crate) async fn run_support_bundle(
         &bundle_dir.join("meta.txt"),
         meta.as_bytes(),
         RedactMode::Text,
+        stage_root.as_deref(),
     )?;
 
     // 2. Status & history
@@ -517,6 +564,7 @@ pub(crate) async fn run_support_bundle(
                         &bundle_dir.join("history-30d.json"),
                         text.as_bytes(),
                         RedactMode::Json,
+                        stage_root.as_deref(),
                     )
                     .is_ok()
                     {
@@ -533,6 +581,7 @@ pub(crate) async fn run_support_bundle(
                         &bundle_dir.join("audit.json"),
                         text.as_bytes(),
                         RedactMode::Json,
+                        stage_root.as_deref(),
                     )
                     .is_ok()
                     {
@@ -579,6 +628,7 @@ pub(crate) async fn run_support_bundle(
         &bundle_dir.join("status.json"),
         (serde_json::to_string_pretty(&state)? + "\n").as_bytes(),
         RedactMode::Json,
+        stage_root.as_deref(),
     )?;
 
     if !dbus_history_saved {
@@ -588,6 +638,7 @@ pub(crate) async fn run_support_bundle(
                     &bundle_dir.join("history-30d.json"),
                     (serde_json::to_string_pretty(&entries)? + "\n").as_bytes(),
                     RedactMode::Json,
+                    stage_root.as_deref(),
                 )?;
             }
             Err(e) => bundle_warnings.push(format!("Failed reading 30d audit history: {}", e)),
@@ -600,6 +651,7 @@ pub(crate) async fn run_support_bundle(
         &bundle_dir.join("doctor.json"),
         (serde_json::to_string_pretty(&caps)? + "\n").as_bytes(),
         RedactMode::Json,
+        stage_root.as_deref(),
     )?;
 
     // 4. Active profile resolved TOML + audit + posture
@@ -619,6 +671,7 @@ pub(crate) async fn run_support_bundle(
             &bundle_dir.join("active-profile.toml"),
             canonical.as_bytes(),
             RedactMode::Text,
+            stage_root.as_deref(),
         )?;
         if !dbus_audit_saved {
             match mgr.audit(prof).await {
@@ -627,6 +680,7 @@ pub(crate) async fn run_support_bundle(
                         &bundle_dir.join("audit.json"),
                         (serde_json::to_string_pretty(&audit_items)? + "\n").as_bytes(),
                         RedactMode::Json,
+                        stage_root.as_deref(),
                     )?;
                 }
                 Err(e) => bundle_warnings.push(format!("Failed running audit: {}", e)),
@@ -638,6 +692,7 @@ pub(crate) async fn run_support_bundle(
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         cfg.dry_run_mode,
     );
     match evaluate_posture_report(&paths, active_prof.as_ref().map(|(p, _, _)| p)).await {
@@ -646,6 +701,7 @@ pub(crate) async fn run_support_bundle(
                 &bundle_dir.join("posture.json"),
                 (serde_json::to_string_pretty(&posture)? + "\n").as_bytes(),
                 RedactMode::Json,
+                stage_root.as_deref(),
             )?;
         }
         Err(e) => bundle_warnings.push(format!("Failed evaluating posture: {}", e)),
@@ -662,6 +718,7 @@ pub(crate) async fn run_support_bundle(
                     &bundle_dir.join("journal-secure-profiled.txt"),
                     &j_out.stdout,
                     RedactMode::Log,
+                    stage_root.as_deref(),
                 )?;
             }
             Ok(j_out) => {
@@ -680,12 +737,15 @@ pub(crate) async fn run_support_bundle(
             &bundle_dir.join("warnings.txt"),
             (bundle_warnings.join("\n") + "\n").as_bytes(),
             RedactMode::Log,
+            stage_root.as_deref(),
         )?;
     }
 
     // Explicit denylist verification: never include private key material
-    for entry in std::fs::read_dir(&bundle_dir)? {
-        let name = entry?.file_name().to_string_lossy().to_string();
+    for entry in
+        secure_profiled::dry_run::read_dir_names_with_root(stage_root.as_deref(), &bundle_dir)?
+    {
+        let name = entry.to_string_lossy().to_string();
         if name.ends_with(".key") || name.ends_with(".pem") || name.contains("trusted-keys") {
             bail!(
                 "Refusing to pack sensitive key material '{}' into support bundle",
@@ -694,7 +754,7 @@ pub(crate) async fn run_support_bundle(
         }
     }
 
-    pack_support_bundle_archive(stage_parent, &out_path)?;
+    pack_support_bundle_archive_with_root(stage_parent, &out_path, cfg.dry_run_root_opt())?;
 
     println!("Created support bundle: {}", out_path.display());
     if redact {
@@ -736,47 +796,83 @@ fn ensure_no_unsafe_bundle_symlinks(out_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn pack_support_bundle_archive(
     stage_parent: &std::path::Path,
     out_path: &std::path::Path,
 ) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    pack_support_bundle_archive_with_root(stage_parent, out_path, None)
+}
+
+fn pack_support_bundle_archive_with_root(
+    stage_parent: &std::path::Path,
+    out_path: &std::path::Path,
+    dry_run_root: Option<&std::path::Path>,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
     use std::process::Command;
 
-    ensure_no_unsafe_bundle_symlinks(out_path)?;
+    if dry_run_root.is_none() {
+        ensure_no_unsafe_bundle_symlinks(out_path)?;
+    }
 
     let out_parent = match out_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
-            std::fs::create_dir_all(p)?;
+            secure_profiled::dry_run::create_dir_all_with_root(dry_run_root, p)?;
             p.to_path_buf()
         }
         _ => PathBuf::from("."),
     };
 
-    let tmp_archive = tempfile::Builder::new()
-        .prefix(".secure-profiled-bundle-")
-        .suffix(".tar.gz.tmp")
-        .tempfile_in(&out_parent)
-        .with_context(|| {
-            format!(
-                "Failed creating temporary archive in {}",
-                out_parent.display()
-            )
-        })?;
-    tmp_archive
-        .as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    struct TempArchiveCleanup {
+        path: PathBuf,
+        root: Option<PathBuf>,
+    }
+    impl Drop for TempArchiveCleanup {
+        fn drop(&mut self) {
+            secure_profiled::dry_run::remove_file_with_root(self.root.as_deref(), &self.path).ok();
+        }
+    }
 
+    let tmp_path = out_parent.join(format!(
+        ".secure-profiled-bundle-{}.tar.gz.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    let _cleanup = TempArchiveCleanup {
+        path: tmp_path.clone(),
+        root: dry_run_root.map(|root| root.to_path_buf()),
+    };
+    let tmp_file = secure_profiled::dry_run::create_new_with_root(dry_run_root, &tmp_path, 0o600)
+        .with_context(|| {
+        format!(
+            "Failed creating temporary archive in {}",
+            out_parent.display()
+        )
+    })?;
+
+    let dry_run_stage = match dry_run_root {
+        Some(root) => {
+            let directory =
+                secure_profiled::dry_run::DryRunRoot::open(root)?.open_directory(stage_parent)?;
+            rustix::io::fcntl_setfd(&directory, rustix::io::FdFlags::empty())
+                .with_context(|| "Failed preparing support bundle directory descriptor")?;
+            Some(directory)
+        }
+        None => None,
+    };
+    let tar_stage_parent = match dry_run_stage.as_ref() {
+        Some(directory) => PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())),
+        None => stage_parent.to_path_buf(),
+    };
     let tar_bin = resolve_system_bin("tar")
         .ok_or_else(|| anyhow::anyhow!("Neither /usr/bin/tar nor /bin/tar was found"))?;
-    let tar_stdout = tmp_archive
-        .as_file()
+    let tar_stdout = tmp_file
         .try_clone()
         .with_context(|| "Failed duplicating temporary archive file descriptor")?;
     let tar_status = Command::new(&tar_bin)
         .arg("-cz")
         .arg("-C")
-        .arg(stage_parent)
+        .arg(&tar_stage_parent)
         .arg("secure-profiled-support")
         .stdout(std::process::Stdio::from(tar_stdout))
         .status()
@@ -789,15 +885,21 @@ fn pack_support_bundle_archive(
     if !tar_status.success() {
         bail!("`tar -cz` exited with status {}", tar_status);
     }
-    tmp_archive
-        .as_file()
+    tmp_file
         .sync_all()
         .with_context(|| "Failed flushing temporary support bundle archive")?;
 
-    // Re-check right before rename so a symlink swapped in during `tar` is never followed/replaced
-    ensure_no_unsafe_bundle_symlinks(out_path)?;
+    if dry_run_root.is_none() {
+        ensure_no_unsafe_bundle_symlinks(out_path)?;
+    }
 
-    std::fs::rename(tmp_archive.path(), out_path).with_context(|| {
+    secure_profiled::dry_run::rename_between_with_root(
+        dry_run_root,
+        dry_run_root,
+        &tmp_path,
+        out_path,
+    )
+    .with_context(|| {
         format!(
             "Failed moving support bundle archive into {}",
             out_path.display()
@@ -860,6 +962,55 @@ mod support_bundle_tests {
         let meta = std::fs::metadata(&valid_out).unwrap();
         assert!(meta.len() > 0);
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn support_bundle_dry_run_packs_through_directory_descriptor() {
+        use std::io::Write;
+        use std::process::Command;
+
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = root.path().join("stage");
+        let bundle = stage.join("secure-profiled-support");
+        secure_profiled::dry_run::create_dir_all_with_root(Some(root.path()), &bundle).unwrap();
+        let mut meta = secure_profiled::dry_run::create_new_with_root(
+            Some(root.path()),
+            &bundle.join("meta.txt"),
+            0o600,
+        )
+        .unwrap();
+        meta.write_all(b"ok\n").unwrap();
+        drop(meta);
+
+        let out = root.path().join("output/bundle.tar.gz");
+        pack_support_bundle_archive_with_root(&stage, &out, Some(root.path())).unwrap();
+        assert!(out.exists());
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let listing = Command::new(resolve_system_bin("tar").unwrap())
+            .arg("-tzf")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        assert!(
+            String::from_utf8_lossy(&listing.stdout).contains("secure-profiled-support/meta.txt")
+        );
+
+        let outside = tempfile::TempDir::new().unwrap();
+        let stage_link = root.path().join("stage-link");
+        symlink(outside.path(), &stage_link).unwrap();
+        let err = pack_support_bundle_archive_with_root(
+            &stage_link,
+            &root.path().join("rejected.tar.gz"),
+            Some(root.path()),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("dry-run"));
+        assert!(!root.path().join("rejected.tar.gz").exists());
     }
 
     #[test]

@@ -518,6 +518,11 @@ impl SystemOps for FakeHost {
 pub(crate) fn setup_host_env() -> (TempDir, AppConfig, FakeHost) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
+    fs::set_permissions(
+        root,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     let cfg = AppConfig {
         profiles_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles"),
         etc_profiles_dir: root.join("etc-profiles"),
@@ -531,6 +536,7 @@ pub(crate) fn setup_host_env() -> (TempDir, AppConfig, FakeHost) {
         state_dir: root.join("state"),
         run_root: root.join("run"),
         etc_root: root.join("etc"),
+        dry_run_root: root.to_path_buf(),
         dry_run_mode: false,
         enable_watchdog: false,
     };

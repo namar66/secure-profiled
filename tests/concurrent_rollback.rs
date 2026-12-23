@@ -97,6 +97,11 @@ impl SubsystemBackend for Marker {
 async fn rollback_during_apply_reverts_late_changes() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
+    fs::set_permissions(
+        root,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     let cfg = AppConfig {
         profiles_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles"),
         etc_profiles_dir: root.join("etc-profiles"),
@@ -110,6 +115,7 @@ async fn rollback_during_apply_reverts_late_changes() {
         state_dir: root.join("state"),
         run_root: root.join("run"),
         etc_root: root.join("etc"),
+        dry_run_root: root.to_path_buf(),
         dry_run_mode: true,
         enable_watchdog: false,
     };
@@ -119,6 +125,7 @@ async fn rollback_during_apply_reverts_late_changes() {
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
+        cfg.dry_run_root.clone(),
         true,
     );
     let entered = Arc::new(Notify::new());

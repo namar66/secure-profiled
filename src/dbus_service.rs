@@ -1,16 +1,16 @@
 use crate::advisor::{build_wizard_profile, WizardSpec};
 use crate::audit_log::AuditActor;
-use crate::backends::atomic_write_synced;
+use crate::backends::atomic_write_synced_and_root;
 use crate::backends::{AuditStatus, SystemPaths};
 use crate::capabilities::SystemCapabilities;
-use crate::facts::{default_facts_path, export_host_facts_file, remove_stale_facts_file};
+use crate::facts::{default_facts_path, export_host_facts_file, remove_stale_facts_file_with_root};
 use crate::polkit::{check_bus_caller_authorized, resolve_bus_caller_actor};
 use crate::posture::evaluate_posture_report;
 use crate::profile::{Profile, ProfileLoader};
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
-    canonical_toml_within, detached_sig_target, generate_keypair, sig_path_for,
-    sign_profile_to_sig_path,
+    canonical_toml_within, detached_sig_target, generate_keypair_with_root, sig_path_for,
+    sign_profile_to_sig_path_with_root,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -97,7 +97,8 @@ impl SecureProfileService {
         path: &std::path::Path,
     ) -> fdo::Result<()> {
         if self.session_bus || self.cfg.dry_run_mode {
-            crate::validate_dry_run_output_path(path)
+            self.cfg
+                .validate_dry_run_output_path(path)
                 .map_err(|e| fdo::Error::AccessDenied(format!("{}: {}", label, e)))?;
         }
         Ok(())
@@ -120,7 +121,7 @@ impl SecureProfileService {
                 .await
                 .ok();
         } else {
-            remove_stale_facts_file(&facts_out);
+            remove_stale_facts_file_with_root(&facts_out, self.cfg.dry_run_root_opt());
         }
     }
 
@@ -374,6 +375,7 @@ impl SecureProfileService {
             self.cfg.state_dir.clone(),
             self.cfg.run_root.clone(),
             self.cfg.etc_root.clone(),
+            self.cfg.dry_run_root.clone(),
             self.cfg.dry_run_mode,
         );
         let report = evaluate_posture_report(&paths, active_profile.as_ref())
@@ -529,6 +531,7 @@ impl SecureProfileService {
             self.cfg.state_dir.clone(),
             self.cfg.run_root.clone(),
             self.cfg.etc_root.clone(),
+            self.cfg.dry_run_root.clone(),
             self.cfg.dry_run_mode,
         );
         let report = run_repair(&self.cfg, &mgr, &paths, &RepairOptions::default())
@@ -643,8 +646,8 @@ impl SecureProfileService {
         let actor = self.caller_actor(&hdr).await?;
         let fp = {
             let _mut_guard = self.mutation_lock.lock().await;
-            let fp =
-                generate_keypair(&priv_p, &pub_p).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            let fp = generate_keypair_with_root(&priv_p, &pub_p, self.cfg.dry_run_root_opt())
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             self.tx_manager.read().await.audit_logger().append(
                 &actor,
                 "keygen",
@@ -712,8 +715,13 @@ impl SecureProfileService {
             let target_sig =
                 detached_sig_target(&toml_path, &self.cfg.profiles_dir, &self.cfg.signatures_dir);
             self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
-            let sig_path = sign_profile_to_sig_path(&toml_path, &priv_p, &target_sig)
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            let sig_path = sign_profile_to_sig_path_with_root(
+                &toml_path,
+                &priv_p,
+                &target_sig,
+                self.cfg.dry_run_root_opt(),
+            )
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             if !self.cfg.dry_run_mode {
                 LiveSystemOps.restorecon(&sig_path).await;
             }
@@ -760,6 +768,7 @@ impl SecureProfileService {
             self.cfg.state_dir.clone(),
             self.cfg.run_root.clone(),
             self.cfg.etc_root.clone(),
+            self.cfg.dry_run_root.clone(),
             self.cfg.dry_run_mode,
         );
         let res = {
@@ -895,7 +904,7 @@ impl SecureProfileService {
                     )));
                 }
             };
-            atomic_write_synced(&target_path, &toml_content)
+            atomic_write_synced_and_root(&target_path, &toml_content, self.cfg.dry_run_root_opt())
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
 
             if !self.cfg.dry_run_mode {
@@ -909,14 +918,26 @@ impl SecureProfileService {
                     &self.cfg.signatures_dir,
                 );
                 self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
-                let sig_path = match sign_profile_to_sig_path(&target_path, &priv_p, &target_sig) {
+                let sig_path = match sign_profile_to_sig_path_with_root(
+                    &target_path,
+                    &priv_p,
+                    &target_sig,
+                    self.cfg.dry_run_root_opt(),
+                ) {
                     Ok(p) => p,
                     Err(e) => {
                         let revert_err = match previous_content {
-                            Some(prev) => atomic_write_synced(&target_path, &prev).err(),
-                            None => std::fs::remove_file(&target_path)
-                                .err()
-                                .map(anyhow::Error::from),
+                            Some(prev) => atomic_write_synced_and_root(
+                                &target_path,
+                                &prev,
+                                self.cfg.dry_run_root_opt(),
+                            )
+                            .err(),
+                            None => crate::dry_run::remove_file_with_root(
+                                self.cfg.dry_run_root_opt(),
+                                &target_path,
+                            )
+                            .err(),
                         };
                         let (audit_detail, err_msg) = match revert_err {
                             None => (
@@ -954,7 +975,10 @@ impl SecureProfileService {
             } else {
                 let stale_sig = sig_path_for(&target_path);
                 if stale_sig.exists() {
-                    if let Err(e) = std::fs::remove_file(&stale_sig) {
+                    if let Err(e) = crate::dry_run::remove_file_with_root(
+                        self.cfg.dry_run_root_opt(),
+                        &stale_sig,
+                    ) {
                         warn!(
                             path = %stale_sig.display(),
                             "Failed removing stale signature file after unsigned profile save: {}",

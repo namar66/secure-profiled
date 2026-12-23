@@ -2,7 +2,7 @@ use crate::audit_log::{AuditActor, AuditLogger};
 use crate::backends::firewalld::FirewalldBackend;
 use crate::backends::sysctl::SYSCTL_KERNEL_MISSING;
 use crate::backends::{
-    atomic_write_synced, relabel_if_selinux, AuditItem, AuditStatus, SystemPaths,
+    atomic_write_synced_and_root, relabel_if_selinux, AuditItem, AuditStatus, SystemPaths,
 };
 use crate::profile::{Profile, ProfileLoader};
 use crate::signing::SignaturePolicy;
@@ -125,11 +125,11 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn acquire_state_lock(state_dir: &Path) -> Result<File> {
-    fs::create_dir_all(state_dir)
+fn acquire_state_lock(state_dir: &Path, dry_run_root: Option<&Path>) -> Result<File> {
+    crate::dry_run::create_dir_all_with_root(dry_run_root, state_dir)
         .with_context(|| format!("Failed creating state directory {}", state_dir.display()))?;
     let lock_path = state_dir.join("state.lock");
-    let file = File::create(&lock_path)
+    let file = crate::dry_run::create_lock_with_root(dry_run_root, &lock_path, 0o600)
         .with_context(|| format!("Failed opening state lock {}", lock_path.display()))?;
     file.lock_exclusive()
         .with_context(|| "Failed acquiring exclusive state lock")?;
@@ -249,7 +249,7 @@ fn find_orphaned_watchdogs(run_root: &Path, active_tx_id: Option<&str>) -> Vec<S
     units
 }
 
-fn cleanup_stale_pending_dropins(run_root: &Path) -> Result<usize> {
+fn cleanup_stale_pending_dropins(run_root: &Path, dry_run_root: Option<&Path>) -> Result<usize> {
     let mut removed = 0usize;
     for rel in [
         "sysctl.d/85-secure-profiled-pending.conf",
@@ -257,7 +257,7 @@ fn cleanup_stale_pending_dropins(run_root: &Path) -> Result<usize> {
     ] {
         let pending = run_root.join(rel);
         if pending.exists() {
-            fs::remove_file(&pending).with_context(|| {
+            crate::dry_run::remove_file_with_root(dry_run_root, &pending).with_context(|| {
                 format!(
                     "Failed removing stale pending drop-in {}",
                     pending.display()
@@ -278,11 +278,11 @@ fn cleanup_stale_pending_dropins(run_root: &Path) -> Result<usize> {
             {
                 let p = dir.join("85-secure-profiled-pending.conf");
                 if p.exists() {
-                    fs::remove_file(&p).with_context(|| {
+                    crate::dry_run::remove_file_with_root(dry_run_root, &p).with_context(|| {
                         format!("Failed removing stale pending drop-in {}", p.display())
                     })?;
                     removed += 1;
-                    fs::remove_dir(&dir).ok();
+                    crate::dry_run::remove_dir_with_root(dry_run_root, &dir).ok();
                 }
             }
         }
@@ -436,7 +436,7 @@ pub async fn run_repair(
         paths.validate_dry_run_roots()?;
     }
     let _lock = if opts.has_mutations() {
-        Some(acquire_state_lock(&cfg.state_dir)?)
+        Some(acquire_state_lock(&cfg.state_dir, cfg.dry_run_root_opt())?)
     } else {
         None
     };
@@ -481,7 +481,7 @@ pub async fn run_repair(
         }
 
         for tmp in find_stale_tmp_files(&cfg.state_dir) {
-            if fs::remove_file(&tmp).is_ok() {
+            if crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &tmp).is_ok() {
                 actions_taken.push(format!("Removed stale temporary file {}", tmp.display()));
             }
         }
@@ -530,9 +530,10 @@ pub async fn run_repair(
                 for sub in ["systemd/system", "systemd/transient"] {
                     let p = cfg.run_root.join(sub).join(&unit);
                     if p.exists() {
-                        fs::remove_file(&p).with_context(|| {
-                            format!("Failed removing orphaned watchdog unit {}", p.display())
-                        })?;
+                        crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &p)
+                            .with_context(|| {
+                                format!("Failed removing orphaned watchdog unit {}", p.display())
+                            })?;
                         removed_watchdogs += 1;
                     }
                 }
@@ -561,7 +562,8 @@ pub async fn run_repair(
                         );
                     }
                 } else {
-                    let removed_pending = cleanup_stale_pending_dropins(&cfg.run_root)?;
+                    let removed_pending =
+                        cleanup_stale_pending_dropins(&cfg.run_root, cfg.dry_run_root_opt())?;
                     if removed_pending > 0 || removed_watchdogs > 0 {
                         paths
                             .ops
@@ -626,7 +628,11 @@ pub async fn run_repair(
                             Ok(()) => {
                                 for marker in present_markers {
                                     let mp = cfg.state_dir.join(marker);
-                                    fs::remove_file(&mp).with_context(|| {
+                                    crate::dry_run::remove_file_with_root(
+                                        paths.dry_run_root_opt(),
+                                        &mp,
+                                    )
+                                    .with_context(|| {
                                         format!(
                                             "Failed removing orphaned dirty marker {}",
                                             mp.display()
@@ -732,8 +738,15 @@ pub async fn run_repair(
             signature_policy: Some(effective_sig_policy),
         };
 
-        fs::create_dir_all(cfg.state_dir.join("snapshots"))?;
-        atomic_write_synced(&state_path, &serde_json::to_string_pretty(&rebuilt)?)?;
+        crate::dry_run::create_dir_all_with_root(
+            paths.dry_run_root_opt(),
+            cfg.state_dir.join("snapshots"),
+        )?;
+        atomic_write_synced_and_root(
+            &state_path,
+            &serde_json::to_string_pretty(&rebuilt)?,
+            paths.dry_run_root_opt(),
+        )?;
         let sig_note = if cfg.signature_policy != SignaturePolicy::Enforce {
             format!(
                 "; warning: signature_policy={} did not enforce signatures during rebuild",
@@ -824,7 +837,11 @@ pub async fn run_repair(
         };
 
         let manifest_path = FirewalldBackend::manifest_path(paths);
-        atomic_write_synced(&manifest_path, &serde_json::to_string_pretty(&manifest)?)?;
+        atomic_write_synced_and_root(
+            &manifest_path,
+            &serde_json::to_string_pretty(&manifest)?,
+            paths.dry_run_root_opt(),
+        )?;
         relabel_if_selinux(paths, &manifest_path).await;
         tx_mgr.audit_logger().append(
             &actor,
@@ -882,9 +899,10 @@ pub async fn run_repair(
 
             state.recovery_required = false;
             state.recovery_reason = None;
-            atomic_write_synced(
+            atomic_write_synced_and_root(
                 &cfg.state_dir.join("state.json"),
                 &serde_json::to_string_pretty(&state)?,
+                paths.dry_run_root_opt(),
             )?;
             tx_mgr.audit_logger().append(
                 &actor,

@@ -25,6 +25,9 @@ Octal file permissions for exported \fIfacts.json\fR (default: 0640; e.g. 0640, 
 Optional group owner for exported \fIfacts.json\fR (e.g. osquery).
 .TP
 .B --session-bus
-Run on the session bus in non-destructive dry-run mode for testing. All writable paths must be temporary; system paths are rejected.
+Run on the session bus in non-destructive dry-run mode for testing. Every writable path must be beneath the configured dry-run root; system paths are rejected.
+.TP
+.B --dry-run-root \fIPATH\fR
+Private dry-run root owned by the effective UID with exact mode 0700. The default is $XDG_RUNTIME_DIR/secure-profiled for an absolute XDG_RUNTIME_DIR, otherwise /tmp/secure-profiled-<uid>. The root must be a direct child of sticky /tmp, /var/tmp, or /dev/shm, or of an XDG_RUNTIME_DIR owned by the effective UID with exact mode 0700. $HOME is not implicitly trusted. Mutations use openat2() with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS.
 .SH SEE ALSO
 .BR secureprofilectl (1)

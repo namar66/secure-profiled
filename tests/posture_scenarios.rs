@@ -61,6 +61,7 @@ async fn resolved_audit_and_posture_reflect_live_dbus_overrides() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -173,6 +174,7 @@ async fn posture_evaluates_listening_ports_and_weighted_scores() {
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host.clone()),
     };
@@ -234,6 +236,7 @@ async fn posture_marks_profile_port_vulnerable_when_missing_from_live_firewalld(
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -267,6 +270,7 @@ async fn desktop_gaming_bpf_jit_hardening_stays_visible_without_profile_override
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host.clone()),
     };
@@ -382,6 +386,7 @@ async fn posture_marks_manually_opened_firewall_port_vulnerable_when_not_in_prof
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host),
     };
@@ -508,6 +513,7 @@ async fn boot_firmware_cmdline_secure_boot_and_cpu_mitigations_evaluated_in_doct
         state_dir: cfg.state_dir.clone(),
         run_root: cfg.run_root.clone(),
         etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
         dry_run_mode: false,
         ops: Arc::new(host.clone()),
     };

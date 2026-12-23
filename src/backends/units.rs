@@ -1,6 +1,6 @@
 use super::{
-    atomic_write_synced, relabel_if_selinux, AuditItem, AuditStatus, BackendOutcome, DiffItem,
-    SubsystemBackend, SystemPaths,
+    atomic_write_synced_and_root, relabel_if_selinux, AuditItem, AuditStatus, BackendOutcome,
+    DiffItem, SubsystemBackend, SystemPaths,
 };
 use crate::profile::{resolve_installed_units, unit_file_exists, Profile};
 use crate::validation::is_additive_list_directive;
@@ -144,9 +144,10 @@ impl SystemdUnitsBackend {
             set.insert(u.clone());
         }
         let list: Vec<String> = set.into_iter().collect();
-        atomic_write_synced(
+        atomic_write_synced_and_root(
             &Self::dirty_marker_path(paths),
             &serde_json::to_string(&list)?,
+            paths.dry_run_root_opt(),
         )
     }
 
@@ -158,7 +159,11 @@ impl SystemdUnitsBackend {
     }
 
     fn clear_dirty_units(paths: &SystemPaths) {
-        fs::remove_file(Self::dirty_marker_path(paths)).ok();
+        crate::dry_run::remove_file_with_root(
+            paths.dry_run_root_opt(),
+            Self::dirty_marker_path(paths),
+        )
+        .ok();
     }
 
     async fn daemon_reload(paths: &SystemPaths) -> Result<()> {
@@ -425,13 +430,17 @@ impl SubsystemBackend for SystemdUnitsBackend {
             .collect();
 
         let bak_dir = snap_dir.join("units-etc");
-        fs::create_dir_all(&bak_dir)?;
+        crate::dry_run::create_dir_all_with_root(paths.dry_run_root_opt(), &bak_dir)?;
         for unit in &previous_units {
             let src = paths
                 .etc_root
                 .join(format!("systemd/system/{}.d/{}", unit, MANAGED_NAME));
             if src.exists() {
-                fs::copy(&src, bak_dir.join(format!("{}.conf", unit)))?;
+                crate::dry_run::copy_with_root(
+                    paths.dry_run_root_opt(),
+                    &src,
+                    bak_dir.join(format!("{}.conf", unit)),
+                )?;
             }
         }
 
@@ -439,9 +448,10 @@ impl SubsystemBackend for SystemdUnitsBackend {
             previous_units,
             new_units,
         };
-        atomic_write_synced(
+        atomic_write_synced_and_root(
             &snap_dir.join("units-manifest.json"),
             &serde_json::to_string_pretty(&snap)?,
+            paths.dry_run_root_opt(),
         )?;
         Ok(())
     }
@@ -471,7 +481,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
             let already_active = !run_dropin.exists()
                 && fs::read_to_string(&etc_dropin).ok().as_deref() == Some(content.as_str());
             Self::record_dirty_units(paths, std::slice::from_ref(&unit))?;
-            atomic_write_synced(&run_dropin, &content)?;
+            atomic_write_synced_and_root(&run_dropin, &content, paths.dry_run_root_opt())?;
             if !already_active {
                 affected.push(unit);
             }
@@ -495,18 +505,19 @@ impl SubsystemBackend for SystemdUnitsBackend {
             let etc_dropin = paths
                 .etc_root
                 .join(format!("systemd/system/{}.d/{}", unit, MANAGED_NAME));
-            atomic_write_synced(&etc_dropin, content)?;
+            atomic_write_synced_and_root(&etc_dropin, content, paths.dry_run_root_opt())?;
             relabel_if_selinux(paths, &etc_dropin).await;
 
             let run_dropin = paths
                 .run_root
                 .join(format!("systemd/system/{}.d/{}", unit, PENDING_NAME));
             if run_dropin.exists() {
-                fs::remove_file(&run_dropin).with_context(|| {
-                    format!("Failed removing pending drop-in {}", run_dropin.display())
-                })?;
+                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_dropin)
+                    .with_context(|| {
+                        format!("Failed removing pending drop-in {}", run_dropin.display())
+                    })?;
                 if let Some(parent) = run_dropin.parent() {
-                    fs::remove_dir(parent).ok();
+                    crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
             }
         }
@@ -521,11 +532,16 @@ impl SubsystemBackend for SystemdUnitsBackend {
                         .join(format!("systemd/system/{}.d/{}", old_unit, MANAGED_NAME));
                     if old_dropin.exists() {
                         Self::record_dirty_units(paths, std::slice::from_ref(&old_unit))?;
-                        fs::remove_file(&old_dropin).with_context(|| {
+                        crate::dry_run::remove_file_with_root(
+                            paths.dry_run_root_opt(),
+                            &old_dropin,
+                        )
+                        .with_context(|| {
                             format!("Failed removing stale drop-in {}", old_dropin.display())
                         })?;
                         if let Some(parent) = old_dropin.parent() {
-                            fs::remove_dir(parent).ok();
+                            crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent)
+                                .ok();
                         }
                         affected.push(old_unit);
                     }
@@ -555,9 +571,9 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 .run_root
                 .join(format!("systemd/system/{}.d/{}", unit, PENDING_NAME));
             if run_dropin.exists() {
-                fs::remove_file(&run_dropin)?;
+                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_dropin)?;
                 if let Some(parent) = run_dropin.parent() {
-                    fs::remove_dir(parent).ok();
+                    crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
                 units_to_reload.insert(unit.clone());
             }
@@ -566,9 +582,9 @@ impl SubsystemBackend for SystemdUnitsBackend {
                     .etc_root
                     .join(format!("systemd/system/{}.d/{}", unit, MANAGED_NAME));
                 if etc_dropin.exists() {
-                    fs::remove_file(&etc_dropin)?;
+                    crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &etc_dropin)?;
                     if let Some(parent) = etc_dropin.parent() {
-                        fs::remove_dir(parent).ok();
+                        crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                     }
                     units_to_reload.insert(unit.clone());
                 }
@@ -585,7 +601,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 let original = fs::read_to_string(&bak_file)?;
                 let current = fs::read_to_string(&etc_dropin).ok();
                 if current.as_deref() != Some(original.as_str()) {
-                    atomic_write_synced(&etc_dropin, &original)?;
+                    atomic_write_synced_and_root(&etc_dropin, &original, paths.dry_run_root_opt())?;
                     relabel_if_selinux(paths, &etc_dropin).await;
                     units_to_reload.insert(unit.clone());
                 }

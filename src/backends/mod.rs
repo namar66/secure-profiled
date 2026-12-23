@@ -51,6 +51,7 @@ pub struct SystemPaths {
     pub state_dir: PathBuf,
     pub run_root: PathBuf,
     pub etc_root: PathBuf,
+    pub dry_run_root: PathBuf,
     pub dry_run_mode: bool,
     pub ops: Arc<dyn SystemOps>,
 }
@@ -60,26 +61,35 @@ impl SystemPaths {
         state_dir: PathBuf,
         run_root: PathBuf,
         etc_root: PathBuf,
+        dry_run_root: PathBuf,
         dry_run_mode: bool,
     ) -> Self {
         Self {
             state_dir,
             run_root,
             etc_root,
+            dry_run_root,
             dry_run_mode,
             ops: Arc::new(LiveSystemOps),
         }
+    }
+
+    pub fn dry_run_root_opt(&self) -> Option<&Path> {
+        self.dry_run_mode.then_some(self.dry_run_root.as_path())
     }
 
     pub fn validate_dry_run_roots(&self) -> Result<()> {
         if !self.dry_run_mode {
             return Ok(());
         }
-        crate::ensure_dry_run_paths_allowed([
-            ("state_dir", self.state_dir.as_path()),
-            ("run_root", self.run_root.as_path()),
-            ("etc_root", self.etc_root.as_path()),
-        ])
+        crate::ensure_dry_run_paths_allowed(
+            &self.dry_run_root,
+            [
+                ("state_dir", self.state_dir.as_path()),
+                ("run_root", self.run_root.as_path()),
+                ("etc_root", self.etc_root.as_path()),
+            ],
+        )
     }
 }
 
@@ -113,6 +123,32 @@ pub trait SubsystemBackend: Send + Sync {
 
 pub fn atomic_write_synced(target: &Path, content: &str) -> Result<()> {
     atomic_write_synced_with_mode(target, content, None, None)
+}
+
+pub fn atomic_write_synced_and_root(
+    target: &Path,
+    content: &str,
+    dry_run_root: Option<&Path>,
+) -> Result<()> {
+    atomic_write_synced_with_mode_and_root(target, content, None, None, dry_run_root)
+}
+
+pub fn atomic_write_synced_with_mode_and_root(
+    target: &Path,
+    content: &str,
+    mode: Option<u32>,
+    group: Option<&str>,
+    dry_run_root: Option<&Path>,
+) -> Result<()> {
+    if let Some(root) = dry_run_root {
+        return crate::dry_run::DryRunRoot::open(root)?.atomic_write(
+            target,
+            content.as_bytes(),
+            mode,
+            group,
+        );
+    }
+    atomic_write_synced_with_mode(target, content, mode, group)
 }
 
 /// Atomically writes `content` to `target` via a `create_new` (`O_CREAT|O_EXCL`) temp file,

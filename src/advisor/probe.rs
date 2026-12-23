@@ -1,7 +1,6 @@
-use crate::backends::{atomic_write_synced, SystemPaths};
+use crate::backends::{atomic_write_synced_and_root, SystemPaths};
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
-use std::fs;
 use std::time::Duration;
 
 pub(crate) const PROBE_DROPIN_NAME: &str = "90-secure-profiled-probe.conf";
@@ -102,7 +101,11 @@ pub(crate) async fn apply_and_test_probe_set(
     let probe_path = paths
         .run_root
         .join(format!("systemd/system/{}.d/{}", unit, PROBE_DROPIN_NAME));
-    atomic_write_synced(&probe_path, &render_probe_dropin(directives))?;
+    atomic_write_synced_and_root(
+        &probe_path,
+        &render_probe_dropin(directives),
+        paths.dry_run_root_opt(),
+    )?;
     paths.ops.run_systemctl(&["daemon-reload"]).await?;
     paths
         .ops
@@ -124,14 +127,15 @@ pub(crate) async fn cleanup_probe_dropin(paths: &SystemPaths, unit: &str) -> Res
         .join(format!("systemd/system/{}.d/{}", unit, PROBE_DROPIN_NAME));
     let mut errs = Vec::new();
     if probe_path.exists() {
-        if let Err(e) = fs::remove_file(&probe_path) {
+        if let Err(e) = crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &probe_path)
+        {
             errs.push(format!(
                 "Failed removing temporary probe drop-in {}; unit may still run with probe overrides: {}",
                 probe_path.display(),
                 e
             ));
         } else if let Some(parent) = probe_path.parent() {
-            fs::remove_dir(parent).ok();
+            crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
         }
     }
     if let Err(e) = paths.ops.run_systemctl(&["daemon-reload"]).await {
