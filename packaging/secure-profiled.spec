@@ -3,8 +3,8 @@
 %endif
 
 Name:           secure-profiled
-Version:        1.5.0
-Release:        1%{?dist}
+Version:        1.6.0
+Release:        0.3.alpha3%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
