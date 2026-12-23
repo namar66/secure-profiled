@@ -69,6 +69,55 @@ async fn ipv6_disabled_and_locked_bpf_are_handled_cleanly_in_live_mode() {
     );
 }
 
+#[tokio::test]
+async fn oneof_confirm_preserves_compliant_live_value_for_reboot() {
+    let (_tmp, cfg, host) = setup_host_env();
+    host.inner
+        .lock()
+        .unwrap()
+        .proc_sys
+        .insert("kernel.kptr_restrict".to_string(), "2".to_string());
+
+    let name = "oneof-persistence";
+    let raw = r#"
+[meta]
+name = "oneof-persistence"
+rollback_timeout = 30
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = { one_of = [1, 2] }
+"#;
+    fs::write(cfg.etc_profiles_dir.join(format!("{name}.toml")), raw).unwrap();
+
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (profile, toml, sha) = loader.load_resolved(name).unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    assert_eq!(
+        host.inner
+            .lock()
+            .unwrap()
+            .proc_sys
+            .get("kernel.kptr_restrict")
+            .map(String::as_str),
+        Some("2")
+    );
+    let managed = fs::read_to_string(
+        cfg.etc_root
+            .join("sysctl.d/80-secure-profiled-managed.conf"),
+    )
+    .unwrap();
+    assert!(
+        managed.contains("kernel.kptr_restrict = 2\n"),
+        "compliant live value was not preserved for reboot:\n{managed}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // sysctl.d shadow detection (what `systemd-sysctl` would apply after our managed drop-in)
 // ---------------------------------------------------------------------------------------------

@@ -29,11 +29,10 @@ struct Shadow {
 
 impl SysctlBackend {
     /// Renders only kernel-supported keys and preserves already-compliant host values for
-    /// directional (`min` / `max`) rules so reboot persistence never downgrades stronger
-    /// distro defaults or fails on disabled subsystems (such as `ipv6.disable=1`).
-    /// Note: `OneOf` rules deliberately always render `target_string()` (`one_of[0]`) so a
-    /// temporary one-way kernel state (e.g. `unprivileged_bpf_disabled = 1`) is never
-    /// persisted as a permanent boot-time lock.
+    /// directional (`min` / `max`) and `OneOf` rules so reboot persistence never downgrades
+    /// stronger distro defaults or fails on disabled subsystems (such as `ipv6.disable=1`).
+    /// For `OneOf`, an irreversible transition from the default target to the live value is
+    /// not preserved, avoiding accidental boot-time persistence of a temporary kernel lock.
     fn render_effective(profile: &Profile, paths: &SystemPaths) -> String {
         let mut lines = vec![
             format!(
@@ -51,9 +50,15 @@ impl SysctlBackend {
             let Some(live) = paths.ops.read_proc_sys(key) else {
                 continue;
             };
+            let target = rule.target_string();
             let effective_val = match rule {
                 SysctlRule::Min { .. } | SysctlRule::Max { .. } if rule.is_compliant(&live) => live,
-                _ => rule.target_string(),
+                SysctlRule::OneOf { .. }
+                    if rule.is_compliant(&live) && !is_irreversible_sysctl(key, &target, &live) =>
+                {
+                    live
+                }
+                _ => target,
             };
             lines.push(format!("{} = {}", key, effective_val));
         }
