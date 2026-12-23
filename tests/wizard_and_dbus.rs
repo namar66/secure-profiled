@@ -591,6 +591,56 @@ async fn wizard_exact_parent_replacement_does_not_emit_narrowing_warning() {
 }
 
 #[tokio::test]
+async fn wizard_matching_parent_override_is_filtered_with_explicit_note() {
+    use secure_profiled::advisor::build_wizard_profile;
+    use secure_profiled::profile::{Profile, SysctlRule};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let key = "kernel.kexec_load_disabled";
+    fs::write(
+        cfg.etc_profiles_dir.join("lock-parent.toml"),
+        r#"
+[meta]
+name = "lock-parent"
+inherits = "base"
+
+[kernel.sysctl]
+"kernel.kexec_load_disabled" = 1
+"#,
+    )
+    .unwrap();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let spec = override_spec("lock-child", "lock-parent", key, 1);
+    let report = build_wizard_profile(&cfg, &paths, &spec).await.unwrap();
+    assert!(
+        report.notes.iter().any(|note| {
+            note.contains(key) && note.contains("filtered out") && note.contains("exactly matches")
+        }),
+        "missing parent-match filtering note: {:?}",
+        report.notes
+    );
+    let child: Profile = toml::from_str(&report.rendered_profile_toml).unwrap();
+    assert!(!child.kernel.sysctl.contains_key(key));
+    fs::write(
+        cfg.etc_profiles_dir.join("lock-child.toml"),
+        &report.rendered_profile_toml,
+    )
+    .unwrap();
+    let (resolved, _, _) = build_loader(&cfg).load_resolved("lock-child").unwrap();
+    assert!(matches!(
+        resolved.kernel.sysctl.get(key),
+        Some(SysctlRule::ExactInt(1))
+    ));
+}
+
+#[tokio::test]
 async fn dbus_wizard_and_save_custom_profile_enforce_authorization_and_fail_closed() {
     use secure_profiled::advisor::{AdvisorRole, AdvisorStrictness, WizardSpec};
     use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};

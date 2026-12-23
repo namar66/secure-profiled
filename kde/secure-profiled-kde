@@ -16,11 +16,12 @@ if os.path.isdir(_SHARE_KDE_DIR) and _SHARE_KDE_DIR not in sys.path:
     sys.path.insert(0, _SHARE_KDE_DIR)
 
 from helpers import (  # noqa: E402
-    ONE_WAY_SYSCTLS,
     _parse_recommended_sysctl,
     build_derived_profile_toml,
     bus_call,
+    format_one_way_selection,
     format_repair_report,
+    irreversible_sysctl_selections,
     suggest_custom_profile_name,
 )
 from builder_tab import create_profile_builder_mixin  # noqa: E402
@@ -63,11 +64,13 @@ def try_pyqt6() -> bool:
             active_profile: str,
             existing_profiles: list[str],
             signature_policy: str,
+            sysctl_catalog: list[dict[str, Any]],
             mode: str,
         ) -> None:
             super().__init__(parent)
             self.item = item
             self.mode = mode
+            self.sysctl_catalog = sysctl_catalog
             subsystem = item.get("subsystem", "")
             key = item.get("key", "")
             rec = item.get("recommended", "")
@@ -154,13 +157,41 @@ def try_pyqt6() -> bool:
                 exp_lbl.setStyleSheet("color: #1a73e8;")
                 layout.addWidget(exp_lbl)
 
-            if subsystem == "sysctl" and key in ONE_WAY_SYSCTLS:
-                warn_lbl = QLabel(
-                    "Note: this kernel parameter is a one-way lock until reboot."
-                )
-                warn_lbl.setWordWrap(True)
-                warn_lbl.setStyleSheet("color: #c97a00;")
-                layout.addWidget(warn_lbl)
+            if subsystem == "sysctl":
+                self.one_way_label = QLabel("")
+                self.one_way_label.setWordWrap(True)
+                self.one_way_label.setStyleSheet("color: #c97a00; font-weight: bold;")
+                self.one_way_label.setVisible(False)
+                layout.addWidget(self.one_way_label)
+
+                def _update_one_way_warning(_value: int | None = None) -> None:
+                    raw_value = (
+                        str(self.value_widget.value())
+                        if self.mode == "edit" and isinstance(self.value_widget, QSpinBox)
+                        else actual
+                    )
+                    try:
+                        value = int(raw_value)
+                    except ValueError:
+                        selections = []
+                    else:
+                        selections = irreversible_sysctl_selections(
+                            self.sysctl_catalog,
+                            {key: value},
+                        )
+                    lines = [
+                        format_one_way_selection(selection) for selection in selections
+                    ]
+                    self.one_way_label.setText(
+                        "ONE-WAY selection until reboot:\n" + "\n".join(lines)
+                        if lines
+                        else ""
+                    )
+                    self.one_way_label.setVisible(bool(lines))
+
+                if self.mode == "edit" and isinstance(self.value_widget, QSpinBox):
+                    self.value_widget.valueChanged.connect(_update_one_way_warning)
+                _update_one_way_warning()
 
             hint = QLabel(
                 "Changes are saved into a new derived custom profile via D-Bus (Polkit .wizard, or .sign when signing) and can then be applied safely with the rollback watchdog."
@@ -422,12 +453,15 @@ def try_pyqt6() -> bool:
                 self.open_edit_dialog(item, mode="expected")
 
         def open_edit_dialog(self, item: dict[str, Any], mode: str) -> None:
+            if item.get("subsystem") == "sysctl" and not self.sysctl_catalog:
+                self.load_sysctl_catalog()
             dlg = EditPostureDialog(
                 self,
                 item,
                 self.active_profile_name,
                 self.known_profiles,
                 self.signature_policy,
+                self.sysctl_catalog,
                 mode,
             )
             if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -443,6 +477,34 @@ def try_pyqt6() -> bool:
                     "Please enter a rationale explaining why this control is Expected.",
                 )
                 return
+
+            if item.get("subsystem") == "sysctl" and new_val is not None:
+                try:
+                    value = int(new_val)
+                except ValueError:
+                    selections = []
+                else:
+                    selections = irreversible_sysctl_selections(
+                        self.sysctl_catalog,
+                        {str(item.get("key", "")): value},
+                    )
+                if selections:
+                    details = "\n".join(
+                        format_one_way_selection(selection) for selection in selections
+                    )
+                    reply = QMessageBox.question(
+                        self,
+                        "One-Way Sysctl Override",
+                        "The selected override includes a one-way kernel value:\n\n"
+                        f"{details}\n\n"
+                        "Applying this value can prevent lowering it until reboot; "
+                        "a profile rollback does not undo the kernel lock.\n\n"
+                        "Save this profile anyway?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if reply != QMessageBox.StandardButton.Yes:
+                        return
 
             toml_text = build_derived_profile_toml(
                 name=prof_name,

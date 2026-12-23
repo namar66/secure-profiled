@@ -10,6 +10,7 @@ loader = importlib.machinery.SourceFileLoader("secure_profiled_kde", str(KDE_SCR
 spec = importlib.util.spec_from_loader("secure_profiled_kde", loader)
 kde_mod = importlib.util.module_from_spec(spec)
 loader.exec_module(kde_mod)
+helpers_mod = importlib.import_module("helpers")
 
 
 class TestKdeFrontend(unittest.TestCase):
@@ -118,6 +119,64 @@ class TestKdeFrontend(unittest.TestCase):
         self.assertIn("[network.firewall]", t_fw)
         self.assertIn('default_zone = "drop"', t_fw)
         self.assertIn('"firewalld.default_zone" = "Strict public Wi-Fi isolation"', t_fw)
+
+    def test_one_way_warnings_use_selected_choice_irreversible_metadata(self) -> None:
+        catalog = [
+            {
+                "key": "kernel.yama.ptrace_scope",
+                "one_way_lock": True,
+                "choices": [
+                    {"value": "2", "label": "Admin-only attach", "irreversible": False},
+                    {"value": "3", "label": "No attach", "irreversible": True},
+                ],
+            },
+            {
+                "key": "kernel.unprivileged_bpf_disabled",
+                "one_way_lock": True,
+                "choices": [
+                    {"value": "1", "label": "Permanent", "irreversible": True},
+                    {"value": "2", "label": "Temporary", "irreversible": False},
+                ],
+            },
+        ]
+        key = "kernel.yama.ptrace_scope"
+        self.assertEqual(
+            helpers_mod.irreversible_sysctl_selections(catalog, {key: 2}),
+            [],
+        )
+        selected = helpers_mod.irreversible_sysctl_selections(catalog, {key: 3})
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["value"], 3)
+        self.assertIn("requires a reboot", helpers_mod.format_one_way_selection(selected[0]))
+
+        bpf_key = "kernel.unprivileged_bpf_disabled"
+        self.assertEqual(
+            helpers_mod.irreversible_sysctl_selections(catalog, {bpf_key: 2}),
+            [],
+        )
+        self.assertEqual(
+            len(helpers_mod.irreversible_sysctl_selections(catalog, {bpf_key: 1})),
+            1,
+        )
+        self.assertEqual(
+            helpers_mod.irreversible_sysctl_selections(catalog, {"unknown.key": 1}),
+            [],
+        )
+
+    def test_builder_save_confirms_one_way_before_dbus_save(self) -> None:
+        source = (Path(__file__).resolve().parent.parent / "kde" / "builder_tab.py").read_text()
+        save_body = source.split("def on_builder_save", 1)[1].split("return ProfileBuilderMixin", 1)[0]
+        self.assertIn("_confirm_builder_one_way", save_body)
+        self.assertLess(
+            save_body.index("_confirm_builder_one_way"),
+            save_body.index('"SaveCustomProfile"'),
+        )
+
+    def test_posture_editor_uses_catalog_instead_of_static_one_way_keys(self) -> None:
+        source = (Path(__file__).resolve().parent.parent / "kde" / "secure-profiled-kde").read_text()
+        self.assertNotIn("ONE_WAY_SYSCTLS", source)
+        self.assertIn("irreversible_sysctl_selections", source)
+        self.assertIn("self.value_widget.valueChanged.connect(_update_one_way_warning)", source)
 
     def test_format_repair_report_renders_readable_summary_and_findings(self) -> None:
         raw = json.dumps({

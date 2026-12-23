@@ -9,12 +9,38 @@ BUS_NAME = "io.github.namar66.SecureProfile1"
 OBJ_PATH = "/io/github/namar66/SecureProfile1"
 IFACE = "io.github.namar66.SecureProfile1.Manager"
 
-ONE_WAY_SYSCTLS = {
-    "kernel.unprivileged_bpf_disabled",
-    "kernel.kexec_load_disabled",
-    "kernel.modules_disabled",
-    "kernel.yama.ptrace_scope",
-}
+
+def irreversible_sysctl_selections(
+    catalog: list[dict[str, Any]],
+    selected: dict[str, int],
+) -> list[dict[str, Any]]:
+    entries = {str(entry.get("key", "")): entry for entry in catalog}
+    selections = []
+    for key, value in selected.items():
+        entry = entries.get(key)
+        if entry is None:
+            continue
+        for choice in entry.get("choices") or []:
+            if (
+                str(choice.get("value", "")) == str(value)
+                and choice.get("irreversible") is True
+            ):
+                selections.append({
+                    "key": key,
+                    "value": value,
+                    "label": str(choice.get("label", "")),
+                })
+                break
+    return selections
+
+
+def format_one_way_selection(selection: dict[str, Any]) -> str:
+    label = str(selection.get("label", "")).strip()
+    detail = f" — {label}" if label else ""
+    return (
+        f"{selection.get('key', '')}={selection.get('value', '')}{detail}; "
+        "lowering this value requires a reboot."
+    )
 
 
 def bus_call(method: str, *args: str, timeout: int = 10) -> Any:

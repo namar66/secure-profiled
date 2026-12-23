@@ -527,10 +527,26 @@ pub async fn build_wizard_profile(
 
     // Deduplicate sysctl and resolved fields against inherited parent profile
     if let Some(ref parent) = parent_prof {
+        let filtered_overrides: Vec<String> = spec
+            .sysctl_overrides
+            .keys()
+            .filter(|key| {
+                parent.kernel.sysctl.contains_key(*key)
+                    && parent.kernel.sysctl.get(*key) == profile.kernel.sysctl.get(*key)
+            })
+            .cloned()
+            .collect();
         profile
             .kernel
             .sysctl
             .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
+        for key in filtered_overrides {
+            let value = spec.sysctl_overrides[&key];
+            notes.push(format!(
+                "Sysctl override '{key}'={value} was filtered out because it exactly matches the inherited rule from profile '{}'; no duplicate child override was written",
+                spec.inherits
+            ));
+        }
         profile
             .rationale
             .retain(|k, _| !k.contains('.') || profile.kernel.sysctl.contains_key(k));
