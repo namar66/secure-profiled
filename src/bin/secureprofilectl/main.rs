@@ -275,7 +275,7 @@ enum Commands {
         profile: String,
         #[arg(long)]
         timeout: Option<u64>,
-        /// Idempotent orchestrator mode: skip if already active with 0 drift, otherwise apply, run health checks, and confirm immediately
+        /// Idempotent orchestrator mode: skip if already active with 0 drift, otherwise apply, run health checks, and confirm immediately; reboot-pending system-bus changes remain pending with the watchdog armed
         #[arg(long)]
         auto_confirm: bool,
     },
@@ -893,6 +893,7 @@ async fn main() -> Result<()> {
         Connection::system().await?
     };
     let proxy = SecureProfileManagerProxy::new(&conn).await?;
+    let daemon_watchdog_armed = !cli.session_bus;
 
     match cli.command {
         Commands::List => {
@@ -1012,10 +1013,11 @@ async fn main() -> Result<()> {
                     } else {
                         post_state.pending_reboot_reasons.join("; ")
                     };
-                    bail!(
-                        "Refusing --auto-confirm because one-way kernel locks or reboot-pending changes were applied ({}) (tx '{}'). Confirm or roll back manually.",
-                        reasons, tx_id
-                    );
+                    return Err(online_pending_reboot_auto_confirm_error(
+                        &reasons,
+                        &tx_id,
+                        daemon_watchdog_armed,
+                    ));
                 }
                 match proxy.confirm(&tx_id).await {
                     Ok(active) => {
@@ -1531,6 +1533,26 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+fn online_pending_reboot_auto_confirm_error(
+    reasons: &str,
+    tx_id: &str,
+    watchdog_armed: bool,
+) -> anyhow::Error {
+    let watchdog_state = if watchdog_armed {
+        "its rollback watchdog remains armed"
+    } else {
+        "no rollback watchdog is armed in session-bus dry-run mode"
+    };
+    let expiry_guidance = if watchdog_armed {
+        "Otherwise the watchdog attempts rollback when the timer expires."
+    } else {
+        "Explicit confirm or rollback is required."
+    };
+    anyhow::anyhow!(
+        "Refusing --auto-confirm because one-way kernel locks or reboot-pending changes were applied ({reasons}) (tx '{tx_id}'). Transaction '{tx_id}' remains pending and {watchdog_state}; this guard does not issue an immediate rollback. Run 'secureprofilectl confirm --transaction {tx_id}' to persist or 'secureprofilectl rollback --transaction {tx_id}' for an explicit immediate rollback. {expiry_guidance} One-way kernel locks can remain until reboot even after rollback."
+    )
+}
+
 pub(crate) fn is_dbus_unreachable_error(err: &zbus::Error) -> bool {
     if matches!(err, zbus::Error::InputOutput(_)) {
         return true;
@@ -1540,4 +1562,42 @@ pub(crate) fn is_dbus_unreachable_error(err: &zbus::Error) -> bool {
         || msg.contains("NameHasNoOwner")
         || msg.contains("NoServer")
         || msg.contains("Connection refused")
+}
+
+#[cfg(test)]
+mod auto_confirm_tests {
+    use super::online_pending_reboot_auto_confirm_error;
+
+    #[test]
+    fn pending_reboot_message_distinguishes_watchdog_from_immediate_rollback() {
+        let tx_id = "2f4b4f38-94f0-4f6f-9f35-f52f4f6f35f0";
+        let message = online_pending_reboot_auto_confirm_error(
+            "kernel.kexec_load_disabled: transition 0 -> 1",
+            tx_id,
+            true,
+        )
+        .to_string();
+        assert!(message.contains("kernel.kexec_load_disabled: transition 0 -> 1"));
+        assert!(message.contains("remains pending"));
+        assert!(message.contains("rollback watchdog remains armed"));
+        assert!(message.contains("does not issue an immediate rollback"));
+        assert!(message.contains(&format!("secureprofilectl confirm --transaction {tx_id}")));
+        assert!(message.contains(&format!("secureprofilectl rollback --transaction {tx_id}")));
+        assert!(message.contains("watchdog attempts rollback when the timer expires"));
+        assert!(
+            message.contains("One-way kernel locks can remain until reboot even after rollback")
+        );
+    }
+
+    #[test]
+    fn session_bus_message_does_not_claim_a_watchdog_is_armed() {
+        let tx_id = "2f4b4f38-94f0-4f6f-9f35-f52f4f6f35f0";
+        let message =
+            online_pending_reboot_auto_confirm_error("pending reboot", tx_id, false).to_string();
+        assert!(message.contains("no rollback watchdog is armed in session-bus dry-run mode"));
+        assert!(!message.contains("watchdog remains armed"));
+        assert!(!message.contains("watchdog attempts rollback"));
+        assert!(message.contains("Explicit confirm or rollback is required"));
+        assert!(message.contains(&format!("secureprofilectl rollback --transaction {tx_id}")));
+    }
 }
