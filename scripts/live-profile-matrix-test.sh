@@ -24,6 +24,9 @@ Options:
   --restore <profile> Profile to restore after testing (default: previously active profile or desktop-gaming)
   --yes               Skip interactive confirmation prompt
   -h, --help          Show this help message
+
+Environment:
+  CUPS_QUIET_SECONDS  Delay after CUPS reset before apply (default: 2; use 0 in hermetic tests)
 EOF
 }
 
@@ -70,12 +73,83 @@ run_logged() {
     return "${rc}"
 }
 
+CUPS_QUIET_SECONDS="${CUPS_QUIET_SECONDS:-2}"
+CUPS_QUIET_ACTIVE=0
+CUPS_SOCKET_WAS_ACTIVE=0
+CUPS_PATH_WAS_ACTIVE=0
+
+cups_unit_exists() {
+    systemctl cat "$1" >/dev/null 2>&1
+}
+
+cups_unit_is_active() {
+    [[ "$(systemctl is-active "$1" 2>/dev/null || true)" == "active" ]]
+}
+
+begin_cups_quiet_window() {
+    if [[ "${CUPS_QUIET_ACTIVE}" -ne 0 ]]; then
+        return 0
+    fi
+
+    local unit
+    local -a stop_units=()
+    local -a reset_units=()
+    CUPS_SOCKET_WAS_ACTIVE=0
+    CUPS_PATH_WAS_ACTIVE=0
+
+    for unit in cups.socket cups.path cups.service; do
+        if ! cups_unit_exists "${unit}"; then
+            continue
+        fi
+        reset_units+=("${unit}")
+        if [[ "${unit}" != "cups.service" ]] && cups_unit_is_active "${unit}"; then
+            stop_units+=("${unit}")
+            case "${unit}" in
+                cups.socket) CUPS_SOCKET_WAS_ACTIVE=1 ;;
+                cups.path) CUPS_PATH_WAS_ACTIVE=1 ;;
+            esac
+        fi
+    done
+
+    if [[ "${#reset_units[@]}" -eq 0 ]]; then
+        return 0
+    fi
+
+    CUPS_QUIET_ACTIVE=1
+    if [[ "${#stop_units[@]}" -gt 0 ]]; then
+        log_line "Quiescing CUPS activation during profile mutation"
+        run_logged "stop CUPS activation units" systemctl stop "${stop_units[@]}" || true
+    fi
+    run_logged "reset CUPS start limits" systemctl reset-failed "${reset_units[@]}" || true
+    sleep "${CUPS_QUIET_SECONDS}"
+}
+
+end_cups_quiet_window() {
+    if [[ "${CUPS_QUIET_ACTIVE}" -eq 0 ]]; then
+        return 0
+    fi
+
+    if [[ "${CUPS_SOCKET_WAS_ACTIVE}" -eq 1 ]] && cups_unit_exists cups.socket; then
+        run_logged "restore cups.socket" systemctl start cups.socket || true
+    fi
+    if [[ "${CUPS_PATH_WAS_ACTIVE}" -eq 1 ]] && cups_unit_exists cups.path; then
+        run_logged "restore cups.path" systemctl start cups.path || true
+    fi
+
+    CUPS_QUIET_ACTIVE=0
+    CUPS_SOCKET_WAS_ACTIVE=0
+    CUPS_PATH_WAS_ACTIVE=0
+    return 0
+}
+
 if [[ "${AUTO_YES}" -ne 1 ]]; then
     cat << 'WARN'
 WARNING: This test will cycle through all profiles on this live host (including
 `server-hardened`, `cis-server-l1`, and `cis-server-l2`). Those profiles engage
 one-way kernel sysctl locks (`kexec_load_disabled=1`, `unprivileged_bpf_disabled=1`)
-which persist until you reboot the machine.
+which persist until you reboot the machine. Active cups.socket/cups.path units are briefly
+stopped around each apply/confirm and restored afterwards, so printing may be paused during
+those windows.
 WARN
     read -r -p "Continue? [y/N] " reply
     if [[ ! "${reply}" =~ ^[Yy]$ ]]; then
@@ -107,6 +181,7 @@ log_line "Discovered profiles (${#PROFILES[@]}): ${PROFILES[*]}"
 PASS_COUNT=0
 FAIL_COUNT=0
 declare -a SUMMARY_ROWS=()
+trap end_cups_quiet_window EXIT
 
 for prof in "${PROFILES[@]}"; do
     log_line ""
@@ -122,17 +197,21 @@ for prof in "${PROFILES[@]}"; do
 
     run_logged "diff ${prof}" secureprofilectl diff "${prof}" || true
 
+    begin_cups_quiet_window
     if ! run_logged "apply ${prof}" secureprofilectl apply "${prof}" --timeout 60; then
+        end_cups_quiet_window
         FAIL_COUNT=$((FAIL_COUNT + 1))
         SUMMARY_ROWS+=("${prof} | APPLY_FAILED | - | -")
         continue
     fi
 
     if ! run_logged "confirm ${prof}" secureprofilectl confirm; then
+        end_cups_quiet_window
         FAIL_COUNT=$((FAIL_COUNT + 1))
         SUMMARY_ROWS+=("${prof} | CONFIRM_FAILED | - | -")
         continue
     fi
+    end_cups_quiet_window
 
     AUDIT_OUT="$(secureprofilectl audit 2>&1)" && AUDIT_RC=0 || AUDIT_RC=$?
     printf '%s\n' "${AUDIT_OUT}" | tee -a "${LOG_FILE}"
@@ -162,8 +241,10 @@ log_line ""
 log_line "========================================================================"
 log_line "RESTORING PROFILE: ${RESTORE_PROFILE}"
 log_line "========================================================================"
+begin_cups_quiet_window
 run_logged "apply restore ${RESTORE_PROFILE}" secureprofilectl apply "${RESTORE_PROFILE}" --timeout 60
 run_logged "confirm restore ${RESTORE_PROFILE}" secureprofilectl confirm
+end_cups_quiet_window
 run_logged "final status" secureprofilectl status
 run_logged "final posture" secureprofilectl posture --color never
 log_line ""
