@@ -32,7 +32,7 @@ Validate profile inheritance, overrides, schema, and security allowlists offline
 Preview changes required to transition the host to \fIPROFILE\fR.
 .TP
 .B apply \fIPROFILE\fR [\fB--timeout\fR \fISECONDS\fR] [\fB--auto-confirm\fR]
-Apply \fIPROFILE\fR to the live runtime state and arm a transient \fBsystemd\fR dead-man-switch rollback timer (with \fB--auto-confirm\fR, skip if already compliant or immediately persist to \fI/etc\fR once health checks pass).
+Apply \fIPROFILE\fR to the live runtime state and arm a transient \fBsystemd\fR dead-man-switch rollback timer (with \fB--auto-confirm\fR, skip if already compliant or immediately persist to \fI/etc\fR once health checks pass). In online system-bus mode, \fB--auto-confirm\fR with \fBpending_reboot\fR or \fBpending_reboot_reasons\fR leaves the transaction pending and the watchdog armed; this guard does not issue an immediate rollback. Use \fBsecureprofilectl confirm --transaction \fITX\fR to persist or \fBsecureprofilectl rollback --transaction \fITX\fR for an explicit immediate rollback; otherwise the watchdog attempts rollback at expiry. Status-check, status-parse, and confirm failures instead trigger an immediate rollback attempt. One-way kernel locks can remain until reboot even after rollback. Session-bus dry-run has no rollback watchdog, so explicit confirm or rollback is required.
 .TP
 .B confirm \fR[\fB--transaction\fR \fIUUID\fR]
 Persist the pending runtime profile permanently into \fI/etc\fR and disarm the rollback timer.

@@ -24,6 +24,7 @@ This document defines architecture invariants, security requirements, and intent
 
 ### Transaction, Rollback & Watchdog Integrity
 - Keep the two-phase model (`apply` runtime → `confirm` persist to `/etc` or dead-man-switch rollback).
+- Online system-bus `--auto-confirm` with `pending_reboot` must leave the transaction pending and the watchdog armed rather than issuing an immediate rollback; status-check, status-parse, and confirm failures must attempt an immediate rollback. Session-bus dry-run has no watchdog and must not claim otherwise. Documentation and errors must distinguish these paths and note that one-way kernel locks can survive rollback until reboot.
 - In `src/transaction.rs`, `revert_after_concurrent_rollback_unlocked()` must propagate `save_state()` failures and preserve snapshots instead of ignoring errors before pruning.
 - `resolve_ctl_binary()` must fail closed and refuse `apply` if no root-owned, non-writable `secureprofilectl` helper is found.
 - Directory `fsync()` errors in `atomic_write_synced_with_mode()` must be propagated so `confirm` cannot disarm the rollback watchdog without confirmed durability.
