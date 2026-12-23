@@ -65,6 +65,8 @@ jobs:
           python3 -m py_compile kde/secure-profiled-kde kde/builder_tab.py kde/helpers.py
           python3 tests/test_kde_frontend.py
           node tests/test_cockpit_frontend.js
+      - name: Test live matrix CUPS handling with fake system binaries
+        run: python3 tests/test_live_matrix_cups.py
 
   supply-chain:
     name: Dependency Audit & Deny
