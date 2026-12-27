@@ -88,6 +88,10 @@ secureprofilectl --session-bus \
 
 ## Building, Meson Options & Installation (Fedora / RHEL / AlmaLinux)
 
+### Rust Toolchain
+
+Rust 1.89 or newer is required by `zbus 6.9`. Debian 14 (forky) and current AlmaLinux/RHEL 10 AppStream repositories provide newer suitable toolchains. Older RHEL/AlmaLinux 10 minor repositories must be updated to a current AppStream toolchain, or Rust 1.89+ must be installed through `rustup`.
+
 ### Compile-Time Meson Options (`meson_options.txt`)
 
 | Option | Default | Description |

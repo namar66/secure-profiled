@@ -6,7 +6,7 @@ This document defines architecture invariants, security requirements, and intent
 
 ### Compiler & Supply Chain
 - Keep `unsafe_code = "forbid"`, `unused_must_use = "deny"`, and `let_underscore_must_use = "deny"` in `Cargo.toml`.
-- Build and test with the `stable` Rust toolchain (not `nightly`).
+- Build and test with Rust 1.89 or newer on the `stable` toolchain (not `nightly`).
 - Keep `Cargo.lock` committed and use `--locked` in CI, Meson, and RPM packaging.
 - Do not add new runtime dependencies without a clear security and maintenance justification.
 

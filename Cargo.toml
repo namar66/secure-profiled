@@ -2,6 +2,7 @@
 name = "secure-profiled"
 version = "1.6.0-alpha4"
 edition = "2021"
+rust-version = "1.89"
 description = "Declarative security profile orchestrator for systemd-based Linux systems"
 license = "GPL-3.0-or-later"
 
@@ -40,7 +41,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
-zbus = { version = "6.0", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = { version = "6.9.0", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [profile.release]
 opt-level = 3
