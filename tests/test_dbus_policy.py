@@ -1,0 +1,89 @@
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+POLICY_PATH = ROOT / "dbus" / "io.github.namar66.SecureProfile1.conf"
+SERVICE = "io.github.namar66.SecureProfile1"
+MANAGER = "io.github.namar66.SecureProfile1.Manager"
+INTROSPECTABLE = "org.freedesktop.DBus.Introspectable"
+PEER = "org.freedesktop.DBus.Peer"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+OTHER_SERVICE = "org.example.OtherService"
+
+
+def send_rules(policy):
+    return [
+        element
+        for element in policy.iter()
+        if element.tag in {"allow", "deny"}
+        and any(name.startswith("send_") for name in element.attrib)
+    ]
+
+
+def matches(rule, destination, interface):
+    expected_destination = rule.get("send_destination")
+    expected_interface = rule.get("send_interface")
+    return (expected_destination is None or expected_destination == destination) and (
+        expected_interface is None or expected_interface == interface
+    )
+
+
+def decision(policy, destination, interface):
+    result = "deny"
+    for rule in send_rules(policy):
+        if matches(rule, destination, interface):
+            result = rule.tag
+    return result
+
+
+class DBusPolicyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tree = ET.parse(POLICY_PATH)
+        cls.root_policy = cls.tree.getroot().find("./policy[@user='root']")
+        cls.default_policy = cls.tree.getroot().find("./policy[@context='default']")
+        assert cls.root_policy is not None
+        assert cls.default_policy is not None
+
+    def test_every_send_rule_is_scoped_to_secure_profiled(self):
+        for policy in (self.root_policy, self.default_policy):
+            for rule in send_rules(policy):
+                with self.subTest(rule=ET.tostring(rule, encoding="unicode")):
+                    self.assertEqual(rule.get("send_destination"), SERVICE)
+                    self.assertLessEqual(
+                        set(rule.attrib), {"send_destination", "send_interface"}
+                    )
+                    self.assertFalse(matches(rule, OTHER_SERVICE, MANAGER))
+
+    def test_default_allow_list_is_explicit(self):
+        allowed = [rule for rule in send_rules(self.default_policy) if rule.tag == "allow"]
+        self.assertEqual(
+            {rule.get("send_interface") for rule in allowed},
+            {MANAGER, INTROSPECTABLE, PEER},
+        )
+        for rule in allowed:
+            self.assertEqual(rule.get("send_destination"), SERVICE)
+
+    def test_default_decisions_for_secure_profiled(self):
+        for interface in (MANAGER, INTROSPECTABLE, PEER):
+            with self.subTest(interface=interface):
+                self.assertEqual(decision(self.default_policy, SERVICE, interface), "allow")
+        self.assertEqual(decision(self.default_policy, SERVICE, PROPERTIES), "deny")
+        self.assertEqual(decision(self.default_policy, SERVICE, "org.example.Unknown"), "deny")
+
+    def test_other_service_is_not_affected(self):
+        for policy in (self.root_policy, self.default_policy):
+            for interface in (MANAGER, INTROSPECTABLE, PEER, PROPERTIES):
+                with self.subTest(interface=interface):
+                    self.assertEqual(decision(policy, OTHER_SERVICE, interface), "deny")
+
+    def test_properties_remain_root_only_for_secure_profiled(self):
+        self.assertEqual(decision(self.root_policy, SERVICE, PROPERTIES), "allow")
+        self.assertEqual(decision(self.root_policy, OTHER_SERVICE, PROPERTIES), "deny")
+        self.assertEqual(decision(self.default_policy, SERVICE, PROPERTIES), "deny")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
