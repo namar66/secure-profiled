@@ -65,15 +65,17 @@ secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 
 `--session-bus` is a non-destructive mode, but every writable path must still be explicitly confined. Set `--dry-run-root` and place `--etc-root`, `--run-root`, `--state-dir`, `--etc-profiles-dir`, `--signatures-dir`, `--trusted-keys-dir`, and all command output paths beneath that same root. Read-only vendor profile and trust-anchor directories may remain in their system locations.
 
-The default root is `$XDG_RUNTIME_DIR/secure-profiled` when `XDG_RUNTIME_DIR` is absolute, otherwise `/tmp/secure-profiled-<uid>`. The root must be a direct child of an approved parent:
+The default root is `$XDG_RUNTIME_DIR/secure-profiled` only when `XDG_RUNTIME_DIR` is absolute, has no symlinked ancestors, is owned by the effective UID, and has exact mode `0700`. If any of these checks fails, including when the path is missing, the default falls back to `/tmp/secure-profiled-<uid>`. An explicitly supplied `--dry-run-root` is never replaced by the fallback and is rejected when invalid.
+
+The root must be a direct child of an approved parent:
 
 - `/tmp`, `/var/tmp`, or `/dev/shm` with the sticky bit set; or
-- `$XDG_RUNTIME_DIR`, owned by the effective UID with exact mode `0700`.
+- the validated `$XDG_RUNTIME_DIR` described above.
 
 The dry-run root itself must be owned by the effective UID and have exact mode `0700`; an existing root with different ownership or permissions is rejected rather than silently changed. `$HOME` is not used to select or approve a root. Dry-run mutations use descriptor-relative Linux `openat2()` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, and support-bundle staging also stays beneath the configured root. Live mode retains its existing system-path behavior.
 
 ```bash
-root="${XDG_RUNTIME_DIR:-/tmp}/secure-profiled-${UID}"
+root="/tmp/secure-profiled-${UID}"
 secureprofilectl --session-bus \
   --dry-run-root "$root" \
   --etc-root "$root/etc" \
