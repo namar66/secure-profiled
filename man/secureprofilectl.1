@@ -50,7 +50,7 @@ Display active profile state, pending transactions, recovery flags, and reboot r
 Display recovery status and details/reason of the most recent transaction or rollback.
 .TP
 .B repair \fR[\fB--fix-safe\fR] [\fB--rebuild-state\fR] [\fB--rebuild-firewalld-manifest\fR] [\fB--exit-recovery\fR] [\fB--force\fR] [\fB--json\fR]
-Diagnose state, audit journal, signatures, and firewalld manifest consistency, and perform explicit safe recovery operations.
+Diagnose state, audit journal, signatures, and firewalld manifest consistency, and perform explicit safe recovery operations. For a pending RecoveryRequired transaction, --exit-recovery must be the sole mutating option and clears pending/recovery state only after verified live audit and successful watchdog cleanup. Without a previously active profile, explicit rollback is required.
 .TP
 .B history \fR[\fB--since\fR \fIDURATION\fR] [\fB--json\fR]
 Display structured audit log entries (timestamp, Unix UID, username, source, action, profile, outcome).

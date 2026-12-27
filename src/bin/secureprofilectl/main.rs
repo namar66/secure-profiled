@@ -202,7 +202,7 @@ enum Commands {
         /// Reconstruct firewalld-owned.json manifest from active profile and live firewalld zone
         #[arg(long)]
         rebuild_firewalld_manifest: bool,
-        /// Clear recovery_required flag after verifying profile signatures and live audit compliance
+        /// Clear recovery state after verified audit and watchdog cleanup; RecoveryRequired pending transactions require this as the sole mutating repair option
         #[arg(long)]
         exit_recovery: bool,
         /// Allow --rebuild-state to overwrite an already valid state.json

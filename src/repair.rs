@@ -6,7 +6,7 @@ use crate::backends::{
 };
 use crate::profile::{Profile, ProfileLoader};
 use crate::signing::SignaturePolicy;
-use crate::transaction::{ActiveState, TransactionManager};
+use crate::transaction::{ActiveState, TransactionManager, TransactionPhase};
 use crate::{build_loader, AppConfig};
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
@@ -451,11 +451,27 @@ pub async fn run_repair(
     if opts.has_mutations() {
         if let Ok(ref st) = initial_state_res {
             if let Some(ref pending) = st.pending_transaction {
-                bail!(
-                    "Refusing mutating repair while transaction '{}' (target '{}') is active; run 'secureprofilectl confirm' or 'secureprofilectl rollback' first",
-                    pending.transaction_id,
-                    pending.target_profile
-                );
+                let recovery_exit_only = opts.exit_recovery
+                    && !opts.fix_safe
+                    && !opts.rebuild_state
+                    && !opts.rebuild_firewalld_manifest
+                    && !opts.force
+                    && st.recovery_required
+                    && pending.phase == TransactionPhase::RecoveryRequired;
+                if !recovery_exit_only {
+                    if pending.phase == TransactionPhase::RecoveryRequired {
+                        bail!(
+                            "Refusing mutating repair while transaction '{}' (target '{}') is RecoveryRequired; run 'secureprofilectl rollback' first, or use only '--exit-recovery'",
+                            pending.transaction_id,
+                            pending.target_profile
+                        );
+                    }
+                    bail!(
+                        "Refusing mutating repair while transaction '{}' (target '{}') is active; run 'secureprofilectl confirm' or 'secureprofilectl rollback' first",
+                        pending.transaction_id,
+                        pending.target_profile
+                    );
+                }
             }
         } else if !all_watchdogs.is_empty() {
             bail!(
@@ -860,7 +876,7 @@ pub async fn run_repair(
         ));
     }
 
-    // 4. `--exit-recovery`: clear recovery_required ONLY when profile, signatures, and live audit pass
+    // 4. `--exit-recovery`: clear recovery state ONLY when profile, signatures, and live audit pass
     if opts.exit_recovery {
         let mut state = tx_mgr
             .load_state()
@@ -868,7 +884,23 @@ pub async fn run_repair(
         if !state.recovery_required {
             actions_taken.push("recovery_required was already false".to_string());
         } else {
+            let pending_tx_id = state
+                .pending_transaction
+                .as_ref()
+                .map(|pending| pending.transaction_id.clone());
+            if state
+                .pending_transaction
+                .as_ref()
+                .is_some_and(|pending| pending.phase != TransactionPhase::RecoveryRequired)
+            {
+                bail!("Refusing to exit recovery with a transaction that is not RecoveryRequired");
+            }
             let Some(active_name) = state.active_profile.clone() else {
+                if let Some(tx_id) = pending_tx_id.as_deref() {
+                    bail!(
+                        "Cannot exit recovery for transaction '{tx_id}' because no previously active profile exists; run 'secureprofilectl rollback --transaction {tx_id}' and resolve any rollback errors manually"
+                    );
+                }
                 bail!("Cannot exit recovery: no active profile configured");
             };
             let (profile, _, _) = loader.load_resolved(&active_name).with_context(|| {
@@ -897,6 +929,15 @@ pub async fn run_repair(
                 )
             };
 
+            if let Some(tx_id) = pending_tx_id.as_deref() {
+                tx_mgr
+                    .cleanup_recovery_watchdog(tx_id)
+                    .await
+                    .with_context(|| {
+                        format!("Cannot exit recovery: watchdog cleanup failed for '{tx_id}'")
+                    })?;
+            }
+            state.pending_transaction = None;
             state.recovery_required = false;
             state.recovery_reason = None;
             atomic_write_synced_and_root(
@@ -904,20 +945,24 @@ pub async fn run_repair(
                 &serde_json::to_string_pretty(&state)?,
                 paths.dry_run_root_opt(),
             )?;
+            let pending_note = pending_tx_id
+                .as_deref()
+                .map(|tx_id| format!(" and pending transaction '{tx_id}'"))
+                .unwrap_or_default();
             tx_mgr.audit_logger().append(
                 &actor,
                 "repair_exit_recovery",
                 &active_name,
-                None,
+                pending_tx_id.as_deref(),
                 "success",
                 Some(format!(
-                    "Cleared recovery_required after passing profile signature and live audit checks{}",
-                    unsupported_note
+                    "Cleared recovery_required{} after passing profile signature and live audit checks{}",
+                    pending_note, unsupported_note
                 )),
             );
             actions_taken.push(format!(
-                "Cleared recovery_required for verified profile '{}'{}",
-                active_name, unsupported_note
+                "Cleared recovery_required{} for verified profile '{}'{}",
+                pending_note, active_name, unsupported_note
             ));
         }
     }
