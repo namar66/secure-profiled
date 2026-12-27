@@ -1225,24 +1225,16 @@ async fn run_doctor(cfg: &AppConfig, offline: bool, as_json: bool) -> Result<()>
     Ok(())
 }
 
-async fn query_daemon_active_profile(
-    session_bus: bool,
-) -> std::result::Result<Option<String>, String> {
+async fn query_daemon_active_profile(session_bus: bool) -> Result<Option<String>> {
     let conn = if session_bus {
         Connection::session().await
     } else {
         Connection::system().await
-    }
-    .map_err(|e| e.to_string())?;
+    }?;
 
-    let proxy = SecureProfileManagerProxy::new(&conn)
-        .await
-        .map_err(|e| e.to_string())?;
-    let raw = proxy
-        .get_status_interactive()
-        .await
-        .map_err(|e| e.to_string())?;
-    let state: ActiveState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let proxy = SecureProfileManagerProxy::new(&conn).await?;
+    let raw = proxy.get_status_interactive().await?;
+    let state: ActiveState = serde_json::from_str(&raw)?;
     Ok(state.active_profile)
 }
 
@@ -1259,6 +1251,7 @@ async fn run_posture(
     } else {
         match query_daemon_active_profile(cfg.dry_run_mode).await {
             Ok(name) => name,
+            Err(err) if !is_anyhow_dbus_unreachable_error(&err) => return Err(err),
             Err(err) => {
                 let mgr = build_tx_manager(cfg);
                 match mgr.load_state() {
@@ -1554,14 +1547,31 @@ fn online_pending_reboot_auto_confirm_error(
 }
 
 pub(crate) fn is_dbus_unreachable_error(err: &zbus::Error) -> bool {
-    if matches!(err, zbus::Error::InputOutput(_)) {
-        return true;
+    match err {
+        zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _) => true,
+        zbus::Error::FDO(source) => matches!(
+            source.as_ref(),
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::NoServer(_)
+                | zbus::fdo::Error::NoNetwork(_)
+                | zbus::fdo::Error::Disconnected(_)
+        ),
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                | "org.freedesktop.DBus.Error.NoServer"
+                | "org.freedesktop.DBus.Error.NoNetwork"
+                | "org.freedesktop.DBus.Error.Disconnected"
+        ),
+        _ => false,
     }
-    let msg = err.to_string();
-    msg.contains("ServiceUnknown")
-        || msg.contains("NameHasNoOwner")
-        || msg.contains("NoServer")
-        || msg.contains("Connection refused")
+}
+
+fn is_anyhow_dbus_unreachable_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<zbus::Error>()
+        .is_some_and(is_dbus_unreachable_error)
 }
 
 #[cfg(test)]
@@ -1599,5 +1609,63 @@ mod auto_confirm_tests {
         assert!(!message.contains("watchdog attempts rollback"));
         assert!(message.contains("Explicit confirm or rollback is required"));
         assert!(message.contains(&format!("secureprofilectl rollback --transaction {tx_id}")));
+    }
+}
+
+#[cfg(test)]
+mod posture_error_tests {
+    use super::is_anyhow_dbus_unreachable_error;
+    use std::sync::Arc;
+
+    #[test]
+    fn io_error_is_unreachable_and_preserves_its_type() {
+        let err = anyhow::Error::new(zbus::Error::InputOutput(Arc::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ))));
+
+        assert!(is_anyhow_dbus_unreachable_error(&err));
+        assert!(err.downcast_ref::<zbus::Error>().is_some());
+    }
+
+    #[test]
+    fn service_unknown_is_unreachable() {
+        let err = anyhow::Error::new(zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+            "io.github.namar66.SecureProfile1".to_string(),
+        )));
+
+        assert!(is_anyhow_dbus_unreachable_error(&err));
+    }
+
+    #[test]
+    fn disconnected_is_unreachable() {
+        let err = anyhow::Error::new(zbus::Error::from(zbus::fdo::Error::Disconnected(
+            "bus disconnected".to_string(),
+        )));
+
+        assert!(is_anyhow_dbus_unreachable_error(&err));
+    }
+
+    #[test]
+    fn access_denied_is_not_unreachable_and_preserves_its_type() {
+        let err = anyhow::Error::new(zbus::Error::from(zbus::fdo::Error::AccessDenied(
+            "Connection refused by polkit".to_string(),
+        )));
+
+        assert!(!is_anyhow_dbus_unreachable_error(&err));
+        assert!(matches!(
+            err.downcast_ref::<zbus::Error>(),
+            Some(zbus::Error::FDO(source))
+                if matches!(source.as_ref(), zbus::fdo::Error::AccessDenied(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_status_json_is_not_unreachable_and_preserves_its_type() {
+        let json_err = serde_json::from_str::<serde_json::Value>("not JSON").unwrap_err();
+        let err = anyhow::Error::new(json_err);
+
+        assert!(!is_anyhow_dbus_unreachable_error(&err));
+        assert!(err.downcast_ref::<serde_json::Error>().is_some());
     }
 }
