@@ -32,6 +32,7 @@ pub(crate) struct FakeHostState {
 
     /// Simulated firewalld zones -> enabled services (runtime and permanent).
     pub(crate) fw_default_zone: String,
+    pub(crate) fw_permanent_default_zone: String,
     pub(crate) fw_runtime_zones: BTreeMap<String, BTreeSet<String>>,
     pub(crate) fw_permanent_zones: BTreeMap<String, BTreeSet<String>>,
     /// Simulated default route and DNS resolution behavior for post-apply health checks.
@@ -84,6 +85,7 @@ impl FakeHost {
     fn fedora_workstation() -> Self {
         let mut st = FakeHostState {
             fw_default_zone: "FedoraWorkstation".to_string(),
+            fw_permanent_default_zone: "FedoraWorkstation".to_string(),
             has_default_route: true,
             secure_boot: Some(true),
             ..Default::default()
@@ -427,6 +429,7 @@ impl SystemOps for FakeHost {
             bail!("Unknown zone {}", zone);
         }
         st.fw_default_zone = zone.to_string();
+        st.fw_permanent_default_zone = zone.to_string();
         st.fw_events.push(format!("set_default_zone:{}", zone));
         Ok(())
     }

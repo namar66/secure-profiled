@@ -8,6 +8,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+fn reload_firewalld(host: &FakeHost) {
+    let mut state = host.inner.lock().unwrap();
+    state.fw_default_zone = state.fw_permanent_default_zone.clone();
+    state.fw_runtime_zones = state.fw_permanent_zones.clone();
+}
+
 #[tokio::test]
 async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh() {
     let (_tmp, cfg, host) = setup_host_env();
@@ -23,6 +29,7 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
     mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
 
     assert_eq!(host.inner.lock().unwrap().fw_default_zone, "home");
+    assert_eq!(host.inner.lock().unwrap().fw_permanent_default_zone, "home");
     assert!(host.inner.lock().unwrap().fw_permanent_zones["home"].contains("steam-streaming"));
 
     // 2. Switch to server-hardened (zone = drop, open_services = ["ssh"]) and confirm:
@@ -34,11 +41,20 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
         .begin_apply(&server, &s_toml, s_sha, Some(60))
         .await
         .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "home");
+        assert_eq!(st.fw_permanent_default_zone, "home");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(!st.fw_events.iter().any(|e| e == "set_default_zone:drop"));
+        assert!(st.fw_permanent_zones["home"].contains("steam-streaming"));
+    }
     mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
 
     {
         let st = host.inner.lock().unwrap();
         assert_eq!(st.fw_default_zone, "drop");
+        assert_eq!(st.fw_permanent_default_zone, "drop");
         assert!(st.fw_permanent_zones["drop"].contains("ssh"));
         assert!(
             !st.fw_permanent_zones["home"].contains("steam-streaming"),
@@ -59,6 +75,18 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
             "ssh must be enabled in 'drop' before switching default_zone (events: {:?})",
             st.fw_events
         );
+        let permanent_add_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e == "add_perm:drop:ssh")
+            .expect("ssh persisted in drop");
+        let stale_remove_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e == "remove_perm:home:steam-streaming")
+            .expect("stale permanent service removed");
+        assert!(permanent_add_idx < switch_idx);
+        assert!(switch_idx < stale_remove_idx);
     }
 
     // 3. Failure safety: if adding a required service fails when switching back, default_zone
@@ -74,6 +102,7 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
         "drop",
         "failed add_service must abort before switching default_zone"
     );
+    assert_eq!(host.inner.lock().unwrap().fw_permanent_default_zone, "drop");
 }
 
 #[tokio::test]
@@ -86,6 +115,16 @@ async fn anti_lockout_preserves_active_ssh_and_cockpit_across_zone_switches() {
         st.has_remote_ssh_session = true;
         st.listening_ports.insert(22);
         st.listening_ports.insert(9090);
+        for service in ["ssh", "cockpit"] {
+            st.fw_runtime_zones
+                .get_mut("FedoraWorkstation")
+                .unwrap()
+                .insert(service.to_string());
+            st.fw_permanent_zones
+                .get_mut("FedoraWorkstation")
+                .unwrap()
+                .insert(service.to_string());
+        }
     }
 
     // Profile switches to strict `drop` zone without listing `ssh` or `cockpit` in `open_services`.
@@ -119,32 +158,30 @@ open_services = []
         .unwrap();
     {
         let st = host.inner.lock().unwrap();
-        assert_eq!(st.fw_default_zone, "drop");
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
         assert!(st.fw_runtime_zones["drop"].contains("ssh"));
         assert!(st.fw_runtime_zones["drop"].contains("cockpit"));
-        let switch_idx = st
-            .fw_events
-            .iter()
-            .position(|e| e == "set_default_zone:drop")
-            .unwrap();
-        let ssh_idx = st
-            .fw_events
-            .iter()
-            .position(|e| e.starts_with("add_runtime:drop:ssh:"))
-            .unwrap();
-        let cockpit_idx = st
-            .fw_events
-            .iter()
-            .position(|e| e.starts_with("add_runtime:drop:cockpit:"))
-            .unwrap();
-        assert!(ssh_idx < switch_idx && cockpit_idx < switch_idx);
+        assert!(!st.fw_permanent_zones["drop"].contains("ssh"));
+        assert!(!st.fw_permanent_zones["drop"].contains("cockpit"));
+        assert!(!st.fw_events.iter().any(|e| e == "set_default_zone:drop"));
+        for service in ["ssh", "cockpit"] {
+            assert!(st.fw_runtime_zones["FedoraWorkstation"].contains(service));
+            assert!(st.fw_permanent_zones["FedoraWorkstation"].contains(service));
+        }
     }
+    reload_firewalld(&host);
     mgr.rollback(Some(&tx_rb.transaction_id)).await.unwrap();
     {
         let st = host.inner.lock().unwrap();
         assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
         assert!(!st.fw_runtime_zones["drop"].contains("ssh"));
         assert!(!st.fw_runtime_zones["drop"].contains("cockpit"));
+        assert!(!st
+            .fw_events
+            .iter()
+            .any(|e| e == "set_default_zone:FedoraWorkstation"));
     }
 
     // 2. Apply and confirm -> both `ssh` and `cockpit` must be persisted permanently in `drop`
@@ -152,11 +189,49 @@ open_services = []
         .begin_apply(&prof, &toml_str, sha, Some(30))
         .await
         .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(st.fw_runtime_zones["drop"].contains("cockpit"));
+    }
+    reload_firewalld(&host);
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(!st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(!st.fw_runtime_zones["drop"].contains("cockpit"));
+    }
     mgr.confirm(Some(&tx_ok.transaction_id)).await.unwrap();
     {
         let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "drop");
+        assert_eq!(st.fw_permanent_default_zone, "drop");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(st.fw_runtime_zones["drop"].contains("cockpit"));
         assert!(st.fw_permanent_zones["drop"].contains("ssh"));
         assert!(st.fw_permanent_zones["drop"].contains("cockpit"));
+        let switch_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e == "set_default_zone:drop")
+            .unwrap();
+        for service in ["ssh", "cockpit"] {
+            let runtime_add_idx = st
+                .fw_events
+                .iter()
+                .rposition(|e| e.starts_with(&format!("add_runtime:drop:{service}:")))
+                .unwrap();
+            let permanent_add_idx = st
+                .fw_events
+                .iter()
+                .position(|e| e == &format!("add_perm:drop:{service}"))
+                .unwrap();
+            assert!(runtime_add_idx < switch_idx);
+            assert!(permanent_add_idx < switch_idx);
+            assert!(st.fw_runtime_zones["FedoraWorkstation"].contains(service));
+            assert!(st.fw_permanent_zones["FedoraWorkstation"].contains(service));
+        }
     }
     let audit = mgr.audit(&prof).await.unwrap();
     assert_eq!(
@@ -266,6 +341,47 @@ async fn failed_confirm_does_not_leave_ssh_disabled_in_the_zone() {
         "ssh must still be enabled in 'drop' after failed confirm rollback (events: {:?})",
         st.fw_events
     );
+}
+
+#[tokio::test]
+async fn failed_post_switch_health_check_rolls_back_runtime_and_permanent_zone() {
+    let (_tmp, cfg, host) = setup_host_env();
+    host.inner.lock().unwrap().has_remote_ssh_session = true;
+    fs::write(
+        cfg.etc_profiles_dir.join("health-zone.toml"),
+        r#"
+[meta]
+name = "health-zone"
+inherits = "server-hardened"
+
+[checks]
+verify_default_route = true
+"#,
+    )
+    .unwrap();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (profile, toml, sha) = build_loader(&cfg).load_resolved("health-zone").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(60))
+        .await
+        .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+    }
+
+    host.inner.lock().unwrap().has_default_route = false;
+    let err = mgr.confirm(Some(&tx.transaction_id)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no default route"));
+    let state = mgr.load_state().unwrap();
+    assert!(state.pending_transaction.is_none());
+    assert!(!state.recovery_required);
+    let st = host.inner.lock().unwrap();
+    assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+    assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+    assert!(!st.fw_runtime_zones["drop"].contains("ssh"));
+    assert!(!st.fw_permanent_zones["drop"].contains("ssh"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -410,7 +526,7 @@ async fn corrupted_firewalld_manifest_fails_closed() {
 }
 
 #[tokio::test]
-async fn firewalld_rollback_restores_default_zone_before_removing_services() {
+async fn firewalld_rollback_after_zone_switch_restores_default_zone_before_removing_services() {
     let (_tmp, cfg, host) = setup_host_env();
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
     let loader = build_loader(&cfg);
@@ -423,6 +539,13 @@ async fn firewalld_rollback_restores_default_zone_before_removing_services() {
 
     let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
     let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    {
+        let mut st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+        st.fw_default_zone = "drop".to_string();
+        st.fw_permanent_default_zone = "drop".to_string();
+    }
 
     // Clear recorded events before rollback so we inspect exact rollback ordering
     host.inner.lock().unwrap().fw_events.clear();
@@ -440,6 +563,9 @@ async fn firewalld_rollback_restores_default_zone_before_removing_services() {
             events
         );
     }
+    let st = host.inner.lock().unwrap();
+    assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+    assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
 }
 
 #[tokio::test]
@@ -459,7 +585,10 @@ async fn firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails() {
     // Inject failure when restoring the initial default zone during rollback
     {
         let mut st = host.inner.lock().unwrap();
-        assert_eq!(st.fw_default_zone, "drop");
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+        st.fw_default_zone = "drop".to_string();
+        st.fw_permanent_default_zone = "drop".to_string();
         assert!(st.fw_runtime_zones["drop"].contains("ssh"));
         st.fail_fw_set_default_zone = Some("FedoraWorkstation".to_string());
     }
@@ -472,6 +601,7 @@ async fn firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails() {
 
     let st = host.inner.lock().unwrap();
     assert_eq!(st.fw_default_zone, "drop");
+    assert_eq!(st.fw_permanent_default_zone, "drop");
     assert!(
         st.fw_runtime_zones["drop"].contains("ssh"),
         "ssh must remain allowed in active 'drop' zone when restoring previous zone fails"
