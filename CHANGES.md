@@ -4,6 +4,7 @@ All notable changes to `secure-profiled` are documented in this file.
 
 ## Unreleased
 
+- **Systemd rollback state restoration:** Snapshots now record which managed units were active before a transaction. Rollback uses `restart` to revive those units after `reset-failed`, while previously inactive units retain `try-restart` semantics and are not started unintentionally. `reset-failed` failures now propagate into `RECOVERY_REQUIRED` instead of being ignored, with stateful regression coverage for both cases.
 - **D-Bus policy isolation:** Scoped every send rule to `io.github.namar66.SecureProfile1` and limited default clients to the Manager, Introspectable, and Peer interfaces. Properties remain root-only, and policy decision tests cover both the service and an unrelated destination.
 - **D-Bus dependency security (`zbus`):** Upgraded `zbus` and `zbus_macros` to 6.9.0 to address RUSTSEC-2026-0724, where an unknown message header field could stop connection processing. The minimum Rust toolchain is now 1.89; CI builds with that MSRV.
 - **D-Bus interaction separation (`src/dbus_service.rs`, CLI, KDE, Cockpit):** Added quiet/interactive read variants while preserving the existing Polkit actions and fail-closed authorization. Background KDE/Cockpit posture polling uses `GetPostureQuiet`; explicit CLI reads use interactive variants; transaction status checks and notifier polling remain quiet. Older daemons are rejected explicitly rather than silently falling back to interactive polling.

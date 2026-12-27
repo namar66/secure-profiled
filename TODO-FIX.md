@@ -17,17 +17,17 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 ### SEC-01 – RUSTSEC-2026-0724 v `zbus`
 
-- [ ] Povýšit `zbus` a `zbus_macros` na 6.9.0 nebo novější, aby unknown header field nemohl zastavit čtení D-Bus spojení.
-- [ ] Nastavit projektové MSRV na Rust 1.89 a ověřit build tímto minimem v CI.
+- [x] Povýšit `zbus` a `zbus_macros` na 6.9.0 nebo novější, aby unknown header field nemohl zastavit čtení D-Bus spojení.
+- [x] Nastavit projektové MSRV na Rust 1.89 a ověřit build tímto minimem v CI.
 - [ ] Ověřit build na Debian 14 a aktuálním AlmaLinux/RHEL 10 AppStream; starší minor repozitáře aktualizovat nebo použít Rust 1.89+ přes `rustup`.
 
 **Soubory:** `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `packaging/secure-profiled.spec`, dokumentace toolchainu.
 
 ### F-01 – Globální D-Bus pravidla bez `send_destination`
 
-- [ ] Svázat všechna relevantní `allow`/`deny` pravidla s `send_destination="io.github.namar66.SecureProfile1"`.
-- [ ] Pro neprivilegované volající povolit pouze explicitně potřebná rozhraní; Properties ponechat root-only.
-- [ ] Doplnit sémantický test, který ověří, že politika neovlivní jinou službu na systémové sběrnici.
+- [x] Svázat všechna relevantní `allow`/`deny` pravidla s `send_destination="io.github.namar66.SecureProfile1"`.
+- [x] Pro neprivilegované volající povolit pouze explicitně potřebná rozhraní; Properties ponechat root-only.
+- [x] Doplnit sémantický test, který ověří, že politika neovlivní jinou službu na systémové sběrnici.
 
 **Soubory:** `dbus/io.github.namar66.SecureProfile1.conf`, testy D-Bus politiky.
 

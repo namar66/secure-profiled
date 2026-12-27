@@ -21,6 +21,8 @@ const PENDING_NAME: &str = "85-secure-profiled-pending.conf";
 struct UnitsSnapshot {
     previous_units: Vec<String>,
     new_units: Vec<String>,
+    #[serde(default)]
+    previously_active_units: Vec<String>,
 }
 
 struct ResolvedUnitTargets {
@@ -173,15 +175,23 @@ impl SystemdUnitsBackend {
         paths.ops.run_systemctl(&["daemon-reload"]).await
     }
 
-    async fn daemon_reload_and_restart(paths: &SystemPaths, units: &[String]) -> Result<()> {
+    async fn daemon_reload_and_restart(
+        paths: &SystemPaths,
+        units: &[String],
+        revive_units: &BTreeSet<String>,
+    ) -> Result<()> {
         if units.is_empty() {
             return Ok(());
         }
         Self::daemon_reload(paths).await?;
-        Self::restart_units(paths, units).await
+        Self::restart_units(paths, units, revive_units).await
     }
 
-    async fn restart_units(paths: &SystemPaths, units: &[String]) -> Result<()> {
+    async fn restart_units(
+        paths: &SystemPaths,
+        units: &[String],
+        revive_units: &BTreeSet<String>,
+    ) -> Result<()> {
         if paths.dry_run_mode {
             return Ok(());
         }
@@ -204,11 +214,16 @@ impl SystemdUnitsBackend {
                     .ops
                     .run_systemctl(&["reset-failed", "--quiet", unit])
                     .await
-                    .ok();
+                    .with_context(|| format!("Failed resetting failed state for {unit}"))?;
             }
-            // Use `try-restart` (not `try-reload-or-restart`): sandboxing directives only take
-            // effect across a fresh `exec()`, whereas `reload` merely sends SIGHUP.
-            paths.ops.run_systemctl(&["try-restart", unit]).await?;
+            // Fresh `exec()` is required for sandboxing directives; rollback also revives units
+            // that were active before the transaction, while `try-restart` preserves inactive ones.
+            let verb = if revive_units.contains(unit) {
+                "restart"
+            } else {
+                "try-restart"
+            };
+            paths.ops.run_systemctl(&[verb, unit]).await?;
         }
         Ok(())
     }
@@ -428,6 +443,19 @@ impl SubsystemBackend for SystemdUnitsBackend {
             .keys()
             .cloned()
             .collect();
+        let mut previously_active_units = Vec::new();
+        if !paths.dry_run_mode {
+            let candidates: BTreeSet<String> = previous_units
+                .iter()
+                .chain(new_units.iter())
+                .cloned()
+                .collect();
+            for unit in candidates {
+                if paths.ops.is_unit_active(&unit).await {
+                    previously_active_units.push(unit);
+                }
+            }
+        }
 
         let bak_dir = snap_dir.join("units-etc");
         crate::dry_run::create_dir_all_with_root(paths.dry_run_root_opt(), &bak_dir)?;
@@ -447,6 +475,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
         let snap = UnitsSnapshot {
             previous_units,
             new_units,
+            previously_active_units,
         };
         atomic_write_synced_and_root(
             &snap_dir.join("units-manifest.json"),
@@ -486,7 +515,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 affected.push(unit);
             }
         }
-        Self::daemon_reload_and_restart(paths, &affected).await?;
+        Self::daemon_reload_and_restart(paths, &affected, &BTreeSet::new()).await?;
         Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
     }
@@ -552,7 +581,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
         if !targets.is_empty() || !affected.is_empty() {
             Self::daemon_reload(paths).await?;
         }
-        Self::restart_units(paths, &affected).await?;
+        Self::restart_units(paths, &affected, &BTreeSet::new()).await?;
         Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
     }
@@ -611,7 +640,9 @@ impl SubsystemBackend for SystemdUnitsBackend {
         let affected: Vec<String> = units_to_reload.into_iter().collect();
         if !affected.is_empty() {
             Self::record_dirty_units(paths, &affected)?;
-            Self::daemon_reload_and_restart(paths, &affected).await?;
+            let revive_units: BTreeSet<String> =
+                snap.previously_active_units.iter().cloned().collect();
+            Self::daemon_reload_and_restart(paths, &affected, &revive_units).await?;
         }
         Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
