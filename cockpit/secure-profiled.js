@@ -20,7 +20,15 @@ const SecureProfileOneWay = (() => {
     return selection.key + "=" + selection.value + detail + "; lowering this value requires a reboot.";
   }
 
-  return { irreversibleSysctlSelections, formatOneWaySelection };
+  function parseApplyTimeout(raw) {
+    const value = String(raw === null || raw === undefined ? "" : raw).trim();
+    if (!/^\d+$/.test(value)) return null;
+    const timeout = Number(value);
+    if (!Number.isSafeInteger(timeout) || timeout < 5 || timeout > 3600) return null;
+    return timeout;
+  }
+
+  return { irreversibleSysctlSelections, formatOneWaySelection, parseApplyTimeout };
 })();
 
 if (typeof module !== "undefined" && module.exports) {
@@ -430,7 +438,11 @@ if (typeof document !== "undefined") {
   document.getElementById("btn-apply").addEventListener("click", () => withButtonBusy("btn-apply", async () => {
     clearBanner();
     const target = document.getElementById("profile-select").value;
-    const timeout = parseInt(document.getElementById("timeout-input").value, 10) || 30;
+    const timeout = SecureProfileOneWay.parseApplyTimeout(document.getElementById("timeout-input").value);
+    if (timeout === null) {
+      showBanner("Apply failed: Timeout must be a whole number between 5 and 3600 seconds.", false, false);
+      return;
+    }
     try {
       const proxy = await ensureManagerReady();
       const txId = await proxy.ApplyProfile(target, timeout);

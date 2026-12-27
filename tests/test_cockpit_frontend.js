@@ -37,6 +37,13 @@ assert.equal(oneWay.irreversibleSysctlSelections(catalog, { [bpf]: 1 }).length, 
 assert.deepEqual(oneWay.irreversibleSysctlSelections(catalog, { "unknown.key": 1 }), []);
 assert.deepEqual(oneWay.irreversibleSysctlSelections(null, { [ptrace]: 3 }), []);
 
+assert.equal(oneWay.parseApplyTimeout("5"), 5);
+assert.equal(oneWay.parseApplyTimeout("30"), 30);
+assert.equal(oneWay.parseApplyTimeout(" 3600 "), 3600);
+for (const value of ["", " ", "0", "4", "3601", "5.0", "5.5", "30junk", "1e2", "+30", "-5", null, undefined]) {
+  assert.equal(oneWay.parseApplyTimeout(value), null, String(value));
+}
+
 const source = fs.readFileSync(path.join(root, "cockpit", "secure-profiled.js"), "utf8");
 const saveBody = source.split('document.getElementById("btn-wiz-save")')[1];
 assert.ok(saveBody.includes("confirmOneWayOverrides"));
@@ -44,6 +51,13 @@ assert.ok(saveBody.includes("rep.warnings.concat(rep.notes)"));
 assert.ok(saveBody.indexOf("confirmOneWayOverrides") < saveBody.indexOf("SaveCustomProfile"));
 assert.ok(source.includes("window.confirm("));
 assert.ok(source.includes("updateOneWayWarning();"));
+
+const applyBody = source.split('document.getElementById("btn-apply")')[1].split('document.getElementById("btn-confirm")')[0];
+assert.ok(applyBody.includes("parseApplyTimeout"));
+assert.ok(applyBody.indexOf("parseApplyTimeout") < applyBody.indexOf("ensureManagerReady"));
+assert.ok(applyBody.indexOf("parseApplyTimeout") < applyBody.indexOf("ApplyProfile"));
+assert.ok(applyBody.includes("Timeout must be a whole number between 5 and 3600 seconds."));
+assert.ok(!applyBody.includes("parseInt("));
 
 const html = fs.readFileSync(path.join(root, "cockpit", "index.html"), "utf8");
 assert.ok(html.includes('id="wiz-one-way-warning"'));
