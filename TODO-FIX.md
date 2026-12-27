@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `d9d6f94c86a69ad1554b6dbd7c90b393e4ad5f51`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27) a DNS voleb v KDE (PR #28) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `e3aa8e04deec6316b3a9fd93eb55c9f9f552d24b`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28) a Posture chyb (PR #29) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -150,8 +150,8 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] **Keygen úklid:** při každé chybě odstranit oba nedokončené soubory; ideálně zapisovat do temporary souborů a atomicky přejmenovat. Doplnit failure-injection testy (`src/signing.rs`).
 - [ ] **Atomický dry-run zápis:** nahradit `write_file()` s `set_len(0)` existujícím `atomic_write()` (`src/dry_run.rs`).
 - [ ] **Lock soubor:** sjednotit `create_lock_with_root()` s `open_lock_with_root()`, respektovat mode a zbytečně netruncovat; ověřit souběh (`src/dry_run.rs`).
-- [ ] **Cockpit timeout:** vyžadovat celé číslo v rozsahu 5–3600 před voláním `ApplyProfile` (`cockpit/secure-profiled.js`).
-- [ ] **Posture chyby:** zachovat typovanou D-Bus chybu a nerozlišovat Polkit AccessDenied ani neplatný JSON jako „daemon unreachable“; lokální fallback povolit jen pro skutečné chyby spojení (`src/bin/secureprofilectl/main.rs`). Oprava a regresní testy jsou připravené ve větvi `vibe/fix-posture-dbus-errors-dc1792`; checkbox uzavřít až po merge.
+- [ ] **Cockpit timeout:** vyžadovat celé číslo v rozsahu 5–3600 před voláním `ApplyProfile` (`cockpit/secure-profiled.js`). Oprava a regresní testy jsou připravené ve větvi `vibe/fix-cockpit-timeout-dc1792`; checkbox uzavřít až po merge.
+- [x] **Posture chyby:** zachovat typovanou D-Bus chybu a nerozlišovat Polkit AccessDenied ani neplatný JSON jako „daemon unreachable“; lokální fallback povolit jen pro skutečné chyby spojení (`src/bin/secureprofilectl/main.rs`). Sloučeno v PR #29; regresní testy pokrývají I/O, `ServiceUnknown`, odpojení, Polkit `AccessDenied` i neplatný JSON a CI ověřila formátování, Clippy a testy.
 - [ ] **Support-bundle:** dokončit hlášení neúplnosti bundle; `warnings.txt` už zachycuje část chyb, ale D-Bus audit/history chyby se mohou tiše ztratit a konzole následně hlásí pouze vytvoření bundle (`src/bin/secureprofilectl/support_bundle.rs`).
 - [ ] **Notifier:** po manuální drift kontrole obnovit status před sestavením notifikace, včetně cooldown větve (`src/bin/secure_profile_notifier.rs`).
 - [ ] **Kosmetika:** sjednotit číslování interaktivních kroků wizardu; krok `11` je nyní duplicitní (`src/bin/secureprofilectl/wizard_cli.rs`).
