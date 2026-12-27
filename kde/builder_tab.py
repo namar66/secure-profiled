@@ -9,6 +9,23 @@ from helpers import (
 )
 
 
+def update_sysctl_selection(
+    selected: dict[str, int],
+    invalid_keys: set[str],
+    key: str,
+    raw_value: str,
+) -> bool:
+    try:
+        value = int(raw_value.strip())
+    except ValueError:
+        selected.pop(key, None)
+        invalid_keys.add(key)
+        return False
+    selected[key] = value
+    invalid_keys.discard(key)
+    return True
+
+
 def create_profile_builder_mixin():
     from PyQt6.QtGui import QColor, QIcon
     from PyQt6.QtWidgets import (
@@ -132,6 +149,7 @@ def create_profile_builder_mixin():
 
             self.sysctl_catalog: list[dict[str, Any]] = []
             self.bld_selected_values: dict[str, int] = {}
+            self.bld_invalid_sysctl_keys: set[str] = set()
             self.bld_preview_dirty = True
             for _w in (self.bld_name_edit, self.bld_desc_edit, self.bld_services_edit, self.bld_units_edit):
                 _w.textChanged.connect(self._mark_builder_dirty)
@@ -159,10 +177,6 @@ def create_profile_builder_mixin():
             for row, entry in enumerate(entries):
                 key = str(entry.get("key", ""))
                 rec_str = str(entry.get("recommended", "0"))
-                try:
-                    rec_int = int(rec_str)
-                except ValueError:
-                    rec_int = 0
 
                 use_chk = QCheckBox()
                 use_chk.setChecked(key in self.bld_selected_values)
@@ -181,16 +195,19 @@ def create_profile_builder_mixin():
                 if not choices:
                     val_combo.addItem(rec_str, rec_str)
 
-                def _parse_combo_int(cb: QComboBox, fallback: int = rec_int) -> int:
+                def _raw_combo_value(cb: QComboBox) -> str:
                     idx = cb.currentIndex()
                     if idx >= 0 and cb.itemData(idx) is not None and cb.currentText() == cb.itemText(idx):
-                        raw_v = str(cb.itemData(idx))
-                    else:
-                        raw_v = cb.currentText().split("—", 1)[0].strip()
-                    try:
-                        return int(raw_v)
-                    except ValueError:
-                        return fallback
+                        return str(cb.itemData(idx))
+                    return cb.currentText().split("—", 1)[0].strip()
+
+                def _store_value(k: str, cb: QComboBox) -> None:
+                    update_sysctl_selection(
+                        self.bld_selected_values,
+                        self.bld_invalid_sysctl_keys,
+                        k,
+                        _raw_combo_value(cb),
+                    )
 
                 if key in self.bld_selected_values:
                     target_str = str(self.bld_selected_values[key])
@@ -211,16 +228,17 @@ def create_profile_builder_mixin():
                 def _make_toggle(k: str, cb: QComboBox, chk: QCheckBox) -> Any:
                     def _on_toggle(checked: bool) -> None:
                         if checked:
-                            self.bld_selected_values[k] = _parse_combo_int(cb)
+                            _store_value(k, cb)
                         else:
                             self.bld_selected_values.pop(k, None)
+                            self.bld_invalid_sysctl_keys.discard(k)
                         self._mark_builder_dirty()
                     return _on_toggle
 
                 def _make_val_changed(k: str, cb: QComboBox, chk: QCheckBox) -> Any:
                     def _on_change(_text: str) -> None:
                         if chk.isChecked():
-                            self.bld_selected_values[k] = _parse_combo_int(cb)
+                            _store_value(k, cb)
                             self._mark_builder_dirty()
                     return _on_change
 
@@ -256,8 +274,20 @@ def create_profile_builder_mixin():
         def _mark_builder_dirty(self, *_args: Any) -> None:
             self.update_builder_one_way_warnings()
             self.bld_preview_dirty = True
-            if self.bld_toml_edit.toPlainText().strip():
-                self.bld_notes_label.setText("Preview outdated — click 'Scan & Preview TOML' or 'Save' to regenerate.")
+            if self.bld_invalid_sysctl_keys:
+                self.bld_notes_label.setStyleSheet("color: #b00020; font-size: 11px;")
+                self.bld_notes_label.setText(
+                    "Invalid integer value for: "
+                    + ", ".join(sorted(self.bld_invalid_sysctl_keys))
+                    + ". Save is blocked."
+                )
+            else:
+                self.bld_notes_label.setStyleSheet("color: #666; font-size: 11px;")
+                self.bld_notes_label.setText(
+                    "Preview outdated — click 'Scan & Preview TOML' or 'Save' to regenerate."
+                    if self.bld_toml_edit.toPlainText().strip()
+                    else ""
+                )
 
         def collect_builder_spec(self) -> dict[str, Any]:
             name = self.bld_name_edit.text().strip()
@@ -322,6 +352,15 @@ def create_profile_builder_mixin():
             name = self.bld_name_edit.text().strip()
             if not name:
                 QMessageBox.warning(self, "Invalid Profile Name", "Please enter a profile name first.")
+                return
+            if self.bld_invalid_sysctl_keys:
+                QMessageBox.warning(
+                    self,
+                    "Invalid Sysctl Value",
+                    "Enter a valid integer for: "
+                    + ", ".join(sorted(self.bld_invalid_sysctl_keys))
+                    + ". Save is blocked.",
+                )
                 return
             toml_text = self.bld_toml_edit.toPlainText()
             if self.bld_preview_dirty or not toml_text.strip():
