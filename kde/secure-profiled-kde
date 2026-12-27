@@ -26,6 +26,15 @@ from helpers import (  # noqa: E402
 )
 from builder_tab import create_profile_builder_mixin  # noqa: E402
 
+
+def resolved_value_choices(key: str) -> list[str]:
+    if key == "DNSSEC":
+        return ["yes", "no", "allow-downgrade"]
+    if key == "DNSOverTLS":
+        return ["yes", "no", "opportunistic"]
+    return ["no", "resolve", "yes"]
+
+
 def try_pyqt6() -> bool:
     try:
         from PyQt6.QtCore import Qt, QTimer
@@ -105,10 +114,7 @@ def try_pyqt6() -> bool:
                     form.addRow("New sysctl value:", spin)
                 elif subsystem == "resolved":
                     combo = QComboBox()
-                    if key in ("DNSSEC", "DNSOverTLS"):
-                        combo.addItems(["yes", "opportunistic", "allow-downgrade", "no"])
-                    else:
-                        combo.addItems(["no", "resolve", "yes"])
+                    combo.addItems(resolved_value_choices(key))
                     if rec in [combo.itemText(i) for i in range(combo.count())]:
                         combo.setCurrentText(rec)
                     self.value_widget = combo

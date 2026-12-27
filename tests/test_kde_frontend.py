@@ -143,6 +143,24 @@ class TestKdeFrontend(unittest.TestCase):
         with self.assertRaises(UnicodeEncodeError):
             helpers_mod._toml_escape(chr(0xD800))
 
+    def test_resolved_choices_match_validation(self) -> None:
+        self.assertEqual(
+            kde_mod.resolved_value_choices("DNSSEC"),
+            ["yes", "no", "allow-downgrade"],
+        )
+        self.assertEqual(
+            kde_mod.resolved_value_choices("DNSOverTLS"),
+            ["yes", "no", "opportunistic"],
+        )
+        self.assertEqual(
+            kde_mod.resolved_value_choices("LLMNR"),
+            ["no", "resolve", "yes"],
+        )
+        self.assertEqual(
+            kde_mod.resolved_value_choices("MulticastDNS"),
+            ["no", "resolve", "yes"],
+        )
+
     def test_one_way_warnings_use_selected_choice_irreversible_metadata(self) -> None:
         catalog = [
             {
