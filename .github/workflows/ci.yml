@@ -28,6 +28,11 @@ jobs:
         run: |
           cargo clippy --locked --no-default-features --all-targets -- -D warnings
           cargo test --locked --no-default-features
+      - name: Check minimum supported Rust (1.89)
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 check --locked --all-targets
+          cargo +1.89.0 check --locked --no-default-features --all-targets
       - name: Verify bundled profile signatures (when keys/*.pub are present)
         run: |
           if compgen -G "keys/*.pub" > /dev/null; then

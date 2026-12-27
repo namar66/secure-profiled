@@ -15,7 +15,7 @@ Source0:        %{name}-v%{version}.tar.xz
 Source1:        %{name}-%{version}-vendor.tar.xz
 
 BuildRequires:  cargo
-BuildRequires:  rust >= 1.82
+BuildRequires:  rust >= 1.89
 BuildRequires:  meson >= 0.63.0
 BuildRequires:  systemd-rpm-macros
 

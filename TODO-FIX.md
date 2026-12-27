@@ -2,7 +2,7 @@
 
 Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na následném ověření nálezů proti zdrojovému kódu. Dokument sjednocuje duplicity a odděluje potvrzené chyby od hardeningu a bodů, které ještě vyžadují ověření.
 
-**Stav:** všechny body jsou otevřené. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
+**Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
 ## Priority
 
@@ -14,6 +14,14 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendor trust anchors. Neměnit `desktop-gaming.toml` ani otevírat odložené rozhodnutí o `net.core.bpf_jit_harden` bez samostatného zadání.
 
 ## P0 – blokující nálezy pro beta1
+
+### SEC-01 – RUSTSEC-2026-0724 v `zbus`
+
+- [ ] Povýšit `zbus` a `zbus_macros` na 6.9.0 nebo novější, aby unknown header field nemohl zastavit čtení D-Bus spojení.
+- [ ] Nastavit projektové MSRV na Rust 1.89 a ověřit build tímto minimem v CI.
+- [ ] Ověřit build na Debian 14 a aktuálním AlmaLinux/RHEL 10 AppStream; starší minor repozitáře aktualizovat nebo použít Rust 1.89+ přes `rustup`.
+
+**Soubory:** `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `packaging/secure-profiled.spec`, dokumentace toolchainu.
 
 ### F-01 – Globální D-Bus pravidla bez `send_destination`
 
