@@ -3,7 +3,7 @@ use rustix::fs as rx;
 use rustix::process::{geteuid, Gid, Uid};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -477,17 +477,29 @@ impl DryRunRoot {
     }
 
     pub fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<()> {
-        let mut file = self.open_file(
+        let mode = match self.open_file(
             path,
-            rx::OFlags::WRONLY | rx::OFlags::CREATE | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
-            mode,
-            true,
-        )?;
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        Ok(())
+            rx::OFlags::WRONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
+            0,
+            false,
+        ) {
+            Ok(file) => file.metadata()?.permissions().mode() & 0o777,
+            Err(error) => {
+                let not_found = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                        || cause
+                            .downcast_ref::<rustix::io::Errno>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                });
+                if !not_found {
+                    return Err(error);
+                }
+                mode
+            }
+        };
+        self.atomic_write(path, content, Some(mode), None)
     }
 
     pub fn read_file(&self, path: &Path) -> Result<(Vec<u8>, u32)> {
@@ -901,6 +913,29 @@ mod tests {
         std::io::Write::write_all(&mut append, b"second\n").unwrap();
         drop(append);
         assert_eq!(root.read_file(&lock_path).unwrap().0, b"first\nsecond\n");
+    }
+
+    #[test]
+    fn write_file_atomically_replaces_existing_file() {
+        let temp = private_temp();
+        let root = DryRunRoot::create(temp.path()).unwrap();
+        let target = temp.path().join("nested/value.txt");
+        let linked = temp.path().join("linked.txt");
+        root.write_file(&target, b"old", 0o600).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::hard_link(&target, &linked).unwrap();
+
+        root.write_file(&target, b"new", 0o644).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(&linked).unwrap(), b"old");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
