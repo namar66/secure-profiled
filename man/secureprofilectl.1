@@ -13,7 +13,7 @@ inspects host security capabilities, evaluates live system posture against a har
 Connect to the user D-Bus session bus in non-destructive dry-run mode. All writable paths and command outputs must be beneath the same dry-run root.
 .TP
 .B --dry-run-root \fIPATH\fR
-Private dry-run root owned by the effective UID with exact mode 0700. The default is $XDG_RUNTIME_DIR/secure-profiled for an absolute XDG_RUNTIME_DIR, otherwise /tmp/secure-profiled-<uid>. Approved parents are sticky /tmp, /var/tmp, and /dev/shm, plus an XDG_RUNTIME_DIR owned by the effective UID with exact mode 0700; the root must be their direct child. $HOME is not implicitly trusted. Descriptor-relative mutations reject symlink and parent-directory escapes with openat2() RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS.
+Private dry-run root owned by the effective UID with exact mode 0700. The default is $XDG_RUNTIME_DIR/secure-profiled only when XDG_RUNTIME_DIR is absolute, has no symlinked ancestors, is owned by the effective UID, and has exact mode 0700. Any non-compliant or missing path falls back to /tmp/secure-profiled-<uid>. An explicitly supplied --dry-run-root is never replaced and is rejected when invalid. Approved parents are sticky /tmp, /var/tmp, and /dev/shm, plus the validated XDG_RUNTIME_DIR; the root must be their direct child. $HOME is not implicitly trusted. Descriptor-relative mutations reject symlink and parent-directory escapes with openat2() RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS.
 .SH COMMANDS
 .TP
 .B list

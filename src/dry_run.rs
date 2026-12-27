@@ -31,11 +31,23 @@ pub fn default_dry_run_root() -> PathBuf {
 fn default_dry_run_root_from(runtime_dir: Option<&OsStr>, uid: Uid) -> PathBuf {
     if let Some(runtime_dir) = runtime_dir {
         let runtime_dir = PathBuf::from(runtime_dir);
-        if valid_absolute_path(&runtime_dir) {
+        if is_private_runtime_dir(&runtime_dir, uid) {
             return runtime_dir.join("secure-profiled");
         }
     }
     PathBuf::from("/tmp").join(format!("secure-profiled-{}", uid.as_raw()))
+}
+
+fn is_private_runtime_dir(runtime_dir: &Path, uid: Uid) -> bool {
+    if !valid_absolute_path(runtime_dir) || validate_no_symlink_ancestors(runtime_dir).is_err() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(runtime_dir) else {
+        return false;
+    };
+    meta.file_type().is_dir()
+        && meta.uid() == uid.as_raw()
+        && meta.permissions().mode() & 0o7777 == 0o700
 }
 
 fn resolve_flags() -> rx::ResolveFlags {
@@ -971,11 +983,12 @@ mod tests {
     }
 
     #[test]
-    fn default_root_uses_runtime_dir_or_uid_fallback() {
+    fn default_root_uses_private_runtime_dir_or_uid_fallback() {
         let uid = geteuid();
+        let runtime = private_temp();
         assert_eq!(
-            default_dry_run_root_from(Some(OsStr::new("/run/user/1000")), uid),
-            PathBuf::from("/run/user/1000/secure-profiled")
+            default_dry_run_root_from(Some(runtime.path().as_os_str()), uid),
+            runtime.path().join("secure-profiled")
         );
         assert_eq!(
             default_dry_run_root_from(None, uid),
@@ -984,6 +997,66 @@ mod tests {
         assert_eq!(
             default_dry_run_root_from(Some(OsStr::new("relative")), uid),
             PathBuf::from(format!("/tmp/secure-profiled-{}", uid.as_raw()))
+        );
+    }
+
+    #[test]
+    fn default_root_falls_back_for_permissive_missing_or_non_directory_runtime() {
+        let uid = geteuid();
+        let fallback = PathBuf::from(format!("/tmp/secure-profiled-{}", uid.as_raw()));
+        let permissive = private_temp();
+        fs::set_permissions(permissive.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            default_dry_run_root_from(Some(permissive.path().as_os_str()), uid),
+            fallback
+        );
+
+        let parent = private_temp();
+        let missing = parent.path().join("missing");
+        assert_eq!(
+            default_dry_run_root_from(Some(missing.as_os_str()), uid),
+            fallback
+        );
+        let regular_file = parent.path().join("regular-file");
+        fs::write(&regular_file, b"not a directory").unwrap();
+        assert_eq!(
+            default_dry_run_root_from(Some(regular_file.as_os_str()), uid),
+            fallback
+        );
+    }
+
+    #[test]
+    fn default_root_falls_back_for_symlinked_runtime_dir_or_ancestor() {
+        let uid = geteuid();
+        let fallback = PathBuf::from(format!("/tmp/secure-profiled-{}", uid.as_raw()));
+        let parent = private_temp();
+        let target = private_temp();
+        let runtime_link = parent.path().join("runtime-link");
+        std::os::unix::fs::symlink(target.path(), &runtime_link).unwrap();
+        assert_eq!(
+            default_dry_run_root_from(Some(runtime_link.as_os_str()), uid),
+            fallback
+        );
+
+        let ancestor_link = parent.path().join("ancestor-link");
+        std::os::unix::fs::symlink(target.path(), &ancestor_link).unwrap();
+        let nested_runtime = ancestor_link.join("runtime");
+        fs::create_dir(&nested_runtime).unwrap();
+        fs::set_permissions(&nested_runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            default_dry_run_root_from(Some(nested_runtime.as_os_str()), uid),
+            fallback
+        );
+    }
+
+    #[test]
+    fn default_root_falls_back_for_foreign_runtime_uid() {
+        let uid = geteuid();
+        let other_uid = Uid::from_raw(uid.as_raw() + 1);
+        let runtime = private_temp();
+        assert_eq!(
+            default_dry_run_root_from(Some(runtime.path().as_os_str()), other_uid),
+            PathBuf::from(format!("/tmp/secure-profiled-{}", other_uid.as_raw()))
         );
     }
 }
