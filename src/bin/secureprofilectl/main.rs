@@ -1619,9 +1619,10 @@ mod posture_error_tests {
 
     #[test]
     fn io_error_is_unreachable_and_preserves_its_type() {
-        let err = anyhow::Error::new(zbus::Error::InputOutput(Arc::new(
-            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused"),
-        )));
+        let err = anyhow::Error::new(zbus::Error::InputOutput(Arc::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ))));
 
         assert!(is_anyhow_dbus_unreachable_error(&err));
         assert!(err.downcast_ref::<zbus::Error>().is_some());
