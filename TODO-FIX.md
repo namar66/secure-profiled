@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `2dafbb508ebecc4a2cd0b1a97c9d9126ed9f4afd`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26) a KDE TOML escapingu (PR #27) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `d9d6f94c86a69ad1554b6dbd7c90b393e4ad5f51`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27) a DNS voleb v KDE (PR #28) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -145,13 +145,13 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 ## P2 – nízká závažnost, spolehlivost a konzistence
 
 - [x] **KDE TOML escaping:** opravit `_toml_escape()` pro non-BMP Unicode a zakázané kontrolní znaky; přidat test s emoji a DEL (`kde/helpers.py`, `tests/test_kde_frontend.py`). Sloučeno v PR #27; round-trip testy pokrývají emoji, NUL, BEL, DEL a odmítnutí unpaired surrogates.
-- [ ] **DNS volby v KDE:** oddělit povolené hodnoty DNSSEC (`yes/no/allow-downgrade`) a DNSOverTLS (`yes/no/opportunistic`) (`kde/secure-profiled-kde`, `src/validation.rs`). Oprava a přímé testy jsou připravené ve větvi `vibe/fix-kde-dns-choices-dc1792`; checkbox uzavřít až po merge.
+- [x] **DNS volby v KDE:** oddělit povolené hodnoty DNSSEC (`yes/no/allow-downgrade`) a DNSOverTLS (`yes/no/opportunistic`) (`kde/secure-profiled-kde`, `src/validation.rs`). Sloučeno v PR #28; přímé testy ověřují oddělené volby i nezměněné chování ostatních resolved kontrol.
 - [ ] **Legacy log spam:** deduplikovat varování s ohraničenou cache nebo rate-limitem; ošetřit poisoned mutex a testovat skutečné logování přes `load_resolved()` (`src/validation.rs`). Varování se nyní emituje při každém legacy load.
 - [ ] **Keygen úklid:** při každé chybě odstranit oba nedokončené soubory; ideálně zapisovat do temporary souborů a atomicky přejmenovat. Doplnit failure-injection testy (`src/signing.rs`).
 - [ ] **Atomický dry-run zápis:** nahradit `write_file()` s `set_len(0)` existujícím `atomic_write()` (`src/dry_run.rs`).
 - [ ] **Lock soubor:** sjednotit `create_lock_with_root()` s `open_lock_with_root()`, respektovat mode a zbytečně netruncovat; ověřit souběh (`src/dry_run.rs`).
 - [ ] **Cockpit timeout:** vyžadovat celé číslo v rozsahu 5–3600 před voláním `ApplyProfile` (`cockpit/secure-profiled.js`).
-- [ ] **Posture chyby:** zachovat typovanou D-Bus chybu a nerozlišovat Polkit AccessDenied jako „daemon unreachable“ (`src/bin/secureprofilectl/main.rs`).
+- [ ] **Posture chyby:** zachovat typovanou D-Bus chybu a nerozlišovat Polkit AccessDenied ani neplatný JSON jako „daemon unreachable“; lokální fallback povolit jen pro skutečné chyby spojení (`src/bin/secureprofilectl/main.rs`). Oprava a regresní testy jsou připravené ve větvi `vibe/fix-posture-dbus-errors-dc1792`; checkbox uzavřít až po merge.
 - [ ] **Support-bundle:** dokončit hlášení neúplnosti bundle; `warnings.txt` už zachycuje část chyb, ale D-Bus audit/history chyby se mohou tiše ztratit a konzole následně hlásí pouze vytvoření bundle (`src/bin/secureprofilectl/support_bundle.rs`).
 - [ ] **Notifier:** po manuální drift kontrole obnovit status před sestavením notifikace, včetně cooldown větve (`src/bin/secure_profile_notifier.rs`).
 - [ ] **Kosmetika:** sjednotit číslování interaktivních kroků wizardu; krok `11` je nyní duplicitní (`src/bin/secureprofilectl/wizard_cli.rs`).
@@ -198,9 +198,9 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] Všechny P0 body jsou uzavřené; P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [ ] `cargo fmt --all -- --check` — v kontrolním sandboxu neprovedeno, komponenta rustfmt není nainstalovaná.
 - [ ] `cargo clippy --locked --all-targets -- -D warnings` — v kontrolním sandboxu neprovedeno, komponenta Clippy není nainstalovaná.
-- [x] `cargo test --locked` — v aktuální kontrole prošlo 149 testů.
+- [x] `cargo test --locked` — v aktuální kontrole prošlo 154 testů.
 - [ ] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v kontrolním sandboxu neprovedeno, komponenta Clippy není nainstalovaná.
-- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 147 testů.
+- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 152 testů.
 - [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy a bundle testy.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.
