@@ -29,6 +29,7 @@ This document defines architecture invariants, security requirements, and intent
 - In `src/transaction.rs`, `revert_after_concurrent_rollback_unlocked()` must propagate `save_state()` failures and preserve snapshots instead of ignoring errors before pruning.
 - `resolve_ctl_binary()` must fail closed and refuse `apply` if no root-owned, non-writable `secureprofilectl` helper is found.
 - Directory `fsync()` errors in `atomic_write_synced_with_mode()` must be propagated so `confirm` cannot disarm the rollback watchdog without confirmed durability.
+- For a pending `RecoveryRequired` transaction, `--exit-recovery` must be the only mutating repair option. Clear pending/recovery state only after the previously active profile passes validation, signature policy, and live audit, and only after both watchdog generations are stopped and removed. Drift or watchdog cleanup failure must preserve the recovery state. Without a previously active profile, require explicit rollback instead of clearing unverified state.
 
 ### Subsystems & Backends
 - **`firewalld` (`src/backends/firewalld.rs`):** Add required/anti-lockout services (`ssh`, `cockpit`, and non-standard SSH listeners detected via `has_ssh_listener()`) and switch `default_zone` *before* removing stale runtime services from the previous zone. Never remove preexisting admin rules that are not tracked in the ownership manifest.

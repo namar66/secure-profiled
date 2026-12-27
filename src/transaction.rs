@@ -416,6 +416,50 @@ impl TransactionManager {
             .await;
     }
 
+    pub async fn cleanup_recovery_watchdog(&self, tx_id: &str) -> Result<()> {
+        if self.paths.dry_run_mode {
+            return Ok(());
+        }
+        let (timer, service) = Self::watchdog_unit_names(tx_id, "");
+        let (confirm_timer, confirm_service) =
+            Self::watchdog_unit_names(tx_id, WATCHDOG_CONFIRM_SUFFIX);
+        for unit in [timer, confirm_timer, service, confirm_service] {
+            let props = self
+                .paths
+                .ops
+                .query_unit_properties(&unit, &["LoadState"])
+                .await
+                .with_context(|| format!("Failed querying recovery watchdog unit '{unit}'"))?;
+            if props.get("LoadState").map(String::as_str) != Some("not-found") {
+                self.paths
+                    .ops
+                    .run_systemctl(&["stop", &unit])
+                    .await
+                    .with_context(|| format!("Failed stopping recovery watchdog unit '{unit}'"))?;
+            }
+            for sub in ["systemd/system", "systemd/transient"] {
+                let path = self.paths.run_root.join(sub).join(&unit);
+                if path.exists() {
+                    match crate::dry_run::remove_file_with_root(
+                        self.paths.dry_run_root_opt(),
+                        &path,
+                    ) {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == ErrorKind::NotFound) => {}
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("Failed removing recovery watchdog unit {}", path.display())
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn audit_logger(&self) -> AuditLogger {
         AuditLogger::with_dry_run_root(
             self.state_dir.clone(),

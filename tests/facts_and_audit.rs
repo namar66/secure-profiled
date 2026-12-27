@@ -922,3 +922,253 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
     assert_eq!(cli_json["state"], serde_json::json!("ok"));
     assert_eq!(cli_json["repairable"], serde_json::json!(false));
 }
+
+mod recovery_required_tests {
+    use super::*;
+    use crate::fake_host_common::FakeHost;
+    use secure_profiled::repair::{run_repair, RepairOptions};
+    use secure_profiled::transaction::{TransactionManager, TransactionPhase};
+    use secure_profiled::AppConfig;
+
+    struct RecoveryFixture {
+        _tmp: TempDir,
+        cfg: AppConfig,
+        host: FakeHost,
+        paths: SystemPaths,
+        mgr: TransactionManager,
+        pending_id: String,
+    }
+
+    async fn fixture(confirmed_profile: bool) -> RecoveryFixture {
+        let (tmp, cfg, host) = setup_host_env();
+        let (profile, canonical, sha) = build_loader(&cfg).load_resolved("laptop-mobile").unwrap();
+        {
+            let mut state = host.inner.lock().unwrap();
+            for key in profile.kernel.sysctl.keys() {
+                state
+                    .proc_sys
+                    .entry(key.clone())
+                    .or_insert_with(|| "0".to_string());
+            }
+        }
+        let paths = SystemPaths {
+            state_dir: cfg.state_dir.clone(),
+            run_root: cfg.run_root.clone(),
+            etc_root: cfg.etc_root.clone(),
+            dry_run_root: cfg.dry_run_root.clone(),
+            dry_run_mode: false,
+            ops: Arc::new(host.clone()),
+        };
+        let mgr = build_tx_manager_with_ops(&cfg, paths.ops.clone());
+        let pending = if confirmed_profile {
+            let first = mgr
+                .begin_apply(&profile, &canonical, sha.clone(), Some(30))
+                .await
+                .unwrap();
+            mgr.confirm(Some(&first.transaction_id)).await.unwrap();
+            mgr.begin_apply(&profile, &canonical, sha, Some(30))
+                .await
+                .unwrap()
+        } else {
+            mgr.begin_apply(&profile, &canonical, sha, Some(30))
+                .await
+                .unwrap()
+        };
+        let pending_id = pending.transaction_id.clone();
+        let mut state = mgr.load_state().unwrap();
+        state.pending_transaction.as_mut().unwrap().phase = TransactionPhase::RecoveryRequired;
+        state.recovery_required = true;
+        state.recovery_reason = Some("Simulated failed rollback".to_string());
+        fs::write(
+            cfg.state_dir.join("state.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let watchdog_dir = cfg.run_root.join("systemd/transient");
+        fs::create_dir_all(&watchdog_dir).unwrap();
+        for suffix in ["", "-confirm"] {
+            for extension in ["timer", "service"] {
+                let unit = format!(
+                    "secure-profile-rollback-{}{}.{}",
+                    pending_id, suffix, extension
+                );
+                fs::write(watchdog_dir.join(unit), "[Unit]\n").unwrap();
+            }
+        }
+
+        RecoveryFixture {
+            _tmp: tmp,
+            cfg,
+            host,
+            paths,
+            mgr,
+            pending_id,
+        }
+    }
+
+    fn exit_options() -> RepairOptions {
+        RepairOptions {
+            exit_recovery: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_recovery_clears_verified_pending_transaction_and_watchdog() {
+        let fixture = fixture(true).await;
+        let combined = run_repair(
+            &fixture.cfg,
+            &fixture.mgr,
+            &fixture.paths,
+            &RepairOptions {
+                fix_safe: true,
+                ..exit_options()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{combined:#}").contains("Refusing mutating repair"));
+        assert!(fixture
+            .mgr
+            .load_state()
+            .unwrap()
+            .pending_transaction
+            .is_some());
+
+        let report = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap();
+        assert_eq!(report.recovery_required, Some(false));
+        assert_eq!(report.pending_transaction_id, None);
+        assert!(report.orphaned_watchdogs.is_empty());
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.pending_transaction.is_none());
+        assert!(!state.recovery_required);
+        assert!(state.recovery_reason.is_none());
+        assert_eq!(state.active_profile.as_deref(), Some("laptop-mobile"));
+
+        let host = fixture.host.inner.lock().unwrap();
+        let stop_calls = host
+            .systemctl_calls
+            .iter()
+            .filter(|args| {
+                args.first().map(String::as_str) == Some("stop")
+                    && args
+                        .get(1)
+                        .is_some_and(|unit| unit.contains(&fixture.pending_id))
+            })
+            .count();
+        assert_eq!(stop_calls, 4);
+    }
+
+    #[tokio::test]
+    async fn exit_recovery_without_active_profile_preserves_explicit_rollback() {
+        let fixture = fixture(false).await;
+        let err = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("no previously active profile exists"));
+        assert!(message.contains("secureprofilectl rollback --transaction"));
+        assert!(message.contains(&fixture.pending_id));
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.recovery_required);
+        assert_eq!(
+            state
+                .pending_transaction
+                .as_ref()
+                .map(|pending| pending.transaction_id.as_str()),
+            Some(fixture.pending_id.as_str())
+        );
+        assert!(!fixture
+            .host
+            .inner
+            .lock()
+            .unwrap()
+            .systemctl_calls
+            .iter()
+            .any(|args| args.first().map(String::as_str) == Some("stop")));
+
+        fixture
+            .mgr
+            .rollback(Some(&fixture.pending_id))
+            .await
+            .unwrap();
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.pending_transaction.is_none());
+        assert!(!state.recovery_required);
+    }
+
+    #[tokio::test]
+    async fn drift_preserves_pending_recovery_and_watchdog() {
+        let fixture = fixture(true).await;
+        fixture
+            .host
+            .inner
+            .lock()
+            .unwrap()
+            .proc_sys
+            .insert("kernel.kptr_restrict".to_string(), "0".to_string());
+        let err = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("live system still has"));
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.recovery_required);
+        assert!(state.pending_transaction.is_some());
+        assert!(fixture
+            .cfg
+            .run_root
+            .join("systemd/transient")
+            .join(format!(
+                "secure-profile-rollback-{}.timer",
+                fixture.pending_id
+            ))
+            .exists());
+        assert!(!fixture
+            .host
+            .inner
+            .lock()
+            .unwrap()
+            .systemctl_calls
+            .iter()
+            .any(|args| {
+                args.first().map(String::as_str) == Some("stop")
+                    && args
+                        .get(1)
+                        .is_some_and(|unit| unit.contains(&fixture.pending_id))
+            }));
+    }
+
+    #[tokio::test]
+    async fn watchdog_cleanup_failure_preserves_recovery_state() {
+        let fixture = fixture(true).await;
+        fixture.host.inner.lock().unwrap().fail_systemctl_subcommand = Some("stop".to_string());
+        let err = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("watchdog cleanup failed"));
+        assert!(message.contains("Failed stopping recovery watchdog unit"));
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.recovery_required);
+        assert!(state.pending_transaction.is_some());
+        assert!(fixture
+            .cfg
+            .run_root
+            .join("systemd/transient")
+            .join(format!(
+                "secure-profile-rollback-{}.timer",
+                fixture.pending_id
+            ))
+            .exists());
+
+        fixture.host.inner.lock().unwrap().fail_systemctl_subcommand = None;
+        let report = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap();
+        assert_eq!(report.recovery_required, Some(false));
+        assert_eq!(report.pending_transaction_id, None);
+    }
+}

@@ -47,10 +47,10 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 ### F-03 – `reset-failed` + `try-restart` nechá službu vypnutou
 
-- [ ] Do snapshotu uložit, které jednotky byly před transakcí skutečně aktivní.
-- [ ] Při rollbacku tyto jednotky znovu spustit pomocí `restart`; nespouštět jednotky, které předtím neběžely.
-- [ ] Ošetřit chybu `reset-failed` místo jejího tichého ignorování.
-- [ ] Doplnit stavový fake systemd pro `failed → inactive → try-restart no-op` a ověřit skutečné spuštění služby.
+- [x] Do snapshotu uložit, které jednotky byly před transakcí skutečně aktivní.
+- [x] Při rollbacku tyto jednotky znovu spustit pomocí `restart`; nespouštět jednotky, které předtím neběžely.
+- [x] Ošetřit chybu `reset-failed` místo jejího tichého ignorování.
+- [x] Doplnit stavový fake systemd pro `failed → inactive → try-restart no-op` a ověřit skutečné spuštění služby.
 
 **Soubory:** `src/backends/units.rs`, `tests/units_restarts.rs`.
 
