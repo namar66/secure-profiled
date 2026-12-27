@@ -216,6 +216,23 @@ impl FirewalldBackend {
         }
         (services, protected)
     }
+
+    async fn verify_health_checks(profile: &Profile, paths: &SystemPaths) -> Result<()> {
+        if profile.checks.verify_default_route {
+            let has_route = paths.ops.has_default_route().await.with_context(|| {
+                "Health check failed while inspecting default route after firewalld confirm"
+            })?;
+            if !has_route {
+                bail!("Health check failed: no default route after firewalld zone switch");
+            }
+        }
+        if let Some(host) = &profile.checks.verify_dns_host {
+            paths.ops.resolve_dns_host(host).await.with_context(|| {
+                format!("Health check failed resolving DNS host '{host}' after firewalld confirm")
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -671,11 +688,9 @@ impl SubsystemBackend for FirewalldBackend {
         }
 
         let prev_manifest = Self::load_manifest(paths)?;
-        let prev_managed_zone = prev_manifest.managed_zone.clone();
-        let prev_owned_runtime = prev_manifest.owned_runtime_services.clone();
 
-        // Enable required + anti-lockout management services in the target zone BEFORE switching
-        // default_zone and fail fast on error so a failure never strands a remote administrator.
+        // Prepare required + anti-lockout services before confirm switches both runtime and
+        // permanent default_zone; apply itself must not mutate the permanent default zone.
         let _ = timeout_secs;
         let existing = paths
             .ops
@@ -733,30 +748,16 @@ impl SubsystemBackend for FirewalldBackend {
             )?;
         }
 
-        let current_zone = paths
-            .ops
-            .firewalld_default_zone()
-            .await
-            .with_context(|| "Failed reading current default firewalld zone")?;
-        if current_zone != *zone {
-            paths
-                .ops
-                .firewalld_set_default_zone(zone)
-                .await
-                .with_context(|| format!("Failed setting default firewalld zone to '{}'", zone))?;
-        }
-
-        // Verify all required & anti-lockout services remain active after zone switch
-        // (guards against firewalld restarts on transient `INVALID_ZONE` reloads).
-        let post_zone_svcs = paths
+        // Verify all required & anti-lockout services remain active before confirm.
+        let verified_svcs = paths
             .ops
             .firewalld_runtime_services(zone)
             .await
             .with_context(|| format!("Failed verifying runtime services for zone '{}'", zone))?;
         for svc in &effective_svcs {
-            if !post_zone_svcs.contains(svc) {
-                // Record write-ahead intent and ownership if we had to re-create the service after
-                // a zone switch/reload so rollback and future profile switches stay accurate.
+            if !verified_svcs.contains(svc) {
+                // Record write-ahead intent and ownership if we had to re-create the service so
+                // rollback and future profile switches stay accurate.
                 Self::save_manifest(
                     paths,
                     &FirewallManifest {
@@ -774,7 +775,7 @@ impl SubsystemBackend for FirewalldBackend {
                     .await
                     .with_context(|| {
                         format!(
-                            "Failed re-enabling firewalld service '{}' in zone '{}' after zone switch",
+                            "Failed re-enabling firewalld service '{}' in zone '{}' during apply",
                             svc, zone
                         )
                     })?;
@@ -798,37 +799,6 @@ impl SubsystemBackend for FirewalldBackend {
             }
         }
 
-        // Clean up stale runtime services from the previous managed zone only AFTER the
-        // target zone has its required + anti-lockout services active and is default_zone.
-        if !prev_managed_zone.is_empty() && !prev_owned_runtime.is_empty() {
-            let old_rt = paths
-                .ops
-                .firewalld_runtime_services(&prev_managed_zone)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed reading runtime services for previous managed zone '{}'",
-                        prev_managed_zone
-                    )
-                })?;
-            for old_svc in &prev_owned_runtime {
-                if (prev_managed_zone != *zone || !effective_svcs.contains(old_svc))
-                    && old_rt.contains(old_svc)
-                {
-                    paths
-                        .ops
-                        .firewalld_remove_runtime_service(&prev_managed_zone, old_svc)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed removing stale runtime firewalld service '{}' from zone '{}'",
-                                old_svc, prev_managed_zone
-                            )
-                        })?;
-                }
-            }
-        }
-
         Self::save_manifest(
             paths,
             &FirewallManifest {
@@ -841,7 +811,7 @@ impl SubsystemBackend for FirewalldBackend {
             },
         )?;
 
-        info!("Applied runtime firewalld zone '{}'", zone);
+        info!("Prepared runtime firewalld services for zone '{}'; default zone switch deferred to confirm", zone);
         Ok(BackendOutcome::default())
     }
 
@@ -938,67 +908,13 @@ impl SubsystemBackend for FirewalldBackend {
         };
 
         let snap_file = snap_dir.join("firewalld.json");
-        if snap_file.exists() {
-            let snap: FirewallSnapshot = serde_json::from_str(&fs::read_to_string(&snap_file)?)?;
-            let prev_zone = &snap.previous_manifest.managed_zone;
-            if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty()
-            {
-                if prev_zone == zone {
-                    for old_svc in &snap.previous_manifest.owned_permanent_services {
-                        if !to_persist.contains(old_svc) && perm_services.contains(old_svc) {
-                            paths
-                                .ops
-                                .firewalld_remove_permanent_service(zone, old_svc)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed removing stale service '{}' from permanent zone '{}'",
-                                        old_svc, zone
-                                    )
-                                })?;
-                        }
-                    }
-                } else {
-                    let prev_perm_services = paths
-                        .ops
-                        .firewalld_permanent_services(prev_zone)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed reading permanent services for previous zone '{}'",
-                                prev_zone
-                            )
-                        })?;
-                    for old_svc in &snap.previous_manifest.owned_permanent_services {
-                        if prev_perm_services.contains(old_svc) {
-                            paths
-                                .ops
-                                .firewalld_remove_permanent_service(prev_zone, old_svc)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed removing stale service '{}' from previous permanent zone '{}'",
-                                        old_svc, prev_zone
-                                    )
-                                })?;
-                        }
-                    }
-                }
-            }
-        }
-
-        let current_zone = paths
-            .ops
-            .firewalld_default_zone()
-            .await
-            .with_context(|| "Failed reading current default firewalld zone")?;
-        if current_zone != *zone {
-            paths
-                .ops
-                .firewalld_set_default_zone(zone)
-                .await
-                .with_context(|| format!("Failed persisting default firewalld zone '{}'", zone))?;
-        }
+        let snap = if snap_file.exists() {
+            Some(serde_json::from_str::<FirewallSnapshot>(
+                &fs::read_to_string(&snap_file)?,
+            )?)
+        } else {
+            None
+        };
 
         let mut updated_manifest = manifest;
         updated_manifest
@@ -1047,6 +963,120 @@ impl SubsystemBackend for FirewalldBackend {
                 Self::save_manifest(paths, &updated_manifest)?;
             }
         }
+
+        let current_zone = paths
+            .ops
+            .firewalld_default_zone()
+            .await
+            .with_context(|| "Failed reading current default firewalld zone")?;
+        if current_zone != *zone {
+            paths
+                .ops
+                .firewalld_set_default_zone(zone)
+                .await
+                .with_context(|| format!("Failed persisting default firewalld zone '{}'", zone))?;
+        }
+
+        let post_switch_runtime = paths
+            .ops
+            .firewalld_runtime_services(zone)
+            .await
+            .with_context(|| format!("Failed verifying runtime services for zone '{}'", zone))?;
+        for svc in &to_persist {
+            if !post_switch_runtime.contains(svc) {
+                updated_manifest.pending_runtime_add = Some(svc.clone());
+                Self::save_manifest(paths, &updated_manifest)?;
+                paths
+                    .ops
+                    .firewalld_add_runtime_service(zone, svc, 0)
+                    .await
+                    .with_context(|| {
+                        format!("Failed re-enabling runtime service '{}' in '{}'", svc, zone)
+                    })?;
+                updated_manifest.pending_runtime_add = None;
+                if !updated_manifest.owned_runtime_services.contains(svc) {
+                    updated_manifest.owned_runtime_services.push(svc.clone());
+                }
+                Self::save_manifest(paths, &updated_manifest)?;
+            }
+        }
+
+        if let Some(ref snap) = snap {
+            let prev_zone = &snap.previous_manifest.managed_zone;
+            if !prev_zone.is_empty() && !snap.previous_manifest.owned_runtime_services.is_empty() {
+                let prev_rt_services = paths
+                    .ops
+                    .firewalld_runtime_services(prev_zone)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed reading runtime services for previous zone '{}'",
+                            prev_zone
+                        )
+                    })?;
+                for old_svc in &snap.previous_manifest.owned_runtime_services {
+                    if (prev_zone != zone || !to_persist.contains(old_svc))
+                        && prev_rt_services.contains(old_svc)
+                    {
+                        paths
+                            .ops
+                            .firewalld_remove_runtime_service(prev_zone, old_svc)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed removing stale runtime service '{}' from previous zone '{}'",
+                                    old_svc, prev_zone
+                                )
+                            })?;
+                    }
+                }
+            }
+            if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty()
+            {
+                if prev_zone == zone {
+                    for old_svc in &snap.previous_manifest.owned_permanent_services {
+                        if !to_persist.contains(old_svc) && perm_services.contains(old_svc) {
+                            paths
+                                .ops
+                                .firewalld_remove_permanent_service(zone, old_svc)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "Failed removing stale service '{}' from permanent zone '{}'",
+                                        old_svc, zone
+                                    )
+                                })?;
+                        }
+                    }
+                } else {
+                    let prev_perm_services = paths
+                        .ops
+                        .firewalld_permanent_services(prev_zone)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed reading permanent services for previous zone '{}'",
+                                prev_zone
+                            )
+                        })?;
+                    for old_svc in &snap.previous_manifest.owned_permanent_services {
+                        if prev_perm_services.contains(old_svc) {
+                            paths
+                                .ops
+                                .firewalld_remove_permanent_service(prev_zone, old_svc)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "Failed removing stale service '{}' from previous permanent zone '{}'",
+                                        old_svc, prev_zone
+                                    )
+                                })?;
+                        }
+                    }
+                }
+            }
+        }
+        Self::verify_health_checks(profile, paths).await?;
         Self::save_manifest(paths, &updated_manifest)?;
         Ok(BackendOutcome::default())
     }

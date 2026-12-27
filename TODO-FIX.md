@@ -35,11 +35,11 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 ### F-02 – Recovery po neúspěšném rollbacku je zablokovaná
 
-- [ ] Povolit úzce vymezený `--exit-recovery` pro pending transakci ve fázi `RecoveryRequired`.
-- [ ] Po ověření profilu, podpisů a živého auditu vymazat pending transakci a uklidit případný watchdog.
-- [ ] Vyřešit první apply bez předchozího `active_profile`; nepovolit neověřené „force“ vymazání stavu.
-- [ ] Zachovat funkční explicitní rollback jako samostatnou recovery cestu.
-- [ ] Doplnit testy pro pending `RecoveryRequired`, chybějící `active_profile` a selhání úklidu watchdogu.
+- [x] Povolit úzce vymezený `--exit-recovery` pro pending transakci ve fázi `RecoveryRequired`.
+- [x] Po ověření profilu, podpisů a živého auditu vymazat pending transakci a uklidit případný watchdog.
+- [x] Vyřešit první apply bez předchozího `active_profile`; nepovolit neověřené „force“ vymazání stavu.
+- [x] Zachovat funkční explicitní rollback jako samostatnou recovery cestu.
+- [x] Doplnit testy pro pending `RecoveryRequired`, chybějící `active_profile` a selhání úklidu watchdogu.
 
 **Soubory:** `src/repair.rs`, `src/transaction.rs`, `tests/facts_and_audit.rs`.
 
