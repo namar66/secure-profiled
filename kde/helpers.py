@@ -63,7 +63,9 @@ def bus_call(method: str, *args: str, timeout: int = 10) -> Any:
 
 
 def _toml_escape(value: str) -> str:
-    return json.dumps(value, ensure_ascii=True)[1:-1]
+    value.encode("utf-8")
+    escaped = json.dumps(value, ensure_ascii=False)[1:-1]
+    return escaped.replace("\x7f", "\\u007F")
 
 
 def suggest_custom_profile_name(

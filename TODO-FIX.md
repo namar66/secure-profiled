@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** stav byl ověřen proti commitu `dd9a2c1af9ca54e314ba5b0e94481da677a7e1ef`. Zaškrtnuté body odpovídají implementaci a dostupným testům v tomto commitu. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `0fcb7ed78c44f854c7149f7a916d3796c161b6ea`; sloučené opravy KDE-01 (PR #25) a DRY-01 (PR #26) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -101,17 +101,17 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 **Stav kontroly:** KDE i Cockpit stále vyhodnocují one-way hodnoty z katalogových výběrů. Současné testy kontrolují katalogové funkce nebo přítomnost volání ve zdrojáku, nikoli skutečně editovaný TOML.
 
-### DRY-01 – Nevhodný `XDG_RUNTIME_DIR` nemá bezpečný fallback
+### DRY-01 – Nevhodný `XDG_RUNTIME_DIR` nemá bezpečný fallback (opraveno)
 
 - [x] Při `DryRunRoot::create()`/`open()` ověřit absolutní cestu, žádné symlinkované předky, vlastníka eUID a přesný mód `0700`.
-- [ ] Před výběrem výchozí runtime adresáře vyhodnotit všechny tyto podmínky, ne až při pozdějším vytvoření/otevření kořene.
-- [ ] Při jakékoli nevyhovující cestě použít `/tmp/secure-profiled-<uid>` místo pozdějšího selhání.
-- [ ] Aktualizovat README a obě man stránky pro skutečné chování fallbacku.
-- [ ] Doplnit integrační testy pro cizí UID, mód `0755`, missing path, symlink a symlinkovaného předka včetně volby výchozího kořene.
+- [x] Před výběrem výchozí runtime adresáře vyhodnotit všechny tyto podmínky, ne až při pozdějším vytvoření/otevření kořene.
+- [x] Při jakékoli nevyhovující cestě použít `/tmp/secure-profiled-<uid>` místo pozdějšího selhání.
+- [x] Aktualizovat README a obě man stránky pro skutečné chování fallbacku.
+- [x] Doplnit integrační testy pro cizí UID, mód `0755`, missing path, symlink a symlinkovaného předka včetně volby výchozího kořene.
 
 **Soubory:** `src/dry_run.rs`, `README.md`, `man/secure-profiled.8`, `man/secureprofilectl.1`.
 
-**Stav kontroly:** validace při vytvoření/otevření kořene existuje. Současný fallback pokrývá chybějící nebo relativní `XDG_RUNTIME_DIR`; neplatná absolutní cesta nadále skončí chybou místo přepnutí na `/tmp`.
+**Stav:** sloučeno v PR #26. Implicitní výběr nyní fallbackuje na `/tmp/secure-profiled-<uid>` při neplatné, chybějící nebo neadresářové cestě; explicitní `--dry-run-root` zůstává fail-closed. Testy pokrývají cizí UID, mód `0755`, missing path, obyčejný soubor, symlink i symlinkovaného předka.
 
 ### COMPAT-01 – Nedokumentovaný minimální kernel pro `openat2()`
 
@@ -132,17 +132,19 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 **Poznámka:** zatím nebyl potvrzen bezpečnostní bypass; jde o logickou nekonzistenci validace a compliance. Strict candidate cesta je již přísnější, legacy load celý rozsah stále nekontroluje.
 
-### KDE-01 – Neplatný číselný vstup se tiše nahradí doporučenou hodnotou
+### KDE-01 – Neplatný číselný vstup se tiše nahradí doporučenou hodnotou (opraveno)
 
-- [ ] Odstranit fallback na `recommended`; neplatný vstup označit jako chybu a zablokovat save.
-- [ ] Zachovat one-way varování podle skutečně zadané hodnoty.
-- [ ] Doplnit test pro překlep a prázdný vstup.
+- [x] Odstranit fallback na `recommended`; neplatný vstup označit jako chybu a zablokovat save.
+- [x] Zachovat one-way varování podle skutečně zadané hodnoty.
+- [x] Doplnit test pro překlep a prázdný vstup.
 
 **Soubory:** `kde/builder_tab.py`, `tests/test_kde_frontend.py`.
 
+**Stav:** sloučeno v PR #25. Neplatný vstup se označí jako chyba a zablokuje save před preview/D-Bus voláním; po opravě nebo vypnutí override lze profil uložit. Testy pokrývají překlep, prázdný vstup, následnou korekci a blokaci save.
+
 ## P2 – nízká závažnost, spolehlivost a konzistence
 
-- [ ] **KDE TOML escaping:** opravit `_toml_escape()` pro non-BMP Unicode a zakázané kontrolní znaky; přidat test s emoji a DEL (`kde/helpers.py`). Současný escaping emoji vytváří surrogate pair, který TOML parser odmítá.
+- [ ] **KDE TOML escaping:** opravit `_toml_escape()` pro non-BMP Unicode a zakázané kontrolní znaky; přidat test s emoji a DEL (`kde/helpers.py`, `tests/test_kde_frontend.py`). Oprava s round-trip testy pro emoji, DEL a unpaired surrogates je připravená ve větvi `vibe/fix-kde-toml-unicode-dc1792`; checkbox uzavřít až po merge.
 - [ ] **DNS volby v KDE:** oddělit povolené hodnoty DNSSEC (`yes/no/allow-downgrade`) a DNSOverTLS (`yes/no/opportunistic`) (`kde/secure-profiled-kde`, `src/validation.rs`).
 - [ ] **Legacy log spam:** deduplikovat varování s ohraničenou cache nebo rate-limitem; ošetřit poisoned mutex a testovat skutečné logování přes `load_resolved()` (`src/validation.rs`). Varování se nyní emituje při každém legacy load.
 - [ ] **Keygen úklid:** při každé chybě odstranit oba nedokončené soubory; ideálně zapisovat do temporary souborů a atomicky přejmenovat. Doplnit failure-injection testy (`src/signing.rs`).
@@ -177,7 +179,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 **Stav:** patch soubor není v klonu kontrolovaného commitu, takže jej nelze posoudit ani potvrdit jeho kompilaci. Před případným použitím jej znovu samostatně revidovat.
 
-- [ ] Neaplikovat původní patch beze změn; jeho XDG hunk nelze v aktuálním klonu ověřit. Symlinkované předky mezitím řeší aktuální `src/dry_run.rs`, ale fallback, dokumentace a integrační testy zůstávají otevřené v DRY-01.
+- [ ] Neaplikovat původní patch beze změn; jeho XDG hunk nelze v aktuálním klonu ověřit. Symlinkované předky řeší aktuální `src/dry_run.rs` a fallback, dokumentace i testy byly doplněny v PR #26.
 - [ ] Neomezenou `HashSet` cache varování nahradit ohraničeným řešením a ošetřit poisoned mutex; aktuální kód žádnou deduplikační cache nemá.
 - [ ] Doplnit integrační testy logování a výběru dry-run kořene.
 - [ ] Po případné úpravě patch spustit formátování, Clippy a obě testovací konfigurace; původní patch nebyl kompilován. Obě testovací konfigurace samotného výchozího commitu proběhly úspěšně, fmt a Clippy v sandboxu dostupné nebyly.
@@ -188,7 +190,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - `resolve_group()` používá absolutní cesty a chyby propaguje.
 - Root Polkit pravidlo samo o sobě neprokazuje eskalaci pro neprivilegovaného uživatele.
 - Finální `..` v D-Bus cestě zatím nevede k potvrzenému úniku díky navazujícím kontrolám; otevřený zůstává hardening `CurDir` a canonicalize fallbacku.
-- KDE fallback na `recommended` neobchází one-way dialog úplně, ale tiše mění vstup.
+- KDE fallback na `recommended` neobcházel one-way dialog úplně, ale tiše měnil vstup; od PR #25 je neplatný vstup chybou blokující save.
 - U F-02 existovalo obejití přes explicitní rollback; recovery cesta je nyní opravená a testovaná.
 
 ## Definition of Done pro beta1
@@ -196,9 +198,9 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] Všechny P0 body jsou uzavřené; P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [ ] `cargo fmt --all -- --check` — v kontrolním sandboxu neprovedeno, komponenta rustfmt není nainstalovaná.
 - [ ] `cargo clippy --locked --all-targets -- -D warnings` — v kontrolním sandboxu neprovedeno, komponenta Clippy není nainstalovaná.
-- [x] `cargo test --locked` — na výchozím commitu prošlo 146 testů.
+- [x] `cargo test --locked` — v aktuální kontrole prošlo 149 testů.
 - [ ] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v kontrolním sandboxu neprovedeno, komponenta Clippy není nainstalovaná.
-- [x] `cargo test --locked --no-default-features` — na výchozím commitu prošlo 144 testů.
+- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 147 testů.
 - [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy a bundle testy.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.

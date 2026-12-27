@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -120,6 +121,27 @@ class TestKdeFrontend(unittest.TestCase):
         self.assertIn("[network.firewall]", t_fw)
         self.assertIn('default_zone = "drop"', t_fw)
         self.assertIn('"firewalld.default_zone" = "Strict public Wi-Fi isolation"', t_fw)
+
+    def test_toml_escaping_roundtrips_emoji_and_control_characters(self) -> None:
+        value = "Emoji 😀\x00\x07\x7f"
+        rendered = kde_mod.build_derived_profile_toml(
+            name="unicode-custom",
+            inherits="base",
+            subsystem="sysctl",
+            key="kernel.kptr_restrict",
+            value="2",
+            rationale=value,
+        )
+
+        self.assertIn("😀", rendered)
+        self.assertIn("\\u007F", rendered)
+        self.assertNotIn("\\ud83d\\ude00", rendered)
+        parsed = tomllib.loads(rendered)
+        self.assertEqual(parsed["rationale"]["kernel.kptr_restrict"], value)
+
+    def test_toml_escape_rejects_unpaired_surrogate(self) -> None:
+        with self.assertRaises(UnicodeEncodeError):
+            helpers_mod._toml_escape(chr(0xD800))
 
     def test_one_way_warnings_use_selected_choice_irreversible_metadata(self) -> None:
         catalog = [
