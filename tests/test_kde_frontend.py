@@ -11,6 +11,7 @@ spec = importlib.util.spec_from_loader("secure_profiled_kde", loader)
 kde_mod = importlib.util.module_from_spec(spec)
 loader.exec_module(kde_mod)
 helpers_mod = importlib.import_module("helpers")
+builder_mod = importlib.import_module("builder_tab")
 
 
 class TestKdeFrontend(unittest.TestCase):
@@ -162,6 +163,42 @@ class TestKdeFrontend(unittest.TestCase):
             helpers_mod.irreversible_sysctl_selections(catalog, {"unknown.key": 1}),
             [],
         )
+
+    def test_sysctl_selection_rejects_typo_and_empty_input(self) -> None:
+        key = "kernel.yama.ptrace_scope"
+        selected = {key: 2}
+        invalid_keys = set()
+
+        self.assertFalse(
+            builder_mod.update_sysctl_selection(selected, invalid_keys, key, "typo")
+        )
+        self.assertEqual(selected, {})
+        self.assertEqual(invalid_keys, {key})
+
+        self.assertFalse(
+            builder_mod.update_sysctl_selection(selected, invalid_keys, key, "")
+        )
+        self.assertEqual(selected, {})
+        self.assertEqual(invalid_keys, {key})
+
+    def test_sysctl_selection_recovers_after_valid_correction(self) -> None:
+        key = "kernel.yama.ptrace_scope"
+        selected = {}
+        invalid_keys = {key}
+
+        self.assertTrue(
+            builder_mod.update_sysctl_selection(selected, invalid_keys, key, "3")
+        )
+        self.assertEqual(selected, {key: 3})
+        self.assertEqual(invalid_keys, set())
+
+    def test_builder_save_blocks_invalid_sysctl_before_preview_or_dbus(self) -> None:
+        source = (Path(__file__).resolve().parent.parent / "kde" / "builder_tab.py").read_text()
+        save_body = source.split("def on_builder_save", 1)[1].split("return ProfileBuilderMixin", 1)[0]
+        guard = save_body.index("self.bld_invalid_sysctl_keys")
+        self.assertIn("Invalid Sysctl Value", save_body)
+        self.assertLess(guard, save_body.index("self.on_builder_preview()"))
+        self.assertLess(guard, save_body.index('"SaveCustomProfile"'))
 
     def test_builder_save_confirms_one_way_before_dbus_save(self) -> None:
         source = (Path(__file__).resolve().parent.parent / "kde" / "builder_tab.py").read_text()
