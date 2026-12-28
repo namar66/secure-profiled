@@ -99,6 +99,20 @@ pub fn generate_keypair_with_root(
     pub_out: &Path,
     dry_run_root: Option<&Path>,
 ) -> Result<String> {
+    generate_keypair_with_root_using(
+        priv_out,
+        pub_out,
+        dry_run_root,
+        &crate::dry_run::create_new_with_root,
+    )
+}
+
+fn generate_keypair_with_root_using(
+    priv_out: &Path,
+    pub_out: &Path,
+    dry_run_root: Option<&Path>,
+    create_new: &dyn Fn(Option<&Path>, &Path, u32) -> Result<fs::File>,
+) -> Result<String> {
     for path in [priv_out, pub_out] {
         if fs::symlink_metadata(path).is_ok() {
             bail!(
@@ -124,26 +138,42 @@ pub fn generate_keypair_with_root(
         encode_hex(verifying_key.as_bytes())
     );
 
-    let mut priv_file = crate::dry_run::create_new_with_root(dry_run_root, priv_out, 0o600)
-        .with_context(|| format!("Failed creating private key {}", priv_out.display()))?;
-    priv_file
-        .write_all(format!("{}\n", priv_hex).as_bytes())
-        .and_then(|()| priv_file.sync_all())
-        .with_context(|| format!("Failed writing private key to {}", priv_out.display()))?;
+    let mut priv_created = false;
+    let mut pub_created = false;
+    let result = (|| -> Result<String> {
+        let mut priv_file = create_new(dry_run_root, priv_out, 0o600)
+            .with_context(|| format!("Failed creating private key {}", priv_out.display()))?;
+        priv_created = true;
+        priv_file
+            .write_all(format!("{}\n", priv_hex).as_bytes())
+            .and_then(|()| priv_file.sync_all())
+            .with_context(|| format!("Failed writing private key to {}", priv_out.display()))?;
 
-    let pub_result =
-        crate::dry_run::create_new_with_root(dry_run_root, pub_out, 0o644).and_then(|mut f| {
-            f.write_all(pub_content.as_bytes())
-                .and_then(|()| f.sync_all())
-                .map_err(Into::into)
-        });
-    if let Err(e) = pub_result {
-        crate::dry_run::remove_file_with_root(dry_run_root, priv_out).ok();
-        return Err(e)
-            .with_context(|| format!("Failed writing public key to {}", pub_out.display()));
+        let mut pub_file = create_new(dry_run_root, pub_out, 0o644)
+            .with_context(|| format!("Failed writing public key to {}", pub_out.display()))?;
+        pub_created = true;
+        pub_file
+            .write_all(pub_content.as_bytes())
+            .and_then(|()| pub_file.sync_all())
+            .with_context(|| format!("Failed writing public key to {}", pub_out.display()))?;
+        Ok(fp)
+    })();
+
+    if result.is_err() {
+        for (created, path) in [(priv_created, priv_out), (pub_created, pub_out)] {
+            if !created {
+                continue;
+            }
+            if let Err(error) = crate::dry_run::remove_file_with_root(dry_run_root, path) {
+                warn!(
+                    "Failed cleaning up incomplete key {}: {}",
+                    path.display(),
+                    error
+                );
+            }
+        }
     }
-
-    Ok(fp)
+    result
 }
 
 pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
@@ -698,4 +728,97 @@ pub fn canonical_toml_within(
         anyhow::bail!("Profile path over D-Bus must reside inside managed profile directories");
     }
     Ok(real)
+}
+
+#[cfg(test)]
+mod keygen_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn private_temp() -> TempDir {
+        let temp = TempDir::new().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        temp
+    }
+
+    fn create_read_only(root: Option<&Path>, path: &Path, mode: u32) -> Result<fs::File> {
+        let file = crate::dry_run::create_new_with_root(root, path, mode)?;
+        drop(file);
+        Ok(fs::File::open(path)?)
+    }
+
+    #[test]
+    fn private_write_failure_removes_incomplete_private_key() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let priv_out = temp.path().join("private.key");
+            let pub_out = temp.path().join("public.pub");
+
+            let result = generate_keypair_with_root_using(
+                &priv_out,
+                &pub_out,
+                root,
+                &create_read_only,
+            );
+
+            assert!(result.is_err());
+            assert!(!priv_out.exists());
+            assert!(!pub_out.exists());
+        }
+    }
+
+    #[test]
+    fn public_write_failure_removes_both_incomplete_keys() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let priv_out = temp.path().join("private.key");
+            let pub_out = temp.path().join("public.pub");
+
+            let result = generate_keypair_with_root_using(
+                &priv_out,
+                &pub_out,
+                root,
+                &|root, path, mode| {
+                    if path == pub_out.as_path() {
+                        create_read_only(root, path, mode)
+                    } else {
+                        crate::dry_run::create_new_with_root(root, path, mode)
+                    }
+                },
+            );
+
+            assert!(result.is_err());
+            assert!(!priv_out.exists());
+            assert!(!pub_out.exists());
+        }
+    }
+
+    #[test]
+    fn public_create_race_preserves_the_other_public_key() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let priv_out = temp.path().join("private.key");
+            let pub_out = temp.path().join("public.pub");
+
+            let result = generate_keypair_with_root_using(
+                &priv_out,
+                &pub_out,
+                root,
+                &|root, path, mode| {
+                    if path == pub_out.as_path() {
+                        fs::write(path, b"other public key").unwrap();
+                        bail!("simulated public key creation race");
+                    }
+                    crate::dry_run::create_new_with_root(root, path, mode)
+                },
+            );
+
+            assert!(result.is_err());
+            assert!(!priv_out.exists());
+            assert_eq!(fs::read(&pub_out).unwrap(), b"other public key");
+        }
+    }
 }
