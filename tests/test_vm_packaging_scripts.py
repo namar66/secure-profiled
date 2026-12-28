@@ -199,6 +199,9 @@ class VmPackagingScriptTest(unittest.TestCase):
         for expected in (
             "BatchMode=yes",
             "StrictHostKeyChecking=yes",
+            "polkit.service",
+            "FIREWALLD_POLKIT_RULES",
+            "remote systemctl restart polkit.service",
             "remote firewall-cmd --reload",
             "permanent_default_zone",
             "DefaultZone",

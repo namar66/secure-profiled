@@ -5,6 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY_PATH = ROOT / "dbus" / "io.github.namar66.SecureProfile1.conf"
+POLKIT_RULES_PATH = ROOT / "polkit" / "50-secure-profiled.rules"
 SERVICE = "io.github.namar66.SecureProfile1"
 MANAGER = "io.github.namar66.SecureProfile1.Manager"
 INTROSPECTABLE = "org.freedesktop.DBus.Introspectable"
@@ -89,6 +90,28 @@ class DBusPolicyTest(unittest.TestCase):
             )
         )
         self.assertEqual(decision(self.default_policy, SERVICE, PROPERTIES), "deny")
+
+
+class PolkitRulesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rules = POLKIT_RULES_PATH.read_text()
+
+    def test_firewalld_uses_native_root_authorization(self):
+        self.assertNotIn("org.fedoraproject.FirewallD1.", self.rules)
+        self.assertNotIn('subject.user === "root"', self.rules)
+
+    def test_admin_read_and_audit_rule_is_preserved(self):
+        self.assertEqual(self.rules.count("polkit.addRule("), 1)
+        for expected in (
+            "io.github.namar66.SecureProfile1.read",
+            "io.github.namar66.SecureProfile1.audit",
+            "subject.local && subject.active",
+            'subject.isInGroup("wheel")',
+            'subject.isInGroup("sudo")',
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self.rules)
 
 
 if __name__ == "__main__":

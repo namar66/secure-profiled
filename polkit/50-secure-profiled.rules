@@ -1,12 +1,3 @@
-// Allow the root-owned secure-profiled system daemon (already authorized via
-// io.github.namar66.SecureProfile1.*) to manage firewalld zones and services.
-polkit.addRule(function(action, subject) {
-    if (subject.user === "root" &&
-        action.id.indexOf("org.fedoraproject.FirewallD1.") === 0) {
-        return polkit.Result.YES;
-    }
-});
-
 // Allow active local members of the distribution admin group (wheel on
 // Fedora/RHEL, sudo on Debian/Ubuntu) to read status/posture/audit without
 // repeated prompts; other local users and non-local sessions require admin
