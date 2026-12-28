@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `d36ad4a0ab581d9e78e51a0935f56cb6599dbf04`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43) a dokumentace a chybové hlášky `openat2()` (PR #44) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `27d92aadc19532ea6cc711f473a960cd7924ef58`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44) a D-Bus path confinement (PR #45) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -21,11 +21,11 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 - [x] Povýšit `zbus` a `zbus_macros` na 6.9.0 nebo novější, aby unknown header field nemohl zastavit čtení D-Bus spojení.
 - [x] Nastavit projektové MSRV na Rust 1.89 a ověřit build tímto minimem v CI.
-- [ ] Ověřit build na Debian 14 a aktuálním AlmaLinux/RHEL 10 AppStream; starší minor repozitáře aktualizovat nebo použít Rust 1.89+ přes `rustup`.
+- [x] Ověřit build na Debian 14 a aktuálním AlmaLinux/RHEL 10 AppStream; starší minor repozitáře aktualizovat nebo použít Rust 1.89+ přes `rustup`. Externí logy z 28. 12. 2026 potvrdily Debian 14 s Rustem/Cargo 1.99.1 a AlmaLinux 10.3 s Rustem/Cargo 1.97.1; `cargo build --locked --all-targets` i Meson compile proběhly na obou platformách.
 
-**Soubory:** `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `packaging/secure-profiled.spec`, dokumentace toolchainu.
+**Soubory:** `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `packaging/secure-profiled.spec`, `scripts/vm-build-test.sh`, `scripts/build-deb.sh`, `packaging/debian/`, dokumentace toolchainu.
 
-**Poznámka ke kontrole:** CI ověřuje MSRV, ale všechny její joby běží na `ubuntu-latest`; build na Debianu a AlmaLinux/RHEL v ní není pokrytý.
+**Poznámka ke kontrole:** CI ověřuje MSRV, ale všechny její dosavadní joby běží na `ubuntu-latest`. Reprodukovatelný VM build/test skript a `.deb` build jsou připravené ve větvi `vibe/vm-deb-packaging-dc1792`; jejich běh na cílových VM má navázat na dodané externí logy. AlmaLinux log současně potvrdil úspěšný `rpmbuild -bb` a instalaci čtyř RPM balíčků.
 
 ### F-01 – Globální D-Bus pravidla bez `send_destination`
 
@@ -162,7 +162,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 ## Hardening a body k ověření
 
 - [ ] **TOCTOU u klíčů/podpisů:** otevírat s `O_NOFOLLOW|O_CLOEXEC` a kontrolovat metadata otevřeného deskriptoru; u privátního klíče doplnit kontrolu vlastníka (`src/signing.rs`). Stávající kontroly symlinků, módů a vlastnictví tuto descriptor-based ochranu nenahrazují.
-- [ ] **D-Bus confinement:** odmítnout `ParentDir`/`CurDir`; u existujícího adresáře fail-closed při chybě canonicalize, missing adresář povolit pouze tam, kde je to nutné pro první keygen (`src/dbus_service.rs`). Připraveno ve větvi `vibe/fix-dbus-key-path-confinement-dc1792`: společná kontrola keygenu a signování odmítá surové `.`/`..` komponenty, canonicalizační chyby jsou fail-closed a `NotFound` povoluje pouze pro první keygen. Integrační test před opravou prokázal úspěšné vytvoření klíčů přes `/./`; po opravě se klíče nevytvoří a normální první keygen do chybějících adresářů nadále funguje. Checkbox uzavřít až po merge.
+- [x] **D-Bus confinement:** odmítnout `ParentDir`/`CurDir`; u existujícího adresáře fail-closed při chybě canonicalize, missing adresář povolit pouze tam, kde je to nutné pro první keygen (`src/dbus_service.rs`). Sloučeno v PR #45; společná kontrola keygenu a signování odmítá surové `.`/`..` komponenty, canonicalizační chyby jsou fail-closed a `NotFound` povoluje pouze pro první keygen. Integrační test před opravou prokázal vytvoření klíčů přes `/./`; po opravě se klíče nevytvoří a normální první keygen nadále funguje.
 - [ ] **Blokování async workeru:** přesunout NSS/getent do `spawn_blocking` s timeoutem a používat absolutní cesty systémových binárek bez tichého PATH fallbacku (`src/audit_log.rs`, `src/polkit.rs`, `src/sys_ops/mod.rs`). `resolve_group()` už absolutní cesty používá; synchronní `getent` v `audit_log.rs` zůstává.
 - [ ] **Systemd least privilege:** po živém ověření zúžit `ReadWritePaths=/run`, posoudit `CAP_SETGID` a doplnit capabilities/`RemoveIPC` pro audit službu (`systemd/*.service`).
 - [ ] **Polkit firewalld rule:** ověřit potřebu pravidla pro root; pokud je redundantní, odstranit ho a otestovat daemon bez něj (`polkit/50-secure-profiled.rules`).
@@ -192,7 +192,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - CI už obsahuje `--no-default-features`.
 - `resolve_group()` používá absolutní cesty a chyby propaguje.
 - Root Polkit pravidlo samo o sobě neprokazuje eskalaci pro neprivilegovaného uživatele.
-- Finální `..` v D-Bus cestě zatím nevede k potvrzenému úniku díky navazujícím kontrolám; hardening `CurDir` a canonicalize fallbacku je připravený ve větvi `vibe/fix-dbus-key-path-confinement-dc1792` a checkbox zůstává otevřený do merge.
+- Finální `..` v D-Bus cestě zatím nevede k potvrzenému úniku díky navazujícím kontrolám; hardening `CurDir` a canonicalize fallbacku je sloučený v PR #45.
 - KDE fallback na `recommended` neobcházel one-way dialog úplně, ale tiše měnil vstup; od PR #25 je neplatný vstup chybou blokující save.
 - U F-02 existovalo obejití přes explicitní rollback; recovery cesta je nyní opravená a testovaná.
 
@@ -204,11 +204,12 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] `cargo test --locked` — v aktuální kontrole prošlo 178 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
 - [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 174 testů.
-- [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy a bundle testy.
+- [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 7 hermetických VM/Debian packaging testů.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.
 - [x] Nové stavové regresní testy pro F-02 až F-04 procházejí.
 - [ ] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML.
 - [ ] Live transakční, rollback, firewalld a SELinux ověření proběhlo na disposable VM.
-- [ ] RPM validace proběhla pomocí `rpmspec`/`rpmbuild` — v kontrolním sandboxu neprovedeno, nástroje nejsou dostupné.
+- [x] RPM validace proběhla pomocí `rpmbuild` — externí AlmaLinux 10.3 log potvrdil sestavení a instalaci čtyř RPM balíčků; v kontrolním sandboxu nástroje dostupné nejsou.
+- [x] Lokální `.deb` build vytvořil čtyři balíčky se 9 signaturami a 1 vendor klíčem; binárka z rozbaleného balíčku prošla `--version`. Instalace `.deb` na Debian 14 VM zatím neproběhla.
 - [ ] Případný beta1 source bundle se vygeneruje až jako součást release; historický alpha4 bundle se tímto TODO nemění.
