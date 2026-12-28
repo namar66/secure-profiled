@@ -143,6 +143,29 @@ class VmPackagingScriptTest(unittest.TestCase):
         self.assertIn('run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-deb.sh"', content)
         self.assertIn('run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-rpm.sh"', content)
 
+    def test_vm_script_sets_deterministic_umask(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            log_file = Path(temp) / "vm.log"
+            os_release.write_text("ID=debian\nVERSION_CODENAME=forky\n")
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command(
+                [
+                    str(VM_BUILD_TEST),
+                    "--work-dir",
+                    temp,
+                    "--min-free-gb",
+                    "999999999",
+                    "--log",
+                    str(log_file),
+                ],
+                env=env,
+                preexec_fn=lambda: os.umask(0),
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(stat.S_IMODE(log_file.stat().st_mode), 0o644)
+
     def test_maintainer_scripts_preserve_profiles_and_state(self):
         for script in MAINTAINER_SCRIPTS:
             content = script.read_text()
