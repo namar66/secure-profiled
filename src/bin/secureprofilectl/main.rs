@@ -66,11 +66,21 @@ trait SecureProfileManager {
     ) -> zbus::Result<String>;
     fn sign_profile(&self, profile_or_path: &str, private_key_path: &str) -> zbus::Result<String>;
     fn suggest_wizard_profile(&self, spec_json: &str) -> zbus::Result<String>;
+    fn review_profile(&self, profile_name: &str) -> zbus::Result<String>;
+    fn review_custom_profile(&self, profile_name: &str, toml_content: &str)
+        -> zbus::Result<String>;
     fn save_custom_profile(
         &self,
         profile_name: &str,
         toml_content: &str,
         sign_after_save: bool,
+    ) -> zbus::Result<String>;
+    fn save_custom_profile_with_one_way_acknowledgment(
+        &self,
+        profile_name: &str,
+        toml_content: &str,
+        sign_after_save: bool,
+        one_way_acknowledged: bool,
     ) -> zbus::Result<String>;
 }
 
@@ -418,6 +428,9 @@ enum Commands {
         /// Sign the created profile with /etc/secure-profiled/signing.key after saving
         #[arg(long)]
         sign: bool,
+        /// Acknowledge one-way sysctl values after reviewing their reboot impact
+        #[arg(long)]
+        acknowledge_one_way: bool,
         /// Custom output file path (defaults to /etc/secure-profiled/profiles/<name>.toml)
         #[arg(long)]
         out: Option<PathBuf>,
@@ -695,6 +708,7 @@ async fn main() -> Result<()> {
         probe_units,
         test_cmd,
         sign,
+        acknowledge_one_way,
         out,
         non_interactive,
         json,
@@ -717,6 +731,7 @@ async fn main() -> Result<()> {
                 probe_units: *probe_units,
                 test_cmd: test_cmd.clone(),
                 sign: *sign,
+                acknowledge_one_way: *acknowledge_one_way,
                 out: out.clone(),
                 non_interactive: *non_interactive,
                 json: *json,
@@ -1572,6 +1587,34 @@ pub(crate) fn is_dbus_unreachable_error(err: &zbus::Error) -> bool {
 fn is_anyhow_dbus_unreachable_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<zbus::Error>()
         .is_some_and(is_dbus_unreachable_error)
+}
+
+#[cfg(test)]
+mod wizard_args_tests {
+    use super::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn one_way_acknowledgment_is_a_wizard_subcommand_flag() {
+        let cli = Cli::try_parse_from([
+            "secureprofilectl",
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Wizard {
+                acknowledge_one_way,
+                ..
+            } => assert!(acknowledge_one_way),
+            _ => panic!("expected wizard command"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["secureprofilectl", "--acknowledge-one-way", "wizard"]).is_err()
+        );
+    }
 }
 
 #[cfg(test)]

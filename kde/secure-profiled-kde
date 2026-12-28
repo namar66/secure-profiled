@@ -681,6 +681,10 @@ def try_pyqt6() -> bool:
             if not target:
                 return
             try:
+                raw_review = bus_call("ReviewProfile", "s", target, timeout=120)
+                selections = json.loads(raw_review) if isinstance(raw_review, str) else raw_review
+                if not self._confirm_builder_one_way(selections, action="Apply"):
+                    return
                 bus_call("ApplyProfile", "st", target, str(self.timeout_spin.value()), timeout=120)
                 self.refresh_all(refresh_repair=False)
             except Exception as exc:

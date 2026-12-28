@@ -53,6 +53,7 @@ if (typeof document !== "undefined") {
   let sysctlCatalog = [];
   const selectedSysctlOverrides = {};
   let wizardPreviewDirty = true;
+  let wizardTomlDirty = false;
 
   function selectedOneWayValues() {
     return SecureProfileOneWay.irreversibleSysctlSelections(
@@ -61,24 +62,25 @@ if (typeof document !== "undefined") {
     );
   }
 
-  function updateOneWayWarning() {
+  function updateOneWayWarning(selections = null) {
     const warningEl = document.getElementById("wiz-one-way-warning");
     if (!warningEl) return;
-    const lines = selectedOneWayValues().map(SecureProfileOneWay.formatOneWaySelection);
+    const effectiveSelections = selections === null ? selectedOneWayValues() : selections;
+    const lines = effectiveSelections.map(SecureProfileOneWay.formatOneWaySelection);
     warningEl.textContent = lines.length > 0
       ? "ONE-WAY selection until reboot: " + lines.join(" | ")
       : "";
     warningEl.classList.toggle("hidden", lines.length === 0);
   }
 
-  function confirmOneWayOverrides() {
-    const selections = selectedOneWayValues();
-    if (selections.length === 0) return true;
-    const details = selections.map(SecureProfileOneWay.formatOneWaySelection).join("\n");
+  function confirmOneWayOverrides(selections = null, action = "Save") {
+    const effectiveSelections = selections === null ? selectedOneWayValues() : selections;
+    if (effectiveSelections.length === 0) return true;
+    const details = effectiveSelections.map(SecureProfileOneWay.formatOneWaySelection).join("\n");
     return window.confirm(
       "The selected overrides include one-way kernel values:\n\n" + details +
       "\n\nApplying these values can prevent lowering them until reboot; " +
-      "a profile rollback does not undo the kernel lock.\n\nSave this profile anyway?"
+      "a profile rollback does not undo the kernel lock.\n\n" + action + " this profile anyway?"
     );
   }
 
@@ -445,6 +447,9 @@ if (typeof document !== "undefined") {
     }
     try {
       const proxy = await ensureManagerReady();
+      const reviewRaw = await proxy.ReviewProfile(target);
+      const selections = JSON.parse(reviewRaw);
+      if (!confirmOneWayOverrides(selections, "Apply")) return;
       const txId = await proxy.ApplyProfile(target, timeout);
       showBanner("Applied runtime profile '" + target + "' (tx: " + txId + "). Confirm before timer expires.", true, false);
       await refreshAll();
@@ -646,6 +651,8 @@ if (typeof document !== "undefined") {
       document.getElementById("wiz-preview-box").classList.remove("hidden");
       document.getElementById("wiz-toml-output").value = rep.rendered_profile_toml;
       wizardPreviewDirty = false;
+      wizardTomlDirty = false;
+      updateOneWayWarning();
       const notesEl = document.getElementById("wiz-notes");
       notesEl.textContent = (rep.warnings.concat(rep.notes)).join(" | ");
       showBanner("Generated profile preview for '" + rep.name + "'. Review and click 'Save Profile to /etc'.", true, false);
@@ -664,26 +671,47 @@ if (typeof document !== "undefined") {
         return;
       }
       let tomlText = document.getElementById("wiz-toml-output").value;
-      if (wizardPreviewDirty || !tomlText.trim()) {
+      if (!tomlText.trim() || (wizardPreviewDirty && !wizardTomlDirty)) {
         const spec = collectWizardSpec();
         const raw = await proxy.SuggestWizardProfile(JSON.stringify(spec));
         const rep = JSON.parse(raw);
         tomlText = rep.rendered_profile_toml;
         wizardPreviewDirty = false;
+        wizardTomlDirty = false;
         document.getElementById("wiz-preview-box").classList.remove("hidden");
         document.getElementById("wiz-toml-output").value = tomlText;
         document.getElementById("wiz-notes").textContent =
           (rep.warnings.concat(rep.notes)).join(" | ");
+        updateOneWayWarning();
       }
-      if (!confirmOneWayOverrides()) return;
+      const reviewRaw = await proxy.ReviewCustomProfile(name, tomlText);
+      const selections = JSON.parse(reviewRaw);
+      updateOneWayWarning(selections);
+      if (!confirmOneWayOverrides(selections)) return;
       const sign = document.getElementById("wiz-sign").checked;
-      const savedPath = await proxy.SaveCustomProfile(name, tomlText, sign);
+      const savedPath = selections.length > 0
+        ? await proxy.SaveCustomProfileWithOneWayAcknowledgment(name, tomlText, sign, true)
+        : await proxy.SaveCustomProfile(name, tomlText, sign);
+      wizardTomlDirty = false;
+      wizardPreviewDirty = false;
       showBanner("Saved custom profile '" + name + "' to " + savedPath + ".", true, false);
       await refreshAll();
     } catch (err) {
       handleActionError("Saving custom profile failed", err);
     }
   }));
+
+  const tomlOutput = document.getElementById("wiz-toml-output");
+  if (tomlOutput) {
+    tomlOutput.addEventListener("input", () => {
+      wizardTomlDirty = true;
+      const warningEl = document.getElementById("wiz-one-way-warning");
+      if (warningEl) {
+        warningEl.textContent = "TOML changed — one-way review is required before Save.";
+        warningEl.classList.remove("hidden");
+      }
+    });
+  }
 
   for (const wid of ["wiz-name", "wiz-role", "wiz-inherits", "wiz-zone", "wiz-services", "wiz-units", "wiz-containers", "wiz-secure-boot"]) {
     const el = document.getElementById(wid);

@@ -151,6 +151,8 @@ def create_profile_builder_mixin():
             self.bld_selected_values: dict[str, int] = {}
             self.bld_invalid_sysctl_keys: set[str] = set()
             self.bld_preview_dirty = True
+            self.bld_toml_dirty = False
+            self.bld_toml_edit.textChanged.connect(self._mark_toml_dirty)
             for _w in (self.bld_name_edit, self.bld_desc_edit, self.bld_services_edit, self.bld_units_edit):
                 _w.textChanged.connect(self._mark_builder_dirty)
             for _cb in (self.bld_role_combo, self.bld_inherits_combo, self.bld_zone_combo, self.bld_strictness_combo):
@@ -260,11 +262,14 @@ def create_profile_builder_mixin():
                 self.bld_catalog_table.setItem(row, 4, desc_item)
             self.update_builder_one_way_warnings()
 
-        def update_builder_one_way_warnings(self) -> None:
-            selections = irreversible_sysctl_selections(
-                self.sysctl_catalog,
-                self.bld_selected_values,
-            )
+        def update_builder_one_way_warnings(
+            self, selections: list[dict[str, Any]] | None = None
+        ) -> None:
+            if selections is None:
+                selections = irreversible_sysctl_selections(
+                    self.sysctl_catalog,
+                    self.bld_selected_values,
+                )
             lines = [format_one_way_selection(selection) for selection in selections]
             self.bld_one_way_label.setText(
                 "ONE-WAY selection until reboot:\n" + "\n".join(lines) if lines else ""
@@ -288,6 +293,13 @@ def create_profile_builder_mixin():
                     if self.bld_toml_edit.toPlainText().strip()
                     else ""
                 )
+
+        def _mark_toml_dirty(self) -> None:
+            self.bld_toml_dirty = True
+            self.bld_one_way_label.setText(
+                "TOML changed — one-way review is required before Save."
+            )
+            self.bld_one_way_label.setVisible(True)
 
         def collect_builder_spec(self) -> dict[str, Any]:
             name = self.bld_name_edit.text().strip()
@@ -320,16 +332,23 @@ def create_profile_builder_mixin():
                 rep = json.loads(raw)
                 self.bld_toml_edit.setPlainText(rep.get("rendered_profile_toml", ""))
                 self.bld_preview_dirty = False
+                self.bld_toml_dirty = False
+                self.update_builder_one_way_warnings()
                 msgs = list(rep.get("warnings", [])) + list(rep.get("notes", []))
                 self.bld_notes_label.setText(" | ".join(msgs))
             except Exception as exc:
                 QMessageBox.critical(self, "Profile Builder Preview Failed", str(exc))
 
-        def _confirm_builder_one_way(self) -> bool:
-            selections = irreversible_sysctl_selections(
-                self.sysctl_catalog,
-                self.bld_selected_values,
-            )
+        def _confirm_builder_one_way(
+            self,
+            selections: list[dict[str, Any]] | None = None,
+            action: str = "Save",
+        ) -> bool:
+            if selections is None:
+                selections = irreversible_sysctl_selections(
+                    self.sysctl_catalog,
+                    self.bld_selected_values,
+                )
             if not selections:
                 return True
             details = "\n".join(
@@ -342,7 +361,7 @@ def create_profile_builder_mixin():
                 f"{details}\n\n"
                 "Applying these values can prevent lowering them until reboot; "
                 "a profile rollback does not undo the kernel lock.\n\n"
-                "Save this profile anyway?",
+                f"{action} this profile anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -363,28 +382,50 @@ def create_profile_builder_mixin():
                 )
                 return
             toml_text = self.bld_toml_edit.toPlainText()
-            if self.bld_preview_dirty or not toml_text.strip():
+            if not toml_text.strip() or (self.bld_preview_dirty and not self.bld_toml_dirty):
                 self.on_builder_preview()
                 if self.bld_preview_dirty:
                     return
                 toml_text = self.bld_toml_edit.toPlainText()
                 if not toml_text.strip():
                     return
-            if not self._confirm_builder_one_way():
+            try:
+                raw_review = bus_call(
+                    "ReviewCustomProfile", "ss", name, toml_text, timeout=120
+                )
+                selections = json.loads(raw_review) if isinstance(raw_review, str) else raw_review
+            except Exception as exc:
+                QMessageBox.critical(self, "Profile Review Failed", str(exc))
+                return
+            self.update_builder_one_way_warnings(selections)
+            if not self._confirm_builder_one_way(selections):
                 return
             sign_after = self.bld_sign_chk.isChecked()
             try:
-                saved_path = bus_call(
-                    "SaveCustomProfile",
-                    "ssb",
-                    name,
-                    toml_text,
-                    "true" if sign_after else "false",
-                    timeout=120,
-                )
+                if selections:
+                    saved_path = bus_call(
+                        "SaveCustomProfileWithOneWayAcknowledgment",
+                        "ssbb",
+                        name,
+                        toml_text,
+                        "true" if sign_after else "false",
+                        "true",
+                        timeout=120,
+                    )
+                else:
+                    saved_path = bus_call(
+                        "SaveCustomProfile",
+                        "ssb",
+                        name,
+                        toml_text,
+                        "true" if sign_after else "false",
+                        timeout=120,
+                    )
             except Exception as exc:
                 QMessageBox.critical(self, "Save Custom Profile Failed", str(exc))
                 return
+            self.bld_toml_dirty = False
+            self.bld_preview_dirty = False
             reply = QMessageBox.question(
                 self,
                 "Custom Profile Saved",
@@ -393,13 +434,18 @@ def create_profile_builder_mixin():
             )
             if reply == QMessageBox.StandardButton.Yes:
                 try:
-                    bus_call(
-                        "ApplyProfile",
-                        "st",
-                        name,
-                        str(self.timeout_spin.value()),
-                        timeout=120,
+                    raw_review = bus_call("ReviewProfile", "s", name, timeout=120)
+                    selections = (
+                        json.loads(raw_review) if isinstance(raw_review, str) else raw_review
                     )
+                    if self._confirm_builder_one_way(selections, action="Apply"):
+                        bus_call(
+                            "ApplyProfile",
+                            "st",
+                            name,
+                            str(self.timeout_spin.value()),
+                            timeout=120,
+                        )
                 except Exception as exc:
                     QMessageBox.critical(self, "Apply Failed", str(exc))
             self.refresh_all(refresh_repair=True)

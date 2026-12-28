@@ -30,7 +30,7 @@ fn run_offline_wizard(
     name: &str,
     inherits: &str,
 ) -> std::process::Output {
-    run_offline_wizard_with_policy(cfg, name, inherits, "off")
+    run_offline_wizard_with_policy(cfg, name, inherits, "off", true)
 }
 
 fn run_offline_wizard_with_policy(
@@ -38,46 +38,49 @@ fn run_offline_wizard_with_policy(
     name: &str,
     inherits: &str,
     signature_policy: &str,
+    acknowledge_one_way: bool,
 ) -> std::process::Output {
     use std::process::Command;
 
-    Command::new(env!("CARGO_BIN_EXE_secureprofilectl"))
-        .args([
-            "--offline",
-            "--no-watchdog",
-            "--signature-policy",
-            signature_policy,
-            "--facts-export",
-            "false",
-            "--profiles-dir",
-            cfg.profiles_dir.to_str().unwrap(),
-            "--etc-profiles-dir",
-            cfg.etc_profiles_dir.to_str().unwrap(),
-            "--signatures-dir",
-            cfg.signatures_dir.to_str().unwrap(),
-            "--trusted-keys-dir",
-            cfg.trusted_keys_dir.to_str().unwrap(),
-            "--vendor-trusted-keys-dir",
-            cfg.vendor_trusted_keys_dir.to_str().unwrap(),
-            "--state-dir",
-            cfg.state_dir.to_str().unwrap(),
-            "--run-root",
-            cfg.run_root.to_str().unwrap(),
-            "--etc-root",
-            cfg.etc_root.to_str().unwrap(),
-        ])
-        .args([
-            "wizard",
-            "--non-interactive",
-            "--name",
-            name,
-            "--inherits",
-            inherits,
-            "--role",
-            "server",
-        ])
-        .output()
-        .unwrap()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_secureprofilectl"));
+    command.args([
+        "--offline",
+        "--no-watchdog",
+        "--signature-policy",
+        signature_policy,
+        "--facts-export",
+        "false",
+        "--profiles-dir",
+        cfg.profiles_dir.to_str().unwrap(),
+        "--etc-profiles-dir",
+        cfg.etc_profiles_dir.to_str().unwrap(),
+        "--signatures-dir",
+        cfg.signatures_dir.to_str().unwrap(),
+        "--trusted-keys-dir",
+        cfg.trusted_keys_dir.to_str().unwrap(),
+        "--vendor-trusted-keys-dir",
+        cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+        "--state-dir",
+        cfg.state_dir.to_str().unwrap(),
+        "--run-root",
+        cfg.run_root.to_str().unwrap(),
+        "--etc-root",
+        cfg.etc_root.to_str().unwrap(),
+    ]);
+    command.args([
+        "wizard",
+        "--non-interactive",
+        "--name",
+        name,
+        "--inherits",
+        inherits,
+        "--role",
+        "server",
+    ]);
+    if acknowledge_one_way {
+        command.arg("--acknowledge-one-way");
+    }
+    command.output().unwrap()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -668,7 +671,8 @@ fn offline_wizard_parent_errors_preserve_destination_files() {
             if destination_exists {
                 fs::write(&target, "original content\n").unwrap();
             }
-            let output = run_offline_wizard_with_policy(&cfg, &child, parent, signature_policy);
+            let output =
+                run_offline_wizard_with_policy(&cfg, &child, parent, signature_policy, true);
             let message = output_message(&output);
             assert!(
                 !output.status.success(),
@@ -1386,6 +1390,193 @@ description = "blocked"
             .contains("Refusing persistent /etc write in --session-bus dry-run mode"),
         "session_bus dry-run mode must not write to real /etc"
     );
+}
+
+#[tokio::test]
+async fn custom_profile_review_and_save_require_one_way_acknowledgment() {
+    use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+    use secure_profiled::profile_review::OneWaySysctlSelection;
+    use tokio::sync::RwLock;
+
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+        .build(&("", "", false))
+        .unwrap();
+    let hdr = msg.header();
+    let (_tmp, cfg, host) = setup_host_env();
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let mgr = Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(host))));
+    let svc = SecureProfileService::new(cell, true, cfg.clone(), build_loader(&cfg), mgr);
+    let profile_name = "manual-one-way".to_string();
+    let locked_toml = r#"
+[meta]
+name = "manual-one-way"
+
+[kernel.sysctl]
+"kernel.yama.ptrace_scope" = 3
+"#;
+
+    let reviewed = svc
+        .review_custom_profile(hdr.clone(), profile_name.clone(), locked_toml.to_string())
+        .await
+        .unwrap();
+    let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&reviewed).unwrap();
+    assert_eq!(selections.len(), 1);
+    assert_eq!(selections[0].key, "kernel.yama.ptrace_scope");
+    assert_eq!(selections[0].value, "3");
+
+    let target = cfg.etc_profiles_dir.join("manual-one-way.toml");
+    let unacknowledged = svc
+        .save_custom_profile(
+            hdr.clone(),
+            profile_name.clone(),
+            locked_toml.to_string(),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unacknowledged
+            .to_string()
+            .contains("explicit one-way acknowledgment is required"),
+        "{unacknowledged}"
+    );
+    assert!(!target.exists());
+
+    let acknowledged = svc
+        .save_custom_profile_with_one_way_acknowledgment(
+            hdr.clone(),
+            profile_name.clone(),
+            locked_toml.to_string(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(acknowledged, target.to_string_lossy());
+    let original = fs::read_to_string(&target).unwrap();
+
+    let overwritten = svc
+        .save_custom_profile(
+            hdr.clone(),
+            profile_name.clone(),
+            locked_toml.replace(
+                "ptrace_scope\" = 3",
+                "ptrace_scope\" = 3\n\"kernel.kexec_load_disabled\" = 1",
+            ),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        overwritten
+            .to_string()
+            .contains("explicit one-way acknowledgment is required"),
+        "{overwritten}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+    let reversible_name = "manual-reversible".to_string();
+    let reversible_toml = r#"
+[meta]
+name = "manual-reversible"
+
+[kernel.sysctl]
+"kernel.yama.ptrace_scope" = 2
+"#;
+    let reversible_review = svc
+        .review_custom_profile(
+            hdr.clone(),
+            reversible_name.clone(),
+            reversible_toml.to_string(),
+        )
+        .await
+        .unwrap();
+    let reversible_selections: Vec<OneWaySysctlSelection> =
+        serde_json::from_str(&reversible_review).unwrap();
+    assert!(reversible_selections.is_empty());
+    svc.save_custom_profile(hdr, reversible_name, reversible_toml.to_string(), false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn review_profile_uses_resolved_target_values() {
+    use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+    use secure_profiled::profile_review::OneWaySysctlSelection;
+    use tokio::sync::RwLock;
+
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "ReviewProfile")
+        .build(&(""))
+        .unwrap();
+    let hdr = msg.header();
+    let (_tmp, cfg, host) = setup_host_env();
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let mgr = Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(host))));
+    let svc = SecureProfileService::new(cell, true, cfg.clone(), build_loader(&cfg), mgr);
+
+    svc.save_custom_profile_with_one_way_acknowledgment(
+        hdr.clone(),
+        "locked-parent".to_string(),
+        r#"
+[meta]
+name = "locked-parent"
+
+[kernel.sysctl]
+"kernel.kexec_load_disabled" = 1
+"#
+        .to_string(),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    svc.save_custom_profile(
+        hdr.clone(),
+        "locked-child".to_string(),
+        r#"
+[meta]
+name = "locked-child"
+inherits = "locked-parent"
+"#
+        .to_string(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let reviewed = svc
+        .review_profile(hdr.clone(), "locked-child".to_string())
+        .await
+        .unwrap();
+    let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&reviewed).unwrap();
+    assert!(selections
+        .iter()
+        .any(|selection| selection.key == "kernel.kexec_load_disabled" && selection.value == "1"));
+
+    svc.save_custom_profile_with_one_way_acknowledgment(
+        hdr.clone(),
+        "oneof-parent".to_string(),
+        r#"
+[meta]
+name = "oneof-parent"
+
+[kernel.sysctl]
+"kernel.unprivileged_bpf_disabled" = { one_of = [2, 1] }
+"#
+        .to_string(),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let reviewed = svc
+        .review_profile(hdr, "oneof-parent".to_string())
+        .await
+        .unwrap();
+    let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&reviewed).unwrap();
+    assert!(!selections
+        .iter()
+        .any(|selection| selection.key == "kernel.unprivileged_bpf_disabled"));
 }
 
 #[tokio::test]

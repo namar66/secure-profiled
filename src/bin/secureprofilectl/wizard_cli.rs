@@ -11,6 +11,7 @@ use secure_profiled::advisor::{
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
+use secure_profiled::profile_review::one_way_sysctl_selections;
 use secure_profiled::signing::detached_sig_target;
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
@@ -71,6 +72,7 @@ pub(crate) struct WizardCliArgs {
     pub(crate) probe_units: bool,
     pub(crate) test_cmd: Option<String>,
     pub(crate) sign: bool,
+    pub(crate) acknowledge_one_way: bool,
     pub(crate) out: Option<PathBuf>,
     pub(crate) non_interactive: bool,
     pub(crate) json: bool,
@@ -476,6 +478,34 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         false
     };
 
+    let one_way_selections = one_way_sysctl_selections(&report.rendered_profile_toml)?;
+    let one_way_acknowledged = if one_way_selections.is_empty() {
+        false
+    } else {
+        for selection in &one_way_selections {
+            eprintln!(
+                "WARNING: one-way sysctl {}={} — {}; lowering this value requires a reboot",
+                selection.key, selection.value, selection.label
+            );
+        }
+        if args.acknowledge_one_way {
+            true
+        } else if interactive {
+            let acknowledged = prompt_yes_no(
+                "The generated profile contains one-way sysctl values. Save it anyway?",
+                false,
+            )?;
+            if !acknowledged {
+                bail!("Saving cancelled because one-way sysctl values were not acknowledged");
+            }
+            true
+        } else {
+            bail!(
+                "The generated profile contains one-way sysctl values; review them and rerun with --acknowledge-one-way"
+            );
+        }
+    };
+
     let target_path = args
         .out
         .unwrap_or_else(|| cfg.etc_profiles_dir.join(format!("{}.toml", profile_name)));
@@ -500,10 +530,25 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         };
         if let Ok(c) = conn {
             if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
-                match proxy
-                    .save_custom_profile(&profile_name, &report.rendered_profile_toml, should_sign)
-                    .await
-                {
+                let save_result = if one_way_acknowledged {
+                    proxy
+                        .save_custom_profile_with_one_way_acknowledgment(
+                            &profile_name,
+                            &report.rendered_profile_toml,
+                            should_sign,
+                            true,
+                        )
+                        .await
+                } else {
+                    proxy
+                        .save_custom_profile(
+                            &profile_name,
+                            &report.rendered_profile_toml,
+                            should_sign,
+                        )
+                        .await
+                };
+                match save_result {
                     Ok(saved) => {
                         if !args.json {
                             eprintln!("Saved profile via daemon to {}", saved);
