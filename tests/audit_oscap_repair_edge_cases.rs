@@ -182,6 +182,24 @@ fn test_cfg(root: &Path) -> AppConfig {
     cfg
 }
 
+#[cfg(feature = "oscap")]
+fn oscap_parent_test_xml() -> &'static str {
+    r#"<arf:asset-report-collection xmlns:arf="http://scap.nist.gov/schema/asset-reporting-format/1.1"
+        xmlns:xccdf="http://checklists.nist.gov/xccdf/1.2">
+      <arf:reports>
+        <arf:report id="report-1">
+          <arf:content>
+            <xccdf:TestResult id="run-1">
+              <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_kptr_restrict">
+                <xccdf:result>fail</xccdf:result>
+              </xccdf:rule-result>
+            </xccdf:TestResult>
+          </arf:content>
+        </arf:report>
+      </arf:reports>
+    </arf:asset-report-collection>"#
+}
+
 #[test]
 fn parse_since_duration_handles_boundaries_and_multibyte_utf8_without_panic() {
     assert_eq!(parse_since_duration("30").unwrap(), 30);
@@ -284,6 +302,66 @@ fn oscap_parser_handles_cdata_numeric_entities_multiple_results_and_sysctl_suffi
 
     let unclosed = r#"<rule-result idref="r1"><result>fail</result>"#;
     assert!(parse_oscap_xml_results(unclosed).is_err());
+}
+
+#[cfg(feature = "oscap")]
+#[test]
+fn oscap_import_rejects_missing_parent_with_and_without_dedup() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+
+    for deduplicate_inherited in [false, true] {
+        let err = import_oscap_arf_str(
+            &cfg,
+            "missing-parent.xml",
+            oscap_parent_test_xml(),
+            &OscapImportOptions {
+                profile_name: "oscap-missing-parent".to_string(),
+                inherits: Some("missing-parent".to_string()),
+                include_passed: false,
+                deduplicate_inherited,
+                test_result_id: None,
+            },
+        )
+        .expect_err("missing OpenSCAP parent must be fatal");
+        let message = format!("{err:#}");
+        assert!(message.contains("missing-parent"), "{message}");
+    }
+}
+
+#[cfg(feature = "oscap")]
+#[test]
+fn oscap_import_validates_the_merged_legacy_parent() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+    fs::write(
+        cfg.etc_profiles_dir.join("legacy-parent.toml"),
+        r#"[meta]
+name = "legacy-parent"
+
+[kernel.sysctl]
+"kernel.randomize_va_space" = { min = 1 }
+"#,
+    )
+    .unwrap();
+
+    for deduplicate_inherited in [false, true] {
+        let err = import_oscap_arf_str(
+            &cfg,
+            "legacy-parent.xml",
+            oscap_parent_test_xml(),
+            &OscapImportOptions {
+                profile_name: "oscap-legacy-child".to_string(),
+                inherits: Some("legacy-parent".to_string()),
+                include_passed: false,
+                deduplicate_inherited,
+                test_result_id: None,
+            },
+        )
+        .expect_err("legacy parent must not bypass strict merged validation");
+        let message = format!("{err:#}");
+        assert!(message.contains("Range rules are not allowed"), "{message}");
+    }
 }
 
 #[tokio::test]
