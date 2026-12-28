@@ -755,12 +755,8 @@ mod keygen_tests {
             let priv_out = temp.path().join("private.key");
             let pub_out = temp.path().join("public.pub");
 
-            let result = generate_keypair_with_root_using(
-                &priv_out,
-                &pub_out,
-                root,
-                &create_read_only,
-            );
+            let result =
+                generate_keypair_with_root_using(&priv_out, &pub_out, root, &create_read_only);
 
             assert!(result.is_err());
             assert!(!priv_out.exists());
@@ -776,18 +772,14 @@ mod keygen_tests {
             let priv_out = temp.path().join("private.key");
             let pub_out = temp.path().join("public.pub");
 
-            let result = generate_keypair_with_root_using(
-                &priv_out,
-                &pub_out,
-                root,
-                &|root, path, mode| {
+            let result =
+                generate_keypair_with_root_using(&priv_out, &pub_out, root, &|root, path, mode| {
                     if path == pub_out.as_path() {
                         create_read_only(root, path, mode)
                     } else {
                         crate::dry_run::create_new_with_root(root, path, mode)
                     }
-                },
-            );
+                });
 
             assert!(result.is_err());
             assert!(!priv_out.exists());
@@ -803,18 +795,14 @@ mod keygen_tests {
             let priv_out = temp.path().join("private.key");
             let pub_out = temp.path().join("public.pub");
 
-            let result = generate_keypair_with_root_using(
-                &priv_out,
-                &pub_out,
-                root,
-                &|root, path, mode| {
+            let result =
+                generate_keypair_with_root_using(&priv_out, &pub_out, root, &|root, path, mode| {
                     if path == pub_out.as_path() {
                         fs::write(path, b"other public key").unwrap();
                         bail!("simulated public key creation race");
                     }
                     crate::dry_run::create_new_with_root(root, path, mode)
-                },
-            );
+                });
 
             assert!(result.is_err());
             assert!(!priv_out.exists());
