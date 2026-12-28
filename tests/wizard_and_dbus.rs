@@ -1152,7 +1152,12 @@ targets_remove = ["bluetooth.service"]
 
     // Apply `custom-child` -> attempting to overwrite while pending must fail closed
     let _tx_id = svc2
-        .apply_profile(hdr.clone(), "custom-child".to_string(), 30)
+        .apply_profile_with_one_way_acknowledgment(
+            hdr.clone(),
+            "custom-child".to_string(),
+            30,
+            true,
+        )
         .await
         .unwrap();
     let overwrite_pending = svc2
@@ -1167,6 +1172,57 @@ targets_remove = ["bluetooth.service"]
         overwrite_pending.is_err(),
         "SaveCustomProfile must refuse overwriting a pending profile"
     );
+}
+
+#[test]
+fn offline_apply_rejects_unacknowledged_one_way_before_mutation() {
+    use std::process::Command;
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    fs::write(
+        cfg.etc_profiles_dir.join("offline-one-way.toml"),
+        r#"
+[meta]
+name = "offline-one-way"
+
+[kernel.sysctl]
+"kernel.kexec_load_disabled" = 1
+"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_secureprofilectl"))
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            cfg.etc_profiles_dir.to_str().unwrap(),
+            "--state-dir",
+            cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            cfg.etc_root.to_str().unwrap(),
+        ])
+        .args(["apply", "offline-one-way"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--acknowledge-one-way"),
+        "unexpected error: {stderr}"
+    );
+    assert!(!cfg
+        .etc_root
+        .join("sysctl.d/80-secure-profiled-managed.conf")
+        .exists());
+    assert!(!cfg.state_dir.join("state.json").exists());
 }
 
 #[test]
@@ -1500,7 +1556,7 @@ name = "manual-reversible"
 }
 
 #[tokio::test]
-async fn review_profile_uses_resolved_target_values() {
+async fn review_and_apply_profile_enforce_resolved_one_way_acknowledgment() {
     use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
     use secure_profiled::profile_review::OneWaySysctlSelection;
     use tokio::sync::RwLock;
@@ -1570,13 +1626,44 @@ name = "oneof-parent"
     .await
     .unwrap();
     let reviewed = svc
-        .review_profile(hdr, "oneof-parent".to_string())
+        .review_profile(hdr.clone(), "oneof-parent".to_string())
         .await
         .unwrap();
     let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&reviewed).unwrap();
     assert!(!selections
         .iter()
         .any(|selection| selection.key == "kernel.unprivileged_bpf_disabled"));
+
+    let unacknowledged = svc
+        .apply_profile(hdr.clone(), "locked-child".to_string(), 30)
+        .await
+        .unwrap_err();
+    assert!(
+        unacknowledged
+            .to_string()
+            .contains("explicit one-way acknowledgment is required"),
+        "{unacknowledged}"
+    );
+    let false_acknowledgment = svc
+        .apply_profile_with_one_way_acknowledgment(
+            hdr.clone(),
+            "locked-child".to_string(),
+            30,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        false_acknowledgment
+            .to_string()
+            .contains("explicit one-way acknowledgment is required"),
+        "{false_acknowledgment}"
+    );
+    let transaction = svc
+        .apply_profile_with_one_way_acknowledgment(hdr, "locked-child".to_string(), 30, true)
+        .await
+        .unwrap();
+    assert!(!transaction.is_empty());
 }
 
 #[tokio::test]

@@ -27,6 +27,7 @@ use secure_profiled::facts::{
 #[cfg(feature = "oscap")]
 use secure_profiled::oscap::{import_oscap_arf_file, OscapImportOptions};
 use secure_profiled::posture::{evaluate_posture_report, PostureStatus};
+use secure_profiled::profile_review::{one_way_sysctl_targets_for_profile, OneWaySysctlSelection};
 use secure_profiled::repair::{
     partition_unverified_audit_items, run_repair, RepairOptions, RepairReport,
 };
@@ -37,6 +38,7 @@ use secure_profiled::{
     default_facts_mode_str, default_signature_policy, parse_facts_mode, validate_facts_group_name,
     AppConfig,
 };
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use zbus::{proxy, Connection};
 
@@ -57,6 +59,12 @@ trait SecureProfileManager {
     fn repair_scan(&self) -> zbus::Result<String>;
     fn audit(&self) -> zbus::Result<String>;
     fn apply_profile(&self, profile_name: &str, timeout_secs: u64) -> zbus::Result<String>;
+    fn apply_profile_with_one_way_acknowledgment(
+        &self,
+        profile_name: &str,
+        timeout_secs: u64,
+        one_way_acknowledged: bool,
+    ) -> zbus::Result<String>;
     fn confirm(&self, expected_tx_id: &str) -> zbus::Result<String>;
     fn rollback(&self, expected_tx_id: &str) -> zbus::Result<String>;
     fn generate_keypair(
@@ -288,6 +296,9 @@ enum Commands {
         /// Idempotent orchestrator mode: skip if already active with 0 drift, otherwise apply, run health checks, and confirm immediately; reboot-pending system-bus changes remain pending with the watchdog armed
         #[arg(long)]
         auto_confirm: bool,
+        /// Acknowledge one-way sysctl values after reviewing their reboot impact
+        #[arg(long)]
+        acknowledge_one_way: bool,
     },
     /// Confirm the currently pending profile transaction
     Confirm {
@@ -946,6 +957,7 @@ async fn main() -> Result<()> {
             profile,
             timeout,
             auto_confirm,
+            acknowledge_one_way,
         } => {
             let status_raw = proxy.get_status().await?;
             let daemon_state: ActiveState = serde_json::from_str(&status_raw)?;
@@ -989,7 +1001,16 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            let tx_id = proxy.apply_profile(&profile, timeout.unwrap_or(0)).await?;
+            let review_raw = proxy.review_profile(&profile).await?;
+            let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&review_raw)?;
+            let one_way_acknowledged = confirm_one_way_apply(&selections, acknowledge_one_way)?;
+            let tx_id = if one_way_acknowledged {
+                proxy
+                    .apply_profile_with_one_way_acknowledgment(&profile, timeout.unwrap_or(0), true)
+                    .await?
+            } else {
+                proxy.apply_profile(&profile, timeout.unwrap_or(0)).await?
+            };
             if auto_confirm {
                 let post_state = match proxy.get_status().await {
                     Ok(raw) => match serde_json::from_str::<ActiveState>(&raw) {
@@ -1356,6 +1377,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             profile,
             timeout,
             auto_confirm,
+            acknowledge_one_way,
         } => {
             let (prof, canonical, sha256) = loader.load_resolved(&profile)?;
             if auto_confirm {
@@ -1401,6 +1423,8 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                     }
                 }
             }
+            let selections = one_way_sysctl_targets_for_profile(&prof);
+            confirm_one_way_apply(&selections, acknowledge_one_way)?;
             let actor = AuditActor::current_process("offline-cli");
             let pending = mgr
                 .begin_apply_with_actor(&prof, &canonical, sha256, timeout, &actor)
@@ -1541,6 +1565,36 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+fn confirm_one_way_apply(
+    selections: &[OneWaySysctlSelection],
+    acknowledge_one_way: bool,
+) -> Result<bool> {
+    if selections.is_empty() {
+        return Ok(false);
+    }
+    for selection in selections {
+        eprintln!(
+            "WARNING: one-way sysctl {}={} — {}; lowering this value requires a reboot",
+            selection.key, selection.value, selection.label
+        );
+    }
+    if acknowledge_one_way {
+        return Ok(true);
+    }
+    if std::io::stdin().is_terminal() {
+        if wizard_cli::prompt_yes_no(
+            "The profile contains one-way sysctl values. Apply it anyway?",
+            false,
+        )? {
+            return Ok(true);
+        }
+        bail!("Apply cancelled because one-way sysctl values were not acknowledged");
+    }
+    bail!(
+        "The profile contains one-way sysctl values; review them and rerun with --acknowledge-one-way"
+    )
+}
+
 fn online_pending_reboot_auto_confirm_error(
     reasons: &str,
     tx_id: &str,
@@ -1591,7 +1645,7 @@ fn is_anyhow_dbus_unreachable_error(err: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod wizard_args_tests {
-    use super::{Cli, Commands};
+    use super::{confirm_one_way_apply, Cli, Commands};
     use clap::Parser;
 
     #[test]
@@ -1614,6 +1668,43 @@ mod wizard_args_tests {
         assert!(
             Cli::try_parse_from(["secureprofilectl", "--acknowledge-one-way", "wizard"]).is_err()
         );
+    }
+
+    #[test]
+    fn one_way_acknowledgment_is_an_apply_subcommand_flag() {
+        let cli = Cli::try_parse_from([
+            "secureprofilectl",
+            "apply",
+            "server-hardened",
+            "--acknowledge-one-way",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Apply {
+                acknowledge_one_way,
+                ..
+            } => assert!(acknowledge_one_way),
+            _ => panic!("expected apply command"),
+        }
+
+        assert!(Cli::try_parse_from([
+            "secureprofilectl",
+            "--acknowledge-one-way",
+            "apply",
+            "base"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn reviewed_one_way_values_accept_an_explicit_acknowledgment() {
+        let selections = vec![secure_profiled::profile_review::OneWaySysctlSelection {
+            key: "kernel.kexec_load_disabled".to_string(),
+            value: "1".to_string(),
+            label: "Disabled until reboot".to_string(),
+        }];
+        assert!(confirm_one_way_apply(&selections, true).unwrap());
+        assert!(!confirm_one_way_apply(&[], false).unwrap());
     }
 }
 

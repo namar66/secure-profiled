@@ -439,13 +439,23 @@ def create_profile_builder_mixin():
                         json.loads(raw_review) if isinstance(raw_review, str) else raw_review
                     )
                     if self._confirm_builder_one_way(selections, action="Apply"):
-                        bus_call(
-                            "ApplyProfile",
-                            "st",
-                            name,
-                            str(self.timeout_spin.value()),
-                            timeout=120,
-                        )
+                        if selections:
+                            bus_call(
+                                "ApplyProfileWithOneWayAcknowledgment",
+                                "stb",
+                                name,
+                                str(self.timeout_spin.value()),
+                                "true",
+                                timeout=120,
+                            )
+                        else:
+                            bus_call(
+                                "ApplyProfile",
+                                "st",
+                                name,
+                                str(self.timeout_spin.value()),
+                                timeout=120,
+                            )
                 except Exception as exc:
                     QMessageBox.critical(self, "Apply Failed", str(exc))
             self.refresh_all(refresh_repair=True)

@@ -66,6 +66,8 @@ assert.ok(applyBody.indexOf("parseApplyTimeout") < applyBody.indexOf("ApplyProfi
 assert.ok(applyBody.includes("ReviewProfile"));
 assert.ok(applyBody.indexOf("ReviewProfile") < applyBody.indexOf("ApplyProfile"));
 assert.ok(applyBody.includes("confirmOneWayOverrides(selections, \"Apply\")"));
+assert.ok(applyBody.includes("ApplyProfileWithOneWayAcknowledgment(target, timeout, true)"));
+assert.ok(applyBody.includes("selections.length > 0"));
 assert.ok(applyBody.includes("Timeout must be a whole number between 5 and 3600 seconds."));
 assert.ok(!applyBody.includes("parseInt("));
 
@@ -107,6 +109,17 @@ async function testManualTomlOneWaySave() {
     async ReviewCustomProfile(name, toml) {
       calls.push(["ReviewCustomProfile", name, toml]);
       return JSON.stringify(selections);
+    },
+    async ReviewProfile(name) {
+      calls.push(["ReviewProfile", name]);
+      return JSON.stringify(selections);
+    },
+    async ApplyProfileWithOneWayAcknowledgment(name, timeout, acknowledged) {
+      calls.push(["ApplyProfileWithOneWayAcknowledgment", name, timeout, acknowledged]);
+      return "tx-manual";
+    },
+    async ApplyProfile() {
+      throw new Error("unacknowledged ApplyProfile must not be called");
     },
     async SaveCustomProfileWithOneWayAcknowledgment(name, toml, sign, acknowledged) {
       calls.push(["SaveCustomProfileWithOneWayAcknowledgment", name, toml, sign, acknowledged]);
@@ -155,6 +168,20 @@ async function testManualTomlOneWaySave() {
   assert.match(confirmations[0], /kernel\.yama\.ptrace_scope=3/);
   assert.match(confirmations[0], /Save this profile anyway\?/);
   assert.equal(element("wiz-toml-output").value, manualToml);
+
+  calls.length = 0;
+  confirmations.length = 0;
+  element("profile-select").value = "manual";
+  element("timeout-input").value = "30";
+  await element("btn-apply").listeners.click[0]();
+
+  assert.deepEqual(calls, [
+    ["ReviewProfile", "manual"],
+    ["ApplyProfileWithOneWayAcknowledgment", "manual", 30, true],
+  ]);
+  assert.equal(confirmations.length, 1);
+  assert.match(confirmations[0], /kernel\.yama\.ptrace_scope=3/);
+  assert.match(confirmations[0], /Apply this profile anyway\?/);
 }
 
 testManualTomlOneWaySave().then(() => {
