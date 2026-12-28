@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DEB = ROOT / "scripts" / "build-deb.sh"
 VM_BUILD_TEST = ROOT / "scripts" / "vm-build-test.sh"
+VM_FIREWALLD_TEST = ROOT / "scripts" / "vm-firewalld-transaction-test.sh"
 MAINTAINER_SCRIPTS = [
     ROOT / "packaging" / "debian" / f"secure-profiled.{script}"
     for script in ("postinst", "prerm", "postrm")
@@ -22,7 +23,7 @@ def run_command(args, **kwargs):
 
 class VmPackagingScriptTest(unittest.TestCase):
     def test_shell_syntax(self):
-        for script in (BUILD_DEB, VM_BUILD_TEST):
+        for script in (BUILD_DEB, VM_BUILD_TEST, VM_FIREWALLD_TEST):
             with self.subTest(script=script.name):
                 result = run_command(["bash", "-n", str(script)])
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -132,6 +133,62 @@ class VmPackagingScriptTest(unittest.TestCase):
                     result = run_command([str(VM_BUILD_TEST), option], env=env)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("--yes-disposable-vm", result.stderr)
+
+    def test_firewalld_script_validates_arguments_and_disposable_confirmation(self):
+        target = "root@192.0.2.10"
+        url = "https://192.0.2.10:9090"
+        cases = (
+            ([], "--vm-target is required"),
+            (["--vm-target", target], "--cockpit-url is required"),
+            (
+                ["--vm-target", target, "--cockpit-url", url],
+                "--yes-disposable-vm",
+            ),
+            (
+                [
+                    "--vm-target",
+                    target,
+                    "--cockpit-url",
+                    url,
+                    "--target-zone",
+                    "drop; reboot",
+                    "--yes-disposable-vm",
+                ],
+                "Invalid target zone",
+            ),
+        )
+        for args, expected in cases:
+            with self.subTest(expected=expected):
+                result = run_command([str(VM_FIREWALLD_TEST), *args])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
+    def test_firewalld_script_covers_live_scenarios_with_standalone_profiles(self):
+        content = VM_FIREWALLD_TEST.read_text()
+        for expected in (
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "remote firewall-cmd --reload",
+            "remote systemctl restart firewalld.service",
+            "secureprofilectl apply",
+            "secureprofilectl confirm --transaction",
+            "secureprofilectl rollback --transaction",
+            'apply_profile "$TARGET_PROFILE" 8',
+            "rolled_back",
+            "open_services = []",
+            "preserve_ssh = true",
+            "preserve_ssh = false",
+            "preserve_cockpit = true",
+            "preserve_cockpit = false",
+            "check_connectivity",
+            "scp",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, content)
+        self.assertNotIn("inherits =", content)
+        self.assertNotIn("firewall-cmd --set-default-zone", content)
+        for curated in ("server-hardened", "cis-server-l1", "desktop-gaming"):
+            self.assertNotIn(curated, content)
 
     def test_vm_script_does_not_apply_or_roll_back_profiles(self):
         content = VM_BUILD_TEST.read_text()
