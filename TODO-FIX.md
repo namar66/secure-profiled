@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** stav byl ověřen proti commitu `43d8943adcae82f442fda782e8b1df561583c6cf` (merge PR #57); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50), živý firewalld test F-04 (PR #51 a #52) CLI testy chybných rodičů F-05 (PR #54) a rozhodnutí o exportu F-05 (PR #56 a #57) jsou níže označené jako hotové. UI-01 je připravené ve větvi `vibe/ui01-toml-one-way-dc1792`; jeho checkboxy zůstávají otevřené do sloučení. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** stav byl ověřen proti commitu `32e2d867af671baf566fdfa3707b502d6fd427e6` (merge PR #58); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50), živý firewalld test F-04 (PR #51 a #52), CLI testy chybných rodičů F-05 (PR #54) a rozhodnutí o exportu F-05 (PR #56 a #57) a sloučené části UI-01 (PR #58) jsou níže označené jako hotové. U UI-01 zůstává otevřené pouze centrální vynucení pro přímé D-Bus `ApplyProfile`. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -95,18 +95,18 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 **Stav kontroly:** D-Bus `SaveCustomProfile` už validaci, ochranu inheritance chain a `restorecon` signatury má. Propagace chyb rodiče je sloučená v PR #39, offline validace kandidáta v PR #40, ochrana offline inheritance chain v PR #41, relabel offline signatury v PR #42 a validace OpenSCAP rodiče a sloučeného kandidáta v PR #43. CLI testy chybných rodičů a zachování cílových souborů jsou sloučené v PR #54. Export nevalidního konceptu byl explicitně odložen a rozhodnutí je sloučené v PR #56. Všechny body F-05 jsou uzavřené.
 
-### UI-01 – Ruční úprava TOML obchází one-way potvrzení
+### UI-01 – Ruční úprava TOML obchází one-way potvrzení (částečně opraveno)
 
-- [ ] Před save/apply kontrolovat skutečný obsah TOML, ne pouze hodnoty katalogových checkboxů.
-- [ ] Ruční úpravu označit jako dirty a znovu vyhodnotit irreversible sysctl hodnoty.
+- [x] Před save/apply kontrolovat skutečný obsah TOML, ne pouze hodnoty katalogových checkboxů.
+- [x] Ruční úpravu označit jako dirty a znovu vyhodnotit irreversible sysctl hodnoty.
 - [ ] Zvážit centrální kontrolu v daemonu, aby obejití nebylo možné ani jiným D-Bus klientem.
-- [ ] Doplnit KDE a Cockpit test pro ručně přidaný one-way lock.
+- [x] Doplnit KDE a Cockpit test pro ručně přidaný one-way lock.
 
 **Soubory:** `src/profile_review.rs`, `src/dbus_service.rs`, `src/bin/secureprofilectl/main.rs`, `src/bin/secureprofilectl/wizard_cli.rs`, `kde/builder_tab.py`, `kde/secure-profiled-kde`, `cockpit/secure-profiled.js`, Rust, KDE a Cockpit testy.
 
-**Stav kontroly:** ve větvi `vibe/ui01-toml-one-way-dc1792` je připravená oprava, ale zatím není sloučená. Rust TOML parser nyní vyhodnocuje skutečně editovaný obsah přes `ReviewCustomProfile`; `ReviewProfile` před Apply vyhodnocuje resolved cílové hodnoty. KDE a Cockpit označují ruční úpravu jako dirty, neregenerují ji tiše a před Save/Apply zobrazí skutečné one-way hodnoty ke potvrzení. Původní `SaveCustomProfile` odmítne nepotvrzený one-way obsah child profilu; nová metoda `SaveCustomProfileWithOneWayAcknowledgment` zachovává původní Polkit akci. CLI používá `wizard --acknowledge-one-way`. KDE behaviorální test a Cockpit behaviorální test s mock D-Bus proxy pokrývají ručně vložený `kernel.yama.ptrace_scope = 3`; obě Cargo konfigurace prošly se 186 a 182 testy, KDE má 17 testů. První, druhý a čtvrtý checkbox se uzavřou po sloučení; třetí zůstane otevřený kvůli níže popsanému přímému Apply.
+**Stav kontroly:** sloučené části jsou ověřené v PR #58, merge commit `32e2d867af671baf566fdfa3707b502d6fd427e6`; všech 10 CI kontrol prošlo. Rust TOML parser vyhodnocuje skutečně editovaný obsah přes `ReviewCustomProfile`; `ReviewProfile` před Apply vyhodnocuje resolved cílové hodnoty. KDE a Cockpit označují ruční úpravu jako dirty, neregenerují ji tiše a před Save/Apply zobrazí skutečné one-way hodnoty ke potvrzení. Původní `SaveCustomProfile` odmítne nepotvrzený one-way obsah child profilu; nová metoda `SaveCustomProfileWithOneWayAcknowledgment` zachovává původní Polkit akci. CLI používá `wizard --acknowledge-one-way`. KDE behaviorální test a Cockpit behaviorální test s mock D-Bus proxy pokrývají ručně vložený `kernel.yama.ptrace_scope = 3`; obě Cargo konfigurace prošly se 186 a 182 testy a KDE má 17 testů. První, druhý a čtvrtý checkbox jsou uzavřené.
 
-**Omezení centrální kontroly:** Save je centrálně chráněný proti nepotvrzenému one-way obsahu, ale přímý D-Bus `ApplyProfile` zůstává pro kompatibilitu CLI/automatizace beze změny a není univerzálně acknowledgment-gated. KDE a Cockpit provedou `ReviewProfile` a potvrzení samy; jiný privilegovaný D-Bus klient může Apply zavolat přímo. Acknowledgment je tvrzení autorizovaného klienta, nikoli nezávislý důkaz identity uživatele. Třetí checkbox proto zatím neoznačovat jako úplně vyřešený pro libovolného D-Bus klienta.
+**Omezení centrální kontroly:** Save je centrálně chráněný proti nepotvrzenému one-way obsahu, ale přímý D-Bus `ApplyProfile` zůstává pro kompatibilitu CLI/automatizace beze změny a není univerzálně acknowledgment-gated. KDE a Cockpit provedou `ReviewProfile` a potvrzení samy; jiný privilegovaný D-Bus klient může Apply zavolat přímo. Acknowledgment je tvrzení autorizovaného klienta, nikoli nezávislý důkaz identity uživatele. Třetí checkbox proto zůstává otevřený.
 
 ### DRY-01 – Nevhodný `XDG_RUNTIME_DIR` nemá bezpečný fallback (opraveno)
 
@@ -182,7 +182,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] Fake systemd modeluje failed/inactive stavy a skutečný efekt restart příkazů.
 - [x] Recovery testy pokrývají pending `RecoveryRequired`, ne pouze ručně nastavený příznak bez pending transakce.
 - [x] D-Bus politika má sémantický test s druhou službou, ne pouze XML parse/model s výchozím `deny`. Sloučeno v PR #50; `tests/dbus_policy_semantics.rs` používá privátní `dbus-daemon`, negativní kontrolu a `org.example.OtherService`.
-- [ ] One-way testy mají používat skutečný editovaný TOML, ne jen katalogové checkboxy nebo kontrolu textu zdrojáku. Rust, KDE a behaviorální Cockpit testy jsou připravené ve větvi UI-01; checkbox se uzavře po sloučení.
+- [x] One-way testy používají skutečný editovaný TOML, ne jen katalogové checkboxy nebo kontrolu textu zdrojáku. Rust, KDE a behaviorální Cockpit testy jsou sloučené v PR #58.
 - [ ] Před beta1 dokončit zbývající transakční/rollback/firewalld/SELinux matrix na disposable VM; fokusovaný F-04 už je uzavřený a destruktivní live matrix se nespouští ve vývojovém sandboxu.
 
 ## Původně přiložený patch `secure-profiled-v160-alpha4-fixes.patch`
@@ -209,14 +209,14 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
 - [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked` — v aktuální kontrole větve UI-01 prošlo 186 testů.
+- [x] `cargo test --locked` — v lokální kontrole UI-01 prošlo 186 testů a CI PR #58 rovněž prošlo.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked --no-default-features` — v aktuální kontrole větve UI-01 prošlo 182 testů.
+- [x] `cargo test --locked --no-default-features` — v lokální kontrole UI-01 prošlo 182 testů a CI PR #58 rovněž prošlo.
 - [x] KDE (17 testů), Cockpit včetně behaviorálního testu ručně editovaného TOML, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 16 hermetických VM/Debian packaging testů včetně bezpečnostních kontrol skriptu F-04.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [x] `cargo-deny check` a `cargo audit` nemají nové nálezy — CI job `Dependency Audit & Deny` s `cargo-deny-action` a `cargo audit` 0.23.0 proběhl úspěšně v PR #48 dne 28. 12. 2026.
 - [x] Nové stavové regresní testy pro F-02 až F-04 procházejí.
-- [ ] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML. D-Bus část je sloučená a ověřená v PR #50; UI-01 testy jsou připravené ve větvi `vibe/ui01-toml-one-way-dc1792` a checkbox se uzavře po sloučení.
+- [x] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML. D-Bus část je sloučená a ověřená v PR #50; UI-01 testy jsou sloučené a ověřené v PR #58.
 - [ ] Live transakční, rollback, firewalld a SELinux ověření proběhlo na disposable VM. Fokusovaný F-04 běh úspěšně proběhl na commitu `acfe445` a byl sloučený v PR #52. Širší transakční/rollback/firewalld/SELinux matrix tím není dokončená a zůstává otevřená.
 - [x] RPM validace proběhla pomocí `rpmbuild` — externí AlmaLinux 10.3 log potvrdil sestavení a instalaci čtyř RPM balíčků; v kontrolním sandboxu nástroje dostupné nejsou.
 - [x] Kompletní externí VM build/test z 28. 12. 2026 prošel na Debian 14 i AlmaLinux 10.3 a vytvořil čtyři `.deb`, respektive čtyři RPM balíčky. Volba `--install-package` v tomto běhu použitá nebyla.
