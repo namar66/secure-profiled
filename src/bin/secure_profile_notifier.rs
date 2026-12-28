@@ -151,6 +151,7 @@ impl TrayVisualState {
 
 struct TrayItemService {
     state: Arc<RwLock<TrayVisualState>>,
+    menu_revision: Arc<AtomicU32>,
     sys_conn: Connection,
     session_conn: Connection,
 }
@@ -222,7 +223,13 @@ impl TrayItemService {
     }
 
     async fn secondary_activate(&self, _x: i32, _y: i32) {
-        run_manual_drift_check_notification(&self.sys_conn, &self.session_conn, &self.state).await;
+        run_manual_drift_check_notification(
+            &self.sys_conn,
+            &self.session_conn,
+            &self.state,
+            &self.menu_revision,
+        )
+        .await;
     }
 
     async fn context_menu(&self, _x: i32, _y: i32) {
@@ -333,6 +340,7 @@ impl TrayMenuService {
                     &self.sys_conn,
                     &self.session_conn,
                     &self.state,
+                    &self.revision,
                 )
                 .await;
             }
@@ -434,6 +442,7 @@ async fn run_manual_drift_check_notification(
     sys_conn: &Connection,
     session_conn: &Connection,
     state: &Arc<RwLock<TrayVisualState>>,
+    menu_revision: &AtomicU32,
 ) {
     let proxy = match SecureProfileEventsProxy::new(sys_conn).await {
         Ok(p) => p,
@@ -450,6 +459,12 @@ async fn run_manual_drift_check_notification(
     };
     match proxy.trigger_drift_check().await {
         Ok(drifted) => {
+            {
+                let mut st = state.write().await;
+                st.drifted_count = drifted;
+                st.recompute();
+            }
+            sync_initial_status(&proxy, state, session_conn, menu_revision, false).await;
             let st = state.read().await.clone();
             let msg = if drifted > 0 {
                 format!(
@@ -591,6 +606,7 @@ async fn main() -> Result<()> {
     if !args.no_tray {
         let sni = TrayItemService {
             state: tray_state.clone(),
+            menu_revision: menu_revision.clone(),
             sys_conn: sys_conn.clone(),
             session_conn: session_conn.clone(),
         };

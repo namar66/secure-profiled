@@ -106,6 +106,35 @@ fn clients_separate_background_polling_from_explicit_reads() {
     assert!(!notifier.contains("get_status_interactive"));
 }
 
+#[test]
+fn manual_drift_check_refreshes_status_before_notification() {
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/bin/secure_profile_notifier.rs"
+    ))
+    .unwrap();
+    let start = source
+        .find("async fn run_manual_drift_check_notification(")
+        .unwrap();
+    let end = source[start..]
+        .find("\nasync fn emit_tray_refresh")
+        .unwrap()
+        + start;
+    let manual = compact(&source[start..end]);
+    let trigger = manual.find("proxy.trigger_drift_check().await").unwrap();
+    let branch = &manual[trigger..];
+    let drift_update = branch.find("st.drifted_count=drifted;").unwrap();
+    let refresh = branch
+        .find("sync_initial_status(&proxy,state,session_conn,menu_revision,false).await")
+        .unwrap();
+    let read = branch.find("state.read().await").unwrap();
+    let notify = branch.find("send_desktop_notification(").unwrap();
+
+    assert!(drift_update < refresh);
+    assert!(refresh < read);
+    assert!(read < notify);
+}
+
 #[tokio::test]
 async fn read_variants_fail_closed_and_share_session_bus_results() {
     let message = zbus::message::Message::method_call(OBJECT_PATH, "GetStatus")
