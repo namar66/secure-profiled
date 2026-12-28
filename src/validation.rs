@@ -1,5 +1,7 @@
 use crate::profile::{Profile, ProfileLoader, SysctlRule};
 use anyhow::{bail, Result};
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 const ALLOWED_SYSCTL_PREFIXES: &[&str] = &[
     "kernel.yama.",
@@ -560,6 +562,37 @@ fn rule_allows_numeric_value(rule: &SysctlRule, value: i64) -> bool {
     }
 }
 
+const LEGACY_WARNING_CACHE_CAPACITY: usize = 128;
+
+#[derive(Default)]
+struct LegacyWarningCache {
+    entries: VecDeque<String>,
+}
+
+impl LegacyWarningCache {
+    fn should_log(&mut self, key: &str) -> bool {
+        if self.entries.iter().any(|entry| entry.as_str() == key) {
+            return false;
+        }
+        if self.entries.len() >= LEGACY_WARNING_CACHE_CAPACITY {
+            self.entries
+                .pop_front()
+                .expect("legacy warning cache is not empty");
+        }
+        self.entries.push_back(key.to_string());
+        true
+    }
+}
+
+static LEGACY_WARNING_CACHE: OnceLock<Mutex<LegacyWarningCache>> = OnceLock::new();
+
+fn should_log_legacy_warning_with(cache: &Mutex<LegacyWarningCache>, key: &str) -> bool {
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .should_log(key)
+}
+
 fn validate_sysctl_rule(
     profile_name: &str,
     key: &str,
@@ -690,12 +723,18 @@ fn validate_sysctl_rule(
                         None
                     };
                 if legacy_target.is_some() {
-                    tracing::warn!(
-                        "Loading legacy sysctl range rule for profile '{}': '{}' = {}; strict save/import validation will reject it",
-                        profile_name,
-                        key,
-                        rule.display_expected()
-                    );
+                    let warning_key =
+                        format!("{}\0{}\0{}", profile_name, key, rule.display_expected());
+                    let cache = LEGACY_WARNING_CACHE
+                        .get_or_init(|| Mutex::new(LegacyWarningCache::default()));
+                    if should_log_legacy_warning_with(cache, &warning_key) {
+                        tracing::warn!(
+                            "Loading legacy sysctl range rule for profile '{}': '{}' = {}; strict save/import validation will reject it",
+                            profile_name,
+                            key,
+                            rule.display_expected()
+                        );
+                    }
                     None
                 } else {
                     bail!(
@@ -840,5 +879,42 @@ mod dns_address_tests {
         ] {
             assert!(check(good), "{good} must be accepted");
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_warning_cache_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn cache_deduplicates_and_evicts_oldest_entry() {
+        let mut cache = LegacyWarningCache::default();
+        for index in 0..LEGACY_WARNING_CACHE_CAPACITY {
+            assert!(cache.should_log(&format!("key-{index}")));
+        }
+        assert_eq!(cache.entries.len(), LEGACY_WARNING_CACHE_CAPACITY);
+        assert!(!cache.should_log("key-0"));
+
+        assert!(cache.should_log("overflow"));
+        assert_eq!(cache.entries.len(), LEGACY_WARNING_CACHE_CAPACITY);
+        assert!(cache.should_log("key-0"));
+        assert!(!cache.should_log("overflow"));
+    }
+
+    #[test]
+    fn poisoned_mutex_is_recovered() {
+        let cache = Arc::new(Mutex::new(LegacyWarningCache::default()));
+        let poisoned = Arc::clone(&cache);
+        let result = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison legacy warning cache");
+        })
+        .join();
+
+        assert!(result.is_err());
+        assert!(cache.lock().is_err());
+        assert!(should_log_legacy_warning_with(&cache, "key"));
+        assert!(!should_log_legacy_warning_with(&cache, "key"));
     }
 }
