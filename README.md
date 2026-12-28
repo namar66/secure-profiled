@@ -41,7 +41,7 @@ secureprofilectl lint <profile>                # Offline schema, inheritance, an
 secureprofilectl keygen                        # Generate an Ed25519 signing keypair
 secureprofilectl sign <profile>                # Sign a profile TOML file (.toml.sig)
 secureprofilectl verify <profile>              # Verify signatures across the full inheritance chain
-secureprofilectl wizard [--non-interactive] [--out PATH] # Build and save a custom profile
+secureprofilectl wizard [--non-interactive] [--acknowledge-one-way] [--out PATH] # Build and save a custom profile
 secureprofilectl analyze-unit <unit> [--probe] # Suggest & test systemd sandbox directives
 secureprofilectl import-oscap <arf.xml>        # Heuristic partial import of OpenSCAP ARF/XCCDF XML into TOML
 secureprofilectl suggest-profile <name>        # Generate a host-tailored profile template
@@ -62,6 +62,8 @@ secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 ### Wizard Preview, Export, and Save
 
 `secureprofilectl wizard` does not provide an unvalidated draft export. `--out PATH` only changes the destination of the validated profile write; it does not suppress saving. KDE and Cockpit previews are editable but are not draft stores. Saving through the CLI or `SaveCustomProfile` validates the complete merged candidate before writing to `/etc`; preview alone must not be treated as proof that the merged candidate is valid.
+
+Before Save or Apply, KDE and Cockpit ask the daemon to review the actual TOML with `ReviewCustomProfile` or the resolved target values with `ReviewProfile`. Manual TOML edits are marked dirty and are not silently overwritten by regeneration. One-way values require explicit confirmation; non-interactive CLI usage requires `--acknowledge-one-way`. The original `SaveCustomProfile` rejects unacknowledged one-way content, while `SaveCustomProfileWithOneWayAcknowledgment` records the client's explicit acknowledgment. Direct D-Bus `ApplyProfile` remains available for CLI and automation compatibility; interactive clients must perform this review and confirmation themselves.
 
 ---
 

@@ -7,6 +7,10 @@ use crate::facts::{default_facts_path, export_host_facts_file, remove_stale_fact
 use crate::polkit::{check_bus_caller_authorized, resolve_bus_caller_actor};
 use crate::posture::evaluate_posture_report;
 use crate::profile::{Profile, ProfileLoader};
+use crate::profile_review::{
+    one_way_sysctl_selections_for_profile, one_way_sysctl_targets_for_profile,
+    review_custom_profile as review_profile_toml,
+};
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
     canonical_toml_within, detached_sig_target, generate_keypair_with_root, sig_path_for,
@@ -809,12 +813,78 @@ impl SecureProfileService {
         serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
+    pub async fn review_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_APPLY, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let (profile, _, _) = self
+            .loader
+            .load_resolved(&profile_name)
+            .map_err(|e| fdo::Error::InvalidArgs(format!("Failed to load profile: {e}")))?;
+        let selections = one_way_sysctl_targets_for_profile(&profile);
+        serde_json::to_string_pretty(&selections).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn review_custom_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        toml_content: String,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_WIZARD, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let selections = review_profile_toml(&self.loader, &profile_name, &toml_content)
+            .map_err(|e| fdo::Error::InvalidArgs(format!("{e:#}")))?;
+        serde_json::to_string_pretty(&selections).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
     pub async fn save_custom_profile(
         &self,
         #[zbus(header)] hdr: Header<'_>,
         profile_name: String,
         toml_content: String,
         sign_after_save: bool,
+    ) -> fdo::Result<String> {
+        self.save_custom_profile_impl(hdr, profile_name, toml_content, sign_after_save, false)
+            .await
+    }
+
+    pub async fn save_custom_profile_with_one_way_acknowledgment(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        toml_content: String,
+        sign_after_save: bool,
+        one_way_acknowledged: bool,
+    ) -> fdo::Result<String> {
+        self.save_custom_profile_impl(
+            hdr,
+            profile_name,
+            toml_content,
+            sign_after_save,
+            one_way_acknowledged,
+        )
+        .await
+    }
+
+    async fn save_custom_profile_impl(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        toml_content: String,
+        sign_after_save: bool,
+        one_way_acknowledged: bool,
     ) -> fdo::Result<String> {
         self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
@@ -849,6 +919,17 @@ impl SecureProfileService {
             .map_err(|e| {
                 fdo::Error::InvalidArgs(format!("Candidate profile failed validation: {}", e))
             })?;
+        let one_way_selections = one_way_sysctl_selections_for_profile(&parsed);
+        if !one_way_selections.is_empty() && !one_way_acknowledged {
+            let values = one_way_selections
+                .iter()
+                .map(|selection| format!("{}={}", selection.key, selection.value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(fdo::Error::InvalidArgs(format!(
+                "Profile contains one-way sysctl values ({values}); explicit one-way acknowledgment is required"
+            )));
+        }
 
         // A profile in /etc shadows a vendor profile of the same name. Refuse that so a
         // `sign`-authorized caller cannot silently replace a curated baseline.

@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
 const oneWay = require(path.join(root, "cockpit", "secure-profiled.js"));
@@ -49,6 +50,12 @@ const saveBody = source.split('document.getElementById("btn-wiz-save")')[1];
 assert.ok(saveBody.includes("confirmOneWayOverrides"));
 assert.ok(saveBody.includes("rep.warnings.concat(rep.notes)"));
 assert.ok(saveBody.indexOf("confirmOneWayOverrides") < saveBody.indexOf("SaveCustomProfile"));
+assert.ok(saveBody.includes("ReviewCustomProfile"));
+assert.ok(saveBody.indexOf("ReviewCustomProfile") < saveBody.indexOf("confirmOneWayOverrides(selections)"));
+assert.ok(saveBody.includes("SaveCustomProfileWithOneWayAcknowledgment"));
+assert.ok(saveBody.includes("wizardPreviewDirty && !wizardTomlDirty"));
+assert.ok(source.includes("tomlOutput.addEventListener(\"input\""));
+assert.ok(source.includes("wizardTomlDirty = true"));
 assert.ok(source.includes("window.confirm("));
 assert.ok(source.includes("updateOneWayWarning();"));
 
@@ -56,10 +63,103 @@ const applyBody = source.split('document.getElementById("btn-apply")')[1].split(
 assert.ok(applyBody.includes("parseApplyTimeout"));
 assert.ok(applyBody.indexOf("parseApplyTimeout") < applyBody.indexOf("ensureManagerReady"));
 assert.ok(applyBody.indexOf("parseApplyTimeout") < applyBody.indexOf("ApplyProfile"));
+assert.ok(applyBody.includes("ReviewProfile"));
+assert.ok(applyBody.indexOf("ReviewProfile") < applyBody.indexOf("ApplyProfile"));
+assert.ok(applyBody.includes("confirmOneWayOverrides(selections, \"Apply\")"));
 assert.ok(applyBody.includes("Timeout must be a whole number between 5 and 3600 seconds."));
 assert.ok(!applyBody.includes("parseInt("));
 
 const html = fs.readFileSync(path.join(root, "cockpit", "index.html"), "utf8");
 assert.ok(html.includes('id="wiz-one-way-warning"'));
 
-console.log("Cockpit frontend tests passed");
+async function testManualTomlOneWaySave() {
+  const elements = new Map();
+  function element(id) {
+    if (!elements.has(id)) {
+      const listeners = {};
+      elements.set(id, {
+        id,
+        value: "",
+        checked: false,
+        disabled: false,
+        textContent: "",
+        innerHTML: "",
+        listeners,
+        classList: { add() {}, remove() {}, toggle() {} },
+        addEventListener(type, callback) {
+          (listeners[type] ||= []).push(callback);
+        },
+        append() {},
+        appendChild() {},
+      });
+    }
+    return elements.get(id);
+  }
+
+  const manualToml = '[meta]\nname = "manual"\n\n[kernel.sysctl]\n"kernel.yama.ptrace_scope" = 3\n';
+  const selections = [{ key: ptrace, value: "3", label: "No attach" }];
+  const calls = [];
+  const confirmations = [];
+  const manager = {
+    async wait() {},
+    addEventListener() {},
+    ListProfiles() {},
+    async ReviewCustomProfile(name, toml) {
+      calls.push(["ReviewCustomProfile", name, toml]);
+      return JSON.stringify(selections);
+    },
+    async SaveCustomProfileWithOneWayAcknowledgment(name, toml, sign, acknowledged) {
+      calls.push(["SaveCustomProfileWithOneWayAcknowledgment", name, toml, sign, acknowledged]);
+      return "/etc/secure-profiled/profiles/manual.toml";
+    },
+    async SaveCustomProfile() {
+      throw new Error("unacknowledged SaveCustomProfile must not be called");
+    },
+    async SuggestWizardProfile() {
+      throw new Error("manual TOML must not be regenerated");
+    },
+  };
+  const context = {
+    console,
+    document: {
+      getElementById: element,
+      createElement: () => element(`created-${elements.size}`),
+    },
+    window: {
+      confirm(message) {
+        confirmations.push(message);
+        return true;
+      },
+    },
+    cockpit: {
+      permission: () => ({ allowed: null }),
+      dbus: () => ({ proxy: () => manager, close() {} }),
+    },
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(source, context, { filename: "cockpit/secure-profiled.js" });
+
+  element("wiz-name").value = "manual";
+  element("wiz-toml-output").value = manualToml;
+  element("wiz-toml-output").listeners.input[0]();
+  await element("btn-wiz-save").listeners.click[0]();
+
+  assert.deepEqual(calls, [
+    ["ReviewCustomProfile", "manual", manualToml],
+    ["SaveCustomProfileWithOneWayAcknowledgment", "manual", manualToml, false, true],
+  ]);
+  assert.equal(confirmations.length, 1);
+  assert.match(confirmations[0], /kernel\.yama\.ptrace_scope=3/);
+  assert.match(confirmations[0], /Save this profile anyway\?/);
+  assert.equal(element("wiz-toml-output").value, manualToml);
+}
+
+testManualTomlOneWaySave().then(() => {
+  console.log("Cockpit frontend tests passed");
+}).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

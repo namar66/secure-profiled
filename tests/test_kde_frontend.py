@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import sys
 import tomllib
 import unittest
 from pathlib import Path
@@ -248,6 +249,76 @@ class TestKdeFrontend(unittest.TestCase):
             save_body.index("_confirm_builder_one_way"),
             save_body.index('"SaveCustomProfile"'),
         )
+
+    def test_builder_manual_toml_is_reviewed_and_saved_with_acknowledgment(self) -> None:
+        qt_gui = MagicMock()
+        qt_widgets = MagicMock()
+        with patch.dict(
+            sys.modules,
+            {
+                "PyQt6": MagicMock(),
+                "PyQt6.QtGui": qt_gui,
+                "PyQt6.QtWidgets": qt_widgets,
+            },
+        ):
+            mixin = builder_mod.create_profile_builder_mixin()
+        manual_toml = (
+            '[meta]\nname = "manual"\n\n[kernel.sysctl]\n'
+            '"kernel.yama.ptrace_scope" = 3\n'
+        )
+        selections = [{
+            "key": "kernel.yama.ptrace_scope",
+            "value": "3",
+            "label": "No attach",
+        }]
+        fake = MagicMock()
+        fake.bld_name_edit.text.return_value.strip.return_value = "manual"
+        fake.bld_invalid_sysctl_keys = set()
+        fake.bld_toml_edit.toPlainText.return_value = manual_toml
+        fake.bld_preview_dirty = True
+        fake.bld_toml_dirty = True
+        fake.bld_sign_chk.isChecked.return_value = False
+        fake._confirm_builder_one_way.return_value = True
+
+        def fake_bus_call(method, *args, **kwargs):
+            if method == "ReviewCustomProfile":
+                self.assertEqual(args, ("ss", "manual", manual_toml))
+                return json.dumps(selections)
+            if method == "SaveCustomProfileWithOneWayAcknowledgment":
+                self.assertEqual(args[0], "ssbb")
+                self.assertEqual(args[1], "manual")
+                self.assertEqual(args[2], manual_toml)
+                self.assertEqual(args[4], "true")
+                return "/tmp/manual.toml"
+            raise AssertionError(f"unexpected D-Bus method: {method}")
+
+        with (
+            patch.object(builder_mod, "bus_call", side_effect=fake_bus_call) as bus_mock,
+            patch.object(qt_widgets.QMessageBox, "question", return_value=qt_widgets.QMessageBox.StandardButton.No),
+        ):
+            mixin.on_builder_save(fake)
+
+        self.assertEqual(
+            [call.args[0] for call in bus_mock.call_args_list],
+            ["ReviewCustomProfile", "SaveCustomProfileWithOneWayAcknowledgment"],
+        )
+        fake.update_builder_one_way_warnings.assert_called_once_with(selections)
+        fake._confirm_builder_one_way.assert_called_once_with(selections)
+        self.assertFalse(fake.bld_toml_dirty)
+        self.assertFalse(fake.bld_preview_dirty)
+
+    def test_manual_toml_edit_marks_dirty_and_apply_reviews_profile(self) -> None:
+        builder_source = (Path(__file__).resolve().parent.parent / "kde" / "builder_tab.py").read_text()
+        self.assertIn("self.bld_toml_edit.textChanged.connect(self._mark_toml_dirty)", builder_source)
+        self.assertIn("self.bld_preview_dirty and not self.bld_toml_dirty", builder_source)
+        save_body = builder_source.split("def on_builder_save", 1)[1].split("return ProfileBuilderMixin", 1)[0]
+        self.assertLess(save_body.index("ReviewCustomProfile"), save_body.index("_confirm_builder_one_way(selections)"))
+        self.assertIn("SaveCustomProfileWithOneWayAcknowledgment", save_body)
+
+        kde_source = (Path(__file__).resolve().parent.parent / "kde" / "secure-profiled-kde").read_text()
+        apply_body = kde_source.split("def on_apply", 1)[1].split("def on_confirm", 1)[0]
+        self.assertLess(apply_body.index("ReviewProfile"), apply_body.index("ApplyProfile"))
+        self.assertIn("_confirm_builder_one_way(selections, action=\"Apply\")", apply_body)
 
     def test_posture_editor_uses_catalog_instead_of_static_one_way_keys(self) -> None:
         source = (Path(__file__).resolve().parent.parent / "kde" / "secure-profiled-kde").read_text()

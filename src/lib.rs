@@ -11,6 +11,7 @@ pub mod polkit;
 pub mod ports;
 pub mod posture;
 pub mod profile;
+pub mod profile_review;
 pub mod repair;
 pub mod signing;
 pub mod sys_ops;
