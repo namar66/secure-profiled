@@ -520,6 +520,94 @@ async fn wizard_propagates_parent_load_errors() {
     );
 }
 
+#[test]
+fn offline_wizard_validates_candidate_before_creating_or_overwriting() {
+    use std::process::Command;
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    fs::write(
+        cfg.etc_profiles_dir.join("legacy-parent.toml"),
+        r#"[meta]
+name = "legacy-parent"
+
+[kernel.sysctl]
+"kernel.randomize_va_space" = { min = 1 }
+"#,
+    )
+    .unwrap();
+    let target = cfg.etc_profiles_dir.join("legacy-child.toml");
+    let bin = env!("CARGO_BIN_EXE_secureprofilectl");
+    let base_args = [
+        "--offline",
+        "--no-watchdog",
+        "--signature-policy",
+        "off",
+        "--facts-export",
+        "false",
+        "--profiles-dir",
+        cfg.profiles_dir.to_str().unwrap(),
+        "--etc-profiles-dir",
+        cfg.etc_profiles_dir.to_str().unwrap(),
+        "--signatures-dir",
+        cfg.signatures_dir.to_str().unwrap(),
+        "--trusted-keys-dir",
+        cfg.trusted_keys_dir.to_str().unwrap(),
+        "--vendor-trusted-keys-dir",
+        cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+        "--state-dir",
+        cfg.state_dir.to_str().unwrap(),
+        "--run-root",
+        cfg.run_root.to_str().unwrap(),
+        "--etc-root",
+        cfg.etc_root.to_str().unwrap(),
+    ];
+    let run_wizard = || {
+        Command::new(bin)
+            .args(base_args)
+            .args([
+                "wizard",
+                "--non-interactive",
+                "--name",
+                "legacy-child",
+                "--inherits",
+                "legacy-parent",
+                "--role",
+                "server",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let first = run_wizard();
+    let first_message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        !first.status.success(),
+        "invalid merged candidate was written: {first_message}"
+    );
+    assert!(
+        first_message.contains("Range rules are not allowed"),
+        "{first_message}"
+    );
+    assert!(!target.exists(), "invalid candidate created {target:?}");
+
+    fs::write(&target, "original content\n").unwrap();
+    let second = run_wizard();
+    let second_message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        !second.status.success(),
+        "invalid merged candidate overwrote an existing file: {second_message}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "original content\n");
+}
+
 #[tokio::test]
 async fn wizard_oneof_override_warns_about_exact_int_narrowing() {
     use secure_profiled::advisor::build_wizard_profile;

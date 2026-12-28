@@ -540,6 +540,14 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         if report.rendered_profile_toml.len() > 256 * 1024 {
             bail!("Generated profile TOML exceeds maximum allowed size (256 KiB)");
         }
+        build_loader(cfg)
+            .validate_candidate_profile(&profile_name, &report.rendered_profile_toml)
+            .with_context(|| {
+                format!(
+                    "Candidate profile '{}' failed validation before direct write",
+                    profile_name
+                )
+            })?;
         let writing_into_etc_profiles =
             target_path.parent() == Some(cfg.etc_profiles_dir.as_path());
         if writing_into_etc_profiles
