@@ -33,7 +33,8 @@ Recommends:     firewalld
 Declarative security profile orchestrator for systemd-based Linux systems
 supporting transactional two-phase apply (runtime -> confirm / dead-man-switch
 rollback), offline CLI management, security posture inspection, and D-Bus
-integration with Polkit.
+integration with Polkit. Descriptor-relative dry-run operations require
+Linux 5.6 or newer for openat2(); live mode retains system-path behavior.
 
 %package cockpit
 Summary:        Cockpit web console module for %{name}

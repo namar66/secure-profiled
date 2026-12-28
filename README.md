@@ -72,7 +72,7 @@ The root must be a direct child of an approved parent:
 - `/tmp`, `/var/tmp`, or `/dev/shm` with the sticky bit set; or
 - the validated `$XDG_RUNTIME_DIR` described above.
 
-The dry-run root itself must be owned by the effective UID and have exact mode `0700`; an existing root with different ownership or permissions is rejected rather than silently changed. `$HOME` is not used to select or approve a root. Dry-run mutations use descriptor-relative Linux `openat2()` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, and support-bundle staging also stays beneath the configured root. Live mode retains its existing system-path behavior.
+The dry-run root itself must be owned by the effective UID and have exact mode `0700`; an existing root with different ownership or permissions is rejected rather than silently changed. `$HOME` is not used to select or approve a root. Dry-run mutations use descriptor-relative Linux `openat2()` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, and support-bundle staging also stays beneath the configured root. These descriptor-relative operations require Linux 5.6 or newer. If the kernel returns `ENOSYS`, the operation fails closed with an explicit version error; there is no fallback to weaker path resolution. Live mode retains its existing system-path behavior.
 
 ```bash
 root="/tmp/secure-profiled-${UID}"

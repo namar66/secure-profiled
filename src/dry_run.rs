@@ -4,6 +4,7 @@ use rustix::process::{geteuid, Gid, Uid};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -52,6 +53,32 @@ fn is_private_runtime_dir(runtime_dir: &Path, uid: Uid) -> bool {
 
 fn resolve_flags() -> rx::ResolveFlags {
     rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS
+}
+
+fn openat2<Fd: AsFd, P: rustix::path::Arg>(
+    dirfd: Fd,
+    path: P,
+    oflags: rx::OFlags,
+    mode: rx::Mode,
+    resolve: rx::ResolveFlags,
+) -> Result<OwnedFd> {
+    rx::openat2(dirfd, path, oflags, mode, resolve).map_err(openat2_error)
+}
+
+fn openat2_error(error: rustix::io::Errno) -> anyhow::Error {
+    if error == rustix::io::Errno::NOSYS {
+        anyhow::anyhow!(
+            "openat2() returned ENOSYS; descriptor-relative dry-run operations require Linux 5.6 or newer and refuse weaker path resolution"
+        )
+    } else {
+        error.into()
+    }
+}
+
+fn is_not_found_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rustix::io::Errno>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn valid_absolute_path(path: &Path) -> bool {
@@ -182,7 +209,7 @@ fn open_absolute_dir(path: &Path) -> Result<File> {
     let mut current = File::from(rx::openat(rx::CWD, "/", DIR_FLAGS, rx::Mode::empty())?);
     let relative = path.strip_prefix("/")?;
     for component in path_components(relative)? {
-        let fd = rx::openat2(
+        let fd = openat2(
             &current,
             component,
             DIR_FLAGS,
@@ -214,7 +241,7 @@ impl DryRunRoot {
                     .with_context(|| format!("Failed creating dry-run root '{}'", path.display()))
             }
         };
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent_file,
             &name,
             DIR_FLAGS,
@@ -240,7 +267,7 @@ impl DryRunRoot {
         let (parent, name) = root_parent(path)?;
         validate_parent(&parent, uid, runtime_dir)?;
         let parent_file = open_absolute_dir(&parent)?;
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent_file,
             &name,
             DIR_FLAGS,
@@ -354,7 +381,7 @@ impl DryRunRoot {
             .try_clone()
             .context("Failed cloning dry-run root descriptor")?;
         for component in components {
-            let opened = rx::openat2(
+            let opened = openat2(
                 &current,
                 component,
                 DIR_FLAGS,
@@ -363,7 +390,7 @@ impl DryRunRoot {
             );
             let fd = match opened {
                 Ok(fd) => fd,
-                Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if create && is_not_found_error(&error) => {
                     rx::mkdirat(&current, component, rx::Mode::from_raw_mode(0o755)).with_context(
                         || {
                             format!(
@@ -372,7 +399,7 @@ impl DryRunRoot {
                             )
                         },
                     )?;
-                    rx::openat2(
+                    openat2(
                         &current,
                         component,
                         DIR_FLAGS,
@@ -380,7 +407,7 @@ impl DryRunRoot {
                         resolve_flags(),
                     )?
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             };
             let next = File::from(fd);
             validate_nested_dir(&next, &self.path.join(component), self.uid)?;
@@ -399,7 +426,7 @@ impl DryRunRoot {
         self.validate_path(path)?;
         let (parent_components, name) = self.target_parts(path)?;
         let parent = self.open_dir(&parent_components, create_parent)?;
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent,
             &name,
             flags,
@@ -531,7 +558,7 @@ impl DryRunRoot {
         temp_name.push(&name);
         temp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
         let initial_mode = mode.unwrap_or(0o644);
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent,
             &temp_name,
             rx::OFlags::WRONLY
@@ -609,7 +636,7 @@ impl DryRunRoot {
         self.validate_path(path)?;
         let (parent_components, name) = self.target_parts(path)?;
         let parent = self.open_dir(&parent_components, false)?;
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent,
             &name,
             DIR_FLAGS,
@@ -632,7 +659,7 @@ fn remove_dir_contents(directory: &File) -> Result<()> {
             continue;
         }
         if entry.file_type().is_dir() {
-            let fd = rx::openat2(
+            let fd = openat2(
                 directory,
                 name,
                 DIR_FLAGS,
@@ -827,6 +854,20 @@ mod tests {
         let temp = TempDir::new().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         temp
+    }
+
+    #[test]
+    fn openat2_nosys_explains_minimum_kernel_and_preserves_other_errors() {
+        let error = openat2_error(rustix::io::Errno::NOSYS);
+        assert!(error.to_string().contains("Linux 5.6 or newer"));
+        assert!(error.to_string().contains("refuse weaker path resolution"));
+
+        let error = openat2_error(rustix::io::Errno::NOENT);
+        assert!(is_not_found_error(&error));
+        assert_eq!(
+            error.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::NOENT)
+        );
     }
 
     #[test]
