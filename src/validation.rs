@@ -562,6 +562,31 @@ fn rule_allows_numeric_value(rule: &SysctlRule, value: i64) -> bool {
     }
 }
 
+pub(crate) fn finite_numeric_choices(key: &str) -> Option<&'static [i64]> {
+    match key {
+        "kernel.kptr_restrict" => Some(&[1, 2]),
+        "kernel.dmesg_restrict" => Some(&[1]),
+        "kernel.randomize_va_space" => Some(&[1, 2]),
+        "kernel.yama.ptrace_scope" => Some(&[1, 2, 3]),
+        "kernel.perf_event_paranoid" => Some(&[2, 3]),
+        "kernel.unprivileged_bpf_disabled" => Some(&[1, 2]),
+        "kernel.kexec_load_disabled" => Some(&[0, 1]),
+        "kernel.modules_disabled" => Some(&[0, 1]),
+        "kernel.sysrq" => Some(&[0, 176]),
+        "fs.suid_dumpable" => Some(&[0, 1]),
+        "fs.protected_symlinks" => Some(&[1]),
+        "fs.protected_hardlinks" => Some(&[1]),
+        "fs.protected_fifos" => Some(&[1, 2]),
+        "fs.protected_regular" => Some(&[1, 2]),
+        "net.ipv4.tcp_syncookies" => Some(&[1]),
+        "net.ipv4.tcp_rfc1337" => Some(&[1]),
+        "net.ipv4.icmp_echo_ignore_broadcasts" => Some(&[1]),
+        "net.core.bpf_jit_harden" => Some(&[1, 2]),
+        "vm.unprivileged_userfaultfd" => Some(&[0, 1]),
+        _ => None,
+    }
+}
+
 const LEGACY_WARNING_CACHE_CAPACITY: usize = 128;
 
 #[derive(Default)]
@@ -660,29 +685,7 @@ fn validate_sysctl_rule(
     {
         bail!("Sysctl key 'kernel.perf_event_paranoid' must not allow values below '2'");
     }
-    let catalog_allowed: Option<&[i64]> = match key {
-        "kernel.kptr_restrict" => Some(&[1, 2]),
-        "kernel.dmesg_restrict" => Some(&[1]),
-        "kernel.randomize_va_space" => Some(&[1, 2]),
-        "kernel.yama.ptrace_scope" => Some(&[1, 2, 3]),
-        "kernel.perf_event_paranoid" => Some(&[2, 3]),
-        "kernel.unprivileged_bpf_disabled" => Some(&[1, 2]),
-        "kernel.kexec_load_disabled" => Some(&[0, 1]),
-        "kernel.modules_disabled" => Some(&[0, 1]),
-        "kernel.sysrq" => Some(&[0, 176]),
-        "fs.suid_dumpable" => Some(&[0, 1]),
-        "fs.protected_symlinks" => Some(&[1]),
-        "fs.protected_hardlinks" => Some(&[1]),
-        "fs.protected_fifos" => Some(&[1, 2]),
-        "fs.protected_regular" => Some(&[1, 2]),
-        "net.ipv4.tcp_syncookies" => Some(&[1]),
-        "net.ipv4.tcp_rfc1337" => Some(&[1]),
-        "net.ipv4.icmp_echo_ignore_broadcasts" => Some(&[1]),
-        "net.core.bpf_jit_harden" => Some(&[1, 2]),
-        "vm.unprivileged_userfaultfd" => Some(&[0, 1]),
-        _ => None,
-    };
-    if let Some(allowed_vals) = catalog_allowed {
+    if let Some(allowed_vals) = finite_numeric_choices(key) {
         let disallowed = match rule {
             SysctlRule::ExactInt(v) => {
                 if allowed_vals.contains(v) {

@@ -118,6 +118,59 @@ rollback_timeout = 30
     );
 }
 
+#[tokio::test]
+async fn legacy_range_audit_enforces_finite_key_domain() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let name = "legacy-finite-domain";
+    let raw = r#"
+[meta]
+name = "legacy-finite-domain"
+
+[kernel.sysctl]
+"kernel.randomize_va_space" = { min = 1 }
+"kernel.kexec_load_disabled" = { max = 1 }
+"#;
+    fs::write(cfg.etc_profiles_dir.join(format!("{name}.toml")), raw).unwrap();
+    let (profile, _, _) = build_loader(&cfg).load_resolved(name).unwrap();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+
+    {
+        let mut state = host.inner.lock().unwrap();
+        state
+            .proc_sys
+            .insert("kernel.randomize_va_space".to_string(), "3".to_string());
+        state
+            .proc_sys
+            .insert("kernel.kexec_load_disabled".to_string(), "-1".to_string());
+    }
+    let audit = mgr.audit(&profile).await.unwrap();
+    for key in ["kernel.randomize_va_space", "kernel.kexec_load_disabled"] {
+        let item = audit
+            .iter()
+            .find(|item| item.subsystem == "sysctl" && item.key == key)
+            .unwrap();
+        assert_eq!(item.status, AuditStatus::Drift, "{key}");
+    }
+
+    {
+        let mut state = host.inner.lock().unwrap();
+        state
+            .proc_sys
+            .insert("kernel.randomize_va_space".to_string(), "2".to_string());
+        state
+            .proc_sys
+            .insert("kernel.kexec_load_disabled".to_string(), "0".to_string());
+    }
+    let audit = mgr.audit(&profile).await.unwrap();
+    for key in ["kernel.randomize_va_space", "kernel.kexec_load_disabled"] {
+        let item = audit
+            .iter()
+            .find(|item| item.subsystem == "sysctl" && item.key == key)
+            .unwrap();
+        assert_eq!(item.status, AuditStatus::Pass, "{key}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // sysctl.d shadow detection (what `systemd-sysctl` would apply after our managed drop-in)
 // ---------------------------------------------------------------------------------------------

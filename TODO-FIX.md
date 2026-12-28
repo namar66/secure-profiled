@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** stav byl ověřen proti commitu `32e2d867af671baf566fdfa3707b502d6fd427e6` (merge PR #58); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50), živý firewalld test F-04 (PR #51 a #52), CLI testy chybných rodičů F-05 (PR #54) a rozhodnutí o exportu F-05 (PR #56 a #57) a sloučené části UI-01 (PR #58) jsou níže označené jako hotové. U UI-01 zůstává otevřené pouze centrální vynucení pro přímé D-Bus `ApplyProfile`. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** stav byl ověřen proti commitu `472dbf14226827ffa86f911029e6359e3284489e` (merge PR #59); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50), živý firewalld test F-04 (PR #51 a #52), CLI testy chybných rodičů F-05 (PR #54) a rozhodnutí o exportu F-05 (PR #56 a #57) a sloučené části UI-01 (PR #58) jsou níže označené jako hotové. U UI-01 zůstává otevřené pouze centrální vynucení pro přímé D-Bus `ApplyProfile`. LEG-01 je připravené ve větvi `vibe/leg01-range-validation-dc1792`; jeho zbývající checkboxy zůstávají otevřené do sloučení. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -133,13 +133,15 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 ### LEG-01 – Legacy Min/Max validace nekontroluje celý rozsah
 
 - [x] Ve strict candidate validaci odmítnout range rules pro kurátorské sysctl klíče a správně vyhodnocovat `Min`/`Max` bezpečnostní predikáty.
-- [ ] V legacy load cestě ověřovat hranice a reprezentativní hodnoty celého povoleného rozsahu včetně záporných a mimo-katalogových hodnot.
+- [ ] V legacy load cestě ověřovat cíl a bezpečnostní predikáty celého rozsahu a při compliance uplatnit konečnou katalogovou doménu včetně záporných a mimo-katalogových hodnot.
 - [x] Zachovat stávající bezpečnostní limity pro nulu a další nebezpečné hodnoty.
 - [ ] Doplnit chybějící testy pro `Min`, `Max`, záporné hodnoty a hodnoty těsně mimo katalog; stávající testy pokrývají strict odmítnutí a bezpečnostní limit pro nulu.
 
-**Soubory:** `src/validation.rs`, `src/profile.rs`, `tests/regressions.rs`.
+**Soubory:** `src/validation.rs`, `src/profile.rs`, `src/backends/sysctl.rs`, `src/posture.rs`, `src/advisor/wizard.rs`, `tests/regressions.rs`, `tests/facts_and_audit.rs`, `REVIEW.md`, `CHANGES.md`.
 
-**Poznámka:** zatím nebyl potvrzen bezpečnostní bypass; jde o logickou nekonzistenci validace a compliance. Strict candidate cesta je již přísnější, legacy load celý rozsah stále nekontroluje.
+**Stav kontroly:** ve větvi `vibe/leg01-range-validation-dc1792` je připravená kompatibilní oprava, ale zatím není sloučená. Pro výčtové klíče je compliance průnikem původního číselného pravidla a sdílené konečné domény `finite_numeric_choices(key)`. Kompatibilní zápisy ASLR `{ min = 1 }` a kexec `{ max = 1 }` zůstávají platné, ale živé hodnoty ASLR `3` nebo kexec `-1` jsou nyní drift. Apply, diff, audit, posture a wizard používají `is_compliant_for_key()`. Původní bezpečnostní predikáty zůstávají přísné nad celým zapsaným rozsahem, takže například ASLR `{ max = 2 }` se stále zamítá kvůli nule. Klíče pro skutečné číselné rozsahy bez konečné domény, například `vm.mmap_min_addr`, zachovávají původní sémantiku. Focusované testy pokrývají `Min`, `Max`, záporné hranice, hodnoty těsně mimo katalog a skutečný audit; kompletní kontroly prošly se 188 a 184 testy a Clippy v obou konfiguracích. Checkboxy se uzavřou po sloučení.
+
+**Poznámka:** původně nebyl potvrzen bezpečnostní bypass; šlo o logickou nekonzistenci validace a compliance. Zvolená sémantika zachovává existující legacy profily a zároveň označuje hodnoty mimo konečnou doménu jako necompliant.
 
 ### KDE-01 – Neplatný číselný vstup se tiše nahradí doporučenou hodnotou (opraveno)
 
@@ -209,9 +211,9 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
 - [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked` — v lokální kontrole UI-01 prošlo 186 testů a CI PR #58 rovněž prošlo.
+- [x] `cargo test --locked` — v lokální kontrole LEG-01 prošlo 188 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked --no-default-features` — v lokální kontrole UI-01 prošlo 182 testů a CI PR #58 rovněž prošlo.
+- [x] `cargo test --locked --no-default-features` — v lokální kontrole LEG-01 prošlo 184 testů.
 - [x] KDE (17 testů), Cockpit včetně behaviorálního testu ručně editovaného TOML, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 16 hermetických VM/Debian packaging testů včetně bezpečnostních kontrol skriptu F-04.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [x] `cargo-deny check` a `cargo audit` nemají nové nálezy — CI job `Dependency Audit & Deny` s `cargo-deny-action` a `cargo audit` 0.23.0 proběhl úspěšně v PR #48 dne 28. 12. 2026.

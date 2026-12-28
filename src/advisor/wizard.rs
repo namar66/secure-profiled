@@ -526,7 +526,7 @@ pub async fn build_wizard_profile(
                 parent_rule,
                 SysctlRule::OneOf { .. } | SysctlRule::Min { .. } | SysctlRule::Max { .. }
             ) {
-                if !parent_rule.is_compliant(&v.to_string()) {
+                if !parent_rule.is_compliant_for_key(k, &v.to_string()) {
                     bail!(
                         "Sysctl override '{}'={} is outside inherited rule '{}' from profile '{}'; choose a compliant value or edit the parent profile explicitly",
                         k,

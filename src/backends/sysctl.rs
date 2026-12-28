@@ -52,9 +52,14 @@ impl SysctlBackend {
             };
             let target = rule.target_string();
             let effective_val = match rule {
-                SysctlRule::Min { .. } | SysctlRule::Max { .. } if rule.is_compliant(&live) => live,
+                SysctlRule::Min { .. } | SysctlRule::Max { .. }
+                    if rule.is_compliant_for_key(key, &live) =>
+                {
+                    live
+                }
                 SysctlRule::OneOf { .. }
-                    if rule.is_compliant(&live) && !is_irreversible_sysctl(key, &target, &live) =>
+                    if rule.is_compliant_for_key(key, &live)
+                        && !is_irreversible_sysctl(key, &target, &live) =>
                 {
                     live
                 }
@@ -95,7 +100,7 @@ impl SysctlBackend {
                         problems.push(format!("{} is missing", key));
                     }
                 }
-                Some(v) if !rule.is_compliant(v) => {
+                Some(v) if !rule.is_compliant_for_key(key, v) => {
                     problems.push(format!("{} = {} does not satisfy the profile", key, v))
                 }
                 Some(_) => {}
@@ -187,7 +192,7 @@ impl SysctlBackend {
 
     /// A later-applied file only matters when the value it imposes breaks the rule.
     fn conflicting_shadow(paths: &SystemPaths, key: &str, rule: &SysctlRule) -> Option<Shadow> {
-        Self::find_shadowing(paths, key).filter(|s| !rule.is_compliant(&s.value))
+        Self::find_shadowing(paths, key).filter(|s| !rule.is_compliant_for_key(key, &s.value))
     }
 }
 
@@ -206,7 +211,7 @@ impl SubsystemBackend for SysctlBackend {
                 .unwrap_or_else(|| "<unsupported>".to_string());
             let shadowed = Self::conflicting_shadow(paths, key, rule)
                 .map(|s| format!("{} (sets {})", s.file, s.value));
-            let satisfied = current != "<unsupported>" && rule.is_compliant(&current);
+            let satisfied = current != "<unsupported>" && rule.is_compliant_for_key(key, &current);
 
             if !satisfied || shadowed.is_some() {
                 items.push(DiffItem {
@@ -263,7 +268,7 @@ impl SubsystemBackend for SysctlBackend {
             let shadowed = Self::conflicting_shadow(paths, key, rule);
             match paths.ops.read_proc_sys(key) {
                 Some(actual) => {
-                    let val_ok = rule.is_compliant(&actual);
+                    let val_ok = rule.is_compliant_for_key(key, &actual);
                     let compliant = val_ok && shadowed.is_none();
                     let status = if compliant {
                         AuditStatus::Pass
@@ -364,7 +369,7 @@ impl SubsystemBackend for SysctlBackend {
                 warn!("Sysctl key '{}' is unsupported on this kernel", key);
                 continue;
             };
-            if rule.is_compliant(&live) {
+            if rule.is_compliant_for_key(key, &live) {
                 continue;
             }
             // Kernel already holds a one-way lock (e.g. live='1', target='0'): cannot lower at
