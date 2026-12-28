@@ -39,6 +39,15 @@ class VmPackagingScriptTest(unittest.TestCase):
         self.assertIn("pkgconf-pkg-config rpm-build dbus-daemon", content)
         self.assertRegex(content, r"(?m)^for cmd in .*dbus-daemon; do$")
 
+    def test_vm_script_reinstalls_an_existing_package_bundle(self):
+        content = VM_BUILD_TEST.read_text()
+        self.assertIn("dpkg-query -W -f='${Status}' secure-profiled", content)
+        self.assertIn("apt-get install -y --reinstall", content)
+        self.assertIn("rpm -q secure-profiled", content)
+        self.assertIn("dnf reinstall -y", content)
+        self.assertIn("apt-get install -y \"${packages[@]}\"", content)
+        self.assertIn("dnf install -y \"${packages[@]}\"", content)
+
     def test_vm_script_rejects_unsupported_os(self):
         with tempfile.TemporaryDirectory() as temp:
             os_release = Path(temp) / "os-release"
