@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `17f02931fa4b8083fe9b8d6169ea54966ffcc61d`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45) a VM/Debian packaging (PR #46) jsou níže označené jako hotové. PR #47 je sloučený, ale celková VM portabilita zůstává otevřená. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** stav byl ověřen proti commitu `21e59b11ab010d8ac377d03fe6a467fea8695188`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46) a VM portability (PR #47 a #48) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; live transakční, rollback, firewalld a SELinux scénáře zůstávají otevřené, dokud nejsou skutečně ověřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -25,7 +25,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 **Soubory:** `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `packaging/secure-profiled.spec`, `scripts/vm-build-test.sh`, `scripts/build-deb.sh`, `packaging/debian/`, dokumentace toolchainu.
 
-**Poznámka ke kontrole:** CI ověřuje MSRV, ale všechny její dosavadní joby běží na `ubuntu-latest`. Reprodukovatelný VM build/test skript a `.deb` build jsou sloučené v PR #46; Debian `VERSION_CODENAME`, disk preflight a první umask fixture jsou sloučené v PR #47. Nové externí logy následně odhalily další umask-dependentní repair fixture a závod paralelního tracing capture testu na AlmaLinux. Jejich oprava je připravená ve větvi `vibe/fix-vm-test-reliability-dc1792`; VM portabilita zůstává otevřená do merge a úspěšného zopakování na Debian 14 i AlmaLinux 10. AlmaLinux log současně potvrdil úspěšný `rpmbuild -bb` a instalaci čtyř RPM balíčků.
+**Poznámka ke kontrole:** CI ověřuje MSRV, ale její joby běží na `ubuntu-latest`. Reprodukovatelný VM build/test skript a `.deb` build jsou sloučené v PR #46 a následné portability opravy v PR #47 a #48. Externí logy z 28. 12. 2026 potvrdily úspěšný kompletní běh `./scripts/vm-build-test.sh --work-dir /var/tmp --min-free-gb 20 --package` na AlmaLinux 10.3 i Debian 14: obě Cargo testovací konfigurace, Meson compile/test a Clippy prošly; AlmaLinux vytvořil čtyři RPM a Debian čtyři `.deb` balíčky. Tento běh balíčky neinstaloval; dřívější instalace RPM a chybějící instalace `.deb` jsou evidované samostatně níže.
 
 ### F-01 – Globální D-Bus pravidla bez `send_destination`
 
@@ -170,7 +170,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 ## Testovací mezery k uzavření
 
-- [ ] **VM build portabilita:** podporovat Debian `os-release` bez `VERSION_ID` pomocí `VERSION_CODENAME=forky`, odstranit závislost testů na umask a kontrolovat volné místo před clean buildem. PR #47 je sloučený; následný externí běh ale našel další repair fixture a závod thread-local tracing subscriberu v paralelních testech. Follow-up `vibe/fix-vm-test-reliability-dc1792` nastavuje deterministický `umask 0022`, explicitní módy repair fixture a izoluje logging capture test do samostatného integračního binárního souboru. Checkbox uzavřít až po merge a úspěšném zopakování na Debian 14 a AlmaLinux 10 VM.
+- [x] **VM build portabilita:** Debian `os-release` bez `VERSION_ID` používá `VERSION_CODENAME=forky`, volné místo se kontroluje před clean buildem, VM skript nastavuje `umask 0022` a logging capture test běží izolovaně od paralelních testů. Sloučeno v PR #47 a #48. Externí běhy z 28. 12. 2026 úspěšně prošly na Debian 14 i AlmaLinux 10.3 včetně obou Cargo testovacích konfigurací, Meson testů a sestavení čtyř balíčků na každé platformě.
 - [ ] Doplnit `read_proc_tcp_table()` testy pro `Present`, `Absent` a `Unreadable` (`src/sys_ops/proc_net.rs`).
 - [x] Fake firewalld modeluje runtime i permanentní default zone a reload.
 - [x] Fake systemd modeluje failed/inactive stavy a skutečný efekt restart příkazů.
@@ -207,10 +207,11 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 174 testů.
 - [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 13 hermetických VM/Debian packaging testů.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
-- [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.
+- [x] `cargo-deny check` a `cargo audit` nemají nové nálezy — CI job `Dependency Audit & Deny` s `cargo-deny-action` a `cargo audit` 0.23.0 proběhl úspěšně v PR #48 dne 28. 12. 2026.
 - [x] Nové stavové regresní testy pro F-02 až F-04 procházejí.
 - [ ] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML.
 - [ ] Live transakční, rollback, firewalld a SELinux ověření proběhlo na disposable VM.
 - [x] RPM validace proběhla pomocí `rpmbuild` — externí AlmaLinux 10.3 log potvrdil sestavení a instalaci čtyř RPM balíčků; v kontrolním sandboxu nástroje dostupné nejsou.
+- [x] Kompletní externí VM build/test z 28. 12. 2026 prošel na Debian 14 i AlmaLinux 10.3 a vytvořil čtyři `.deb`, respektive čtyři RPM balíčky. Volba `--install-package` v tomto běhu použitá nebyla.
 - [x] Lokální `.deb` build vytvořil čtyři balíčky se 9 signaturami a 1 vendor klíčem; binárka z rozbaleného balíčku prošla `--version`. Instalace `.deb` na Debian 14 VM zatím neproběhla.
 - [ ] Případný beta1 source bundle se vygeneruje až jako součást release; historický alpha4 bundle se tímto TODO nemění.
