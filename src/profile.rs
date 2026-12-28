@@ -173,6 +173,20 @@ impl SysctlRule {
             other => actual == other.target_string(),
         }
     }
+
+    pub fn is_compliant_for_key(&self, key: &str, actual: &str) -> bool {
+        if !self.is_compliant(actual) {
+            return false;
+        }
+        if matches!(self, SysctlRule::Min { .. } | SysctlRule::Max { .. }) {
+            if let Some(choices) = crate::validation::finite_numeric_choices(key) {
+                return actual
+                    .parse::<i64>()
+                    .is_ok_and(|value| choices.contains(&value));
+            }
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

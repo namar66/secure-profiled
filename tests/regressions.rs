@@ -330,6 +330,16 @@ fn legacy_range_rules_load_but_strict_candidate_validation_rejects_them() {
             "kernel.kexec_load_disabled",
             "{ max = 1 }",
         ),
+        (
+            "legacy-kexec-min-zero",
+            "kernel.kexec_load_disabled",
+            "{ min = 0 }",
+        ),
+        (
+            "legacy-kexec-max-zero",
+            "kernel.kexec_load_disabled",
+            "{ max = 0 }",
+        ),
     ] {
         let raw = format!(
             "[meta]\nname = \"{}\"\n[kernel.sysctl]\n\"{}\" = {}\n",
@@ -355,6 +365,37 @@ fn legacy_range_rules_load_but_strict_candidate_validation_rejects_them() {
 }
 
 #[test]
+fn legacy_range_compliance_uses_finite_key_domain() {
+    let aslr = SysctlRule::Min { min: 1 };
+    for allowed in ["1", "2"] {
+        assert!(aslr.is_compliant_for_key("kernel.randomize_va_space", allowed));
+    }
+    for outside in ["-1", "0", "3", "4"] {
+        assert!(!aslr.is_compliant_for_key("kernel.randomize_va_space", outside));
+    }
+
+    let kexec_max = SysctlRule::Max { max: 1 };
+    for allowed in ["0", "1"] {
+        assert!(kexec_max.is_compliant_for_key("kernel.kexec_load_disabled", allowed));
+    }
+    for outside in ["-1", "2"] {
+        assert!(!kexec_max.is_compliant_for_key("kernel.kexec_load_disabled", outside));
+    }
+
+    let kexec_min = SysctlRule::Min { min: 0 };
+    for allowed in ["0", "1"] {
+        assert!(kexec_min.is_compliant_for_key("kernel.kexec_load_disabled", allowed));
+    }
+    for outside in ["-1", "2"] {
+        assert!(!kexec_min.is_compliant_for_key("kernel.kexec_load_disabled", outside));
+    }
+
+    let mmap_min = SysctlRule::Min { min: 65536 };
+    assert!(mmap_min.is_compliant_for_key("vm.mmap_min_addr", "65537"));
+    assert!(!mmap_min.is_compliant_for_key("vm.mmap_min_addr", "65535"));
+}
+
+#[test]
 fn legacy_range_compatibility_preserves_sysctl_safety_floor() {
     let (_tmp, cfg) = env();
     for (name, key, rule) in [
@@ -367,6 +408,31 @@ fn legacy_range_compatibility_preserves_sysctl_safety_floor() {
             "legacy-aslr-zero",
             "kernel.randomize_va_space",
             "{ max = 2 }",
+        ),
+        (
+            "legacy-kexec-negative-min",
+            "kernel.kexec_load_disabled",
+            "{ min = -1 }",
+        ),
+        (
+            "legacy-kexec-negative-max",
+            "kernel.kexec_load_disabled",
+            "{ max = -1 }",
+        ),
+        (
+            "legacy-kexec-above-catalog-min",
+            "kernel.kexec_load_disabled",
+            "{ min = 2 }",
+        ),
+        (
+            "legacy-kexec-above-catalog-max",
+            "kernel.kexec_load_disabled",
+            "{ max = 2 }",
+        ),
+        (
+            "legacy-kptr-above-catalog",
+            "kernel.kptr_restrict",
+            "{ min = 3 }",
         ),
         ("legacy-bpf-zero", "net.core.bpf_jit_harden", "{ max = 2 }"),
         (

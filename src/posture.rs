@@ -527,7 +527,7 @@ fn is_expected_by_profile(profile: &Profile, subsystem: &str, key: &str, actual:
             .kernel
             .sysctl
             .get(key)
-            .map(|rule: &SysctlRule| rule.is_compliant(actual))
+            .map(|rule: &SysctlRule| rule.is_compliant_for_key(key, actual))
             .unwrap_or(false),
         "resolved" => {
             let expected = match key {
