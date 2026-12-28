@@ -434,6 +434,32 @@ impl Drop for SupportBundleStage {
     }
 }
 
+fn dbus_result_or_warning<T, E: std::fmt::Display>(
+    result: std::result::Result<T, E>,
+    warnings: &mut Vec<String>,
+    operation: &str,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            warnings.push(format!("D-Bus {} failed: {}", operation, error));
+            None
+        }
+    }
+}
+
+fn support_bundle_completion_message(out_path: &Path, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        format!("Created support bundle: {}", out_path.display())
+    } else {
+        format!(
+            "Created incomplete support bundle: {} ({} warning(s)); see warnings.txt in archive",
+            out_path.display(),
+            warnings.len()
+        )
+    }
+}
+
 pub(crate) async fn run_support_bundle(
     cfg: &AppConfig,
     offline: bool,
@@ -554,38 +580,46 @@ pub(crate) async fn run_support_bundle(
         };
         if let Some(c) = conn {
             if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
-                if let Ok(raw_hist) = proxy.get_history(30 * 86_400).await {
+                if let Some(raw_hist) = dbus_result_or_warning(
+                    proxy.get_history(30 * 86_400).await,
+                    &mut bundle_warnings,
+                    "GetHistory",
+                ) {
                     let text = if raw_hist.ends_with('\n') {
                         raw_hist
                     } else {
                         format!("{}\n", raw_hist)
                     };
-                    if write_private_file(
+                    match write_private_file(
                         &bundle_dir.join("history-30d.json"),
                         text.as_bytes(),
                         RedactMode::Json,
                         stage_root.as_deref(),
-                    )
-                    .is_ok()
-                    {
-                        dbus_history_saved = true;
+                    ) {
+                        Ok(()) => dbus_history_saved = true,
+                        Err(e) => {
+                            bundle_warnings.push(format!("Failed writing D-Bus history: {}", e));
+                        }
                     }
                 }
-                if let Ok(raw_audit) = proxy.audit().await {
+                if let Some(raw_audit) =
+                    dbus_result_or_warning(proxy.audit().await, &mut bundle_warnings, "Audit")
+                {
                     let text = if raw_audit.ends_with('\n') {
                         raw_audit
                     } else {
                         format!("{}\n", raw_audit)
                     };
-                    if write_private_file(
+                    match write_private_file(
                         &bundle_dir.join("audit.json"),
                         text.as_bytes(),
                         RedactMode::Json,
                         stage_root.as_deref(),
-                    )
-                    .is_ok()
-                    {
-                        dbus_audit_saved = true;
+                    ) {
+                        Ok(()) => dbus_audit_saved = true,
+                        Err(e) => {
+                            bundle_warnings.push(format!("Failed writing D-Bus audit: {}", e));
+                        }
                     }
                 }
                 match proxy.get_status_interactive().await {
@@ -756,7 +790,10 @@ pub(crate) async fn run_support_bundle(
 
     pack_support_bundle_archive_with_root(stage_parent, &out_path, cfg.dry_run_root_opt())?;
 
-    println!("Created support bundle: {}", out_path.display());
+    println!(
+        "{}",
+        support_bundle_completion_message(&out_path, &bundle_warnings)
+    );
     if redact {
         eprintln!(
             "Note: --redact applies best-effort masking; review the archive before sharing externally."
@@ -912,6 +949,33 @@ fn pack_support_bundle_archive_with_root(
 mod support_bundle_tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn support_bundle_dbus_errors_are_recorded() {
+        let mut warnings = Vec::new();
+        let value = dbus_result_or_warning(Ok::<u32, &str>(7), &mut warnings, "GetHistory");
+        assert_eq!(value, Some(7));
+        assert!(warnings.is_empty());
+
+        let value = dbus_result_or_warning(Err::<u32, _>("denied"), &mut warnings, "Audit");
+        assert_eq!(value, None);
+        assert_eq!(warnings, ["D-Bus Audit failed: denied"]);
+    }
+
+    #[test]
+    fn support_bundle_completion_message_reports_incomplete_archive() {
+        let out = Path::new("/tmp/support.tar.gz");
+        assert_eq!(
+            support_bundle_completion_message(out, &[]),
+            "Created support bundle: /tmp/support.tar.gz"
+        );
+
+        let warnings = vec!["first".to_string(), "second".to_string()];
+        let message = support_bundle_completion_message(out, &warnings);
+        assert!(message.contains("Created incomplete support bundle"));
+        assert!(message.contains("2 warning(s)"));
+        assert!(message.contains("warnings.txt"));
+    }
 
     #[test]
     fn support_bundle_redact_masks_boot_identifiers() {
