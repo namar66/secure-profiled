@@ -805,10 +805,7 @@ pub fn open_lock_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Resul
 }
 
 pub fn create_lock_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Result<File> {
-    match root {
-        Some(root) => DryRunRoot::open(root)?.open_lock(path, mode),
-        None => File::create(path).map_err(Into::into),
-    }
+    open_lock_with_root(root, path, mode)
 }
 
 pub fn open_append_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Result<File> {
@@ -823,6 +820,7 @@ pub fn open_append_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs2::FileExt;
     use tempfile::TempDir;
 
     fn private_temp() -> TempDir {
@@ -913,6 +911,48 @@ mod tests {
         std::io::Write::write_all(&mut append, b"second\n").unwrap();
         drop(append);
         assert_eq!(root.read_file(&lock_path).unwrap().0, b"first\nsecond\n");
+    }
+
+    #[test]
+    fn create_lock_preserves_existing_file_and_applies_mode_to_new_file() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let existing = temp.path().join("existing.lock");
+            fs::write(&existing, b"pending").unwrap();
+            fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+
+            drop(create_lock_with_root(root, &existing, 0o644).unwrap());
+
+            assert_eq!(fs::read(&existing).unwrap(), b"pending");
+            assert_eq!(
+                fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+
+            let created = temp.path().join("created.lock");
+            drop(create_lock_with_root(root, &created, 0o600).unwrap());
+            assert_eq!(
+                fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn create_and_open_lock_exclude_concurrently() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let path = temp.path().join("state.lock");
+            let first = create_lock_with_root(root, &path, 0o600).unwrap();
+            let second = open_lock_with_root(root, &path, 0o600).unwrap();
+
+            first.lock_exclusive().unwrap();
+            assert!(second.try_lock_exclusive().is_err());
+            drop(first);
+            second.lock_exclusive().unwrap();
+        }
     }
 
     #[test]
