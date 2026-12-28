@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `faa0b3e216b1bc9317c49b979f1e5fc9c7258875`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42) a validace OpenSCAP rodiče a kandidáta (PR #43) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `d36ad4a0ab581d9e78e51a0935f56cb6599dbf04`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43) a dokumentace a chybové hlášky `openat2()` (PR #44) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -116,13 +116,13 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 ### COMPAT-01 – Nedokumentovaný minimální kernel pro `openat2()`
 
-- [ ] Rozhodnout mezi dokumentovaným požadavkem Linux ≥ 5.6 a fallbackem při `ENOSYS`.
-- [ ] Pokud zůstane `openat2` povinné, uvést požadavek v README, man stránkách a případně RPM metadatech.
+- [x] Rozhodnout mezi dokumentovaným požadavkem Linux ≥ 5.6 a fallbackem při `ENOSYS`. Sloučeno v PR #44; zvolený je dokumentovaný požadavek bez slabšího fallbacku.
+- [x] Pokud zůstane `openat2` povinné, uvést požadavek v README, man stránkách a případně RPM metadatech. Sloučeno v PR #44; požadavek je v README, obou man stránkách a RPM popisu.
 - [ ] Otestovat chování na nejstarší podporované platformě.
 
 **Soubory:** `src/dry_run.rs`, `README.md`, man stránky, `packaging/secure-profiled.spec`.
 
-**Stav:** zvoleno dokumentované minimum Linux ≥ 5.6 bez fallbacku při `ENOSYS`, aby se neoslabilo `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Společný mapper pro všechna `openat2()` volání hlásí srozumitelnou chybu, ostatní errno zachovává a regresní test je doplněný; požadavek je uveden v README, obou man stránkách a RPM popisu. Připraveno ve větvi `vibe/fix-compat-openat2-dc1792`; první dva checkboxy uzavřít až po merge. Ověření na nejstarší podporované platformě zůstává otevřené. Globální RPM `Requires: kernel >= 5.6` se nepřidává, protože požadavek se týká descriptor-relative dry-run operací, nikoli live režimu.
+**Stav:** sloučeno v PR #44. Zvoleno dokumentované minimum Linux ≥ 5.6 bez fallbacku při `ENOSYS`, aby se neoslabilo `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Společný mapper pro všechna `openat2()` volání hlásí srozumitelnou chybu a ostatní errno zachovává; požadavek je uveden v README, obou man stránkách a RPM popisu. Ověření na nejstarší podporované platformě zůstává otevřené. Globální RPM `Requires: kernel >= 5.6` se nepřidává, protože požadavek se týká descriptor-relative dry-run operací, nikoli live režimu.
 
 ### LEG-01 – Legacy Min/Max validace nekontroluje celý rozsah
 
@@ -162,7 +162,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 ## Hardening a body k ověření
 
 - [ ] **TOCTOU u klíčů/podpisů:** otevírat s `O_NOFOLLOW|O_CLOEXEC` a kontrolovat metadata otevřeného deskriptoru; u privátního klíče doplnit kontrolu vlastníka (`src/signing.rs`). Stávající kontroly symlinků, módů a vlastnictví tuto descriptor-based ochranu nenahrazují.
-- [ ] **D-Bus confinement:** odmítnout `ParentDir`/`CurDir`; u existujícího adresáře fail-closed při chybě canonicalize, missing adresář povolit pouze tam, kde je to nutné pro první keygen (`src/dbus_service.rs`). `ParentDir` je již odmítán; `CurDir` a lexical fallback při chybě canonicalize zůstávají.
+- [ ] **D-Bus confinement:** odmítnout `ParentDir`/`CurDir`; u existujícího adresáře fail-closed při chybě canonicalize, missing adresář povolit pouze tam, kde je to nutné pro první keygen (`src/dbus_service.rs`). Připraveno ve větvi `vibe/fix-dbus-key-path-confinement-dc1792`: společná kontrola keygenu a signování odmítá surové `.`/`..` komponenty, canonicalizační chyby jsou fail-closed a `NotFound` povoluje pouze pro první keygen. Integrační test před opravou prokázal úspěšné vytvoření klíčů přes `/./`; po opravě se klíče nevytvoří a normální první keygen do chybějících adresářů nadále funguje. Checkbox uzavřít až po merge.
 - [ ] **Blokování async workeru:** přesunout NSS/getent do `spawn_blocking` s timeoutem a používat absolutní cesty systémových binárek bez tichého PATH fallbacku (`src/audit_log.rs`, `src/polkit.rs`, `src/sys_ops/mod.rs`). `resolve_group()` už absolutní cesty používá; synchronní `getent` v `audit_log.rs` zůstává.
 - [ ] **Systemd least privilege:** po živém ověření zúžit `ReadWritePaths=/run`, posoudit `CAP_SETGID` a doplnit capabilities/`RemoveIPC` pro audit službu (`systemd/*.service`).
 - [ ] **Polkit firewalld rule:** ověřit potřebu pravidla pro root; pokud je redundantní, odstranit ho a otestovat daemon bez něj (`polkit/50-secure-profiled.rules`).
@@ -192,7 +192,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - CI už obsahuje `--no-default-features`.
 - `resolve_group()` používá absolutní cesty a chyby propaguje.
 - Root Polkit pravidlo samo o sobě neprokazuje eskalaci pro neprivilegovaného uživatele.
-- Finální `..` v D-Bus cestě zatím nevede k potvrzenému úniku díky navazujícím kontrolám; otevřený zůstává hardening `CurDir` a canonicalize fallbacku.
+- Finální `..` v D-Bus cestě zatím nevede k potvrzenému úniku díky navazujícím kontrolám; hardening `CurDir` a canonicalize fallbacku je připravený ve větvi `vibe/fix-dbus-key-path-confinement-dc1792` a checkbox zůstává otevřený do merge.
 - KDE fallback na `recommended` neobcházel one-way dialog úplně, ale tiše měnil vstup; od PR #25 je neplatný vstup chybou blokující save.
 - U F-02 existovalo obejití přes explicitní rollback; recovery cesta je nyní opravená a testovaná.
 
@@ -201,9 +201,9 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] Všechny P0 body jsou uzavřené; P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
 - [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked` — v aktuální kontrole prošlo 173 testů.
+- [x] `cargo test --locked` — v aktuální kontrole prošlo 178 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 169 testů.
+- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 174 testů.
 - [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy a bundle testy.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.

@@ -1315,6 +1315,80 @@ description = "blocked"
     );
 }
 
+#[tokio::test]
+async fn dbus_generate_keypair_rejects_dot_components_but_allows_initial_missing_dirs() {
+    use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+    use tokio::sync::RwLock;
+
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "GenerateKeypair")
+        .build(&("", "", ""))
+        .unwrap();
+    let hdr = msg.header();
+    let (_tmp, cfg, host) = setup_host_env();
+    let private_dir = cfg.etc_root.join("secure-profiled");
+    let svc = SecureProfileService::new(
+        Arc::new(std::sync::OnceLock::new()),
+        true,
+        cfg.clone(),
+        build_loader(&cfg),
+        Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(host)))),
+    );
+
+    let private_path = private_dir.join(".").join("signing.key");
+    let public_path = cfg.trusted_keys_dir.join(".").join("local-admin.pub");
+    let error = svc
+        .generate_keypair(
+            hdr.clone(),
+            private_path.to_string_lossy().into_owned(),
+            public_path.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("must not contain '.' or '..'"),
+        "{error}"
+    );
+    assert!(!private_dir.join("signing.key").exists());
+    assert!(!cfg.trusted_keys_dir.join("local-admin.pub").exists());
+
+    let error = svc
+        .generate_keypair(
+            hdr.clone(),
+            private_dir
+                .join("signing.key")
+                .to_string_lossy()
+                .into_owned(),
+            public_path.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Public key path over D-Bus must not contain '.' or '..'"),
+        "{error}"
+    );
+    assert!(!private_dir.join("signing.key").exists());
+    assert!(!cfg.trusted_keys_dir.join("local-admin.pub").exists());
+
+    svc.generate_keypair(
+        hdr,
+        private_dir
+            .join("signing.key")
+            .to_string_lossy()
+            .into_owned(),
+        cfg.trusted_keys_dir
+            .join("local-admin.pub")
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .await
+    .unwrap();
+    assert!(private_dir.join("signing.key").is_file());
+    assert!(cfg.trusted_keys_dir.join("local-admin.pub").is_file());
+}
+
 #[cfg(feature = "oscap")]
 #[test]
 fn import_oscap_arf_parses_failed_rules_into_valid_profile() {
