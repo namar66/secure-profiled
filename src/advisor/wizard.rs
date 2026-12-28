@@ -9,7 +9,7 @@ use crate::profile::{
 };
 use crate::validation::validate_profile;
 use crate::{build_loader, AppConfig};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,6 +47,18 @@ pub async fn suggest_profile(
     role: AdvisorRole,
     inherits: &str,
 ) -> Result<ProfileSuggestionReport> {
+    suggest_profile_with_parent(cfg, paths, profile_name, role, inherits)
+        .await
+        .map(|(report, _)| report)
+}
+
+async fn suggest_profile_with_parent(
+    cfg: &AppConfig,
+    paths: &SystemPaths,
+    profile_name: &str,
+    role: AdvisorRole,
+    inherits: &str,
+) -> Result<(ProfileSuggestionReport, Option<Profile>)> {
     let caps = SystemCapabilities::probe_with_ops(cfg, paths.ops.as_ref()).await;
     let posture = evaluate_posture_report(paths, None).await?;
 
@@ -188,10 +200,12 @@ pub async fn suggest_profile(
         base_score_str, posture.summary.vulnerable
     ));
 
-    let parent_prof = build_loader(cfg)
-        .load_resolved(inherits)
-        .ok()
-        .map(|(p, _, _)| p);
+    let parent_prof = Some(
+        build_loader(cfg)
+            .load_resolved(inherits)
+            .map(|(p, _, _)| p)
+            .with_context(|| format!("Failed to load parent profile '{}' for wizard", inherits))?,
+    );
 
     if let Some(ref parent) = parent_prof {
         sysctl.retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
@@ -288,14 +302,17 @@ pub async fn suggest_profile(
     validate_profile(&profile)?;
     let rendered_profile_toml = toml::to_string_pretty(&profile)?;
 
-    Ok(ProfileSuggestionReport {
-        name: profile_name.to_string(),
-        role,
-        inherits: inherits.to_string(),
-        warnings,
-        notes,
-        rendered_profile_toml,
-    })
+    Ok((
+        ProfileSuggestionReport {
+            name: profile_name.to_string(),
+            role,
+            inherits: inherits.to_string(),
+            warnings,
+            notes,
+            rendered_profile_toml,
+        },
+        parent_prof,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -370,8 +387,8 @@ pub async fn build_wizard_profile(
     spec: &WizardSpec,
 ) -> Result<WizardBuildReport> {
     crate::profile::ProfileLoader::validate_profile_name(&spec.name)?;
-    let base_suggestion =
-        suggest_profile(cfg, paths, &spec.name, spec.role, &spec.inherits).await?;
+    let (base_suggestion, parent_prof) =
+        suggest_profile_with_parent(cfg, paths, &spec.name, spec.role, &spec.inherits).await?;
     let mut profile: Profile = toml::from_str(&base_suggestion.rendered_profile_toml)?;
 
     let mut warnings = base_suggestion.warnings;
@@ -383,11 +400,6 @@ pub async fn build_wizard_profile(
             profile.meta.description = trimmed.to_string();
         }
     }
-
-    let parent_prof = build_loader(cfg)
-        .load_resolved(&spec.inherits)
-        .ok()
-        .map(|(p, _, _)| p);
 
     if let Some(zone) = &spec.firewall_zone {
         let z = zone.trim();
