@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** stav byl ověřen proti commitu `4ab36d96ad05701aabafabc70a0895199e952219` (merge PR #52); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50) a živý firewalld test F-04 (PR #51 a #52) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** stav byl ověřen proti commitu `fb6f44eed9522b75f0f442b1171cab30b0db0673` (merge PR #53); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50) a živý firewalld test F-04 (PR #51 a #52) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -89,11 +89,11 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] Stejnou ochranu vynutit i v offline/přímém wizard zápisu. Sloučeno v PR #41; aktivní/pending inheritance chain je chráněný a poškozený stav blokuje zápis fail-closed.
 - [x] Po D-Bus vytvoření `.sig` zavolat `restorecon`.
 - [x] Po offline vytvoření `.sig` zavolat `restorecon`. Sloučeno v PR #42; společný helper volá relabel po úspěšném podpisu a fake `SystemOps` test ověřuje cestu `.sig`.
-- [ ] Doplnit testy, že při chybě validace nedojde k vytvoření ani přepsání souboru, zejména pro offline cestu a chybné rodiče.
+- [ ] Doplnit testy, že při chybě validace nedojde k vytvoření ani přepsání souboru, zejména pro offline cestu a chybné rodiče. Připraveno ve větvi `vibe/f05-offline-parent-tests-dc1792`: CLI test pro chybějící, nečitelný a podpisově neplatný rodič ověřuje pokaždé jak nevytvoření cíle, tak zachování původního obsahu existujícího souboru. Checkbox uzavřít po merge.
 
 **Soubory:** `src/advisor/wizard.rs`, `src/oscap.rs`, `src/validation.rs`, `src/dbus_service.rs`, `src/bin/secureprofilectl/wizard_cli.rs`, wizard testy.
 
-**Stav kontroly:** D-Bus `SaveCustomProfile` už validaci, ochranu inheritance chain a `restorecon` signatury má. Propagace chyb rodiče je sloučená v PR #39, offline validace kandidáta v PR #40, ochrana offline inheritance chain v PR #41, relabel offline signatury v PR #42 a validace OpenSCAP rodiče a sloučeného kandidáta v PR #43. Případné oddělení exportu nedokončeného konceptu a doplnění zbývajících regresních testů zůstávají otevřené.
+**Stav kontroly:** D-Bus `SaveCustomProfile` už validaci, ochranu inheritance chain a `restorecon` signatury má. Propagace chyb rodiče je sloučená v PR #39, offline validace kandidáta v PR #40, ochrana offline inheritance chain v PR #41, relabel offline signatury v PR #42 a validace OpenSCAP rodiče a sloučeného kandidáta v PR #43. Případné oddělení exportu nedokončeného konceptu zůstává samostatně otevřené. Doplnění CLI testů pro chybné rodiče je připravené ve větvi `vibe/f05-offline-parent-tests-dc1792`; příslušný checkbox se uzavře po merge.
 
 ### UI-01 – Ruční úprava TOML obchází one-way potvrzení
 
@@ -207,9 +207,9 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
 - [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked` — v aktuální kontrole prošlo 179 testů.
+- [x] `cargo test --locked` — v aktuální kontrole prošlo 180 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 175 testů.
+- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 176 testů.
 - [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 16 hermetických VM/Debian packaging testů včetně bezpečnostních kontrol skriptu F-04.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [x] `cargo-deny check` a `cargo audit` nemají nové nálezy — CI job `Dependency Audit & Deny` s `cargo-deny-action` a `cargo audit` 0.23.0 proběhl úspěšně v PR #48 dne 28. 12. 2026.
