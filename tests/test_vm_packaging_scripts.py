@@ -278,6 +278,7 @@ class VmPackagingScriptTest(unittest.TestCase):
             "secure-profiled-tmpfiles.conf",
             "export-facts --if-enabled --stdout",
             "trap cleanup EXIT",
+            'systemctl reset-failed "$FIXTURE_UNIT" 2>/dev/null || true',
             "Retaining generated restore profile",
             "[network.resolved]",
             "[kernel.sysctl]",

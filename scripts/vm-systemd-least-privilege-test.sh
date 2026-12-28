@@ -183,7 +183,7 @@ cleanup() {
         rm -f "$RESTORE_PATH"
     fi
     systemctl daemon-reload
-    systemctl reset-failed "$FIXTURE_UNIT"
+    systemctl reset-failed "$FIXTURE_UNIT" 2>/dev/null || true
     exit "$rc"
 }
 trap cleanup EXIT
