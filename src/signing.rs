@@ -107,11 +107,13 @@ pub fn generate_keypair_with_root(
     )
 }
 
+type CreateKeyFile<'a> = dyn Fn(Option<&Path>, &Path, u32) -> Result<fs::File> + 'a;
+
 fn generate_keypair_with_root_using(
     priv_out: &Path,
     pub_out: &Path,
     dry_run_root: Option<&Path>,
-    create_new: &dyn Fn(Option<&Path>, &Path, u32) -> Result<fs::File>,
+    create_new: &CreateKeyFile<'_>,
 ) -> Result<String> {
     for path in [priv_out, pub_out] {
         if fs::symlink_metadata(path).is_ok() {
