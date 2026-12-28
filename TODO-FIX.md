@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** stav byl ověřen proti commitu `9220ece8d65e9d1ae4dc7bc91773c347ae95bae9`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46) a VM portability (PR #47 a #48) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; live transakční, rollback, firewalld a SELinux scénáře zůstávají otevřené, dokud nejsou skutečně ověřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** stav byl ověřen proti commitu `857497b5b080b957adac2e307136a14bb06a579f`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49) a sémantický D-Bus test F-01 (PR #50) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; live transakční, rollback, firewalld a SELinux scénáře zůstávají otevřené, dokud nejsou skutečně ověřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -31,11 +31,11 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 - [x] Svázat všechna relevantní `allow`/`deny` pravidla s `send_destination="io.github.namar66.SecureProfile1"`.
 - [x] Pro neprivilegované volající povolit pouze explicitně potřebná rozhraní; Properties ponechat root-only.
-- [ ] Nahradit nebo doplnit současný XML/model test skutečným sémantickým testem, který ověří, že politika neovlivní jinou službu na systémové sběrnici.
+- [x] Nahradit nebo doplnit současný XML/model test skutečným sémantickým testem, který ověří, že politika neovlivní jinou službu na systémové sběrnici. Sloučeno v PR #50; privátní `dbus-daemon` ověřil i negativní kontrolu a druhou službu `org.example.OtherService`.
 
 **Soubory:** `dbus/io.github.namar66.SecureProfile1.conf`, `tests/test_dbus_policy.py`, `tests/dbus_policy_semantics.rs`, `.github/workflows/ci.yml`, `scripts/vm-build-test.sh`.
 
-**Důvod:** původní allow/deny pravidla na `send_interface` mohla ovlivnit celou systémovou sběrnici. Pravidla jsou již svázaná s destinací, ale `tests/test_dbus_policy.py` stále používá vlastní XML model s výchozím `deny`; jeho úspěšný průběh proto sám o sobě neprokazuje chování skutečné systémové sběrnice. Follow-up `vibe/fix-dbus-policy-semantics-dc1792` přidává sémantický test se skutečným `dbus-daemon` v privátním system-type režimu, negativní kontrolu bez include a druhou službu `org.example.OtherService`. Ověřuje Manager allow, Properties deny pro neprivilegovaného uživatele, Properties allow pro root a funkčnost druhé služby; hostitelská sběrnice se nemění. Checkbox uzavřít až po merge.
+**Důvod a výsledek:** původní allow/deny pravidla na `send_interface` mohla ovlivnit celou systémovou sběrnici. Pravidla jsou svázaná s destinací a PR #50 doplnila sémantický test se skutečným `dbus-daemon` v privátním system-type režimu, negativní kontrolu bez include a druhou službu `org.example.OtherService`. Test ověřuje Manager allow, Properties deny pro neprivilegovaného uživatele, Properties allow pro root a funkčnost druhé služby; hostitelská sběrnice se nemění. PR #50 měl head `3eecce0`, merge commit `857497b5b080b957adac2e307136a14bb06a579f` a všechny CI kontroly úspěšné. Externí Debian 14 i AlmaLinux 10.3 logy z 28. 12. 2026 také obsahují úspěšný běh `tests/dbus_policy_semantics.rs`.
 
 ### F-02 – Recovery po neúspěšném rollbacku (opraveno)
 
@@ -66,11 +66,13 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] Zaznamenávat dočasné runtime i permanentní změny do manifestu a snapshotu.
 - [x] Pokryt fake testy reload mezi apply a confirm, rollback a simulovaný výpadek/částečně provedený confirm.
 - [x] Ve fake scénářích ověřit, že SSH a Cockpit zůstanou dostupné v runtime i permanentní konfiguraci.
-- [ ] Na disposable VM ověřit skutečný reload/restart firewalld mezi apply a confirm, výpadek před confirm a dostupnost SSH/Cockpit.
+- [ ] Na disposable VM ověřit skutečný reload/restart firewalld mezi apply a confirm, výpadek před confirm a dostupnost SSH/Cockpit. Připraveno ve větvi `vibe/live-firewalld-vm-dc1792` jako `scripts/vm-firewalld-transaction-test.sh`; checkbox uzavřít až po merge a úspěšném živém běhu ze druhého hostitele.
 
-**Soubory:** `src/backends/firewalld.rs`, `src/sys_ops/mod.rs`, `tests/fake_host_common/mod.rs`, firewalld scénáře.
+**Soubory:** `src/backends/firewalld.rs`, `src/sys_ops/mod.rs`, `tests/fake_host_common/mod.rs`, firewalld scénáře, `scripts/vm-firewalld-transaction-test.sh`, `tests/test_vm_packaging_scripts.py`, `README.md`.
 
 **Původní důvod:** oficiální firewalld dokumentace označuje `setDefaultZone()` jako runtime **a permanent** změnu. V aktuálním kódu `apply` default zone nemění; permanentní anti-lockout služby a přepnutí runtime i permanentní zóny probíhají až při `confirm`.
+
+**Stav přípravy F-04:** skript pro AlmaLinux/RHEL 10 VM vyžaduje root SSH, strict host-key checking, aktivní SSH/Cockpit/firewalld/daemon, shodný runtime a permanentní výchozí stav a výslovné `--yes-disposable-vm`. Pokryvá explicitní rollback po reloadu, confirm po reloadu, confirm po restartu a watchdog rollback po simulovaném výpadku controlleru bez confirm. Ověřuje runtime/permanent zóny a služby, obnovení přesného výchozího firewall stavu a SSH/Cockpit ze druhého hostitele. Živý běh ve vývojovém sandboxu neproběhl a záměrně se tam nespouští.
 
 ## P1 – opravit před beta1
 
@@ -175,7 +177,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] Fake firewalld modeluje runtime i permanentní default zone a reload.
 - [x] Fake systemd modeluje failed/inactive stavy a skutečný efekt restart příkazů.
 - [x] Recovery testy pokrývají pending `RecoveryRequired`, ne pouze ručně nastavený příznak bez pending transakce.
-- [ ] D-Bus politika má mít sémantický test s druhou službou, ne pouze XML parse/model s výchozím `deny`. Připraveno ve větvi `vibe/fix-dbus-policy-semantics-dc1792` v `tests/dbus_policy_semantics.rs`; checkbox uzavřít po merge.
+- [x] D-Bus politika má sémantický test s druhou službou, ne pouze XML parse/model s výchozím `deny`. Sloučeno v PR #50; `tests/dbus_policy_semantics.rs` používá privátní `dbus-daemon`, negativní kontrolu a `org.example.OtherService`.
 - [ ] One-way testy mají používat skutečný editovaný TOML, ne jen katalogové checkboxy nebo kontrolu textu zdrojáku.
 - [ ] Před beta1 provést transakční/rollback/firewalld/SELinux testy na disposable VM; destruktivní live matrix nespouštět ve vývojovém sandboxu.
 
@@ -205,12 +207,12 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] `cargo test --locked` — v aktuální kontrole prošlo 179 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
 - [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 175 testů.
-- [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 14 hermetických VM/Debian packaging testů.
+- [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 16 hermetických VM/Debian packaging testů včetně bezpečnostních kontrol skriptu F-04.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [x] `cargo-deny check` a `cargo audit` nemají nové nálezy — CI job `Dependency Audit & Deny` s `cargo-deny-action` a `cargo audit` 0.23.0 proběhl úspěšně v PR #48 dne 28. 12. 2026.
 - [x] Nové stavové regresní testy pro F-02 až F-04 procházejí.
-- [ ] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML. D-Bus část je připravená ve větvi `vibe/fix-dbus-policy-semantics-dc1792`; UI-01 zůstává otevřené.
-- [ ] Live transakční, rollback, firewalld a SELinux ověření proběhlo na disposable VM.
+- [ ] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML. D-Bus část je sloučená a ověřená v PR #50; UI-01 zůstává otevřené.
+- [ ] Live transakční, rollback, firewalld a SELinux ověření proběhlo na disposable VM. Fokusovaný F-04 skript je připravený ve větvi `vibe/live-firewalld-vm-dc1792`, ale živý běh zatím neproběhl; ani po jeho případném merge zůstává tato širší matrix otevřená.
 - [x] RPM validace proběhla pomocí `rpmbuild` — externí AlmaLinux 10.3 log potvrdil sestavení a instalaci čtyř RPM balíčků; v kontrolním sandboxu nástroje dostupné nejsou.
 - [x] Kompletní externí VM build/test z 28. 12. 2026 prošel na Debian 14 i AlmaLinux 10.3 a vytvořil čtyři `.deb`, respektive čtyři RPM balíčky. Volba `--install-package` v tomto běhu použitá nebyla.
 - [x] Lokální `.deb` build vytvořil čtyři balíčky se 9 signaturami a 1 vendor klíčem; binárka z rozbaleného balíčku prošla `--version`. Instalace `.deb` na Debian 14 VM zatím neproběhla.

@@ -158,6 +158,27 @@ Build targets and package staging use `/tmp` by default. Before building, the sc
 
 `--package` builds distribution packages without installing them. `--install-deps` and `--install-package` change the host and therefore require explicit `--yes-disposable-vm` confirmation. Package installation uses `apt-get` on Debian and `dnf` on AlmaLinux/RHEL, followed only by read-only CLI and systemd smoke checks. Package artifacts are written to a new timestamped directory under `build/vm-packages-<os>-<timestamp>/`.
 
+### Live Firewalld Transaction Test on a Disposable VM (F-04)
+
+**Warning:** `scripts/vm-firewalld-transaction-test.sh` changes live firewall state, reloads or restarts `firewalld`, and applies/confirms/rolls back transactions. Run it only from a second control host against a disposable AlmaLinux/RHEL 10 VM with a fresh snapshot; never run it against a production host or from the development sandbox.
+
+The VM must have active `firewalld.service`, `secure-profiled.service`, `sshd.service`, and `cockpit.socket`. Root SSH key authentication must work with strict host-key checking, and the signature policy must be `off` or `warn` because the generated standalone profiles are unsigned. The initial runtime and permanent default zones and service lists must match; the initial zone must contain both `ssh` and `cockpit`. The target zone must already exist and differ from the initial zone. SSH and Cockpit are checked from the control host before any change and after each scenario.
+
+```bash
+./scripts/vm-firewalld-transaction-test.sh \
+  --vm-target root@192.0.2.50 \
+  --cockpit-url https://192.0.2.50:9090 \
+  --cockpit-ca /path/to/control-host-ca.pem \
+  --yes-disposable-vm \
+  --log /tmp/secure-profiled-f04.log
+```
+
+Cockpit TLS is verified by default. For a self-signed disposable-VM certificate, `--cockpit-insecure` disables verification for the reachability check only; the accepted HTTP statuses are `200`, `301`, `302`, `401`, and `403`. `--target-zone` defaults to `drop`.
+
+The script covers explicit rollback after `firewall-cmd --reload`, confirm after reload, confirm after `systemctl restart firewalld.service`, and watchdog rollback after a simulated controller outage with no confirm. It checks runtime and permanent zones/services, exact restoration of the captured firewall baseline, `secureprofilectl audit --quiet`, and fresh SSH/Cockpit connections. It does not use curated profiles or change sysctl, resolved, or systemd-unit hardening.
+
+Generated profiles are deliberately retained and the generated restore profile remains active so the VM is not left with a deleted active profile. Revert the VM snapshot to restore the original active profile and all non-firewall state. If automatic failure cleanup cannot restore a consistent baseline, the script prints manual recovery steps and preserves its original exit code.
+
 Build Debian packages directly without installing them:
 
 ```bash
