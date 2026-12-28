@@ -41,7 +41,7 @@ secureprofilectl lint <profile>                # Offline schema, inheritance, an
 secureprofilectl keygen                        # Generate an Ed25519 signing keypair
 secureprofilectl sign <profile>                # Sign a profile TOML file (.toml.sig)
 secureprofilectl verify <profile>              # Verify signatures across the full inheritance chain
-secureprofilectl wizard [--non-interactive]    # Interactive or scripted custom profile builder
+secureprofilectl wizard [--non-interactive] [--out PATH] # Build and save a custom profile
 secureprofilectl analyze-unit <unit> [--probe] # Suggest & test systemd sandbox directives
 secureprofilectl import-oscap <arf.xml>        # Heuristic partial import of OpenSCAP ARF/XCCDF XML into TOML
 secureprofilectl suggest-profile <name>        # Generate a host-tailored profile template
@@ -58,6 +58,10 @@ secureprofilectl export-facts [--stdout]       # Export JSON facts (/run/secure-
 secureprofilectl support-bundle [--redact]     # Export diagnostic .tar.gz support archive
 secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 ```
+
+### Wizard Preview, Export, and Save
+
+`secureprofilectl wizard` does not provide an unvalidated draft export. `--out PATH` only changes the destination of the validated profile write; it does not suppress saving. KDE and Cockpit previews are editable but are not draft stores. Saving through the CLI or `SaveCustomProfile` validates the complete merged candidate before writing to `/etc`; preview alone must not be treated as proof that the merged candidate is valid.
 
 ---
 
