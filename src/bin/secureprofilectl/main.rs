@@ -1425,7 +1425,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             }
             let selections = one_way_sysctl_targets_for_profile(&prof);
             confirm_one_way_apply(&selections, acknowledge_one_way)?;
-            let actor = AuditActor::current_process("offline-cli");
+            let actor = AuditActor::current_process_async("offline-cli").await;
             let pending = mgr
                 .begin_apply_with_actor(&prof, &canonical, sha256, timeout, &actor)
                 .await?;
@@ -1499,7 +1499,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             } else {
                 Some(transaction.as_str())
             };
-            let actor = AuditActor::current_process("offline-cli");
+            let actor = AuditActor::current_process_async("offline-cli").await;
             let active = mgr.confirm_with_actor(expected, &actor).await?;
             let facts_out = default_facts_path(&cfg.run_root);
             if cfg.facts_export {
@@ -1526,7 +1526,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             } else {
                 "offline-cli"
             };
-            let actor = AuditActor::current_process(source);
+            let actor = AuditActor::current_process_async(source).await;
             let tx_id = mgr.rollback_with_actor(expected, &actor).await?;
             let facts_out = default_facts_path(&cfg.run_root);
             if cfg.facts_export {

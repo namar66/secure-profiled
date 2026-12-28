@@ -1,17 +1,16 @@
-//! Verifies which services get restarted, using a fake `systemctl` on PATH.
-//! Lives in its own test binary because it mutates PATH.
-
 use async_trait::async_trait;
 use secure_profiled::backends::units::SystemdUnitsBackend;
 use secure_profiled::backends::{
     AuditItem, BackendOutcome, DiffItem, SubsystemBackend, SystemPaths,
 };
 use secure_profiled::profile::Profile;
+use secure_profiled::sys_ops::LiveSystemOps;
 use secure_profiled::transaction::TransactionManager;
 use secure_profiled::{build_loader, AppConfig};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 struct FailingApply;
@@ -56,9 +55,10 @@ struct Host {
     cfg: AppConfig,
     log: PathBuf,
     state: PathBuf,
+    systemctl: PathBuf,
 }
 
-fn host() -> Host {
+fn host(systemctl: &Path) -> Host {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     fs::set_permissions(
@@ -100,18 +100,21 @@ fn host() -> Host {
         cfg,
         log,
         state,
+        systemctl: systemctl.to_path_buf(),
     }
 }
 
 impl Host {
     fn paths(&self) -> SystemPaths {
-        SystemPaths::live(
+        let mut paths = SystemPaths::live(
             self.cfg.state_dir.clone(),
             self.cfg.run_root.clone(),
             self.cfg.etc_root.clone(),
             self.cfg.dry_run_root.clone(),
             false,
-        )
+        );
+        paths.ops = Arc::new(LiveSystemOps::with_systemctl_binary(self.systemctl.clone()));
+        paths
     }
     fn calls(&self) -> Vec<String> {
         fs::read_to_string(&self.log)
@@ -200,16 +203,7 @@ exit 0
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var(
-        "PATH",
-        format!(
-            "{}:{}",
-            bin.path().display(),
-            std::env::var("PATH").unwrap()
-        ),
-    );
-
-    let h = host();
+    let h = host(&script);
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
     let (p, toml, sha) = build_loader(&h.cfg)
         .load_resolved("server-hardened")
@@ -222,7 +216,7 @@ exit 0
         h.calls()
     );
 
-    let h = host();
+    let h = host(&script);
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
     let (p, toml, sha) = build_loader(&h.cfg)
         .load_resolved("server-hardened")
@@ -247,7 +241,7 @@ exit 0
         .join("systemd/system/nginx.service.d/85-secure-profiled-pending.conf")
         .exists());
 
-    let h = host();
+    let h = host(&script);
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
     let (p, toml, sha) = build_loader(&h.cfg)
         .load_resolved("server-hardened")
@@ -266,7 +260,7 @@ exit 0
         .join("systemd/system/nginx.service.d/85-secure-profiled-pending.conf")
         .exists());
 
-    let h = host();
+    let h = host(&script);
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
     h.set_active("nginx.service", true);
     h.set_active("postgresql.service", false);
@@ -287,7 +281,7 @@ exit 0
     assert_eq!(h.call_count("restart postgresql.service"), 0);
     assert!(!h.state.join("postgresql.service.failed").exists());
 
-    let h = host();
+    let h = host(&script);
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
     h.set_active("nginx.service", true);
     let (p, toml, sha) = build_loader(&h.cfg)

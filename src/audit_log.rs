@@ -2,12 +2,17 @@ use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const MAX_AUDIT_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const MAX_AUDIT_LOG_BACKUPS: usize = 5;
+const NSS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const NSS_TASK_TIMEOUT: Duration = Duration::from_secs(3);
+const GETENT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditActor {
@@ -33,9 +38,27 @@ impl AuditActor {
         }
     }
 
+    pub async fn from_uid_async(uid: u32, source: &str) -> Self {
+        Self {
+            uid,
+            user: resolve_uid_username_async(uid).await,
+            source: source.to_string(),
+        }
+    }
+
     pub fn current_process(source: &str) -> Self {
         let uid = current_process_uid().unwrap_or(0);
         let user = resolve_uid_username(uid);
+        Self::current_process_with_username(uid, user, source)
+    }
+
+    pub async fn current_process_async(source: &str) -> Self {
+        let uid = current_process_uid().unwrap_or(0);
+        let user = resolve_uid_username_async(uid).await;
+        Self::current_process_with_username(uid, user, source)
+    }
+
+    fn current_process_with_username(uid: u32, user: String, source: &str) -> Self {
         let effective_source = if uid == 0 {
             if let Ok(sudo_uid_str) = std::env::var("SUDO_UID") {
                 if let Ok(sudo_uid) = sudo_uid_str.trim().parse::<u32>() {
@@ -278,6 +301,32 @@ pub fn parse_since_duration(spec: &str) -> Result<u64> {
 }
 
 pub fn resolve_uid_username(uid: u32) -> String {
+    resolve_uid_username_blocking(uid, NSS_LOOKUP_TIMEOUT)
+}
+
+pub async fn resolve_uid_username_async(uid: u32) -> String {
+    if uid == 0 {
+        return "root".to_string();
+    }
+    run_blocking_nss_task(NSS_TASK_TIMEOUT, move || {
+        resolve_uid_username_blocking(uid, NSS_LOOKUP_TIMEOUT)
+    })
+    .await
+    .unwrap_or_else(|| fallback_uid_username(uid))
+}
+
+async fn run_blocking_nss_task(
+    timeout: Duration,
+    task: impl FnOnce() -> String + Send + 'static,
+) -> Option<String> {
+    let task = tokio::task::spawn_blocking(task);
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(username)) => Some(username),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+fn resolve_uid_username_blocking(uid: u32, timeout: Duration) -> String {
     if uid == 0 {
         return "root".to_string();
     }
@@ -293,20 +342,56 @@ pub fn resolve_uid_username(uid: u32) -> String {
             }
         }
     }
-    if let Ok(out) = std::process::Command::new("getent")
+    if let Ok(binary) = crate::system_command::binary("getent") {
+        if let Some(username) = getent_passwd_username(&binary, uid, timeout) {
+            return username;
+        }
+    }
+    fallback_uid_username(uid)
+}
+
+fn getent_passwd_username(binary: &Path, uid: u32, timeout: Duration) -> Option<String> {
+    let mut child = Command::new(binary)
         .args(["passwd", &uid.to_string()])
-        .output()
-    {
-        if out.status.success() {
-            let line = String::from_utf8_lossy(&out.stdout);
-            if let Some(name) = line.split(':').next() {
-                let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
                 }
+                let mut stdout = child.stdout.take()?;
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).ok()?;
+                let line = String::from_utf8_lossy(&bytes);
+                let username = line.split(':').next()?.trim();
+                if username.is_empty() {
+                    return None;
+                }
+                return Some(username.to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _kill_result = child.kill();
+                    let _wait_result = child.wait();
+                    return None;
+                }
+                std::thread::sleep(GETENT_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _kill_result = child.kill();
+                let _wait_result = child.wait();
+                return None;
             }
         }
     }
+}
+
+fn fallback_uid_username(uid: u32) -> String {
     if let Ok(env_user) = std::env::var("SUDO_USER").or_else(|_| std::env::var("USER")) {
         if !env_user.trim().is_empty() && current_process_uid() == Some(uid) {
             return env_user;
@@ -355,4 +440,55 @@ pub fn format_epoch_iso8601(epoch_secs: u64) -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         year, m, d, hour, min, sec
     )
+}
+
+#[cfg(test)]
+mod nss_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{}", body)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn getent_reads_username_from_absolute_binary() {
+        let temp = TempDir::new().unwrap();
+        let script = write_script(
+            temp.path(),
+            "getent-success",
+            "printf 'nss-user:x:123:123::/home/nss:/bin/sh\\n'\n",
+        );
+
+        let username = getent_passwd_username(&script, 123, Duration::from_secs(1)).unwrap();
+        assert_eq!(username, "nss-user");
+    }
+
+    #[test]
+    fn getent_timeout_kills_process_and_returns_none() {
+        let temp = TempDir::new().unwrap();
+        let script = write_script(temp.path(), "getent-timeout", "exec /usr/bin/sleep 5\n");
+        let started = Instant::now();
+
+        assert!(getent_passwd_username(&script, 123, Duration::from_millis(50)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "getent was not killed at its deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_nss_task_timeout_discards_late_result() {
+        let result = run_blocking_nss_task(Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(100));
+            "late".to_string()
+        })
+        .await;
+
+        assert!(result.is_none());
+    }
 }

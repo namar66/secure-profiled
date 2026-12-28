@@ -442,7 +442,7 @@ pub async fn run_repair(
     };
 
     let loader = build_loader(cfg);
-    let actor = AuditActor::current_process("offline-cli");
+    let actor = AuditActor::current_process_async("offline-cli").await;
     let mut actions_taken = Vec::new();
 
     // Load current state (if readable) and inspect live rollback watchdog units before any mutation

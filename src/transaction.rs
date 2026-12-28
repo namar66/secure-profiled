@@ -549,7 +549,7 @@ impl TransactionManager {
         sha256: String,
         timeout_override: Option<u64>,
     ) -> Result<PendingTransaction> {
-        let actor = AuditActor::current_process("local");
+        let actor = AuditActor::current_process_async("local").await;
         self.begin_apply_with_actor(profile, canonical_toml, sha256, timeout_override, &actor)
             .await
     }
@@ -819,7 +819,7 @@ impl TransactionManager {
     }
 
     pub async fn confirm(&self, expected_tx_id: Option<&str>) -> Result<String> {
-        let actor = AuditActor::current_process("local");
+        let actor = AuditActor::current_process_async("local").await;
         self.confirm_with_actor(expected_tx_id, &actor).await
     }
 
@@ -991,7 +991,7 @@ impl TransactionManager {
     }
 
     pub async fn rollback(&self, expected_tx_id: Option<&str>) -> Result<String> {
-        let actor = AuditActor::current_process("local");
+        let actor = AuditActor::current_process_async("local").await;
         self.rollback_with_actor(expected_tx_id, &actor).await
     }
 

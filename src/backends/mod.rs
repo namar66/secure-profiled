@@ -70,7 +70,7 @@ impl SystemPaths {
             etc_root,
             dry_run_root,
             dry_run_mode,
-            ops: Arc::new(LiveSystemOps),
+            ops: Arc::new(LiveSystemOps::default()),
         }
     }
 

@@ -80,7 +80,7 @@ pub async fn resolve_bus_caller_actor(
     };
     if let Ok(proxy) = DBusCallerInfoProxy::new(conn).await {
         if let Ok(uid) = proxy.get_connection_unix_user(bus_name).await {
-            return crate::audit_log::AuditActor::from_uid(uid, source);
+            return crate::audit_log::AuditActor::from_uid_async(uid, source).await;
         }
     }
     crate::audit_log::AuditActor {
