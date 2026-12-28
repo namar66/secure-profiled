@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `18685b6eb7b19c3f6596db5e453326e86b036227`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34) a notifier statusu (PR #35) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `b23128fba1e09c66b63b94fac51b0bf08c575e5d`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35) a support-bundle hlášení (PR #36) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -146,13 +146,13 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 - [x] **KDE TOML escaping:** opravit `_toml_escape()` pro non-BMP Unicode a zakázané kontrolní znaky; přidat test s emoji a DEL (`kde/helpers.py`, `tests/test_kde_frontend.py`). Sloučeno v PR #27; round-trip testy pokrývají emoji, NUL, BEL, DEL a odmítnutí unpaired surrogates.
 - [x] **DNS volby v KDE:** oddělit povolené hodnoty DNSSEC (`yes/no/allow-downgrade`) a DNSOverTLS (`yes/no/opportunistic`) (`kde/secure-profiled-kde`, `src/validation.rs`). Sloučeno v PR #28; přímé testy ověřují oddělené volby i nezměněné chování ostatních resolved kontrol.
-- [ ] **Legacy log spam:** deduplikovat varování s ohraničenou cache nebo rate-limitem; ošetřit poisoned mutex a testovat skutečné logování přes `load_resolved()` (`src/validation.rs`). Varování se nyní emituje při každém legacy load.
+- [ ] **Legacy log spam:** deduplikovat varování s ohraničenou cache nebo rate-limitem; ošetřit poisoned mutex a testovat skutečné logování přes `load_resolved()` (`src/validation.rs`). Oprava s FIFO cache pro 128 záznamů a testy deduplikace, eviction, poisoned mutex a skutečného logování jsou připravené ve větvi `vibe/fix-legacy-log-spam-dc1792`; checkbox uzavřít až po merge.
 - [x] **Keygen úklid:** při každé chybě odstranit oba nedokončené soubory; ideálně zapisovat do temporary souborů a atomicky přejmenovat. Doplnit failure-injection testy (`src/signing.rs`). Sloučeno v PR #34; testy pro live i dry-run režim pokrývají chyby zápisu obou klíčů a zachování cizího veřejného klíče při souběžném vytvoření.
 - [x] **Atomický dry-run zápis:** nahradit `write_file()` s `set_len(0)` existujícím `atomic_write()` (`src/dry_run.rs`). Sloučeno v PR #31; hard-link regresní test ověřuje atomickou náhradu a zachování módu existujícího souboru.
 - [x] **Lock soubor:** sjednotit `create_lock_with_root()` s `open_lock_with_root()`, respektovat mode a zbytečně netruncovat; ověřit souběh (`src/dry_run.rs`). Sloučeno v PR #32; testy pro live i dry-run režim ověřují obsah, módy a vzájemné vyloučení pomocí `flock`.
 - [x] **Cockpit timeout:** vyžadovat celé číslo v rozsahu 5–3600 před voláním `ApplyProfile` (`cockpit/secure-profiled.js`). Sloučeno v PR #30; testy pokrývají hranice, prázdný a neplatný vstup a blokaci před D-Bus voláním.
 - [x] **Posture chyby:** zachovat typovanou D-Bus chybu a nerozlišovat Polkit AccessDenied ani neplatný JSON jako „daemon unreachable“; lokální fallback povolit jen pro skutečné chyby spojení (`src/bin/secureprofilectl/main.rs`). Sloučeno v PR #29; regresní testy pokrývají I/O, `ServiceUnknown`, odpojení, Polkit `AccessDenied` i neplatný JSON a CI ověřila formátování, Clippy a testy.
-- [ ] **Support-bundle:** dokončit hlášení neúplnosti bundle; `warnings.txt` už zachycuje část chyb, ale D-Bus audit/history chyby se mohou tiše ztratit a konzole následně hlásí pouze vytvoření bundle (`src/bin/secureprofilectl/support_bundle.rs`). Oprava a regresní testy jsou připravené ve větvi `vibe/fix-support-bundle-warnings-dc1792`; checkbox uzavřít až po merge.
+- [x] **Support-bundle:** dokončit hlášení neúplnosti bundle; `warnings.txt` už zachycuje část chyb, ale D-Bus audit/history chyby se mohou tiše ztratit a konzole následně hlásí pouze vytvoření bundle (`src/bin/secureprofilectl/support_bundle.rs`). Sloučeno v PR #36; D-Bus chyby se zaznamenají a konzole explicitně hlásí neúplný archiv s počtem varování.
 - [x] **Notifier:** po manuální drift kontrole obnovit status před sestavením notifikace, včetně cooldown větve (`src/bin/secure_profile_notifier.rs`). Sloučeno v PR #35; regresní test ověřuje pořadí drift checku, status syncu, čtení stavu a notifikace.
 - [ ] **Kosmetika:** sjednotit číslování interaktivních kroků wizardu; krok `11` je nyní duplicitní (`src/bin/secureprofilectl/wizard_cli.rs`).
 
@@ -198,9 +198,9 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] Všechny P0 body jsou uzavřené; P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
 - [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked` — v aktuální kontrole prošlo 163 testů.
+- [x] `cargo test --locked` — v aktuální kontrole prošlo 166 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 161 testů.
+- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 164 testů.
 - [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy a bundle testy.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.
