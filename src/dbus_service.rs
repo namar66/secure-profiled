@@ -16,7 +16,8 @@ use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
 use crate::AppConfig;
 use anyhow::Result;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
@@ -38,6 +39,62 @@ pub const POLKIT_ACTION_MANAGE_KEYS: &str = "io.github.namar66.SecureProfile1.ma
 const MANUAL_DRIFT_CHECK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const MANUAL_REPAIR_SCAN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const READ_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn check_key_parent_confined(
+    path: &Path,
+    expected_dir: &Path,
+    label: &str,
+    allow_missing_dir: bool,
+) -> Result<(), fdo::Error> {
+    check_key_parent_confined_with(path, expected_dir, label, allow_missing_dir, &|path| {
+        std::fs::canonicalize(path)
+    })
+}
+
+fn check_key_parent_confined_with(
+    path: &Path,
+    expected_dir: &Path,
+    label: &str,
+    allow_missing_dir: bool,
+    canonicalize: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<(), fdo::Error> {
+    if path
+        .as_os_str()
+        .as_bytes()
+        .split(|byte| *byte == b'/')
+        .any(|component| component == b"." || component == b"..")
+    {
+        return Err(fdo::Error::AccessDenied(format!(
+            "{} path over D-Bus must not contain '.' or '..' components",
+            label
+        )));
+    }
+    let Some(parent) = path.parent() else {
+        return Err(fdo::Error::AccessDenied(format!(
+            "{} path over D-Bus must reside inside {}",
+            label,
+            expected_dir.display()
+        )));
+    };
+    if parent != expected_dir {
+        return Err(fdo::Error::AccessDenied(format!(
+            "{} path over D-Bus must reside inside {}",
+            label,
+            expected_dir.display()
+        )));
+    }
+
+    match canonicalize(parent) {
+        Ok(_) => Ok(()),
+        Err(error) if allow_missing_dir && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(fdo::Error::AccessDenied(format!(
+            "{} path over D-Bus must reside inside {} and resolve without errors: {}",
+            label,
+            expected_dir.display(),
+            error
+        ))),
+    }
+}
 
 pub struct SecureProfileService {
     conn: Arc<std::sync::OnceLock<Connection>>,
@@ -606,39 +663,18 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
         let default_priv_dir = self.cfg.etc_root.join("secure-profiled");
-        let check_parent_confined = |p: &std::path::Path,
-                                     expected_dir: &std::path::Path,
-                                     label: &str|
-         -> Result<(), fdo::Error> {
-            let lexical_ok = p.parent() == Some(expected_dir);
-            let canon_ok = match (
-                p.parent().and_then(|d| std::fs::canonicalize(d).ok()),
-                std::fs::canonicalize(expected_dir).ok(),
-            ) {
-                (Some(a), Some(b)) => a == b,
-                _ => lexical_ok,
-            };
-            if !lexical_ok || !canon_ok {
-                return Err(fdo::Error::AccessDenied(format!(
-                    "{} path over D-Bus must reside inside {}",
-                    label,
-                    expected_dir.display()
-                )));
-            }
-            Ok(())
-        };
         let priv_p = if private_key_path.is_empty() {
             default_priv_dir.join("signing.key")
         } else {
             let p = PathBuf::from(private_key_path);
-            check_parent_confined(&p, default_priv_dir.as_path(), "Private key")?;
+            check_key_parent_confined(&p, default_priv_dir.as_path(), "Private key", true)?;
             p
         };
         let pub_p = if public_key_path.is_empty() {
             self.cfg.trusted_keys_dir.join("local-admin.pub")
         } else {
             let p = PathBuf::from(public_key_path);
-            check_parent_confined(&p, self.cfg.trusted_keys_dir.as_path(), "Public key")?;
+            check_key_parent_confined(&p, self.cfg.trusted_keys_dir.as_path(), "Public key", true)?;
             p
         };
         self.ensure_dry_run_output_allowed("Private key", &priv_p)?;
@@ -693,20 +729,7 @@ impl SecureProfileService {
             default_priv_dir.join("signing.key")
         } else {
             let p = PathBuf::from(private_key_path);
-            let lexical_ok = p.parent() == Some(default_priv_dir.as_path());
-            let canon_ok = match (
-                p.parent().and_then(|d| std::fs::canonicalize(d).ok()),
-                std::fs::canonicalize(&default_priv_dir).ok(),
-            ) {
-                (Some(a), Some(b)) => a == b,
-                _ => lexical_ok,
-            };
-            if !lexical_ok || !canon_ok {
-                return Err(fdo::Error::AccessDenied(format!(
-                    "Private key path over D-Bus must reside inside {}",
-                    default_priv_dir.display()
-                )));
-            }
+            check_key_parent_confined(&p, default_priv_dir.as_path(), "Private key", false)?;
             p
         };
         let actor = self.caller_actor(&hdr).await?;
@@ -1113,5 +1136,72 @@ impl SecureProfileService {
         *self.last_drift_fingerprint.lock().await = None;
         self.emit_tx_event("rolled_back").await;
         Ok(tx_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn key_parent_validation_allows_existing_matching_directory() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("signing.key");
+        check_key_parent_confined(&path, temp.path(), "Private key", false).unwrap();
+    }
+
+    #[test]
+    fn key_parent_validation_rejects_parent_components() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("child").join("..").join("signing.key");
+        let error =
+            check_key_parent_confined(&path, temp.path(), "Private key", false).unwrap_err();
+        assert!(error.to_string().contains("must not contain '.' or '..'"));
+    }
+
+    #[test]
+    fn key_parent_validation_fails_closed_on_canonicalize_errors() {
+        let expected = Path::new("/managed");
+        let path = expected.join("signing.key");
+        let canonicalize = |_: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated denial",
+            ))
+        };
+
+        for allow_missing_dir in [false, true] {
+            let error = check_key_parent_confined_with(
+                &path,
+                expected,
+                "Private key",
+                allow_missing_dir,
+                &canonicalize,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("resolve without errors"));
+            assert!(error.to_string().contains("simulated denial"));
+        }
+    }
+
+    #[test]
+    fn key_parent_validation_allows_missing_dirs_only_for_initial_keygen() {
+        let expected = Path::new("/managed");
+        let path = expected.join("signing.key");
+        let not_found = |_: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "simulated missing directory",
+            ))
+        };
+        assert!(
+            check_key_parent_confined_with(&path, expected, "Private key", true, &not_found,)
+                .is_ok()
+        );
+        assert!(
+            check_key_parent_confined_with(&path, expected, "Private key", false, &not_found,)
+                .is_err()
+        );
     }
 }
