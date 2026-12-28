@@ -9,6 +9,8 @@ BUILD_PACKAGE=0
 INSTALL_PACKAGE=0
 DISPOSABLE_VM_CONFIRMED=0
 LOG_FILE=""
+WORK_PARENT="${TMPDIR:-/tmp}"
+MIN_FREE_GB="${VM_MIN_FREE_GB:-10}"
 
 usage() {
     cat << 'EOF'
@@ -24,11 +26,15 @@ Options:
   --install-package      Build and install packages, then run read-only smoke checks
                          (requires --yes-disposable-vm; implies --package)
   --yes-disposable-vm    Confirm that system changes are allowed on a disposable VM
+  --work-dir <dir>       Existing parent for build targets and package staging
+  --min-free-gb <n>      Required free space in GiB before building (default: 10; 0 disables)
   --log <path>           Log path (default: <repo>/build/vm-test-<os>-<timestamp>.log)
   -h, --help             Show this help message
 
 Environment:
   OS_RELEASE_FILE        Alternative os-release path for hermetic testing
+  VM_MIN_FREE_GB         Default value for --min-free-gb
+  CARGO_INCREMENTAL      Cargo incremental setting (default: 0 for clean VM builds)
 EOF
 }
 
@@ -51,6 +57,22 @@ while [[ $# -gt 0 ]]; do
             DISPOSABLE_VM_CONFIRMED=1
             shift
             ;;
+        --work-dir)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "ERROR: --work-dir requires a non-empty directory argument" >&2
+                exit 1
+            fi
+            WORK_PARENT="$2"
+            shift 2
+            ;;
+        --min-free-gb)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "ERROR: --min-free-gb requires a non-negative integer" >&2
+                exit 1
+            fi
+            MIN_FREE_GB="$2"
+            shift 2
+            ;;
         --log)
             if [[ $# -lt 2 || -z "$2" ]]; then
                 echo "ERROR: --log requires a non-empty path" >&2
@@ -71,6 +93,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "${MIN_FREE_GB}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --min-free-gb requires a non-negative integer; found '${MIN_FREE_GB}'" >&2
+    exit 1
+fi
+
 if [[ ! -r "${OS_RELEASE_FILE}" ]]; then
     echo "ERROR: Cannot read OS release file '${OS_RELEASE_FILE}'" >&2
     exit 1
@@ -78,11 +105,21 @@ fi
 
 OS_ID="$(sed -n 's/^ID=//p' "${OS_RELEASE_FILE}" | head -n 1 | tr -d '"')"
 OS_VERSION_ID="$(sed -n 's/^VERSION_ID=//p' "${OS_RELEASE_FILE}" | head -n 1 | tr -d '"')"
+OS_VERSION_CODENAME="$(sed -n 's/^VERSION_CODENAME=//p' "${OS_RELEASE_FILE}" | head -n 1 | tr -d '"')"
+OS_RELEASE_LABEL="${OS_VERSION_ID:-${OS_VERSION_CODENAME}}"
 
 case "${OS_ID}" in
     debian)
-        if [[ "${OS_VERSION_ID}" != "14" ]]; then
+        if [[ -n "${OS_VERSION_ID}" && "${OS_VERSION_ID}" != "14" ]]; then
             echo "ERROR: This script requires Debian 14; found VERSION_ID='${OS_VERSION_ID}'" >&2
+            exit 1
+        fi
+        if [[ -n "${OS_VERSION_CODENAME}" && "${OS_VERSION_CODENAME}" != "forky" ]]; then
+            echo "ERROR: This script requires Debian 14 (forky); found VERSION_CODENAME='${OS_VERSION_CODENAME}'" >&2
+            exit 1
+        fi
+        if [[ -z "${OS_VERSION_ID}" && -z "${OS_VERSION_CODENAME}" ]]; then
+            echo "ERROR: Cannot identify Debian 14; set VERSION_ID=14 or VERSION_CODENAME=forky in os-release." >&2
             exit 1
         fi
         ;;
@@ -126,11 +163,40 @@ run() {
     "$@"
 }
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/secure-profiled-vm-test.XXXXXX")"
+if [[ ! -d "${WORK_PARENT}" || ! -w "${WORK_PARENT}" ]]; then
+    echo "ERROR: --work-dir must name an existing writable directory; found '${WORK_PARENT}'" >&2
+    exit 1
+fi
+WORK_PARENT="$(cd -- "${WORK_PARENT}" && pwd)"
+
+if ! command -v df >/dev/null 2>&1; then
+    echo "ERROR: Required tool 'df' is not installed." >&2
+    exit 1
+fi
+
+FREE_KIB="$(df -Pk "${WORK_PARENT}" | awk 'END {print $4}')"
+if [[ ! "${FREE_KIB}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Cannot determine free space for '${WORK_PARENT}'" >&2
+    exit 1
+fi
+FREE_KIB_NUM=$((10#${FREE_KIB}))
+MIN_FREE_KIB=$((10#${MIN_FREE_GB} * 1048576))
+FREE_GIB=$((FREE_KIB_NUM / 1048576))
+FREE_INODES="$(df -Pi "${WORK_PARENT}" | awk 'END {print $4}')"
+printf 'Work parent: %s (free: %s GiB, %s inodes)\n' "${WORK_PARENT}" "${FREE_GIB}" "${FREE_INODES}"
+
+if (( MIN_FREE_KIB > 0 && FREE_KIB_NUM < MIN_FREE_KIB )); then
+    echo "ERROR: Insufficient free space on '${WORK_PARENT}': ${FREE_GIB} GiB available, ${MIN_FREE_GB} GiB required. Use --work-dir <dir> on a larger filesystem or --min-free-gb <n>." >&2
+    exit 1
+fi
+
+WORK_DIR="$(mktemp -d "${WORK_PARENT}/secure-profiled-vm-test.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 export CARGO_TARGET_DIR="${WORK_DIR}/cargo-target"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+printf 'Work directory: %s\n' "${WORK_DIR}"
 
-printf 'OS: %s %s\n' "${OS_ID}" "${OS_VERSION_ID}"
+printf 'OS: %s %s\n' "${OS_ID}" "${OS_RELEASE_LABEL}"
 printf 'Kernel: %s\n' "$(uname -a)"
 
 if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
@@ -178,10 +244,10 @@ if [[ "${BUILD_PACKAGE}" -eq 1 ]]; then
     mkdir -p "${PACKAGE_ROOT}"
     case "${OS_ID}" in
         debian)
-            run "${SCRIPT_DIR}/build-deb.sh" --output-dir "${PACKAGE_ROOT}"
+            run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-deb.sh" --output-dir "${PACKAGE_ROOT}"
             ;;
         almalinux|rhel)
-            run "${SCRIPT_DIR}/build-rpm.sh" -bb --topdir "${PACKAGE_ROOT}/rpmbuild"
+            run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-rpm.sh" -bb --topdir "${PACKAGE_ROOT}/rpmbuild"
             PACKAGE_ROOT="${PACKAGE_ROOT}/rpmbuild/RPMS"
             ;;
     esac

@@ -142,14 +142,17 @@ sudo systemctl enable --now secure-profiled.service
 
 ### Disposable VM Builds & Debian Packages
 
-`scripts/vm-build-test.sh` auto-detects Debian 14 and AlmaLinux/RHEL 10, requires Rust 1.89 or newer, and performs clean Cargo and Meson builds with both test configurations. It writes a timestamped log under `build/` and does not apply, confirm, or roll back security profiles.
+`scripts/vm-build-test.sh` auto-detects Debian 14 using either `VERSION_ID=14` or `VERSION_CODENAME=forky`, and AlmaLinux/RHEL 10 using `VERSION_ID`. It requires Rust 1.89 or newer and performs clean Cargo and Meson builds with both test configurations. It writes a timestamped log under `build/` and does not apply, confirm, or roll back security profiles.
 
 ```bash
 ./scripts/vm-build-test.sh
 ./scripts/vm-build-test.sh --package
 ./scripts/vm-build-test.sh --install-deps --yes-disposable-vm
 ./scripts/vm-build-test.sh --install-package --yes-disposable-vm
+./scripts/vm-build-test.sh --work-dir /var/tmp --min-free-gb 20 --package
 ```
+
+Build targets and package staging use `/tmp` by default. Before building, the script checks for at least 10 GiB of free space and prints available inodes; `--min-free-gb 0` disables that space check. `--work-dir` selects an existing writable parent on a larger filesystem, and the same absolute `TMPDIR` is passed to child package builds only; Cargo tests keep their original temporary-directory semantics. Clean VM builds default to `CARGO_INCREMENTAL=0` to reduce disk usage.
 
 `--package` builds distribution packages without installing them. `--install-deps` and `--install-package` change the host and therefore require explicit `--yes-disposable-vm` confirmation. Package installation uses `apt-get` on Debian and `dnf` on AlmaLinux/RHEL, followed only by read-only CLI and systemd smoke checks. Package artifacts are written to a new timestamped directory under `build/vm-packages-<os>-<timestamp>/`.
 

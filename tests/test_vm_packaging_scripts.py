@@ -53,6 +53,68 @@ class VmPackagingScriptTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("requires", result.stderr)
 
+    def test_vm_script_accepts_debian_codename_without_version_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            os_release.write_text(
+                'PRETTY_NAME="Debian GNU/Linux forky/sid"\n'
+                'NAME="Debian GNU/Linux"\n'
+                "VERSION_CODENAME=forky\n"
+                "ID=debian\n"
+            )
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command([str(VM_BUILD_TEST), "--install-deps"], env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--yes-disposable-vm", result.stderr)
+            self.assertNotIn("requires Debian 14", result.stderr)
+
+    def test_vm_script_rejects_invalid_debian_release_metadata(self):
+        cases = (
+            ("VERSION_CODENAME=bookworm\n", "VERSION_CODENAME='bookworm'"),
+            ("VERSION_ID=13\nVERSION_CODENAME=forky\n", "VERSION_ID='13'"),
+            ("", "Cannot identify Debian 14"),
+        )
+        for metadata, expected in cases:
+            with self.subTest(metadata=metadata), tempfile.TemporaryDirectory() as temp:
+                os_release = Path(temp) / "os-release"
+                os_release.write_text("ID=debian\n" + metadata)
+                env = os.environ.copy()
+                env["OS_RELEASE_FILE"] = str(os_release)
+                result = run_command([str(VM_BUILD_TEST)], env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
+    def test_vm_script_disk_guard_uses_selected_work_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            log_file = Path(temp) / "vm.log"
+            os_release.write_text("ID=debian\nVERSION_CODENAME=forky\n")
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command(
+                [
+                    str(VM_BUILD_TEST),
+                    "--work-dir",
+                    temp,
+                    "--min-free-gb",
+                    "999999999",
+                    "--log",
+                    str(log_file),
+                ],
+                env=env,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr + log_file.read_text()
+            self.assertIn("Insufficient free space", output)
+            self.assertIn(temp, output)
+            self.assertIn("--work-dir", output)
+
+    def test_vm_script_rejects_invalid_min_free_gb(self):
+        result = run_command([str(VM_BUILD_TEST), "--min-free-gb", "invalid"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("non-negative integer", result.stderr)
+
     def test_system_changes_require_disposable_vm_confirmation(self):
         with tempfile.TemporaryDirectory() as temp:
             os_release = Path(temp) / "os-release"
@@ -74,6 +136,12 @@ class VmPackagingScriptTest(unittest.TestCase):
             "firewall-cmd --set-default-zone",
         ):
             self.assertNotIn(command, content)
+
+    def test_vm_script_scopes_tmpdir_to_package_builds(self):
+        content = VM_BUILD_TEST.read_text()
+        self.assertNotIn("export TMPDIR=", content)
+        self.assertIn('run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-deb.sh"', content)
+        self.assertIn('run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-rpm.sh"', content)
 
     def test_maintainer_scripts_preserve_profiles_and_state(self):
         for script in MAINTAINER_SCRIPTS:

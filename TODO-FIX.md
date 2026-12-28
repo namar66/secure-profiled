@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `27d92aadc19532ea6cc711f473a960cd7924ef58`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44) a D-Bus path confinement (PR #45) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `617aa991baf4e5ae11c80119ab3592ad65508804`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45) a VM/Debian packaging (PR #46) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -25,7 +25,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 **Soubory:** `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `packaging/secure-profiled.spec`, `scripts/vm-build-test.sh`, `scripts/build-deb.sh`, `packaging/debian/`, dokumentace toolchainu.
 
-**Poznámka ke kontrole:** CI ověřuje MSRV, ale všechny její dosavadní joby běží na `ubuntu-latest`. Reprodukovatelný VM build/test skript a `.deb` build jsou připravené ve větvi `vibe/vm-deb-packaging-dc1792`; jejich běh na cílových VM má navázat na dodané externí logy. AlmaLinux log současně potvrdil úspěšný `rpmbuild -bb` a instalaci čtyř RPM balíčků.
+**Poznámka ke kontrole:** CI ověřuje MSRV, ale všechny její dosavadní joby běží na `ubuntu-latest`. Reprodukovatelný VM build/test skript a `.deb` build jsou sloučené v PR #46. Follow-up pro Debian `VERSION_CODENAME`, umask-independent test a disk preflight je připravený ve větvi `vibe/fix-vm-build-portability-dc1792`; jeho běh na cílových VM má navázat na dodané externí logy. AlmaLinux log současně potvrdil úspěšný `rpmbuild -bb` a instalaci čtyř RPM balíčků.
 
 ### F-01 – Globální D-Bus pravidla bez `send_destination`
 
@@ -170,6 +170,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 ## Testovací mezery k uzavření
 
+- [ ] **VM build portabilita:** podporovat Debian `os-release` bez `VERSION_ID` pomocí `VERSION_CODENAME=forky`, odstranit závislost testu na umask a kontrolovat volné místo před clean buildem. Připraveno ve větvi `vibe/fix-vm-build-portability-dc1792` včetně `--work-dir`, `TMPDIR` pouze pro package buildy a `CARGO_INCREMENTAL=0`; checkbox uzavřít až po merge a úspěšném zopakování na Debian 14 a AlmaLinux 10 VM.
 - [ ] Doplnit `read_proc_tcp_table()` testy pro `Present`, `Absent` a `Unreadable` (`src/sys_ops/proc_net.rs`).
 - [x] Fake firewalld modeluje runtime i permanentní default zone a reload.
 - [x] Fake systemd modeluje failed/inactive stavy a skutečný efekt restart příkazů.
@@ -204,7 +205,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] `cargo test --locked` — v aktuální kontrole prošlo 178 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
 - [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 174 testů.
-- [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 7 hermetických VM/Debian packaging testů.
+- [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 12 hermetických VM/Debian packaging testů.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.
 - [x] Nové stavové regresní testy pro F-02 až F-04 procházejí.

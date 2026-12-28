@@ -1055,6 +1055,11 @@ mod tests {
         let root = DryRunRoot::create(&root_path).unwrap();
         root.create_dir_all(&root_path.join("dir")).unwrap();
         fs::create_dir(outside.path().join("dir")).unwrap();
+        fs::set_permissions(
+            outside.path().join("dir"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         fs::rename(&root_path, &moved_path).unwrap();
         std::os::unix::fs::symlink(outside.path(), &root_path).unwrap();
 
