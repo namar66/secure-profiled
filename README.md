@@ -150,7 +150,7 @@ sudo systemctl enable --now secure-profiled.service
 
 ### Disposable VM Builds & Debian Packages
 
-`scripts/vm-build-test.sh` auto-detects Debian 14 using either `VERSION_ID=14` or `VERSION_CODENAME=forky`, and AlmaLinux/RHEL 10 using `VERSION_ID`. These are the oldest supported disposable-VM platforms; Ubuntu is not part of this script's support matrix. The script requires Rust 1.89 or newer and `dbus-daemon`, and performs clean Cargo and Meson builds with both test configurations. It writes a timestamped log under `build/` and does not apply, confirm, or roll back security profiles.
+`scripts/vm-build-test.sh` auto-detects Debian 14 using either `VERSION_ID=14` or `VERSION_CODENAME=forky`, AlmaLinux/RHEL 10 using `VERSION_ID`, and Fedora 45 using `VERSION_ID=45`. Debian 14 and AlmaLinux/RHEL 10 are the oldest supported disposable-VM platforms; Fedora 45 is also accepted for additional verification. Ubuntu is not part of this script's support matrix. The script requires Rust 1.89 or newer and `dbus-daemon`, and performs clean Cargo and Meson builds with both test configurations. It writes a timestamped log under `build/` and does not apply, confirm, or roll back security profiles.
 
 ```bash
 ./scripts/vm-build-test.sh

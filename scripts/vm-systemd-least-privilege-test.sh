@@ -23,8 +23,8 @@ usage() {
     cat << 'EOF'
 Usage: sudo ./scripts/vm-systemd-least-privilege-test.sh --yes-disposable-vm [--log PATH]
 
-Run directly on a disposable Debian 14 or AlmaLinux/RHEL 10 VM after installing
-packages from the current branch with:
+Run directly on a disposable Debian 14, AlmaLinux/RHEL 10 or Fedora 45 VM after
+installing packages from the current branch with:
   sudo ./scripts/vm-build-test.sh --install-package --yes-disposable-vm
 
 The test applies and confirms a generated profile, exercises a second apply and
@@ -78,8 +78,11 @@ case "$OS_ID" in
     almalinux|rhel)
         [[ "$OS_VERSION_ID" == 10* ]] || fail "This script requires AlmaLinux/RHEL 10"
         ;;
+    fedora)
+        [[ "$OS_VERSION_ID" == "45" ]] || fail "This script requires Fedora 45"
+        ;;
     *)
-        fail "Unsupported OS ID '$OS_ID'. Use a disposable Debian 14 or AlmaLinux/RHEL 10 VM"
+        fail "Unsupported OS ID '$OS_ID'. Use a disposable Debian 14, AlmaLinux/RHEL 10 or Fedora 45 VM"
         ;;
 esac
 [[ "${EUID}" -eq 0 ]] || fail "Run this test as root on the disposable VM"

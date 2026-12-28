@@ -1,4 +1,4 @@
-%if 0%{?rhel}
+%if 0%{?rhel} || 0%{?fedora}
 %global debug_package %{nil}
 %endif
 
