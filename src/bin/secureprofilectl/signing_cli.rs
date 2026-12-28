@@ -27,7 +27,7 @@ pub(crate) async fn run_keygen(
             cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
         )
         .append(
-            &AuditActor::current_process("offline-cli"),
+            &AuditActor::current_process_async("offline-cli").await,
             "keygen",
             "<keys>",
             None,
@@ -87,7 +87,7 @@ pub(crate) async fn run_sign(
             cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
         )
         .append(
-            &AuditActor::current_process("offline-cli"),
+            &AuditActor::current_process_async("offline-cli").await,
             "sign",
             profile,
             None,

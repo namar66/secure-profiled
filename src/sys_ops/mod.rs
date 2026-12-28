@@ -10,6 +10,7 @@ use proc_net::{
     ssh_server_listen_ports, tcp_tables_unreadable, unknown_owner_listen_ports, ProcTcpTable,
 };
 
+use crate::system_command;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -210,7 +211,29 @@ pub trait SystemOps: Send + Sync {
 }
 
 /// Production implementation talking to `/proc/sys`, `systemctl`, `restorecon`, and system D-Bus.
-pub struct LiveSystemOps;
+#[derive(Default)]
+pub struct LiveSystemOps {
+    systemctl_binary: Option<PathBuf>,
+}
+
+impl LiveSystemOps {
+    pub fn with_systemctl_binary(binary: PathBuf) -> Self {
+        Self {
+            systemctl_binary: Some(binary),
+        }
+    }
+
+    fn systemctl(&self) -> Result<PathBuf> {
+        match &self.systemctl_binary {
+            Some(binary) if binary.is_absolute() && binary.is_file() => Ok(binary.clone()),
+            Some(binary) => bail!(
+                "Configured systemctl binary '{}' must be an absolute file",
+                binary.display()
+            ),
+            None => system_command::binary("systemctl"),
+        }
+    }
+}
 
 #[async_trait]
 impl SystemOps for LiveSystemOps {
@@ -248,7 +271,10 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn is_unit_active(&self, unit: &str) -> bool {
-        let Ok(mut child) = Command::new("systemctl")
+        let Ok(binary) = self.systemctl() else {
+            return false;
+        };
+        let Ok(mut child) = Command::new(binary)
             .args(["is-active", "--quiet", unit])
             .kill_on_drop(true)
             .spawn()
@@ -263,8 +289,9 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn run_systemctl(&self, args: &[&str]) -> Result<()> {
+        let binary = self.systemctl()?;
         let label = args.join(" ");
-        let mut child = Command::new("systemctl")
+        let mut child = Command::new(binary)
             .args(args)
             .kill_on_drop(true)
             .spawn()
@@ -290,9 +317,16 @@ impl SystemOps for LiveSystemOps {
         if !Path::new("/sys/fs/selinux/enforce").exists() {
             return;
         }
+        let binary = match system_command::binary("restorecon") {
+            Ok(binary) => binary,
+            Err(e) => {
+                warn!("Failed locating restorecon: {}", e);
+                return;
+            }
+        };
         match tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("restorecon")
+            Command::new(binary)
                 .arg("-F")
                 .arg("--")
                 .arg(path)
@@ -323,9 +357,10 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn analyze_unit_security_json(&self, unit: &str) -> Result<String> {
+        let binary = system_command::binary("systemd-analyze")?;
         let output = tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("systemd-analyze")
+            Command::new(binary)
                 .args(["security", "--json=short", unit])
                 .kill_on_drop(true)
                 .output(),
@@ -346,9 +381,10 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn analyze_unit_security_score(&self, unit: &str) -> Result<Option<f64>> {
+        let binary = system_command::binary("systemd-analyze")?;
         let output = tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("systemd-analyze")
+            Command::new(binary)
                 .args(["security", unit])
                 .kill_on_drop(true)
                 .output(),
@@ -379,7 +415,8 @@ impl SystemOps for LiveSystemOps {
         unit: &str,
         props: &[&str],
     ) -> Result<HashMap<String, String>> {
-        let mut cmd = Command::new("systemctl");
+        let binary = self.systemctl()?;
+        let mut cmd = Command::new(binary);
         cmd.arg("show");
         for p in props {
             cmd.arg("-p").arg(p);
@@ -408,9 +445,10 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn run_probe_command(&self, cmd: &str) -> Result<()> {
+        let binary = system_command::binary("sh")?;
         let output = tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("sh")
+            Command::new(binary)
                 .args(["-c", cmd])
                 .kill_on_drop(true)
                 .output(),
@@ -713,9 +751,10 @@ impl SystemOps for LiveSystemOps {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
             if proxy.set_default_zone(zone).await.is_err() {
+                let binary = system_command::binary("firewall-cmd")?;
                 let status = tokio::time::timeout(
                     Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-                    Command::new("firewall-cmd")
+                    Command::new(binary)
                         .arg(format!("--set-default-zone={}", zone))
                         .kill_on_drop(true)
                         .status(),

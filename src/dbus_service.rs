@@ -196,7 +196,7 @@ impl SecureProfileService {
         if let Some(conn) = self.conn.get() {
             Ok(resolve_bus_caller_actor(conn, hdr.sender().map(|s| s.as_str()), "dbus").await)
         } else if self.session_bus {
-            Ok(AuditActor::current_process("session-bus"))
+            Ok(AuditActor::current_process_async("session-bus").await)
         } else {
             Err(fdo::Error::Failed(
                 "D-Bus connection not yet initialized".to_string(),
@@ -750,7 +750,7 @@ impl SecureProfileService {
             )
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             if !self.cfg.dry_run_mode {
-                LiveSystemOps.restorecon(&sig_path).await;
+                LiveSystemOps::default().restorecon(&sig_path).await;
             }
             self.tx_manager.read().await.audit_logger().append(
                 &actor,
@@ -1012,7 +1012,7 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
 
             if !self.cfg.dry_run_mode {
-                LiveSystemOps.restorecon(&target_path).await;
+                LiveSystemOps::default().restorecon(&target_path).await;
             }
 
             if sign_after_save {
@@ -1073,7 +1073,7 @@ impl SecureProfileService {
                     }
                 };
                 if !self.cfg.dry_run_mode {
-                    LiveSystemOps.restorecon(&sig_path).await;
+                    LiveSystemOps::default().restorecon(&sig_path).await;
                 }
                 signed_note = format!(" (signed -> {})", sig_path.display());
             } else {

@@ -16,6 +16,7 @@ pub mod repair;
 pub mod signing;
 pub mod sys_ops;
 pub mod sysctl_catalog;
+mod system_command;
 pub mod transaction;
 pub mod validation;
 
@@ -248,7 +249,7 @@ pub fn build_loader(cfg: &AppConfig) -> ProfileLoader {
 }
 
 pub fn build_tx_manager(cfg: &AppConfig) -> TransactionManager {
-    build_tx_manager_with_ops(cfg, Arc::new(LiveSystemOps))
+    build_tx_manager_with_ops(cfg, Arc::new(LiveSystemOps::default()))
 }
 
 pub fn build_tx_manager_with_ops(cfg: &AppConfig, ops: Arc<dyn SystemOps>) -> TransactionManager {

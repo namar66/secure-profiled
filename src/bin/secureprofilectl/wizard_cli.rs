@@ -711,7 +711,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
         )
         .append(
-            &AuditActor::current_process("offline-cli"),
+            &AuditActor::current_process_async("offline-cli").await,
             "wizard_save",
             &profile_name,
             None,

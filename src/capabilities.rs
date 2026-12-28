@@ -101,7 +101,7 @@ pub struct SystemCapabilities {
 
 impl SystemCapabilities {
     pub async fn probe(cfg: &AppConfig) -> Self {
-        Self::probe_with_ops(cfg, &LiveSystemOps).await
+        Self::probe_with_ops(cfg, &LiveSystemOps::default()).await
     }
 
     pub async fn probe_with_ops(cfg: &AppConfig, ops: &dyn SystemOps) -> Self {
