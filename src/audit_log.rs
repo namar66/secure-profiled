@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -364,8 +364,10 @@ fn getent_passwd_username(binary: &Path, uid: u32, timeout: Duration) -> Option<
                 if !status.success() {
                     return None;
                 }
-                let output = child.wait_with_output().ok()?;
-                let line = String::from_utf8_lossy(&output.stdout);
+                let mut stdout = child.stdout.take()?;
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).ok()?;
+                let line = String::from_utf8_lossy(&bytes);
                 let username = line.split(':').next()?.trim();
                 if username.is_empty() {
                     return None;
