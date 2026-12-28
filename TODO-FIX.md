@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `7bfe88e5debd42edbda1a529ba28222a41835f36`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41) a relabelu offline signatur (PR #42) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `faa0b3e216b1bc9317c49b979f1e5fc9c7258875`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42) a validace OpenSCAP rodiče a kandidáta (PR #43) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -77,7 +77,8 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 ### F-05 – Wizard a offline uložení profilů obcházejí kontroly rodiče a D-Bus cesty
 
 - [x] Ve wizardu načítat rodiče jednou a chyby `load_resolved()` propagovat místo `.ok()`; pokrýt chybějící, nečitelný a podpisově neplatný rodič. Sloučeno v PR #39; rodič se načte jednou a regresní test pokrývá všechny tři chybové cesty.
-- [ ] Validovat `meta.inherits` a sjednotit chování OpenSCAP importu; případný export nedokončeného konceptu oddělit od uložení do `/etc`. Povinné načtení rodiče a strict validace sloučeného kandidáta i při `--no-dedup` jsou připravené ve větvi `vibe/fix-oscap-parent-validation-dc1792`; checkbox uzavřít až po merge a doplnění případného oddělení exportu.
+- [x] Validovat `meta.inherits` a sjednotit chování OpenSCAP importu. Sloučeno v PR #43; rodič se načítá i při `--no-dedup`, jeho chyby se propagují a sloučený kandidát prochází strict validací.
+- [ ] Případný export nedokončeného konceptu oddělit od uložení do `/etc`; jde o samostatné dosud nerozhodnuté chování, které PR #43 neměnila.
 - [x] Před D-Bus zápisem volat `validate_candidate_profile()`.
 - [x] Před offline/přímým wizard zápisem volat také `validate_candidate_profile()`. Sloučeno v PR #40; CLI regresní test ověřuje nevytvoření ani nepřepsání souboru při neplatném sloučeném kandidátovi.
 - [x] V D-Bus cestě chránit aktivní/pending profil a celý jeho inheritance chain proti přepsání.
@@ -88,7 +89,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 **Soubory:** `src/advisor/wizard.rs`, `src/oscap.rs`, `src/validation.rs`, `src/dbus_service.rs`, `src/bin/secureprofilectl/wizard_cli.rs`, wizard testy.
 
-**Stav kontroly:** D-Bus `SaveCustomProfile` už validaci, ochranu inheritance chain a `restorecon` signatury má. Propagace chyb rodiče je sloučená v PR #39, offline validace kandidáta v PR #40, ochrana offline inheritance chain v PR #41 a relabel offline signatury v PR #42. Validace OpenSCAP rodiče a sloučeného kandidáta je připravená ve větvi `vibe/fix-oscap-parent-validation-dc1792`; případné oddělení exportu nedokončeného konceptu zůstává otevřené.
+**Stav kontroly:** D-Bus `SaveCustomProfile` už validaci, ochranu inheritance chain a `restorecon` signatury má. Propagace chyb rodiče je sloučená v PR #39, offline validace kandidáta v PR #40, ochrana offline inheritance chain v PR #41, relabel offline signatury v PR #42 a validace OpenSCAP rodiče a sloučeného kandidáta v PR #43. Případné oddělení exportu nedokončeného konceptu a doplnění zbývajících regresních testů zůstávají otevřené.
 
 ### UI-01 – Ruční úprava TOML obchází one-way potvrzení
 
@@ -120,6 +121,8 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] Otestovat chování na nejstarší podporované platformě.
 
 **Soubory:** `src/dry_run.rs`, `README.md`, man stránky, `packaging/secure-profiled.spec`.
+
+**Stav:** zvoleno dokumentované minimum Linux ≥ 5.6 bez fallbacku při `ENOSYS`, aby se neoslabilo `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Společný mapper pro všechna `openat2()` volání hlásí srozumitelnou chybu, ostatní errno zachovává a regresní test je doplněný; požadavek je uveden v README, obou man stránkách a RPM popisu. Připraveno ve větvi `vibe/fix-compat-openat2-dc1792`; první dva checkboxy uzavřít až po merge. Ověření na nejstarší podporované platformě zůstává otevřené. Globální RPM `Requires: kernel >= 5.6` se nepřidává, protože požadavek se týká descriptor-relative dry-run operací, nikoli live režimu.
 
 ### LEG-01 – Legacy Min/Max validace nekontroluje celý rozsah
 
@@ -198,9 +201,9 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] Všechny P0 body jsou uzavřené; P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
 - [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked` — v aktuální kontrole prošlo 172 testů.
+- [x] `cargo test --locked` — v aktuální kontrole prošlo 173 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 168 testů.
+- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 169 testů.
 - [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy a bundle testy.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.
