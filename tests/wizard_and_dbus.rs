@@ -428,6 +428,99 @@ async fn wizard_builds_probes_and_saves_tailored_server_and_workstation_profiles
 }
 
 #[tokio::test]
+async fn wizard_propagates_parent_load_errors() {
+    use secure_profiled::advisor::{
+        build_wizard_profile, suggest_profile, AdvisorRole, WizardSpec,
+    };
+    use secure_profiled::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+
+    let (_tmp, mut cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let spec = |name: &str, parent: &str| WizardSpec {
+        name: name.to_string(),
+        role: AdvisorRole::Server,
+        inherits: parent.to_string(),
+        ..Default::default()
+    };
+    let parent_error = |err: anyhow::Error, parent: &str| {
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&format!("Failed to load parent profile '{parent}'")),
+            "{message}"
+        );
+        message
+    };
+
+    let err = suggest_profile(
+        &cfg,
+        &paths,
+        "missing-parent-child",
+        AdvisorRole::Server,
+        "missing-parent",
+    )
+    .await
+    .expect_err("missing parent must not be ignored");
+    let _message = parent_error(err, "missing-parent");
+
+    fs::write(
+        cfg.etc_profiles_dir.join("unreadable-parent.toml"),
+        b"\xff\xfe",
+    )
+    .unwrap();
+    let err = build_wizard_profile(
+        &cfg,
+        &paths,
+        &spec("unreadable-parent-child", "unreadable-parent"),
+    )
+    .await
+    .expect_err("unreadable parent must not be ignored");
+    let message = parent_error(err, "unreadable-parent");
+    assert!(
+        message.contains("UTF-8") || message.contains("utf-8"),
+        "{message}"
+    );
+
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::create_dir_all(&cfg.trusted_keys_dir).unwrap();
+    let priv_key = cfg.state_dir.join("wizard-parent.key");
+    let pub_key = cfg.trusted_keys_dir.join("wizard-parent.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+    let parent_path = cfg.etc_profiles_dir.join("invalid-signature-parent.toml");
+    fs::write(
+        &parent_path,
+        "[meta]\nname = \"invalid-signature-parent\"\n",
+    )
+    .unwrap();
+    sign_profile_file(&parent_path, &priv_key).unwrap();
+    fs::write(
+        &parent_path,
+        "[meta]\nname = \"invalid-signature-parent\"\ndescription = \"tampered\"\n",
+    )
+    .unwrap();
+    cfg.signature_policy = SignaturePolicy::Enforce;
+
+    let err = build_wizard_profile(
+        &cfg,
+        &paths,
+        &spec("invalid-signature-child", "invalid-signature-parent"),
+    )
+    .await
+    .expect_err("invalid parent signature must not be ignored");
+    let message = parent_error(err, "invalid-signature-parent");
+    assert!(
+        message.contains("Signature verification failed") || message.contains("SHA-256 mismatch"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn wizard_oneof_override_warns_about_exact_int_narrowing() {
     use secure_profiled::advisor::build_wizard_profile;
     use secure_profiled::profile::{Profile, SysctlRule};
