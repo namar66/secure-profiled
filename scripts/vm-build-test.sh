@@ -263,18 +263,10 @@ if [[ "${INSTALL_PACKAGE}" -eq 1 ]]; then
 
     case "${OS_ID}" in
         debian)
-            if dpkg-query -W -f='${Status}' secure-profiled 2>/dev/null | grep -q 'ok installed'; then
-                run "${SUDO[@]}" apt-get install -y --reinstall "${packages[@]}"
-            else
-                run "${SUDO[@]}" apt-get install -y "${packages[@]}"
-            fi
+            run "${SUDO[@]}" apt-get install -y "${packages[@]}"
             ;;
         almalinux|rhel)
-            if rpm -q secure-profiled >/dev/null 2>&1; then
-                run "${SUDO[@]}" dnf reinstall -y "${packages[@]}"
-            else
-                run "${SUDO[@]}" dnf install -y "${packages[@]}"
-            fi
+            run "${SUDO[@]}" dnf install -y "${packages[@]}"
             ;;
     esac
 
