@@ -207,9 +207,26 @@ permanent_services() {
     remote firewall-cmd --permanent --zone="$zone" --list-services | normalize_list
 }
 
+permanent_default_zone() {
+    remote cat /etc/firewalld/firewalld.conf | python3 -c '
+import sys
+values = []
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    key, separator, value = line.partition("=")
+    if separator and key.strip() == "DefaultZone":
+        values.append(value.strip())
+if len(values) != 1 or not values[0]:
+    raise SystemExit("Expected exactly one non-empty DefaultZone in /etc/firewalld/firewalld.conf")
+print(values[0])
+'
+}
+
 read_firewall_state() {
     STATE_RUNTIME_ZONE="$(remote firewall-cmd --get-default-zone)" || return 1
-    STATE_PERMANENT_ZONE="$(remote firewall-cmd --permanent --get-default-zone)" || return 1
+    STATE_PERMANENT_ZONE="$(permanent_default_zone)" || return 1
     validate_token "$STATE_RUNTIME_ZONE" "runtime default zone" || return 1
     validate_token "$STATE_PERMANENT_ZONE" "permanent default zone" || return 1
     STATE_INITIAL_RUNTIME="$(runtime_services "$INITIAL_ZONE")" || return 1
@@ -471,7 +488,7 @@ ORIGINAL_ACTIVE="$(json_query "$STATUS" active_profile)"
 log "Original active profile: ${ORIGINAL_ACTIVE}"
 
 INITIAL_ZONE="$(remote firewall-cmd --get-default-zone)"
-PERMANENT_INITIAL_ZONE="$(remote firewall-cmd --permanent --get-default-zone)"
+PERMANENT_INITIAL_ZONE="$(permanent_default_zone)"
 validate_token "$INITIAL_ZONE" "initial zone"
 assert_equal "$INITIAL_ZONE" "$PERMANENT_INITIAL_ZONE" "initial runtime/permanent default zone"
 [[ "$TARGET_ZONE" != "$INITIAL_ZONE" ]] || fail "Target zone must differ from initial zone '${INITIAL_ZONE}'"
