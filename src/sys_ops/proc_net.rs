@@ -323,7 +323,8 @@ mod ssh_process_tests {
 
 #[cfg(test)]
 mod tcp_table_tests {
-    use super::tcp_listen_entries;
+    use super::{read_proc_tcp_table, tcp_listen_entries, ProcTcpTable};
+    use std::fs;
 
     const SAMPLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 23456 1 0000000000000000 100 0 0 10 0\n   2: 0A00A8C0:C350 0100A8C0:0016 01 00000000:00000000 00:00000000 00000000  1000        0 34567 1 0000000000000000 20 4 30 10 -1\n   3: 00000000:0000 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 45678 1 0000000000000000 100 0 0 10 0\n";
 
@@ -342,5 +343,35 @@ mod tcp_table_tests {
     fn established_outbound_rows_are_not_listeners() {
         let entries = tcp_listen_entries(SAMPLE, false);
         assert!(entries.iter().all(|e| e.port != 0xC350));
+    }
+
+    #[test]
+    fn reads_present_table_content() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("tcp");
+        fs::write(&path, SAMPLE).unwrap();
+        let ProcTcpTable::Present(content) = read_proc_tcp_table(path.to_str().unwrap()) else {
+            panic!("expected a present TCP table");
+        };
+        assert_eq!(content, SAMPLE);
+    }
+
+    #[test]
+    fn classifies_a_missing_table_as_absent() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("missing-tcp");
+        assert!(matches!(
+            read_proc_tcp_table(path.to_str().unwrap()),
+            ProcTcpTable::Absent
+        ));
+    }
+
+    #[test]
+    fn classifies_a_read_error_as_unreadable() {
+        let temp = tempfile::TempDir::new().unwrap();
+        assert!(matches!(
+            read_proc_tcp_table(temp.path().to_str().unwrap()),
+            ProcTcpTable::Unreadable
+        ));
     }
 }
