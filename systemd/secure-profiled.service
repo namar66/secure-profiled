@@ -48,7 +48,7 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP
 
 # Writable state, runtime, and managed configuration paths (/proc/sys remains writable under
 # ProtectSystem=strict when ProtectKernelTunables=false).
-ReadWritePaths=/var/lib/secure-profiled /run -/etc/secure-profiled -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system
+ReadWritePaths=/var/lib/secure-profiled /run/secure-profiled /run/sysctl.d /run/systemd/system /run/systemd/transient /run/systemd/resolved.conf.d -/etc/secure-profiled -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system
 
 # AF_UNIX covers D-Bus/Polkit/firewalld/systemd-resolved; AF_INET/AF_INET6 retain fallback
 # DNS health checks when systemd-resolved is inactive.

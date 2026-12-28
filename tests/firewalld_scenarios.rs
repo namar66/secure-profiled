@@ -4,7 +4,6 @@ use fake_host_common::{setup_host_env, FakeHost};
 use secure_profiled::backends::AuditStatus;
 use secure_profiled::{build_loader, build_tx_manager_with_ops};
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -449,7 +448,6 @@ async fn rollback_reverts_permanent_firewalld_services() {
 #[tokio::test]
 async fn failed_firewalld_permanent_rollback_enters_recovery_required() {
     use secure_profiled::transaction::TransactionOutcome;
-    use std::os::unix::fs::PermissionsExt;
 
     let (_tmp, cfg, host) = setup_host_env();
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
@@ -466,22 +464,17 @@ async fn failed_firewalld_permanent_rollback_enters_recovery_required() {
     let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
     let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
 
-    struct PermGuard(PathBuf);
-    impl Drop for PermGuard {
-        fn drop(&mut self) {
-            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).ok();
-        }
-    }
-    let sysctl_dir = cfg.etc_root.join("sysctl.d");
-    fs::set_permissions(&sysctl_dir, fs::Permissions::from_mode(0o555)).unwrap();
-    let _perm_guard = PermGuard(sysctl_dir.clone());
+    let sysctl_target = cfg
+        .etc_root
+        .join("sysctl.d/80-secure-profiled-managed.conf");
+    fs::remove_file(&sysctl_target).unwrap();
+    fs::create_dir(&sysctl_target).unwrap();
     {
         let mut st = host.inner.lock().unwrap();
         st.fail_fw_remove_permanent = Some("steam-streaming".to_string());
     }
 
     let confirm_res = mgr.confirm(Some(&tx2.transaction_id)).await;
-    drop(_perm_guard);
 
     assert!(
         confirm_res.is_err(),
