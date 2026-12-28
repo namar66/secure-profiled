@@ -95,6 +95,8 @@ secureprofilectl --session-bus \
 
 Rust 1.89 or newer is required by `zbus 6.9`. Debian 14 (forky) and current AlmaLinux/RHEL 10 AppStream repositories provide newer suitable toolchains. Older RHEL/AlmaLinux 10 minor repositories must be updated to a current AppStream toolchain, or Rust 1.89+ must be installed through `rustup`.
 
+The full test suite also requires `dbus-daemon` (Debian package `dbus`, AlmaLinux/RHEL package `dbus-daemon`). `tests/dbus_policy_semantics.rs` starts private system-type buses on temporary Unix sockets, includes the real project policy, and compares them with a negative control; it does not connect to or reload the host's system or session bus.
+
 ### Compile-Time Meson Options (`meson_options.txt`)
 
 | Option | Default | Description |
@@ -142,7 +144,7 @@ sudo systemctl enable --now secure-profiled.service
 
 ### Disposable VM Builds & Debian Packages
 
-`scripts/vm-build-test.sh` auto-detects Debian 14 using either `VERSION_ID=14` or `VERSION_CODENAME=forky`, and AlmaLinux/RHEL 10 using `VERSION_ID`. It requires Rust 1.89 or newer and performs clean Cargo and Meson builds with both test configurations. It writes a timestamped log under `build/` and does not apply, confirm, or roll back security profiles.
+`scripts/vm-build-test.sh` auto-detects Debian 14 using either `VERSION_ID=14` or `VERSION_CODENAME=forky`, and AlmaLinux/RHEL 10 using `VERSION_ID`. It requires Rust 1.89 or newer and `dbus-daemon`, and performs clean Cargo and Meson builds with both test configurations. It writes a timestamped log under `build/` and does not apply, confirm, or roll back security profiles.
 
 ```bash
 ./scripts/vm-build-test.sh
