@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `b23128fba1e09c66b63b94fac51b0bf08c575e5d`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35) a support-bundle hlášení (PR #36) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `4d76cb4d83fdc1c325f31e9fdf0b53c062a28ed4`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36) a legacy log spamu (PR #37) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -146,7 +146,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 - [x] **KDE TOML escaping:** opravit `_toml_escape()` pro non-BMP Unicode a zakázané kontrolní znaky; přidat test s emoji a DEL (`kde/helpers.py`, `tests/test_kde_frontend.py`). Sloučeno v PR #27; round-trip testy pokrývají emoji, NUL, BEL, DEL a odmítnutí unpaired surrogates.
 - [x] **DNS volby v KDE:** oddělit povolené hodnoty DNSSEC (`yes/no/allow-downgrade`) a DNSOverTLS (`yes/no/opportunistic`) (`kde/secure-profiled-kde`, `src/validation.rs`). Sloučeno v PR #28; přímé testy ověřují oddělené volby i nezměněné chování ostatních resolved kontrol.
-- [ ] **Legacy log spam:** deduplikovat varování s ohraničenou cache nebo rate-limitem; ošetřit poisoned mutex a testovat skutečné logování přes `load_resolved()` (`src/validation.rs`). Oprava s FIFO cache pro 128 záznamů a testy deduplikace, eviction, poisoned mutex a skutečného logování jsou připravené ve větvi `vibe/fix-legacy-log-spam-dc1792`; checkbox uzavřít až po merge.
+- [x] **Legacy log spam:** deduplikovat varování s ohraničenou cache nebo rate-limitem; ošetřit poisoned mutex a testovat skutečné logování přes `load_resolved()` (`src/validation.rs`). Sloučeno v PR #37; FIFO cache pro 128 záznamů deduplikuje varování, obnovuje poisoned mutex a regresní testy pokrývají eviction i skutečné logování.
 - [x] **Keygen úklid:** při každé chybě odstranit oba nedokončené soubory; ideálně zapisovat do temporary souborů a atomicky přejmenovat. Doplnit failure-injection testy (`src/signing.rs`). Sloučeno v PR #34; testy pro live i dry-run režim pokrývají chyby zápisu obou klíčů a zachování cizího veřejného klíče při souběžném vytvoření.
 - [x] **Atomický dry-run zápis:** nahradit `write_file()` s `set_len(0)` existujícím `atomic_write()` (`src/dry_run.rs`). Sloučeno v PR #31; hard-link regresní test ověřuje atomickou náhradu a zachování módu existujícího souboru.
 - [x] **Lock soubor:** sjednotit `create_lock_with_root()` s `open_lock_with_root()`, respektovat mode a zbytečně netruncovat; ověřit souběh (`src/dry_run.rs`). Sloučeno v PR #32; testy pro live i dry-run režim ověřují obsah, módy a vzájemné vyloučení pomocí `flock`.
@@ -154,7 +154,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] **Posture chyby:** zachovat typovanou D-Bus chybu a nerozlišovat Polkit AccessDenied ani neplatný JSON jako „daemon unreachable“; lokální fallback povolit jen pro skutečné chyby spojení (`src/bin/secureprofilectl/main.rs`). Sloučeno v PR #29; regresní testy pokrývají I/O, `ServiceUnknown`, odpojení, Polkit `AccessDenied` i neplatný JSON a CI ověřila formátování, Clippy a testy.
 - [x] **Support-bundle:** dokončit hlášení neúplnosti bundle; `warnings.txt` už zachycuje část chyb, ale D-Bus audit/history chyby se mohou tiše ztratit a konzole následně hlásí pouze vytvoření bundle (`src/bin/secureprofilectl/support_bundle.rs`). Sloučeno v PR #36; D-Bus chyby se zaznamenají a konzole explicitně hlásí neúplný archiv s počtem varování.
 - [x] **Notifier:** po manuální drift kontrole obnovit status před sestavením notifikace, včetně cooldown větve (`src/bin/secure_profile_notifier.rs`). Sloučeno v PR #35; regresní test ověřuje pořadí drift checku, status syncu, čtení stavu a notifikace.
-- [ ] **Kosmetika:** sjednotit číslování interaktivních kroků wizardu; krok `11` je nyní duplicitní (`src/bin/secureprofilectl/wizard_cli.rs`).
+- [ ] **Kosmetika:** sjednotit číslování interaktivních kroků wizardu; krok `11` je nyní duplicitní (`src/bin/secureprofilectl/wizard_cli.rs`). Oprava přesunuje podpis profilu na krok `12` a je připravená ve větvi `vibe/fix-wizard-step-numbering-dc1792`; checkbox uzavřít až po merge.
 
 ## Hardening a body k ověření
 
@@ -180,8 +180,8 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 **Stav:** patch soubor není v klonu kontrolovaného commitu, takže jej nelze posoudit ani potvrdit jeho kompilaci. Před případným použitím jej znovu samostatně revidovat.
 
 - [ ] Neaplikovat původní patch beze změn; jeho XDG hunk nelze v aktuálním klonu ověřit. Symlinkované předky řeší aktuální `src/dry_run.rs` a fallback, dokumentace i testy byly doplněny v PR #26.
-- [ ] Neomezenou `HashSet` cache varování nahradit ohraničeným řešením a ošetřit poisoned mutex; aktuální kód žádnou deduplikační cache nemá.
-- [ ] Doplnit integrační testy logování a výběru dry-run kořene.
+- [ ] Neomezenou `HashSet` cache varování nahradit ohraničeným řešením a ošetřit poisoned mutex; aktuální kód již používá ohraničenou FIFO cache a poison recovery z PR #37, původní patch tím není aplikován.
+- [ ] Doplnit integrační testy logování a výběru dry-run kořene; pro aktuální kód je logování pokryté PR #37 a výběr dry-run kořene PR #26.
 - [ ] Po případné úpravě patch spustit formátování, Clippy a obě testovací konfigurace; původní patch nebyl kompilován. Obě testovací konfigurace samotného výchozího commitu proběhly úspěšně, fmt a Clippy v sandboxu dostupné nebyly.
 
 ## Co není potvrzeným nálezem
