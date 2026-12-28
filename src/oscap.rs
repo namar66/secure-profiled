@@ -812,47 +812,49 @@ pub fn import_oscap_arf_str(
         }
     }
 
+    let parent_prof = opts
+        .inherits
+        .as_deref()
+        .map(|parent_name| {
+            build_loader(cfg)
+                .load_resolved(parent_name)
+                .map(|(parent, _, _)| parent)
+                .with_context(|| {
+                    format!(
+                        "Failed to load parent profile '{}' for OpenSCAP import",
+                        parent_name
+                    )
+                })
+        })
+        .transpose()?;
+
     if opts.deduplicate_inherited {
-        if let Some(ref parent_name) = opts.inherits {
-            match build_loader(cfg).load_resolved(parent_name) {
-                Ok((parent, _, _)) => {
-                    profile
-                        .kernel
-                        .sysctl
-                        .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
-                    if profile.network.firewall.default_zone == parent.network.firewall.default_zone
-                    {
-                        profile
-                            .network
-                            .firewall
-                            .open_services
-                            .retain(|s| !parent.network.firewall.open_services.contains(s));
-                        if profile.network.firewall.open_services.is_empty() {
-                            profile.network.firewall.default_zone = None;
-                        }
-                    }
-                    if profile.network.resolved.dnssec == parent.network.resolved.dnssec {
-                        profile.network.resolved.dnssec = None;
-                    }
-                    if profile.network.resolved.dns_over_tls == parent.network.resolved.dns_over_tls
-                    {
-                        profile.network.resolved.dns_over_tls = None;
-                    }
-                    if profile.network.resolved.llmnr == parent.network.resolved.llmnr {
-                        profile.network.resolved.llmnr = None;
-                    }
-                    if profile.network.resolved.multicast_dns
-                        == parent.network.resolved.multicast_dns
-                    {
-                        profile.network.resolved.multicast_dns = None;
-                    }
+        if let Some(ref parent) = parent_prof {
+            profile
+                .kernel
+                .sysctl
+                .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
+            if profile.network.firewall.default_zone == parent.network.firewall.default_zone {
+                profile
+                    .network
+                    .firewall
+                    .open_services
+                    .retain(|s| !parent.network.firewall.open_services.contains(s));
+                if profile.network.firewall.open_services.is_empty() {
+                    profile.network.firewall.default_zone = None;
                 }
-                Err(e) => {
-                    warnings.push(format!(
-                        "Could not load parent profile '{}' for deduplication: {}",
-                        parent_name, e
-                    ));
-                }
+            }
+            if profile.network.resolved.dnssec == parent.network.resolved.dnssec {
+                profile.network.resolved.dnssec = None;
+            }
+            if profile.network.resolved.dns_over_tls == parent.network.resolved.dns_over_tls {
+                profile.network.resolved.dns_over_tls = None;
+            }
+            if profile.network.resolved.llmnr == parent.network.resolved.llmnr {
+                profile.network.resolved.llmnr = None;
+            }
+            if profile.network.resolved.multicast_dns == parent.network.resolved.multicast_dns {
+                profile.network.resolved.multicast_dns = None;
             }
         }
     }
@@ -873,6 +875,14 @@ pub fn import_oscap_arf_str(
 
     validate_profile(&profile)?;
     let rendered_profile_toml = toml::to_string_pretty(&profile)?;
+    build_loader(cfg)
+        .validate_candidate_profile(&opts.profile_name, &rendered_profile_toml)
+        .with_context(|| {
+            format!(
+                "OpenSCAP candidate profile '{}' failed validation",
+                opts.profile_name
+            )
+        })?;
 
     Ok(OscapImportReport {
         source_file: source_label.to_string(),
