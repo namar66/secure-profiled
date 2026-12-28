@@ -235,6 +235,19 @@ read_firewall_state() {
     STATE_TARGET_PERMANENT="$(permanent_services "$TARGET_ZONE")" || return 1
 }
 
+wait_for_firewalld() {
+    local attempt
+    for attempt in {1..30}; do
+        if remote systemctl is-active --quiet firewalld.service &&
+            read_firewall_state >/dev/null 2>&1; then
+            log "firewalld is active and its D-Bus configuration queries are ready"
+            return 0
+        fi
+        sleep 1
+    done
+    fail "firewalld did not become ready within 30 seconds; inspect journalctl -u firewalld.service on the VM"
+}
+
 assert_equal() {
     local expected="$1" actual="$2" label="$3"
     [[ "$actual" == "$expected" ]] || fail "${label}: expected '${expected}', got '${actual}'"
@@ -560,6 +573,7 @@ TX="$LAST_APPLY_TX"
 assert_apply_state "$TX"
 check_connectivity
 remote firewall-cmd --reload
+wait_for_firewalld
 assert_reloaded_state "$TX"
 check_connectivity
 rollback_profile "$TX"
@@ -572,6 +586,7 @@ apply_profile "$TARGET_PROFILE" 60
 TX="$LAST_APPLY_TX"
 assert_apply_state "$TX"
 remote firewall-cmd --reload
+wait_for_firewalld
 assert_reloaded_state "$TX"
 check_connectivity
 confirm_profile "$TX" "$TARGET_PROFILE"
@@ -584,13 +599,7 @@ apply_profile "$TARGET_PROFILE" 60
 TX="$LAST_APPLY_TX"
 assert_apply_state "$TX"
 remote systemctl restart firewalld.service
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    if remote systemctl is-active --quiet firewalld.service; then
-        break
-    fi
-    sleep 1
-done
-remote systemctl is-active --quiet firewalld.service
+wait_for_firewalld
 assert_reloaded_state "$TX"
 check_connectivity
 confirm_profile "$TX" "$TARGET_PROFILE"
