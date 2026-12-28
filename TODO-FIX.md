@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** stav byl ověřen proti commitu `acfe4454f63cf6e76e34669a07a2a15c134f3a08` (PR #52, zatím nesloučeno; výchozí `main` je `a4235e4f73d9ca328ec45cd0cc166bd7948dd203`); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49) a sémantický D-Bus test F-01 (PR #50) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; live transakční, rollback, firewalld a SELinux scénáře zůstávají otevřené, dokud nejsou skutečně ověřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** stav byl ověřen proti commitu `4ab36d96ad05701aabafabc70a0895199e952219` (merge PR #52); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50) a živý firewalld test F-04 (PR #51 a #52) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -16,6 +16,8 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendor trust anchors. Neměnit `desktop-gaming.toml` ani otevírat odložené rozhodnutí o `net.core.bpf_jit_harden` bez samostatného zadání.
 
 ## P0 – blokující nálezy pro beta1
+
+**Stav P0:** všechny nálezy SEC-01 až F-04 jsou uzavřené. F-04 byl živě ověřený a sloučený v PR #52.
 
 ### SEC-01 – RUSTSEC-2026-0724 v `zbus`
 
@@ -60,19 +62,19 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 **Původní důvod:** rollback mohl hlásit úspěch a přesto nechat původně běžící produkční službu inactive. Stavový fake systemd nyní modeluje `failed`/`inactive` stavy i skutečný efekt `restart` příkazů.
 
-### F-04 – Permanentní firewalld default zone při apply (přepracováno)
+### F-04 – Permanentní firewalld default zone při apply (opraveno)
 
 - [x] Předělat transakční návrh default zone tak, aby se změna zóny odložila do confirm a permanentní anti-lockout služby měly přesný ownership a rollback.
 - [x] Zaznamenávat dočasné runtime i permanentní změny do manifestu a snapshotu.
 - [x] Pokryt fake testy reload mezi apply a confirm, rollback a simulovaný výpadek/částečně provedený confirm.
 - [x] Ve fake scénářích ověřit, že SSH a Cockpit zůstanou dostupné v runtime i permanentní konfiguraci.
-- [ ] Na disposable VM ověřit skutečný reload/restart firewalld mezi apply a confirm, výpadek před confirm a dostupnost SSH/Cockpit. Úspěšný živý běh ze druhého hostitele proběhl 28. 12. 2026 na commitu `acfe4454f63cf6e76e34669a07a2a15c134f3a08` (PR #52): všechny čtyři scénáře prošly, výchozí firewall stav byl obnoven a SSH i Cockpit zůstaly dostupné. Checkbox uzavřít po sloučení PR #52.
+- [x] Na disposable VM ověřit skutečný reload/restart firewalld mezi apply a confirm, výpadek před confirm a dostupnost SSH/Cockpit. Úspěšný živý běh ze druhého hostitele proběhl 28. 12. 2026 na commitu `acfe4454f63cf6e76e34669a07a2a15c134f3a08`: všechny čtyři scénáře prošly, výchozí firewall stav byl obnoven a SSH i Cockpit zůstaly dostupné. Sloučeno v PR #52, merge commit `4ab36d96ad05701aabafabc70a0895199e952219`.
 
 **Soubory:** `src/backends/firewalld.rs`, `src/sys_ops/mod.rs`, `tests/fake_host_common/mod.rs`, firewalld scénáře, `scripts/vm-firewalld-transaction-test.sh`, `tests/test_vm_packaging_scripts.py`, `README.md`.
 
 **Původní důvod:** oficiální firewalld dokumentace označuje `setDefaultZone()` jako runtime **a permanent** změnu. V aktuálním kódu `apply` default zone nemění; permanentní anti-lockout služby a přepnutí runtime i permanentní zóny probíhají až při `confirm`.
 
-**Stav přípravy F-04:** skript pro AlmaLinux/RHEL 10 VM vyžaduje root SSH, strict host-key checking, aktivní SSH/Cockpit/firewalld/daemon, shodný runtime a permanentní výchozí stav a výslovné `--yes-disposable-vm`. Pokryvá explicitní rollback po reloadu, confirm po reloadu, confirm po restartu a watchdog rollback po simulovaném výpadku controlleru bez confirm. Ověřuje runtime/permanent zóny a služby, obnovení přesného výchozího firewall stavu a SSH/Cockpit ze druhého hostitele. První živé běhy odhalily neplatný dotaz na permanentní zónu a příliš brzký D-Bus dotaz po reloadu; PR #52 obojí opravuje. Finální externí log `secure-profiled-f04.log` z 28. 12. 2026 pro commit `acfe445` končí `F-04 PASS` po všech čtyřech scénářích. Živý běh ve vývojovém sandboxu neproběhl a záměrně se tam nespouští.
+**Stav F-04:** skript pro AlmaLinux/RHEL 10 VM vyžaduje root SSH, strict host-key checking, aktivní SSH/Cockpit/firewalld/daemon, shodný runtime a permanentní výchozí stav a výslovné `--yes-disposable-vm`. Pokryvá explicitní rollback po reloadu, confirm po reloadu, confirm po restartu a watchdog rollback po simulovaném výpadku controlleru bez confirm. Ověřuje runtime/permanent zóny a služby, obnovení přesného výchozího firewall stavu a SSH/Cockpit ze druhého hostitele. První živé běhy odhalily neplatný dotaz na permanentní zónu a příliš brzký D-Bus dotaz po reloadu; PR #52 obojí opravilo. Finální externí log `secure-profiled-f04.log` z 28. 12. 2026 pro commit `acfe445` končí `F-04 PASS` po všech čtyřech scénářích. Živý běh ve vývojovém sandboxu neproběhl a záměrně se tam nespouští.
 
 ## P1 – opravit před beta1
 
@@ -179,7 +181,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] Recovery testy pokrývají pending `RecoveryRequired`, ne pouze ručně nastavený příznak bez pending transakce.
 - [x] D-Bus politika má sémantický test s druhou službou, ne pouze XML parse/model s výchozím `deny`. Sloučeno v PR #50; `tests/dbus_policy_semantics.rs` používá privátní `dbus-daemon`, negativní kontrolu a `org.example.OtherService`.
 - [ ] One-way testy mají používat skutečný editovaný TOML, ne jen katalogové checkboxy nebo kontrolu textu zdrojáku.
-- [ ] Před beta1 provést transakční/rollback/firewalld/SELinux testy na disposable VM; destruktivní live matrix nespouštět ve vývojovém sandboxu.
+- [ ] Před beta1 dokončit zbývající transakční/rollback/firewalld/SELinux matrix na disposable VM; fokusovaný F-04 už je uzavřený a destruktivní live matrix se nespouští ve vývojovém sandboxu.
 
 ## Původně přiložený patch `secure-profiled-v160-alpha4-fixes.patch`
 
@@ -201,7 +203,8 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 ## Definition of Done pro beta1
 
-- [ ] Všechny P0 body jsou uzavřené; P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
+- [x] Všechny P0 body jsou uzavřené; F-04 byl živě ověřený a sloučený v PR #52.
+- [ ] P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
 - [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
 - [x] `cargo test --locked` — v aktuální kontrole prošlo 179 testů.
@@ -212,7 +215,7 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] `cargo-deny check` a `cargo audit` nemají nové nálezy — CI job `Dependency Audit & Deny` s `cargo-deny-action` a `cargo audit` 0.23.0 proběhl úspěšně v PR #48 dne 28. 12. 2026.
 - [x] Nové stavové regresní testy pro F-02 až F-04 procházejí.
 - [ ] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML. D-Bus část je sloučená a ověřená v PR #50; UI-01 zůstává otevřené.
-- [ ] Live transakční, rollback, firewalld a SELinux ověření proběhlo na disposable VM. Fokusovaný F-04 běh už úspěšně proběhl na commitu `acfe445` a je evidovaný v PR #52; po jeho mergi se uzavře samostatný F-04 checkbox. Širší transakční/rollback/firewalld/SELinux matrix tím není dokončená a zůstává otevřená.
+- [ ] Live transakční, rollback, firewalld a SELinux ověření proběhlo na disposable VM. Fokusovaný F-04 běh úspěšně proběhl na commitu `acfe445` a byl sloučený v PR #52. Širší transakční/rollback/firewalld/SELinux matrix tím není dokončená a zůstává otevřená.
 - [x] RPM validace proběhla pomocí `rpmbuild` — externí AlmaLinux 10.3 log potvrdil sestavení a instalaci čtyř RPM balíčků; v kontrolním sandboxu nástroje dostupné nejsou.
 - [x] Kompletní externí VM build/test z 28. 12. 2026 prošel na Debian 14 i AlmaLinux 10.3 a vytvořil čtyři `.deb`, respektive čtyři RPM balíčky. Volba `--install-package` v tomto běhu použitá nebyla.
 - [x] Lokální `.deb` build vytvořil čtyři balíčky se 9 signaturami a 1 vendor klíčem; binárka z rozbaleného balíčku prošla `--version`. Instalace `.deb` na Debian 14 VM zatím neproběhla.
