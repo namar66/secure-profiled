@@ -169,6 +169,10 @@ class VmPackagingScriptTest(unittest.TestCase):
             "BatchMode=yes",
             "StrictHostKeyChecking=yes",
             "remote firewall-cmd --reload",
+            "permanent_default_zone",
+            "DefaultZone",
+            "wait_for_firewalld",
+            "read_firewall_state >/dev/null 2>&1",
             "remote systemctl restart firewalld.service",
             "secureprofilectl apply",
             "secureprofilectl confirm --transaction",
@@ -185,7 +189,9 @@ class VmPackagingScriptTest(unittest.TestCase):
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, content)
+        self.assertEqual(content.count("wait_for_firewalld"), 4)
         self.assertNotIn("inherits =", content)
+        self.assertNotIn("--permanent --get-default-zone", content)
         self.assertNotIn("firewall-cmd --set-default-zone", content)
         for curated in ("server-hardened", "cis-server-l1", "desktop-gaming"):
             self.assertNotIn(curated, content)

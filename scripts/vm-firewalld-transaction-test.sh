@@ -207,15 +207,45 @@ permanent_services() {
     remote firewall-cmd --permanent --zone="$zone" --list-services | normalize_list
 }
 
+permanent_default_zone() {
+    remote cat /etc/firewalld/firewalld.conf | python3 -c '
+import sys
+values = []
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    key, separator, value = line.partition("=")
+    if separator and key.strip() == "DefaultZone":
+        values.append(value.strip())
+if len(values) != 1 or not values[0]:
+    raise SystemExit("Expected exactly one non-empty DefaultZone in /etc/firewalld/firewalld.conf")
+print(values[0])
+'
+}
+
 read_firewall_state() {
     STATE_RUNTIME_ZONE="$(remote firewall-cmd --get-default-zone)" || return 1
-    STATE_PERMANENT_ZONE="$(remote firewall-cmd --permanent --get-default-zone)" || return 1
+    STATE_PERMANENT_ZONE="$(permanent_default_zone)" || return 1
     validate_token "$STATE_RUNTIME_ZONE" "runtime default zone" || return 1
     validate_token "$STATE_PERMANENT_ZONE" "permanent default zone" || return 1
     STATE_INITIAL_RUNTIME="$(runtime_services "$INITIAL_ZONE")" || return 1
     STATE_INITIAL_PERMANENT="$(permanent_services "$INITIAL_ZONE")" || return 1
     STATE_TARGET_RUNTIME="$(runtime_services "$TARGET_ZONE")" || return 1
     STATE_TARGET_PERMANENT="$(permanent_services "$TARGET_ZONE")" || return 1
+}
+
+wait_for_firewalld() {
+    local attempt
+    for attempt in {1..30}; do
+        if remote systemctl is-active --quiet firewalld.service &&
+            read_firewall_state >/dev/null 2>&1; then
+            log "firewalld is active and its D-Bus configuration queries are ready"
+            return 0
+        fi
+        sleep 1
+    done
+    fail "firewalld did not become ready within 30 seconds; inspect journalctl -u firewalld.service on the VM"
 }
 
 assert_equal() {
@@ -471,7 +501,7 @@ ORIGINAL_ACTIVE="$(json_query "$STATUS" active_profile)"
 log "Original active profile: ${ORIGINAL_ACTIVE}"
 
 INITIAL_ZONE="$(remote firewall-cmd --get-default-zone)"
-PERMANENT_INITIAL_ZONE="$(remote firewall-cmd --permanent --get-default-zone)"
+PERMANENT_INITIAL_ZONE="$(permanent_default_zone)"
 validate_token "$INITIAL_ZONE" "initial zone"
 assert_equal "$INITIAL_ZONE" "$PERMANENT_INITIAL_ZONE" "initial runtime/permanent default zone"
 [[ "$TARGET_ZONE" != "$INITIAL_ZONE" ]] || fail "Target zone must differ from initial zone '${INITIAL_ZONE}'"
@@ -543,6 +573,7 @@ TX="$LAST_APPLY_TX"
 assert_apply_state "$TX"
 check_connectivity
 remote firewall-cmd --reload
+wait_for_firewalld
 assert_reloaded_state "$TX"
 check_connectivity
 rollback_profile "$TX"
@@ -555,6 +586,7 @@ apply_profile "$TARGET_PROFILE" 60
 TX="$LAST_APPLY_TX"
 assert_apply_state "$TX"
 remote firewall-cmd --reload
+wait_for_firewalld
 assert_reloaded_state "$TX"
 check_connectivity
 confirm_profile "$TX" "$TARGET_PROFILE"
@@ -567,13 +599,7 @@ apply_profile "$TARGET_PROFILE" 60
 TX="$LAST_APPLY_TX"
 assert_apply_state "$TX"
 remote systemctl restart firewalld.service
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    if remote systemctl is-active --quiet firewalld.service; then
-        break
-    fi
-    sleep 1
-done
-remote systemctl is-active --quiet firewalld.service
+wait_for_firewalld
 assert_reloaded_state "$TX"
 check_connectivity
 confirm_profile "$TX" "$TARGET_PROFILE"
