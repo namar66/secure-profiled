@@ -152,7 +152,7 @@ sudo systemctl enable --now secure-profiled.service
 ./scripts/vm-build-test.sh --work-dir /var/tmp --min-free-gb 20 --package
 ```
 
-Build targets and package staging use `/tmp` by default. Before building, the script checks for at least 10 GiB of free space and prints available inodes; `--min-free-gb 0` disables that space check. `--work-dir` selects an existing writable parent on a larger filesystem, and the same absolute `TMPDIR` is passed to child package builds only; Cargo tests keep their original temporary-directory semantics. Clean VM builds default to `CARGO_INCREMENTAL=0` to reduce disk usage.
+Build targets and package staging use `/tmp` by default. Before building, the script checks for at least 10 GiB of free space and prints available inodes; `--min-free-gb 0` disables that space check. `--work-dir` selects an existing writable parent on a larger filesystem, and the same absolute `TMPDIR` is passed to child package builds only; Cargo tests keep their original temporary-directory semantics. Clean VM builds default to `CARGO_INCREMENTAL=0` to reduce disk usage. The script sets `umask 0022` so test fixtures and package outputs have deterministic permissions even when the invoking shell uses a permissive umask.
 
 `--package` builds distribution packages without installing them. `--install-deps` and `--install-package` change the host and therefore require explicit `--yes-disposable-vm` confirmation. Package installation uses `apt-get` on Debian and `dnf` on AlmaLinux/RHEL, followed only by read-only CLI and systemd smoke checks. Package artifacts are written to a new timestamped directory under `build/vm-packages-<os>-<timestamp>/`.
 

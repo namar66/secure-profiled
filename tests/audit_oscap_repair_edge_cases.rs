@@ -175,10 +175,19 @@ fn test_cfg(root: &Path) -> AppConfig {
         enable_watchdog: false,
         ..AppConfig::default()
     };
-    fs::create_dir_all(&cfg.etc_profiles_dir).unwrap();
-    fs::create_dir_all(&cfg.state_dir).unwrap();
-    fs::create_dir_all(&cfg.run_root).unwrap();
-    fs::create_dir_all(&cfg.etc_root).unwrap();
+    for dir in [
+        &cfg.etc_profiles_dir,
+        &cfg.state_dir,
+        &cfg.run_root,
+        &cfg.etc_root,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        fs::set_permissions(
+            dir,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+    }
     cfg
 }
 
