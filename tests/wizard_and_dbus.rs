@@ -25,6 +25,52 @@ fn override_spec(
     }
 }
 
+fn run_offline_wizard(
+    cfg: &secure_profiled::AppConfig,
+    name: &str,
+    inherits: &str,
+) -> std::process::Output {
+    use std::process::Command;
+
+    Command::new(env!("CARGO_BIN_EXE_secureprofilectl"))
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            cfg.etc_root.to_str().unwrap(),
+        ])
+        .args([
+            "wizard",
+            "--non-interactive",
+            "--name",
+            name,
+            "--inherits",
+            inherits,
+            "--role",
+            "server",
+        ])
+        .output()
+        .unwrap()
+}
+
 // ---------------------------------------------------------------------------------------------
 // advisor: systemd-analyze security parsing, SSH lockout safety, and live --probe fallback
 // ---------------------------------------------------------------------------------------------
@@ -522,8 +568,6 @@ async fn wizard_propagates_parent_load_errors() {
 
 #[test]
 fn offline_wizard_validates_candidate_before_creating_or_overwriting() {
-    use std::process::Command;
-
     let (_tmp, cfg, _host) = setup_host_env();
     fs::write(
         cfg.etc_profiles_dir.join("legacy-parent.toml"),
@@ -536,49 +580,8 @@ name = "legacy-parent"
     )
     .unwrap();
     let target = cfg.etc_profiles_dir.join("legacy-child.toml");
-    let bin = env!("CARGO_BIN_EXE_secureprofilectl");
-    let base_args = [
-        "--offline",
-        "--no-watchdog",
-        "--signature-policy",
-        "off",
-        "--facts-export",
-        "false",
-        "--profiles-dir",
-        cfg.profiles_dir.to_str().unwrap(),
-        "--etc-profiles-dir",
-        cfg.etc_profiles_dir.to_str().unwrap(),
-        "--signatures-dir",
-        cfg.signatures_dir.to_str().unwrap(),
-        "--trusted-keys-dir",
-        cfg.trusted_keys_dir.to_str().unwrap(),
-        "--vendor-trusted-keys-dir",
-        cfg.vendor_trusted_keys_dir.to_str().unwrap(),
-        "--state-dir",
-        cfg.state_dir.to_str().unwrap(),
-        "--run-root",
-        cfg.run_root.to_str().unwrap(),
-        "--etc-root",
-        cfg.etc_root.to_str().unwrap(),
-    ];
-    let run_wizard = || {
-        Command::new(bin)
-            .args(base_args)
-            .args([
-                "wizard",
-                "--non-interactive",
-                "--name",
-                "legacy-child",
-                "--inherits",
-                "legacy-parent",
-                "--role",
-                "server",
-            ])
-            .output()
-            .unwrap()
-    };
 
-    let first = run_wizard();
+    let first = run_offline_wizard(&cfg, "legacy-child", "legacy-parent");
     let first_message = format!(
         "{}{}",
         String::from_utf8_lossy(&first.stdout),
@@ -595,7 +598,7 @@ name = "legacy-parent"
     assert!(!target.exists(), "invalid candidate created {target:?}");
 
     fs::write(&target, "original content\n").unwrap();
-    let second = run_wizard();
+    let second = run_offline_wizard(&cfg, "legacy-child", "legacy-parent");
     let second_message = format!(
         "{}{}",
         String::from_utf8_lossy(&second.stdout),
@@ -606,6 +609,99 @@ name = "legacy-parent"
         "invalid merged candidate overwrote an existing file: {second_message}"
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), "original content\n");
+}
+
+#[test]
+fn offline_wizard_protects_active_pending_and_unreadable_state() {
+    use secure_profiled::transaction::{ActiveState, PendingTransaction, TransactionPhase};
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    let write_profile = |name: &str, inherits: &str| {
+        fs::write(
+            cfg.etc_profiles_dir.join(format!("{name}.toml")),
+            format!("[meta]\nname = \"{name}\"\ninherits = \"{inherits}\"\n"),
+        )
+        .unwrap();
+    };
+    let write_state = |state: &ActiveState| {
+        fs::create_dir_all(&cfg.state_dir).unwrap();
+        fs::write(
+            cfg.state_dir.join("state.json"),
+            serde_json::to_string_pretty(state).unwrap(),
+        )
+        .unwrap();
+    };
+    let output_message = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    write_profile("active-parent", "base");
+    write_profile("active-child", "active-parent");
+    let active_target = cfg.etc_profiles_dir.join("active-parent.toml");
+    let active_original = fs::read_to_string(&active_target).unwrap();
+    write_state(&ActiveState {
+        active_profile: Some("active-child".to_string()),
+        ..Default::default()
+    });
+    let active = run_offline_wizard(&cfg, "active-parent", "base");
+    let active_message = output_message(&active);
+    assert!(
+        !active.status.success(),
+        "active inheritance chain was overwritten: {active_message}"
+    );
+    assert!(
+        active_message.contains("active or pending profile or one of its parents"),
+        "{active_message}"
+    );
+    assert_eq!(fs::read_to_string(&active_target).unwrap(), active_original);
+
+    write_profile("pending-parent", "base");
+    write_profile("pending-child", "pending-parent");
+    let pending_target = cfg.etc_profiles_dir.join("pending-parent.toml");
+    let pending_original = fs::read_to_string(&pending_target).unwrap();
+    write_state(&ActiveState {
+        pending_transaction: Some(PendingTransaction {
+            transaction_id: "tx-pending".to_string(),
+            target_profile: "pending-child".to_string(),
+            target_sha256: "deadbeef".to_string(),
+            timeout_secs: 30,
+            phase: TransactionPhase::RuntimeApplied,
+            started_epoch_secs: 0,
+        }),
+        ..Default::default()
+    });
+    let pending = run_offline_wizard(&cfg, "pending-parent", "base");
+    let pending_message = output_message(&pending);
+    assert!(
+        !pending.status.success(),
+        "pending inheritance chain was overwritten: {pending_message}"
+    );
+    assert!(
+        pending_message.contains("active or pending profile or one of its parents"),
+        "{pending_message}"
+    );
+    assert_eq!(
+        fs::read_to_string(&pending_target).unwrap(),
+        pending_original
+    );
+
+    fs::write(cfg.state_dir.join("state.json"), "{broken").unwrap();
+    let state_target = cfg.etc_profiles_dir.join("state-child.toml");
+    let corrupt = run_offline_wizard(&cfg, "state-child", "base");
+    let corrupt_message = output_message(&corrupt);
+    assert!(
+        !corrupt.status.success(),
+        "corrupt transaction state did not block write: {corrupt_message}"
+    );
+    assert!(
+        corrupt_message.contains("transaction state cannot be verified"),
+        "{corrupt_message}"
+    );
+    assert!(!state_target.exists());
 }
 
 #[tokio::test]

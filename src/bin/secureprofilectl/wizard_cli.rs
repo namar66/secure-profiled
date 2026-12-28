@@ -12,7 +12,7 @@ use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::signing::{detached_sig_target, sign_profile_to_sig_path_with_root};
-use secure_profiled::{build_loader, AppConfig};
+use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
 use super::is_dbus_unreachable_error;
 
@@ -550,6 +550,24 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             })?;
         let writing_into_etc_profiles =
             target_path.parent() == Some(cfg.etc_profiles_dir.as_path());
+        if writing_into_etc_profiles {
+            let state = build_tx_manager(cfg).load_state().with_context(|| {
+                "Refusing to save profile because transaction state cannot be verified"
+            })?;
+            let mut protected = Vec::new();
+            if let Some(active) = state.active_profile.as_deref() {
+                protected.extend(loader.inheritance_chain(active));
+            }
+            if let Some(pending) = state.pending_transaction.as_ref() {
+                protected.extend(loader.inheritance_chain(&pending.target_profile));
+            }
+            if protected.iter().any(|name| name == &profile_name) {
+                bail!(
+                    "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
+                    profile_name
+                );
+            }
+        }
         if writing_into_etc_profiles
             && cfg
                 .profiles_dir
