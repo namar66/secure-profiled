@@ -61,6 +61,36 @@ class VmPackagingScriptTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("requires", result.stderr)
 
+    def test_fedora_45_preflight_and_rpm_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+
+            os_release.write_text('ID="fedora"\nVERSION_ID="45"\n')
+            result = run_command([str(VM_BUILD_TEST), "--install-deps"], env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--yes-disposable-vm", result.stderr)
+            self.assertNotIn("Unsupported OS ID", result.stderr)
+
+            os_release.write_text('ID="fedora"\nVERSION_ID="44"\n')
+            for script in (VM_BUILD_TEST, VM_SYSTEMD_TEST):
+                with self.subTest(script=script.name):
+                    args = [str(script)]
+                    if script == VM_SYSTEMD_TEST:
+                        args.append("--yes-disposable-vm")
+                    result = run_command(args, env=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("requires Fedora 45", result.stderr)
+
+        build_content = VM_BUILD_TEST.read_text()
+        self.assertEqual(build_content.count("almalinux|rhel|fedora)"), 3)
+        self.assertIn("rpm-build dbus-daemon systemd-rpm-macros", build_content)
+        systemd_content = VM_SYSTEMD_TEST.read_text()
+        self.assertIn('fedora)\n        [[ "$OS_VERSION_ID" == "45" ]]', systemd_content)
+        spec = (ROOT / "packaging" / "secure-profiled.spec").read_text()
+        self.assertIn("%if 0%{?rhel} || 0%{?fedora}", spec)
+
     def test_vm_script_accepts_debian_codename_without_version_id(self):
         with tempfile.TemporaryDirectory() as temp:
             os_release = Path(temp) / "os-release"

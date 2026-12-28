@@ -17,13 +17,13 @@ usage() {
     cat << 'EOF'
 Usage: ./scripts/vm-build-test.sh [OPTIONS]
 
-Run on a disposable Debian 14 or AlmaLinux/RHEL 10 VM. The default mode
-checks the OS and Rust toolchain, then performs clean Cargo and Meson builds
+Run on a disposable Debian 14, AlmaLinux/RHEL 10 or Fedora 45 VM. The default
+mode checks the OS and Rust toolchain, then performs clean Cargo and Meson builds
 and test runs without installing packages or applying security profiles.
 
 Options:
   --install-deps         Install distribution build dependencies (requires --yes-disposable-vm)
-  --package              Also build .deb packages on Debian or RPM packages on AlmaLinux/RHEL
+  --package              Also build .deb packages on Debian or RPM packages on AlmaLinux/RHEL/Fedora
   --install-package      Build and install packages, then run read-only smoke checks
                          (requires --yes-disposable-vm; implies --package)
   --yes-disposable-vm    Confirm that system changes are allowed on a disposable VM
@@ -130,8 +130,14 @@ case "${OS_ID}" in
             exit 1
         fi
         ;;
+    fedora)
+        if [[ "${OS_VERSION_ID}" != "45" ]]; then
+            echo "ERROR: This script requires Fedora 45; found VERSION_ID='${OS_VERSION_ID}'" >&2
+            exit 1
+        fi
+        ;;
     *)
-        echo "ERROR: Unsupported OS ID '${OS_ID}'. Use a disposable Debian 14 or AlmaLinux/RHEL 10 VM." >&2
+        echo "ERROR: Unsupported OS ID '${OS_ID}'. Use a disposable Debian 14, AlmaLinux/RHEL 10 or Fedora 45 VM." >&2
         exit 1
         ;;
 esac
@@ -206,8 +212,8 @@ if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
             run "${SUDO[@]}" apt-get update
             run "${SUDO[@]}" apt-get install -y cargo rustc meson ninja-build build-essential pkg-config dpkg-dev dbus
             ;;
-        almalinux|rhel)
-            run "${SUDO[@]}" dnf install -y cargo rust meson ninja-build gcc pkgconf-pkg-config rpm-build dbus-daemon
+        almalinux|rhel|fedora)
+            run "${SUDO[@]}" dnf install -y cargo rust meson ninja-build gcc pkgconf-pkg-config rpm-build dbus-daemon systemd-rpm-macros
             ;;
     esac
 fi
@@ -247,7 +253,7 @@ if [[ "${BUILD_PACKAGE}" -eq 1 ]]; then
         debian)
             run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-deb.sh" --output-dir "${PACKAGE_ROOT}"
             ;;
-        almalinux|rhel)
+        almalinux|rhel|fedora)
             run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-rpm.sh" -bb --topdir "${PACKAGE_ROOT}/rpmbuild"
             PACKAGE_ROOT="${PACKAGE_ROOT}/rpmbuild/RPMS"
             ;;
@@ -265,7 +271,7 @@ if [[ "${INSTALL_PACKAGE}" -eq 1 ]]; then
         debian)
             run "${SUDO[@]}" apt-get install -y "${packages[@]}"
             ;;
-        almalinux|rhel)
+        almalinux|rhel|fedora)
             run "${SUDO[@]}" dnf install -y "${packages[@]}"
             ;;
     esac
