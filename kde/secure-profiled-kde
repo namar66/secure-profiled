@@ -542,13 +542,28 @@ def try_pyqt6() -> bool:
             )
             if reply == QMessageBox.StandardButton.Yes:
                 try:
-                    bus_call(
-                        "ApplyProfile",
-                        "st",
-                        prof_name,
-                        str(self.timeout_spin.value()),
-                        timeout=120,
+                    raw_review = bus_call("ReviewProfile", "s", prof_name, timeout=120)
+                    selections = (
+                        json.loads(raw_review) if isinstance(raw_review, str) else raw_review
                     )
+                    if self._confirm_builder_one_way(selections, action="Apply"):
+                        if selections:
+                            bus_call(
+                                "ApplyProfileWithOneWayAcknowledgment",
+                                "stb",
+                                prof_name,
+                                str(self.timeout_spin.value()),
+                                "true",
+                                timeout=120,
+                            )
+                        else:
+                            bus_call(
+                                "ApplyProfile",
+                                "st",
+                                prof_name,
+                                str(self.timeout_spin.value()),
+                                timeout=120,
+                            )
                 except Exception as exc:
                     QMessageBox.critical(self, "Apply Failed", str(exc))
             self.refresh_all(refresh_repair=True)
@@ -685,7 +700,19 @@ def try_pyqt6() -> bool:
                 selections = json.loads(raw_review) if isinstance(raw_review, str) else raw_review
                 if not self._confirm_builder_one_way(selections, action="Apply"):
                     return
-                bus_call("ApplyProfile", "st", target, str(self.timeout_spin.value()), timeout=120)
+                if selections:
+                    bus_call(
+                        "ApplyProfileWithOneWayAcknowledgment",
+                        "stb",
+                        target,
+                        str(self.timeout_spin.value()),
+                        "true",
+                        timeout=120,
+                    )
+                else:
+                    bus_call(
+                        "ApplyProfile", "st", target, str(self.timeout_spin.value()), timeout=120
+                    )
                 self.refresh_all(refresh_repair=False)
             except Exception as exc:
                 QMessageBox.critical(self, "Apply Failed", str(exc))

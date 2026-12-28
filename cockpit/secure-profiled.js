@@ -450,7 +450,9 @@ if (typeof document !== "undefined") {
       const reviewRaw = await proxy.ReviewProfile(target);
       const selections = JSON.parse(reviewRaw);
       if (!confirmOneWayOverrides(selections, "Apply")) return;
-      const txId = await proxy.ApplyProfile(target, timeout);
+      const txId = selections.length > 0
+        ? await proxy.ApplyProfileWithOneWayAcknowledgment(target, timeout, true)
+        : await proxy.ApplyProfile(target, timeout);
       showBanner("Applied runtime profile '" + target + "' (tx: " + txId + "). Confirm before timer expires.", true, false);
       await refreshAll();
     } catch (err) {

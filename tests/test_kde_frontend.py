@@ -314,11 +314,20 @@ class TestKdeFrontend(unittest.TestCase):
         save_body = builder_source.split("def on_builder_save", 1)[1].split("return ProfileBuilderMixin", 1)[0]
         self.assertLess(save_body.index("ReviewCustomProfile"), save_body.index("_confirm_builder_one_way(selections)"))
         self.assertIn("SaveCustomProfileWithOneWayAcknowledgment", save_body)
+        self.assertLess(save_body.index("ReviewProfile"), save_body.index("ApplyProfileWithOneWayAcknowledgment"))
+        self.assertIn('"stb"', save_body)
 
         kde_source = (Path(__file__).resolve().parent.parent / "kde" / "secure-profiled-kde").read_text()
         apply_body = kde_source.split("def on_apply", 1)[1].split("def on_confirm", 1)[0]
         self.assertLess(apply_body.index("ReviewProfile"), apply_body.index("ApplyProfile"))
         self.assertIn("_confirm_builder_one_way(selections, action=\"Apply\")", apply_body)
+        self.assertIn("ApplyProfileWithOneWayAcknowledgment", apply_body)
+        self.assertIn('"stb"', apply_body)
+
+        dialog_body = kde_source.split("def open_edit_dialog", 1)[1].split("def render_repair_text", 1)[0]
+        self.assertLess(dialog_body.index("ReviewProfile"), dialog_body.index("ApplyProfileWithOneWayAcknowledgment"))
+        self.assertIn("_confirm_builder_one_way(selections, action=\"Apply\")", dialog_body)
+        self.assertIn('"stb"', dialog_body)
 
     def test_posture_editor_uses_catalog_instead_of_static_one_way_keys(self) -> None:
         source = (Path(__file__).resolve().parent.parent / "kde" / "secure-profiled-kde").read_text()

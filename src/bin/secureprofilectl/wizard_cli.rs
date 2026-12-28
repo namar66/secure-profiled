@@ -96,7 +96,7 @@ fn prompt_line(prompt: &str, default_val: &str) -> Result<String> {
     }
 }
 
-fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+pub(crate) fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     let hint = if default_yes { "Y/n" } else { "y/N" };
     let ans = prompt_line(&format!("{} ({})", prompt, hint), "")?;
     if ans.is_empty() {

@@ -1113,6 +1113,28 @@ impl SecureProfileService {
         profile_name: String,
         timeout_secs: u64,
     ) -> fdo::Result<String> {
+        self.apply_profile_impl(hdr, profile_name, timeout_secs, false)
+            .await
+    }
+
+    pub async fn apply_profile_with_one_way_acknowledgment(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        timeout_secs: u64,
+        one_way_acknowledged: bool,
+    ) -> fdo::Result<String> {
+        self.apply_profile_impl(hdr, profile_name, timeout_secs, one_way_acknowledged)
+            .await
+    }
+
+    async fn apply_profile_impl(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        timeout_secs: u64,
+        one_way_acknowledged: bool,
+    ) -> fdo::Result<String> {
         self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
@@ -1134,6 +1156,17 @@ impl SecureProfileService {
                 .loader
                 .load_resolved(&profile_name)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            let one_way_selections = one_way_sysctl_targets_for_profile(&profile);
+            if !one_way_selections.is_empty() && !one_way_acknowledged {
+                let values = one_way_selections
+                    .iter()
+                    .map(|selection| format!("{}={}", selection.key, selection.value))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(fdo::Error::InvalidArgs(format!(
+                    "Profile contains one-way sysctl values ({values}); explicit one-way acknowledgment is required"
+                )));
+            }
             let mgr = self.tx_manager.read().await;
             mgr.begin_apply_with_actor(&profile, &canonical_toml, sha256, timeout_opt, &actor)
                 .await

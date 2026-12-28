@@ -46,7 +46,7 @@ secureprofilectl analyze-unit <unit> [--probe] # Suggest & test systemd sandbox 
 secureprofilectl import-oscap <arf.xml>        # Heuristic partial import of OpenSCAP ARF/XCCDF XML into TOML
 secureprofilectl suggest-profile <name>        # Generate a host-tailored profile template
 secureprofilectl diff <profile>                # Preview changes required for <profile>
-secureprofilectl apply <profile> [--timeout 30] [--auto-confirm] # Apply (+ optional idempotent confirm)
+secureprofilectl apply <profile> [--timeout 30] [--auto-confirm] [--acknowledge-one-way] # Apply (+ optional idempotent confirm)
 secureprofilectl confirm                       # Persist confirmed profile permanently to /etc
 secureprofilectl rollback                      # Immediately revert pending transaction
 secureprofilectl audit [--quiet]               # Audit live system against confirmed active profile
@@ -63,7 +63,7 @@ secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 
 `secureprofilectl wizard` does not provide an unvalidated draft export. `--out PATH` only changes the destination of the validated profile write; it does not suppress saving. KDE and Cockpit previews are editable but are not draft stores. Saving through the CLI or `SaveCustomProfile` validates the complete merged candidate before writing to `/etc`; preview alone must not be treated as proof that the merged candidate is valid.
 
-Before Save or Apply, KDE and Cockpit ask the daemon to review the actual TOML with `ReviewCustomProfile` or the resolved target values with `ReviewProfile`. Manual TOML edits are marked dirty and are not silently overwritten by regeneration. One-way values require explicit confirmation; non-interactive CLI usage requires `--acknowledge-one-way`. The original `SaveCustomProfile` rejects unacknowledged one-way content, while `SaveCustomProfileWithOneWayAcknowledgment` records the client's explicit acknowledgment. Direct D-Bus `ApplyProfile` remains available for CLI and automation compatibility; interactive clients must perform this review and confirmation themselves.
+Before Save or Apply, KDE and Cockpit ask the daemon to review the actual TOML with `ReviewCustomProfile` or the resolved target values with `ReviewProfile`. Manual TOML edits are marked dirty and are not silently overwritten by regeneration. One-way values require explicit confirmation; non-interactive CLI `wizard` and `apply` usage requires `--acknowledge-one-way` after review. The original `SaveCustomProfile` and `ApplyProfile` reject unacknowledged one-way content, while `SaveCustomProfileWithOneWayAcknowledgment` and `ApplyProfileWithOneWayAcknowledgment` record the client's explicit acknowledgment and preserve the original Polkit actions. The daemon evaluates Apply targets under `mutation_lock`; older automation must opt in explicitly. Acknowledgment is an authorized client's assertion, not independent proof of user identity.
 
 ---
 
