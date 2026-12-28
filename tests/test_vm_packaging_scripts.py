@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD_DEB = ROOT / "scripts" / "build-deb.sh"
 VM_BUILD_TEST = ROOT / "scripts" / "vm-build-test.sh"
 VM_FIREWALLD_TEST = ROOT / "scripts" / "vm-firewalld-transaction-test.sh"
+VM_SYSTEMD_TEST = ROOT / "scripts" / "vm-systemd-least-privilege-test.sh"
 MAINTAINER_SCRIPTS = [
     ROOT / "packaging" / "debian" / f"secure-profiled.{script}"
     for script in ("postinst", "prerm", "postrm")
@@ -23,7 +24,7 @@ def run_command(args, **kwargs):
 
 class VmPackagingScriptTest(unittest.TestCase):
     def test_shell_syntax(self):
-        for script in (BUILD_DEB, VM_BUILD_TEST, VM_FIREWALLD_TEST):
+        for script in (BUILD_DEB, VM_BUILD_TEST, VM_FIREWALLD_TEST, VM_SYSTEMD_TEST):
             with self.subTest(script=script.name):
                 result = run_command(["bash", "-n", str(script)])
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -195,6 +196,101 @@ class VmPackagingScriptTest(unittest.TestCase):
         self.assertNotIn("firewall-cmd --set-default-zone", content)
         for curated in ("server-hardened", "cis-server-l1", "desktop-gaming"):
             self.assertNotIn(curated, content)
+
+    def test_systemd_least_privilege_unit_directives(self):
+        main = (ROOT / "systemd" / "secure-profiled.service").read_text()
+        rw_line = next(
+            line for line in main.splitlines() if line.startswith("ReadWritePaths=")
+        )
+        paths = set(rw_line.split("=", 1)[1].split())
+        self.assertNotIn("/run", paths)
+        for path in (
+            "/run/secure-profiled",
+            "/run/sysctl.d",
+            "/run/systemd/system",
+            "/run/systemd/transient",
+            "/run/systemd/resolved.conf.d",
+        ):
+            with self.subTest(path=path):
+                self.assertIn(path, paths)
+        self.assertIn("RemoveIPC=yes", main)
+        self.assertIn("CAP_SETGID", main)
+
+        tmpfiles = (ROOT / "systemd" / "secure-profiled-tmpfiles.conf").read_text()
+        for path in (
+            "/run/secure-profiled",
+            "/run/sysctl.d",
+            "/run/systemd/system",
+            "/run/systemd/transient",
+            "/run/systemd/resolved.conf.d",
+        ):
+            with self.subTest(tmpfiles_path=path):
+                self.assertIn(f"d {path} 0755 root root -", tmpfiles)
+
+        audit = (ROOT / "systemd" / "secure-profile-audit.service").read_text()
+        self.assertIn("RemoveIPC=yes", audit)
+        capability_line = next(
+            line
+            for line in audit.splitlines()
+            if line.startswith("CapabilityBoundingSet=")
+        )
+        capabilities = set(capability_line.split("=", 1)[1].split())
+        self.assertEqual(
+            capabilities,
+            {
+                "CAP_DAC_OVERRIDE",
+                "CAP_CHOWN",
+                "CAP_FOWNER",
+                "CAP_SETGID",
+                "CAP_SYS_PTRACE",
+            },
+        )
+
+    def test_systemd_vm_script_validates_arguments_and_disposable_confirmation(self):
+        result = run_command([str(VM_SYSTEMD_TEST)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--yes-disposable-vm", result.stderr)
+
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            os_release.write_text('ID="ubuntu"\nVERSION_ID="26.04"\n')
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command(
+                [str(VM_SYSTEMD_TEST), "--yes-disposable-vm"], env=env
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unsupported OS ID 'ubuntu'", result.stderr)
+
+    def test_systemd_vm_script_covers_live_scenarios_and_restores_baseline(self):
+        content = VM_SYSTEMD_TEST.read_text()
+        for expected in (
+            "--yes-disposable-vm",
+            "cmp -s",
+            "systemd-analyze verify",
+            "secureprofilectl apply",
+            "secureprofilectl confirm --transaction",
+            "secureprofilectl rollback --transaction",
+            'apply_profile "$RESTORE_PROFILE"',
+            'confirm_profile "$RESTORE_PROFILE"',
+            'apply_profile "$RESTORE_PROFILE"\nrollback_profile "$TEST_PROFILE"\nrestore_baseline',
+            "secureprofilectl --offline lint",
+            "secure-profiled-tmpfiles.conf",
+            "export-facts --if-enabled --stdout",
+            "trap cleanup EXIT",
+            "Retaining generated restore profile",
+            "[network.resolved]",
+            "[kernel.sysctl]",
+            "[services.hardening]",
+            "systemctl restart secure-profiled.service",
+            "run rm -f /run/secure-profiled/facts.json",
+            "systemctl start secure-profile-audit.service",
+            "/run/secure-profiled/facts.json",
+            "SUCCESS=1",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, content)
+        self.assertNotIn("apply_profile base", content)
 
     def test_vm_script_does_not_apply_or_roll_back_profiles(self):
         content = VM_BUILD_TEST.read_text()
