@@ -5,10 +5,12 @@ use secure_profiled::backends::firewalld::FirewalldBackend;
 use secure_profiled::backends::resolved::ResolvedBackend;
 use secure_profiled::backends::{SubsystemBackend, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
+use secure_profiled::sys_ops::LiveSystemOps;
 use secure_profiled::{build_loader, AppConfig};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 fn setup_env(dry_run: bool) -> (TempDir, AppConfig) {
@@ -63,21 +65,20 @@ async fn required_network_services_fail_fast_when_inactive() {
     let fake_systemctl = bin.path().join("systemctl");
     fs::write(&fake_systemctl, "#!/bin/sh\nexit 3\n").unwrap();
     fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{}", bin.path().display(), orig_path));
 
     let loader = build_loader(&cfg);
     let (server, _, _) = loader.load_resolved("server-hardened").unwrap();
     assert!(server.network.firewall.required);
     assert!(server.network.resolved.required);
 
-    let paths = SystemPaths::live(
+    let mut paths = SystemPaths::live(
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
         cfg.dry_run_root.clone(),
         false,
     );
+    paths.ops = Arc::new(LiveSystemOps::with_systemctl_binary(fake_systemctl.clone()));
 
     let fw = FirewalldBackend;
     assert!(
@@ -96,6 +97,4 @@ async fn required_network_services_fail_fast_when_inactive() {
     assert!(!gaming.network.resolved.required);
     assert!(fw.apply_runtime(&gaming, &paths, 30).await.is_ok());
     assert!(res.apply_runtime(&gaming, &paths, 30).await.is_ok());
-
-    std::env::set_var("PATH", orig_path);
 }
