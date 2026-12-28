@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    systemctl enable secure-profiled.service secure-profile-audit.timer
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/secure-profiled.conf
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl reload dbus.service
+        systemctl restart secure-profiled.service
+        systemctl restart secure-profile-audit.timer
+    fi
+
+    if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -R /etc/secure-profiled /usr/share/secure-profiled /usr/lib/secure-profiled
+            restorecon /usr/libexec/secure-profiled /usr/bin/secureprofilectl
+        fi
+    fi
+fi

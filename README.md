@@ -140,6 +140,29 @@ sudo systemctl restart polkit
 sudo systemctl enable --now secure-profiled.service
 ```
 
+### Disposable VM Builds & Debian Packages
+
+`scripts/vm-build-test.sh` auto-detects Debian 14 and AlmaLinux/RHEL 10, requires Rust 1.89 or newer, and performs clean Cargo and Meson builds with both test configurations. It writes a timestamped log under `build/` and does not apply, confirm, or roll back security profiles.
+
+```bash
+./scripts/vm-build-test.sh
+./scripts/vm-build-test.sh --package
+./scripts/vm-build-test.sh --install-deps --yes-disposable-vm
+./scripts/vm-build-test.sh --install-package --yes-disposable-vm
+```
+
+`--package` builds distribution packages without installing them. `--install-deps` and `--install-package` change the host and therefore require explicit `--yes-disposable-vm` confirmation. Package installation uses `apt-get` on Debian and `dnf` on AlmaLinux/RHEL, followed only by read-only CLI and systemd smoke checks. Package artifacts are written to a new timestamped directory under `build/vm-packages-<os>-<timestamp>/`.
+
+Build Debian packages directly without installing them:
+
+```bash
+./scripts/build-deb.sh
+./scripts/build-deb.sh --output-dir /tmp/secure-profiled-debs
+./scripts/build-deb.sh --no-oscap
+```
+
+The default output directory is `build/deb/`. The script uses the canonical Meson installation and produces `secure-profiled`, `secure-profiled-notifier`, `secure-profiled-cockpit`, and `secure-profiled-kde` packages with root-owned files, signed profiles, vendor public keys, and Debian maintainer scripts. It requires Meson, Ninja, Cargo, Rust, and `dpkg-deb`; it does not require root and does not run `systemctl`. Package removal preserves administrator profiles and state under `/etc/secure-profiled` and `/var/lib/secure-profiled`.
+
 ---
 
 ## Profile Signing & Distribution Trust Model (`--signature-policy enforce`)

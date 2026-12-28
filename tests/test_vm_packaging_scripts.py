@@ -1,0 +1,213 @@
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD_DEB = ROOT / "scripts" / "build-deb.sh"
+VM_BUILD_TEST = ROOT / "scripts" / "vm-build-test.sh"
+MAINTAINER_SCRIPTS = [
+    ROOT / "packaging" / "debian" / f"secure-profiled.{script}"
+    for script in ("postinst", "prerm", "postrm")
+]
+
+
+def run_command(args, **kwargs):
+    return subprocess.run(args, text=True, capture_output=True, **kwargs)
+
+
+class VmPackagingScriptTest(unittest.TestCase):
+    def test_shell_syntax(self):
+        for script in (BUILD_DEB, VM_BUILD_TEST):
+            with self.subTest(script=script.name):
+                result = run_command(["bash", "-n", str(script)])
+                self.assertEqual(result.returncode, 0, result.stderr)
+        for script in MAINTAINER_SCRIPTS:
+            with self.subTest(script=script.name):
+                result = run_command(["sh", "-n", str(script)])
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_vm_script_rejects_unsupported_os(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            os_release.write_text('ID="ubuntu"\nVERSION_ID="24.04"\n')
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command([str(VM_BUILD_TEST)], env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unsupported OS ID 'ubuntu'", result.stderr)
+
+    def test_vm_script_rejects_wrong_release(self):
+        cases = (("debian", "13"), ("almalinux", "9"))
+        for os_id, version in cases:
+            with self.subTest(os_id=os_id), tempfile.TemporaryDirectory() as temp:
+                os_release = Path(temp) / "os-release"
+                os_release.write_text(f'ID="{os_id}"\nVERSION_ID="{version}"\n')
+                env = os.environ.copy()
+                env["OS_RELEASE_FILE"] = str(os_release)
+                result = run_command([str(VM_BUILD_TEST)], env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires", result.stderr)
+
+    def test_system_changes_require_disposable_vm_confirmation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            os_release.write_text('ID="debian"\nVERSION_ID="14"\n')
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            for option in ("--install-deps", "--install-package"):
+                with self.subTest(option=option):
+                    result = run_command([str(VM_BUILD_TEST), option], env=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("--yes-disposable-vm", result.stderr)
+
+    def test_vm_script_does_not_apply_or_roll_back_profiles(self):
+        content = VM_BUILD_TEST.read_text()
+        for command in (
+            "secureprofilectl apply",
+            "secureprofilectl confirm",
+            "secureprofilectl rollback",
+            "firewall-cmd --set-default-zone",
+        ):
+            self.assertNotIn(command, content)
+
+    def test_maintainer_scripts_preserve_profiles_and_state(self):
+        for script in MAINTAINER_SCRIPTS:
+            content = script.read_text()
+            self.assertNotIn("rm -rf", content)
+            self.assertNotIn("rm -r /etc", content)
+            self.assertNotIn("rm -r /var/lib", content)
+
+    def test_build_deb_packages_and_signed_artifacts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            fixture_root = temp_path / "fixture-root"
+            fake_bin = temp_path / "bin"
+            output_dir = temp_path / "out"
+            fake_bin.mkdir()
+
+            files = [
+                "usr/bin/secureprofilectl",
+                "usr/bin/secure-profile-notifier",
+                "usr/bin/secure-profiled-kde",
+                "usr/libexec/secure-profiled",
+                "usr/lib/secure-profiled/profiles/base.toml",
+                "usr/lib/secure-profiled/profiles/base.toml.sig",
+                "usr/lib/systemd/system/secure-profiled.service",
+                "usr/lib/systemd/system/secure-profile-audit.service",
+                "usr/lib/systemd/system/secure-profile-audit.timer",
+                "usr/lib/systemd/user/secure-profile-notifier.service",
+                "usr/lib/tmpfiles.d/secure-profiled.conf",
+                "usr/share/dbus-1/system.d/io.github.namar66.SecureProfile1.conf",
+                "usr/share/dbus-1/system-services/io.github.namar66.SecureProfile1.service",
+                "usr/share/polkit-1/actions/io.github.namar66.SecureProfile1.policy",
+                "usr/share/polkit-1/rules.d/50-secure-profiled.rules",
+                "usr/share/bash-completion/completions/secureprofilectl.bash",
+                "usr/share/zsh/site-functions/_secureprofilectl",
+                "usr/share/fish/vendor_completions.d/secureprofilectl.fish",
+                "usr/share/man/man1/secureprofilectl.1",
+                "usr/share/man/man8/secure-profiled.8",
+                "usr/share/secure-profiled/trusted-keys.d/namar66-2026.pub",
+                "usr/share/secure-profiled/kde/helpers.py",
+                "usr/share/secure-profiled/kde/builder_tab.py",
+                "usr/share/applications/io.github.namar66.SecureProfile1.desktop",
+                "usr/share/applications/io.github.namar66.SecureProfile1.kde.desktop",
+                "usr/share/cockpit/secure-profiled/manifest.json",
+                "usr/share/cockpit/secure-profiled/index.html",
+                "usr/share/cockpit/secure-profiled/secure-profiled.css",
+                "usr/share/cockpit/secure-profiled/secure-profiled.js",
+            ]
+            for relative in files:
+                path = fixture_root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(relative + "\n")
+                if relative.startswith("usr/bin/") or relative.startswith("usr/libexec/"):
+                    path.chmod(0o755)
+
+            meson = fake_bin / "meson"
+            meson.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, shutil, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[0] == 'setup':\n"
+                "    pathlib.Path(args[1]).mkdir(parents=True, exist_ok=True)\n"
+                "elif args[0] == 'compile':\n"
+                "    pass\n"
+                "elif args[0] == 'install':\n"
+                "    shutil.copytree(os.environ['FAKE_MESON_ROOT'], os.environ['DESTDIR'], dirs_exist_ok=True)\n"
+                "else:\n"
+                "    raise SystemExit(2)\n"
+            )
+            meson.chmod(0o755)
+
+            for tool in ("cargo", "rustc", "ninja"):
+                path = fake_bin / tool
+                path.write_text("#!/bin/sh\nexit 0\n")
+                path.chmod(0o755)
+
+            dpkg = fake_bin / "dpkg"
+            dpkg.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--print-architecture\" ]; then\n"
+                "    echo amd64\n"
+                "else\n"
+                "    exit 1\n"
+                "fi\n"
+            )
+            dpkg.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+            env["FAKE_MESON_ROOT"] = str(fixture_root)
+            result = run_command(
+                [str(BUILD_DEB), "--output-dir", str(output_dir)], env=env
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            spec = (ROOT / "packaging" / "secure-profiled.spec").read_text()
+            version = re.search(r"^Version:\s*(\S+)", spec, re.MULTILINE).group(1)
+            release = re.search(r"^Release:\s*(\S+)", spec, re.MULTILINE).group(1)
+            release = release.replace("%{?dist}", "")
+            deb_version = f"{version}-{release}"
+            expected = {
+                f"secure-profiled_{deb_version}_amd64.deb",
+                f"secure-profiled-notifier_{deb_version}_amd64.deb",
+                f"secure-profiled-cockpit_{deb_version}_all.deb",
+                f"secure-profiled-kde_{deb_version}_all.deb",
+            }
+            self.assertEqual({path.name for path in output_dir.glob("*.deb")}, expected)
+
+            main_deb = output_dir / f"secure-profiled_{deb_version}_amd64.deb"
+            fields = run_command(["dpkg-deb", "-f", str(main_deb)])
+            self.assertEqual(fields.returncode, 0, fields.stderr)
+            self.assertIn(f"Version: {deb_version}", fields.stdout)
+            self.assertIn("Architecture: amd64", fields.stdout)
+            self.assertIn("polkitd | policykit-1", fields.stdout)
+
+            contents = run_command(["dpkg-deb", "-c", str(main_deb)])
+            self.assertEqual(contents.returncode, 0, contents.stderr)
+            self.assertIn("usr/lib/secure-profiled/profiles/base.toml.sig", contents.stdout)
+            self.assertIn("usr/share/secure-profiled/trusted-keys.d/namar66-2026.pub", contents.stdout)
+            self.assertIn("var/lib/secure-profiled", contents.stdout)
+
+            control_dir = temp_path / "control"
+            extracted = run_command(["dpkg-deb", "-e", str(main_deb), str(control_dir)])
+            self.assertEqual(extracted.returncode, 0, extracted.stderr)
+            for script in ("postinst", "prerm", "postrm"):
+                path = control_dir / script
+                self.assertTrue(path.is_file(), script)
+                self.assertTrue(path.stat().st_mode & stat.S_IXUSR, script)
+
+            for package in ("notifier", "cockpit", "kde"):
+                deb = next(output_dir.glob(f"secure-profiled-{package}_*.deb"))
+                package_fields = run_command(["dpkg-deb", "-f", str(deb), "Depends"])
+                self.assertEqual(package_fields.returncode, 0, package_fields.stderr)
+                self.assertIn(f"secure-profiled (= {deb_version})", package_fields.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

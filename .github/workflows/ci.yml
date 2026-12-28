@@ -75,6 +75,8 @@ jobs:
         run: python3 tests/test_live_matrix_cups.py
       - name: Test Markdown bundle roundtrip
         run: python3 tests/test_bundle.py
+      - name: Test VM & Debian packaging scripts
+        run: python3 tests/test_vm_packaging_scripts.py
 
   supply-chain:
     name: Dependency Audit & Deny
