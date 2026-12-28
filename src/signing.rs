@@ -1,10 +1,11 @@
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand_core::OsRng;
+use rustix::fs as rx;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tracing::warn;
@@ -178,16 +179,74 @@ fn generate_keypair_with_root_using(
     result
 }
 
-pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
-    let sym_meta = fs::symlink_metadata(priv_path)
-        .with_context(|| format!("Failed inspecting signing key {}", priv_path.display()))?;
-    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+const MAX_PRIVATE_KEY_BYTES: u64 = 4 * 1024;
+const MAX_TRUSTED_KEY_BYTES: u64 = 4 * 1024;
+const MAX_SIG_BYTES: u64 = 64 * 1024;
+
+fn open_regular_nofollow(path: &Path, kind: &str) -> Result<(fs::File, fs::Metadata)> {
+    let fd = rx::openat(
+        rx::CWD,
+        path,
+        rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW | rx::OFlags::NONBLOCK,
+        rx::Mode::empty(),
+    )
+    .with_context(|| format!("Failed opening {} {}", kind, path.display()))?;
+    let file = fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed inspecting open {} {}", kind, path.display()))?;
+    if !meta.file_type().is_file() {
         bail!(
-            "Refusing to load signing key {} (symlink or not a regular file)",
-            priv_path.display()
+            "Refusing to load {} {} (not a regular file)",
+            kind,
+            path.display()
         );
     }
-    let mode = sym_meta.permissions().mode();
+    Ok((file, meta))
+}
+
+fn read_bounded_string(file: fs::File, max_bytes: u64, path: &Path, kind: &str) -> Result<String> {
+    let mut buf = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut buf)
+        .with_context(|| format!("Failed reading {} {}", kind, path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        bail!(
+            "{} {} exceeds maximum allowed size ({} bytes)",
+            kind,
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(buf)
+}
+
+fn trusted_owner_uid(file_uid: u32, process_uid: u32) -> bool {
+    file_uid == 0 || file_uid == process_uid
+}
+
+fn trusted_owner(meta: &fs::Metadata) -> bool {
+    trusted_owner_uid(meta.uid(), rustix::process::geteuid().as_raw())
+}
+
+pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
+    let (file, meta) = open_regular_nofollow(priv_path, "signing key")?;
+    load_signing_key_from_descriptor(priv_path, file, meta)
+}
+
+fn load_signing_key_from_descriptor(
+    priv_path: &Path,
+    file: fs::File,
+    meta: fs::Metadata,
+) -> Result<SigningKey> {
+    if !trusted_owner(&meta) {
+        bail!(
+            "Refusing to load signing key {} owned by uid {} (must be root or the process user)",
+            priv_path.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
         bail!(
             "Signing key {} has permissions {:04o}; it must not be accessible by group or others (chmod 600)",
@@ -195,31 +254,14 @@ pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
             mode & 0o7777
         );
     }
-    const MAX_PRIVATE_KEY_BYTES: u64 = 4 * 1024;
-    if sym_meta.len() > MAX_PRIVATE_KEY_BYTES {
+    if meta.len() > MAX_PRIVATE_KEY_BYTES {
         bail!(
             "Signing key {} exceeds maximum allowed size ({} bytes)",
             priv_path.display(),
             MAX_PRIVATE_KEY_BYTES
         );
     }
-    let raw = {
-        use std::io::Read;
-        let f = fs::File::open(priv_path)
-            .with_context(|| format!("Failed opening signing key {}", priv_path.display()))?;
-        let mut buf = String::new();
-        f.take(MAX_PRIVATE_KEY_BYTES + 1)
-            .read_to_string(&mut buf)
-            .with_context(|| format!("Failed reading signing key {}", priv_path.display()))?;
-        if buf.len() as u64 > MAX_PRIVATE_KEY_BYTES {
-            bail!(
-                "Signing key {} exceeds maximum allowed size ({} bytes)",
-                priv_path.display(),
-                MAX_PRIVATE_KEY_BYTES
-            );
-        }
-        buf
-    };
+    let raw = read_bounded_string(file, MAX_PRIVATE_KEY_BYTES, priv_path, "Signing key")?;
     let hex_str = raw
         .lines()
         .map(str::trim)
@@ -230,16 +272,6 @@ pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
         anyhow::anyhow!("Ed25519 private key must be exactly 32 bytes (64 hex chars)")
     })?;
     Ok(SigningKey::from_bytes(&arr))
-}
-
-/// Maximum size accepted for a trusted public key file (an Ed25519 key is ~64 hex chars).
-const MAX_TRUSTED_KEY_BYTES: u64 = 4 * 1024;
-
-/// A trust anchor may only be controlled by root or by the user the process itself runs as.
-/// Mode bits alone are not enough: the owner of a 0644 file can still rewrite it.
-fn trusted_owner(meta: &fs::Metadata) -> bool {
-    let uid = meta.uid();
-    uid == 0 || fs::metadata("/proc/self").map(|m| m.uid()).ok() == Some(uid)
 }
 
 pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
@@ -278,16 +310,13 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
             .collect();
         entries.sort();
         for path in entries {
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
+            let (file, meta) = match open_regular_nofollow(&path, "trusted public key") {
+                Ok(opened) => opened,
+                Err(e) => {
+                    warn!("Skipping unreadable public key {}: {}", path.display(), e);
+                    continue;
+                }
             };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                warn!(
-                    "Skipping trusted public key {} (symlink or not a regular file)",
-                    path.display()
-                );
-                continue;
-            }
             if !trusted_owner(&meta) {
                 warn!(
                     "Skipping trusted public key {} owned by uid {} (must be root or the daemon user)",
@@ -312,13 +341,15 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
                 );
                 continue;
             }
-            let raw = match fs::read_to_string(&path) {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!("Skipping unreadable public key {}: {}", path.display(), e);
-                    continue;
-                }
-            };
+            let raw =
+                match read_bounded_string(file, MAX_TRUSTED_KEY_BYTES, &path, "Trusted public key")
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!("Skipping unreadable public key {}: {}", path.display(), e);
+                        continue;
+                    }
+                };
             let Some(hex_str) = raw
                 .lines()
                 .map(str::trim)
@@ -497,15 +528,7 @@ pub fn verify_payload_signature_with_dirs(
     if !sig_file.exists() {
         bail!("Missing detached signature file {}", sig_file.display());
     }
-    const MAX_SIG_BYTES: u64 = 64 * 1024;
-    let sig_meta = fs::symlink_metadata(&sig_file)
-        .with_context(|| format!("Failed inspecting signature {}", sig_file.display()))?;
-    if sig_meta.file_type().is_symlink() || !sig_meta.file_type().is_file() {
-        bail!(
-            "Refusing to load detached signature {} (symlink or not a regular file)",
-            sig_file.display()
-        );
-    }
+    let (file, sig_meta) = open_regular_nofollow(&sig_file, "detached signature")?;
     if sig_meta.len() > MAX_SIG_BYTES {
         bail!(
             "Detached signature {} exceeds maximum allowed size ({} bytes)",
@@ -513,22 +536,7 @@ pub fn verify_payload_signature_with_dirs(
             MAX_SIG_BYTES
         );
     }
-    let raw_sig = {
-        use std::io::Read;
-        let f = fs::File::open(&sig_file)
-            .with_context(|| format!("Failed opening signature {}", sig_file.display()))?;
-        let mut buf = String::new();
-        f.take(MAX_SIG_BYTES + 1)
-            .read_to_string(&mut buf)
-            .with_context(|| format!("Failed reading signature {}", sig_file.display()))?;
-        if buf.len() as u64 > MAX_SIG_BYTES {
-            bail!(
-                "Detached signature {} exceeds maximum allowed size",
-                sig_file.display()
-            );
-        }
-        buf
-    };
+    let raw_sig = read_bounded_string(file, MAX_SIG_BYTES, &sig_file, "Detached signature")?;
     let detached: DetachedSignature = serde_json::from_str(&raw_sig)
         .with_context(|| format!("Malformed JSON in signature {}", sig_file.display()))?;
 
@@ -810,5 +818,72 @@ mod keygen_tests {
             assert!(!priv_out.exists());
             assert_eq!(fs::read(&pub_out).unwrap(), b"other public key");
         }
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tempfile::TempDir;
+
+    #[test]
+    fn trusted_owner_uid_accepts_root_or_process_user_only() {
+        assert!(trusted_owner_uid(0, 1000));
+        assert!(trusted_owner_uid(1000, 1000));
+        assert!(!trusted_owner_uid(1001, 1000));
+    }
+
+    #[test]
+    fn open_regular_nofollow_rejects_symlink_and_directory() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("key");
+        fs::write(&target, b"key").unwrap();
+        let (file, _) = open_regular_nofollow(&target, "test key").unwrap();
+        assert!(rustix::io::fcntl_getfd(&file)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC));
+        let link = temp.path().join("link");
+        symlink(&target, &link).unwrap();
+
+        assert!(open_regular_nofollow(&link, "test key").is_err());
+        assert!(open_regular_nofollow(temp.path(), "test key").is_err());
+    }
+
+    #[test]
+    fn signing_key_reads_metadata_and_content_from_open_descriptor() {
+        let temp = TempDir::new().unwrap();
+        let key = temp.path().join("private.key");
+        let public = temp.path().join("public.pub");
+        let fingerprint = generate_keypair(&key, &public).unwrap();
+        let (file, meta) = open_regular_nofollow(&key, "signing key").unwrap();
+        let moved = temp.path().join("moved.key");
+
+        fs::rename(&key, &moved).unwrap();
+        fs::write(&key, b"attacker controlled").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let loaded = load_signing_key_from_descriptor(&key, file, meta).unwrap();
+        assert_eq!(key_fingerprint(&loaded.verifying_key()), fingerprint);
+    }
+
+    #[test]
+    fn detached_signature_rejects_symlink() {
+        let temp = TempDir::new().unwrap();
+        let key = temp.path().join("private.key");
+        let public = temp.path().join("public.pub");
+        generate_keypair(&key, &public).unwrap();
+        let profile = temp.path().join("profile.toml");
+        let payload = b"[meta]\nname = \"profile\"\n";
+        fs::write(&profile, payload).unwrap();
+        let signature = sign_profile_file(&profile, &key).unwrap();
+        let trusted = load_trusted_keys(&[temp.path().to_path_buf()]).unwrap();
+        assert!(verify_payload_signature(&profile, payload, &trusted).is_ok());
+
+        let moved = temp.path().join("moved.sig");
+        fs::rename(&signature, &moved).unwrap();
+        symlink(&moved, &signature).unwrap();
+
+        assert!(verify_payload_signature(&profile, payload, &trusted).is_err());
     }
 }
