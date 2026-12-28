@@ -73,15 +73,21 @@ class DBusPolicyTest(unittest.TestCase):
         self.assertEqual(decision(self.default_policy, SERVICE, PROPERTIES), "deny")
         self.assertEqual(decision(self.default_policy, SERVICE, "org.example.Unknown"), "deny")
 
-    def test_other_service_is_not_affected(self):
+    def test_project_rules_do_not_match_other_service(self):
         for policy in (self.root_policy, self.default_policy):
             for interface in (MANAGER, INTROSPECTABLE, PEER, PROPERTIES):
-                with self.subTest(interface=interface):
-                    self.assertEqual(decision(policy, OTHER_SERVICE, interface), "deny")
+                for rule in send_rules(policy):
+                    with self.subTest(interface=interface, rule=rule.attrib):
+                        self.assertFalse(matches(rule, OTHER_SERVICE, interface))
 
     def test_properties_remain_root_only_for_secure_profiled(self):
         self.assertEqual(decision(self.root_policy, SERVICE, PROPERTIES), "allow")
-        self.assertEqual(decision(self.root_policy, OTHER_SERVICE, PROPERTIES), "deny")
+        self.assertFalse(
+            any(
+                matches(rule, OTHER_SERVICE, PROPERTIES)
+                for rule in send_rules(self.root_policy)
+            )
+        )
         self.assertEqual(decision(self.default_policy, SERVICE, PROPERTIES), "deny")
 
 

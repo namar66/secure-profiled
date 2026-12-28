@@ -204,15 +204,15 @@ if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
     case "${OS_ID}" in
         debian)
             run "${SUDO[@]}" apt-get update
-            run "${SUDO[@]}" apt-get install -y cargo rustc meson ninja-build build-essential pkg-config dpkg-dev
+            run "${SUDO[@]}" apt-get install -y cargo rustc meson ninja-build build-essential pkg-config dpkg-dev dbus
             ;;
         almalinux|rhel)
-            run "${SUDO[@]}" dnf install -y cargo rust meson ninja-build gcc pkgconf-pkg-config rpm-build
+            run "${SUDO[@]}" dnf install -y cargo rust meson ninja-build gcc pkgconf-pkg-config rpm-build dbus-daemon
             ;;
     esac
 fi
 
-for cmd in cargo rustc meson ninja awk sed sort tee date find; do
+for cmd in cargo rustc meson ninja awk sed sort tee date find dbus-daemon; do
     if ! command -v "${cmd}" >/dev/null 2>&1; then
         echo "ERROR: Required tool '${cmd}' is not installed. Use --install-deps on a disposable VM." >&2
         exit 1

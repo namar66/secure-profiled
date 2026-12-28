@@ -31,6 +31,12 @@ class VmPackagingScriptTest(unittest.TestCase):
                 result = run_command(["sh", "-n", str(script)])
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_vm_script_installs_and_checks_dbus_daemon(self):
+        content = VM_BUILD_TEST.read_text()
+        self.assertIn("pkg-config dpkg-dev dbus", content)
+        self.assertIn("pkgconf-pkg-config rpm-build dbus-daemon", content)
+        self.assertRegex(content, r"(?m)^for cmd in .*dbus-daemon; do$")
+
     def test_vm_script_rejects_unsupported_os(self):
         with tempfile.TemporaryDirectory() as temp:
             os_release = Path(temp) / "os-release"
