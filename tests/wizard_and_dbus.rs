@@ -30,6 +30,15 @@ fn run_offline_wizard(
     name: &str,
     inherits: &str,
 ) -> std::process::Output {
+    run_offline_wizard_with_policy(cfg, name, inherits, "off")
+}
+
+fn run_offline_wizard_with_policy(
+    cfg: &secure_profiled::AppConfig,
+    name: &str,
+    inherits: &str,
+    signature_policy: &str,
+) -> std::process::Output {
     use std::process::Command;
 
     Command::new(env!("CARGO_BIN_EXE_secureprofilectl"))
@@ -37,7 +46,7 @@ fn run_offline_wizard(
             "--offline",
             "--no-watchdog",
             "--signature-policy",
-            "off",
+            signature_policy,
             "--facts-export",
             "false",
             "--profiles-dir",
@@ -609,6 +618,70 @@ name = "legacy-parent"
         "invalid merged candidate overwrote an existing file: {second_message}"
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), "original content\n");
+}
+
+#[test]
+fn offline_wizard_parent_errors_preserve_destination_files() {
+    use secure_profiled::signing::{generate_keypair, sign_profile_file};
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    fs::write(
+        cfg.etc_profiles_dir.join("unreadable-parent.toml"),
+        b"\xff\xfe",
+    )
+    .unwrap();
+
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::create_dir_all(&cfg.trusted_keys_dir).unwrap();
+    let priv_key = cfg.state_dir.join("offline-parent.key");
+    let pub_key = cfg.trusted_keys_dir.join("offline-parent.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+    let invalid_parent = cfg.etc_profiles_dir.join("invalid-signature-parent.toml");
+    fs::write(
+        &invalid_parent,
+        "[meta]\nname = \"invalid-signature-parent\"\n",
+    )
+    .unwrap();
+    sign_profile_file(&invalid_parent, &priv_key).unwrap();
+    fs::write(
+        &invalid_parent,
+        "[meta]\nname = \"invalid-signature-parent\"\ndescription = \"tampered\"\n",
+    )
+    .unwrap();
+
+    let output_message = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    for (parent, signature_policy) in [
+        ("missing-parent", "off"),
+        ("unreadable-parent", "off"),
+        ("invalid-signature-parent", "enforce"),
+    ] {
+        let child = format!("{parent}-child");
+        let target = cfg.etc_profiles_dir.join(format!("{child}.toml"));
+        for destination_exists in [false, true] {
+            if destination_exists {
+                fs::write(&target, "original content\n").unwrap();
+            }
+            let output = run_offline_wizard_with_policy(&cfg, &child, parent, signature_policy);
+            let message = output_message(&output);
+            assert!(
+                !output.status.success(),
+                "parent '{parent}' unexpectedly allowed saving with destination_exists={destination_exists}: {message}"
+            );
+            assert!(message.contains(parent), "{message}");
+            if destination_exists {
+                assert_eq!(fs::read_to_string(&target).unwrap(), "original content\n");
+            } else {
+                assert!(!target.exists(), "parent error created {target:?}");
+            }
+        }
+    }
 }
 
 #[test]
