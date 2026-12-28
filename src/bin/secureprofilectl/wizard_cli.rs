@@ -5,13 +5,13 @@ use zbus::Connection;
 
 use crate::SecureProfileManagerProxy;
 use secure_profiled::advisor::{
-    build_wizard_profile, detect_installed_wizard_units, suggest_profile, AdvisorRole,
-    AdvisorStrictness, WizardSpec,
+    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile, suggest_profile,
+    AdvisorRole, AdvisorStrictness, WizardSpec,
 };
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
-use secure_profiled::signing::{detached_sig_target, sign_profile_to_sig_path_with_root};
+use secure_profiled::signing::detached_sig_target;
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
 use super::is_dbus_unreachable_error;
@@ -612,12 +612,9 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         if should_sign {
             let target_sig =
                 detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
-            let sig_p = match sign_profile_to_sig_path_with_root(
-                &target_path,
-                &priv_key_path,
-                &target_sig,
-                cfg.dry_run_root_opt(),
-            ) {
+            let sig_p = match sign_wizard_profile(&paths, &target_path, &priv_key_path, &target_sig)
+                .await
+            {
                 Ok(p) => p,
                 Err(e) => {
                     let revert_err = match previous_content {

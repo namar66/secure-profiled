@@ -705,6 +705,41 @@ fn offline_wizard_protects_active_pending_and_unreadable_state() {
 }
 
 #[tokio::test]
+async fn wizard_signature_helper_relabels_detached_signature() {
+    use secure_profiled::advisor::sign_wizard_profile;
+    use secure_profiled::signing::{detached_sig_target, generate_keypair};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::create_dir_all(&cfg.trusted_keys_dir).unwrap();
+    let priv_key = cfg.state_dir.join("wizard-signing.key");
+    let pub_key = cfg.trusted_keys_dir.join("wizard-signing.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+    let target = cfg.etc_profiles_dir.join("signed-profile.toml");
+    fs::write(&target, "[meta]\nname = \"signed-profile\"\n").unwrap();
+    let target_sig = detached_sig_target(&target, &cfg.profiles_dir, &cfg.signatures_dir);
+
+    let signature = sign_wizard_profile(&paths, &target, &priv_key, &target_sig)
+        .await
+        .unwrap();
+
+    assert_eq!(signature, target_sig);
+    assert!(signature.exists());
+    assert_eq!(
+        host.inner.lock().unwrap().restorecon_calls,
+        vec![target_sig]
+    );
+}
+
+#[tokio::test]
 async fn wizard_oneof_override_warns_about_exact_int_narrowing() {
     use secure_profiled::advisor::build_wizard_profile;
     use secure_profiled::profile::{Profile, SysctlRule};

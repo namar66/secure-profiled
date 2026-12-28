@@ -4,7 +4,7 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `c8ad2ddf281e634b67519512274da6593cfb246a`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39) a offline validace kandidáta (PR #40) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `ce5b10d4ab3d0c8a47f42c5eaa5efe04a75333f0`; sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40) a offline ochrany inheritance chain (PR #41) jsou níže označené jako hotové. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí platformy a live VM zůstávají otevřené, dokud nejsou skutečně ověřené; výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
 
 ## Priority
 
@@ -81,14 +81,14 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] Před D-Bus zápisem volat `validate_candidate_profile()`.
 - [x] Před offline/přímým wizard zápisem volat také `validate_candidate_profile()`. Sloučeno v PR #40; CLI regresní test ověřuje nevytvoření ani nepřepsání souboru při neplatném sloučeném kandidátovi.
 - [x] V D-Bus cestě chránit aktivní/pending profil a celý jeho inheritance chain proti přepsání.
-- [ ] Stejnou ochranu vynutit i v offline/přímém wizard zápisu. Ochrana aktivního/pending inheritance chain a fail-closed při poškozeném stavu je připravená ve větvi `vibe/fix-offline-wizard-protection-dc1792`; checkbox uzavřít až po merge.
+- [x] Stejnou ochranu vynutit i v offline/přímém wizard zápisu. Sloučeno v PR #41; aktivní/pending inheritance chain je chráněný a poškozený stav blokuje zápis fail-closed.
 - [x] Po D-Bus vytvoření `.sig` zavolat `restorecon`.
-- [ ] Po offline vytvoření `.sig` zavolat `restorecon`.
+- [ ] Po offline vytvoření `.sig` zavolat `restorecon`. Společný helper pro podpis a relabel i regresní test s fake `SystemOps` jsou připravené ve větvi `vibe/fix-offline-signature-relabel-dc1792`; checkbox uzavřít až po merge.
 - [ ] Doplnit testy, že při chybě validace nedojde k vytvoření ani přepsání souboru, zejména pro offline cestu a chybné rodiče.
 
 **Soubory:** `src/advisor/wizard.rs`, `src/oscap.rs`, `src/validation.rs`, `src/dbus_service.rs`, `src/bin/secureprofilectl/wizard_cli.rs`, wizard testy.
 
-**Stav kontroly:** D-Bus `SaveCustomProfile` už validaci, ochranu inheritance chain a `restorecon` signatury má. Propagace chyb rodiče je sloučená v PR #39 a offline validace kandidáta v PR #40. Ochrana offline aktivního/pending chain a fail-closed stavu je připravená ve větvi `vibe/fix-offline-wizard-protection-dc1792`; zbývající offline kontroly zůstávají otevřené.
+**Stav kontroly:** D-Bus `SaveCustomProfile` už validaci, ochranu inheritance chain a `restorecon` signatury má. Propagace chyb rodiče je sloučená v PR #39, offline validace kandidáta v PR #40 a ochrana offline inheritance chain v PR #41. Relabel offline signatury je připravený ve větvi `vibe/fix-offline-signature-relabel-dc1792`; zbývající offline kontroly zůstávají otevřené.
 
 ### UI-01 – Ruční úprava TOML obchází one-way potvrzení
 
@@ -198,9 +198,9 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [ ] Všechny P0 body jsou uzavřené; P1 body jsou uzavřené nebo mají výslovně schválený odklad a zdokumentované riziko.
 - [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
 - [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked` — v aktuální kontrole prošlo 169 testů.
+- [x] `cargo test --locked` — v aktuální kontrole prošlo 170 testů.
 - [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 167 testů.
+- [x] `cargo test --locked --no-default-features` — v aktuální kontrole prošlo 168 testů.
 - [x] KDE, Cockpit, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy a bundle testy.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
 - [ ] `cargo-deny check` a `cargo audit` nemají nové nálezy — v kontrolním sandboxu neprovedeno, nástroje nejsou nainstalované.

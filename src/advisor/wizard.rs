@@ -1,6 +1,6 @@
 use super::ProbeOutcome;
 use super::{analyze_unit, AdvisorRole, AdvisorStrictness, UnitAdviceReport, UnitProbeOptions};
-use crate::backends::SystemPaths;
+use crate::backends::{relabel_if_selinux, SystemPaths};
 use crate::capabilities::SystemCapabilities;
 use crate::posture::evaluate_posture_report;
 use crate::profile::{
@@ -12,6 +12,7 @@ use crate::{build_loader, AppConfig};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileSuggestionReport {
@@ -379,6 +380,22 @@ pub fn detect_installed_wizard_units(etc_root: &std::path::Path) -> Vec<String> 
         .filter(|u| crate::profile::unit_file_exists(u, etc_root))
         .map(|u| (*u).to_string())
         .collect()
+}
+
+pub async fn sign_wizard_profile(
+    paths: &SystemPaths,
+    target_path: &Path,
+    priv_key_path: &Path,
+    target_sig: &Path,
+) -> Result<PathBuf> {
+    let signature = crate::signing::sign_profile_to_sig_path_with_root(
+        target_path,
+        priv_key_path,
+        target_sig,
+        paths.dry_run_root_opt(),
+    )?;
+    relabel_if_selinux(paths, &signature).await;
+    Ok(signature)
 }
 
 pub async fn build_wizard_profile(
