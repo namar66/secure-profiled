@@ -469,7 +469,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         true
     } else if interactive && key_accessible {
         prompt_yes_no(
-            "11. Sign generated profile with /etc/secure-profiled/signing.key?",
+            "12. Sign generated profile with /etc/secure-profiled/signing.key?",
             true,
         )?
     } else {
