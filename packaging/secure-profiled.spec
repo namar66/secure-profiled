@@ -4,7 +4,7 @@
 
 Name:           secure-profiled
 Version:        1.6.0
-Release:        0.4.alpha4%{?dist}
+Release:        0.5.alpha5%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
