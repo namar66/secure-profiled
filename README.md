@@ -118,7 +118,7 @@ All four policy/facts defaults can also be overridden at runtime via CLI flags (
 
 RPM builds additionally accept `--without oscap` (see `packaging/secure-profiled.spec`) to build the `secure-profiled` daemon without OpenSCAP support while the CLI keeps `import-oscap`.
 
-When the optional Podman smoke test fails in phase 6, it prints daemon, D-Bus, and Polkit diagnostics and retains the privileged test container for inspection. After collecting the logs, remove it explicitly with `podman rm -f <container>`; successful runs and failures before phase 6 keep the normal automatic cleanup.
+When the optional Podman smoke test fails in phase 6, it prints daemon, D-Bus, and Polkit diagnostics and retains the privileged test container for inspection. After collecting the logs, remove it explicitly with `podman rm -f <container>`; successful runs and failures before phase 6 keep the normal automatic cleanup. The daemon unit keeps the default ERROR log filter and enables WARN only for `secure_profiled::polkit`, so authorization failures are visible without enabling verbose logging for every module.
 
 ```bash
 # 1. Static analysis and full unit + FakeHost integration test suite

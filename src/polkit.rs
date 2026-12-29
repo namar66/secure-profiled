@@ -19,6 +19,14 @@ trait PolkitAuthority {
     ) -> zbus::Result<(bool, bool, HashMap<String, String>)>;
 }
 
+fn log_authorization_error<E: std::fmt::Display>(action_id: &str, bus_name: &str, error: E) -> E {
+    warn!(
+        "Polkit denied action '{}' for caller '{}': {}",
+        action_id, bus_name, error
+    );
+    error
+}
+
 /// Fail-closed Polkit authorization check for D-Bus callers.
 pub async fn check_bus_caller_authorized(
     conn: &Connection,
@@ -27,10 +35,18 @@ pub async fn check_bus_caller_authorized(
     allow_user_interaction: bool,
 ) -> Result<()> {
     let Some(bus_name) = sender else {
-        bail!("D-Bus message missing sender bus name; denying authorization (fail-closed)");
+        return Err(log_authorization_error(
+            action_id,
+            "<missing>",
+            anyhow::anyhow!(
+                "D-Bus message missing sender bus name; denying authorization (fail-closed)"
+            ),
+        ));
     };
 
-    let proxy = PolkitAuthorityProxy::new(conn).await?;
+    let proxy = PolkitAuthorityProxy::new(conn)
+        .await
+        .map_err(|error| log_authorization_error(action_id, bus_name, error))?;
     let mut subject_details = HashMap::new();
     subject_details.insert("name", Variant::from(bus_name));
 
@@ -43,7 +59,8 @@ pub async fn check_bus_caller_authorized(
             flags,
             "",
         )
-        .await?;
+        .await
+        .map_err(|error| log_authorization_error(action_id, bus_name, error))?;
 
     if is_authorized {
         Ok(())
@@ -87,5 +104,63 @@ pub async fn resolve_bus_caller_actor(
         uid: u32::MAX,
         user: "unknown".to_string(),
         source: source.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for SharedWriter {
+        type Writer = SharedWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn authorization_api_errors_are_logged_with_context() {
+        let writer = SharedWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "error,secure_profiled::polkit=warn",
+            ))
+            .with_writer(writer.clone())
+            .finish();
+        let error = tracing::subscriber::with_default(subscriber, || {
+            log_authorization_error(
+                "io.github.namar66.SecureProfile1.apply",
+                ":1.42",
+                anyhow::anyhow!("authentication agent unavailable"),
+            )
+        });
+
+        assert_eq!(error.to_string(), "authentication agent unavailable");
+        let logs = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains(
+                "Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42': authentication agent unavailable"
+            ),
+            "unexpected logs: {logs}"
+        );
     }
 }

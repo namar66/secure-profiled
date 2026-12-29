@@ -375,6 +375,7 @@ exit 2
             with self.subTest(path=path):
                 self.assertIn(path, paths)
         self.assertIn("RemoveIPC=yes", main)
+        self.assertIn("Environment=RUST_LOG=error,secure_profiled::polkit=warn", main)
         self.assertIn("CAP_SETGID", main)
         systemd_script = VM_SYSTEMD_TEST.read_text()
         self.assertIn(

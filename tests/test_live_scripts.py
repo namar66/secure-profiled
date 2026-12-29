@@ -226,6 +226,15 @@ exit 2
         self.assertNotIn("secureprofilectl apply", calls)
         self.assertIn("daemon logged the Polkit apply-action denial", output(result))
 
+    def test_polkit_api_error_journal_proof_passes(self):
+        result = self.run_polkit_block(
+            1,
+            "Call failed: Access denied",
+            journal="Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42': authentication agent unavailable",
+        )
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertIn("daemon logged the Polkit apply-action denial", output(result))
+
     def test_unrelated_failure_does_not_pass_as_polkit_denial(self):
         result = self.run_polkit_block(1, "Failed to connect to bus: No such file or directory")
         self.assertNotEqual(result.returncode, 0)
