@@ -99,7 +99,7 @@ secureprofilectl --session-bus \
 
 ### Rust Toolchain
 
-Rust 1.89 or newer is required by `zbus 6.9`. Debian 14 (forky) and current AlmaLinux/RHEL 10 AppStream repositories provide newer suitable toolchains. Older RHEL/AlmaLinux 10 minor repositories must be updated to a current AppStream toolchain, or Rust 1.89+ must be installed through `rustup`.
+Rust 1.89 or newer is required by `zbus 6.11`. Debian 14 (forky) and current AlmaLinux/RHEL 10 AppStream repositories provide newer suitable toolchains. Older RHEL/AlmaLinux 10 minor repositories must be updated to a current AppStream toolchain, or Rust 1.89+ must be installed through `rustup`.
 
 The full test suite also requires `dbus-daemon` (Debian package `dbus`, AlmaLinux/RHEL package `dbus-daemon`). `tests/dbus_policy_semantics.rs` starts private system-type buses on temporary Unix sockets, includes the real project policy, and compares them with a negative control; it does not connect to or reload the host's system or session bus.
 
