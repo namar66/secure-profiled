@@ -199,6 +199,10 @@ class VmPackagingScriptTest(unittest.TestCase):
         for expected in (
             "BatchMode=yes",
             "StrictHostKeyChecking=yes",
+            "polkit.service",
+            "FIREWALLD_POLKIT_RULES",
+            "remote systemctl restart polkit.service",
+            "remote secureprofilectl --offline lint",
             "remote firewall-cmd --reload",
             "permanent_default_zone",
             "DefaultZone",
@@ -224,6 +228,7 @@ class VmPackagingScriptTest(unittest.TestCase):
         self.assertNotIn("inherits =", content)
         self.assertNotIn("--permanent --get-default-zone", content)
         self.assertNotIn("firewall-cmd --set-default-zone", content)
+        self.assertNotIn("remote secureprofilectl lint", content)
         for curated in ("server-hardened", "cis-server-l1", "desktop-gaming"):
             self.assertNotIn(curated, content)
 

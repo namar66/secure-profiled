@@ -488,9 +488,15 @@ OS_VERSION="$(printf '%s\n' "$OS_RELEASE" | sed -n 's/^VERSION_ID=//p' | head -n
 [[ "$OS_ID" == "almalinux" || "$OS_ID" == "rhel" ]] || fail "F-04 requires AlmaLinux/RHEL 10, got ID '${OS_ID}'"
 [[ "$OS_VERSION" == "10" || "$OS_VERSION" == 10.* ]] || fail "F-04 requires AlmaLinux/RHEL 10, got VERSION_ID '${OS_VERSION}'"
 
-for unit in firewalld.service secure-profiled.service sshd.service cockpit.socket; do
+for unit in firewalld.service secure-profiled.service polkit.service sshd.service cockpit.socket; do
     remote systemctl is-active --quiet "$unit" || fail "Required unit '${unit}' is not active"
 done
+
+FIREWALLD_POLKIT_RULES="$(remote grep -R -l 'org\.fedoraproject\.FirewallD1\.' /etc/polkit-1/rules.d /usr/share/polkit-1/rules.d 2>/dev/null || true)"
+[[ -z "$FIREWALLD_POLKIT_RULES" ]] || fail "Live test requires no firewalld Polkit override; found: ${FIREWALLD_POLKIT_RULES}"
+log "Restarting polkit to load rules without a firewalld override"
+remote systemctl restart polkit.service || fail "Could not restart polkit.service"
+remote systemctl is-active --quiet polkit.service || fail "polkit.service is not active after restart"
 
 STATUS="$(remote secureprofilectl status)"
 assert_equal "null" "$(json_query "$STATUS" pending_transaction)" "initial pending_transaction"
@@ -564,8 +570,8 @@ log "Copying and linting generated standalone profiles"
 scp "${SSH_BASE_OPTS[@]}" "${LOCAL_DIR}/${TARGET_PROFILE}.toml" "${LOCAL_DIR}/${RESTORE_PROFILE}.toml" "${VM_TARGET}:${REMOTE_PROFILE_DIR}/"
 remote chmod 0644 "$REMOTE_TARGET" "$REMOTE_RESTORE"
 remote restorecon "$REMOTE_TARGET" "$REMOTE_RESTORE"
-remote secureprofilectl lint "$TARGET_PROFILE"
-remote secureprofilectl lint "$RESTORE_PROFILE"
+remote secureprofilectl --offline lint "$TARGET_PROFILE"
+remote secureprofilectl --offline lint "$RESTORE_PROFILE"
 
 log "Scenario 1/4: apply, firewalld reload, explicit rollback"
 apply_profile "$TARGET_PROFILE" 60
