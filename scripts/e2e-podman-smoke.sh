@@ -17,11 +17,44 @@ BASE_IMAGE="${E2E_IMAGE:-registry.fedoraproject.org/fedora:45}"
 SANITIZED_BASE="$(printf '%s' "${BASE_IMAGE}" | tr '/:@' '---')"
 E2E_TAG="localhost/secure-profiled-e2e-${SANITIZED_BASE}:latest"
 CONTAINER_NAME="secure-profiled-e2e-$$"
+PRESERVE_CONTAINER=0
 
 cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [[ "${PRESERVE_CONTAINER}" -eq 1 ]]; then
+        printf 'Container %s retained for diagnostics. Remove it with: podman rm -f %s\n' \
+            "${CONTAINER_NAME}" "${CONTAINER_NAME}" >&2
+        exit "$rc"
+    fi
     podman rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    exit "$rc"
 }
 trap cleanup EXIT
+
+diagnostic_exec() {
+    local label="$1"
+    shift
+    printf '\n--- %s ---\n' "$label"
+    podman exec "${CONTAINER_NAME}" "$@" 2>&1 || true
+}
+
+collect_phase6_diagnostics() {
+    printf '\n==> Collecting phase 6 diagnostics from %s\n' "${CONTAINER_NAME}"
+    diagnostic_exec 'secure-profiled service status' systemctl status secure-profiled.service --no-pager
+    diagnostic_exec 'secure-profiled journal' journalctl -u secure-profiled.service -n 200 --no-pager
+    diagnostic_exec 'D-Bus names' busctl list
+    diagnostic_exec 'D-Bus service status' systemctl status dbus.service dbus-broker.service --no-pager
+    diagnostic_exec 'D-Bus journal' journalctl -u dbus.service -u dbus-broker.service -n 200 --no-pager
+    diagnostic_exec 'Polkit service status' systemctl status polkit.service --no-pager
+    diagnostic_exec 'Polkit journal' journalctl -u polkit.service -n 200 --no-pager
+    diagnostic_exec 'D-Bus policy (/etc)' cat /etc/dbus-1/system.d/io.github.namar66.SecureProfile1.conf
+    diagnostic_exec 'D-Bus policy (/usr)' cat /usr/share/dbus-1/system.d/io.github.namar66.SecureProfile1.conf
+    diagnostic_exec 'Polkit action policy' cat /usr/share/polkit-1/actions/io.github.namar66.SecureProfile1.policy
+    diagnostic_exec 'Polkit rules (/etc)' cat /etc/polkit-1/rules.d/50-secure-profiled.rules
+    diagnostic_exec 'Polkit rules (/usr)' cat /usr/share/polkit-1/rules.d/50-secure-profiled.rules
+    diagnostic_exec 'Daemon status' secureprofilectl status
+}
 
 if ! command -v podman >/dev/null 2>&1; then
     echo "ERROR: podman is required for E2E systemd smoke tests." >&2
@@ -152,7 +185,8 @@ secureprofilectl posture
 EOF
 
 echo "==> [6/6] Verifying Polkit fail-closed authorization for unprivileged users..."
-podman exec -i "${CONTAINER_NAME}" bash -euo pipefail << 'EOF'
+PHASE6_RC=0
+podman exec -i "${CONTAINER_NAME}" bash -euo pipefail << 'EOF' || PHASE6_RC=$?
 useradd -m e2e-unpriv
 CURSOR="$(journalctl -u secure-profiled.service -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
 if [[ -z "${CURSOR}" ]]; then
@@ -191,5 +225,13 @@ if [[ "${DENIAL_FOUND}" -ne 1 ]]; then
 fi
 echo "    Unprivileged D-Bus ApplyProfile was denied and the daemon logged the Polkit apply-action denial."
 EOF
+
+if [[ "${PHASE6_RC}" -ne 0 ]]; then
+    PRESERVE_CONTAINER=1
+    printf 'ERROR: Phase 6 failed with exit %d; retaining %s for diagnostics.\n' \
+        "${PHASE6_RC}" "${CONTAINER_NAME}" >&2
+    collect_phase6_diagnostics
+    exit "${PHASE6_RC}"
+fi
 
 echo "==> SUCCESS: All secure-profiled E2E Podman/systemd checks passed!"
