@@ -658,22 +658,37 @@ fn remove_dir_contents(directory: &File) -> Result<()> {
         if name == OsStr::new(".") || name == OsStr::new("..") {
             continue;
         }
-        if entry.file_type().is_dir() {
-            let fd = openat2(
-                directory,
-                name,
-                DIR_FLAGS,
-                rx::Mode::empty(),
-                resolve_flags(),
-            )?;
-            let child = File::from(fd);
-            remove_dir_contents(&child)?;
-            drop(child);
-            rx::unlinkat(directory, name, rx::AtFlags::REMOVEDIR)?;
-        } else {
-            rx::unlinkat(directory, name, rx::AtFlags::empty())?;
+        remove_dir_entry(directory, name, entry.file_type())?;
+    }
+    Ok(())
+}
+
+fn remove_dir_entry(directory: &File, name: &OsStr, file_type: rx::FileType) -> Result<()> {
+    if file_type.is_dir() {
+        remove_directory_entry(directory, name)
+    } else {
+        match rx::unlinkat(directory, name, rx::AtFlags::empty()) {
+            Ok(()) => Ok(()),
+            Err(error) if error == rustix::io::Errno::ISDIR => {
+                remove_directory_entry(directory, name)
+            }
+            Err(error) => Err(error.into()),
         }
     }
+}
+
+fn remove_directory_entry(directory: &File, name: &OsStr) -> Result<()> {
+    let fd = openat2(
+        directory,
+        name,
+        DIR_FLAGS,
+        rx::Mode::empty(),
+        resolve_flags(),
+    )?;
+    let child = File::from(fd);
+    remove_dir_contents(&child)?;
+    drop(child);
+    rx::unlinkat(directory, name, rx::AtFlags::REMOVEDIR)?;
     Ok(())
 }
 
@@ -952,6 +967,38 @@ mod tests {
         std::io::Write::write_all(&mut append, b"second\n").unwrap();
         drop(append);
         assert_eq!(root.read_file(&lock_path).unwrap().0, b"first\nsecond\n");
+    }
+
+    #[test]
+    fn remove_dir_entry_unknown_type_recurses_after_eisdir() {
+        let temp = private_temp();
+        let directory = File::open(temp.path()).unwrap();
+        let child = temp.path().join("child/grandchild");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("payload"), b"data").unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, b"data").unwrap();
+
+        remove_dir_entry(&directory, OsStr::new("file"), rx::FileType::Unknown).unwrap();
+        assert!(!file.exists());
+        remove_dir_entry(&directory, OsStr::new("child"), rx::FileType::Unknown).unwrap();
+        assert!(!temp.path().join("child").exists());
+    }
+
+    #[test]
+    fn remove_dir_entry_unknown_type_unlinks_symlink_without_following() {
+        let temp = private_temp();
+        let outside = private_temp();
+        let payload = outside.path().join("payload");
+        fs::write(&payload, b"unchanged").unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let directory = File::open(temp.path()).unwrap();
+
+        remove_dir_entry(&directory, OsStr::new("link"), rx::FileType::Unknown).unwrap();
+
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read(&payload).unwrap(), b"unchanged");
     }
 
     #[test]
