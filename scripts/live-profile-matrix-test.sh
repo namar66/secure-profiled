@@ -219,15 +219,24 @@ end_cups_quiet_window() {
 }
 
 : > "${LOG_FILE}"
+exec 2> >(tee -a "${LOG_FILE}" >&2)
 log_line "========================================================================"
 log_line "secure-profiled Live Profile Matrix Test - $(date -Iseconds)"
 log_line "Host: $(uname -a)"
 log_line "========================================================================"
 
-INITIAL_STATUS="$(secureprofilectl status)"
+INITIAL_STATUS_RC=0
+INITIAL_STATUS="$(secureprofilectl status 2>&1)" || INITIAL_STATUS_RC=$?
+printf '%s\n' "${INITIAL_STATUS}" | tee -a "${LOG_FILE}"
+[[ "${INITIAL_STATUS_RC}" -eq 0 ]] || fail "Cannot read initial secureprofilectl status (exit ${INITIAL_STATUS_RC})"
+INITIAL_ACTIVE_RC=0
+INITIAL_ACTIVE="$(json_query "${INITIAL_STATUS}" active_profile 2>&1)" || INITIAL_ACTIVE_RC=$?
+if [[ "${INITIAL_ACTIVE_RC}" -ne 0 ]]; then
+    printf '%s\n' "${INITIAL_ACTIVE}" | tee -a "${LOG_FILE}"
+    fail "Cannot parse initial secureprofilectl status JSON"
+fi
 [[ "$(json_query "${INITIAL_STATUS}" pending_transaction)" == "null" ]] || fail "A transaction is already pending"
 [[ "$(json_query "${INITIAL_STATUS}" recovery_required)" == "false" ]] || fail "The VM is in recovery-required state"
-INITIAL_ACTIVE="$(json_query "${INITIAL_STATUS}" active_profile)"
 [[ "${INITIAL_ACTIVE}" != "null" ]] || INITIAL_ACTIVE=""
 if [[ -z "${RESTORE_PROFILE}" ]]; then
     RESTORE_PROFILE="${INITIAL_ACTIVE}"

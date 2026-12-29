@@ -3,6 +3,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -22,6 +23,11 @@ def run_command(args, **kwargs):
     return subprocess.run(args, text=True, capture_output=True, **kwargs)
 
 
+def write_executable(path, content):
+    path.write_text(textwrap.dedent(content))
+    path.chmod(0o755)
+
+
 class VmPackagingScriptTest(unittest.TestCase):
     def test_shell_syntax(self):
         for script in (BUILD_DEB, VM_BUILD_TEST, VM_FIREWALLD_TEST, VM_SYSTEMD_TEST):
@@ -38,6 +44,126 @@ class VmPackagingScriptTest(unittest.TestCase):
         self.assertIn("pkg-config dpkg-dev dbus", content)
         self.assertIn("pkgconf-pkg-config rpm-build dbus-daemon", content)
         self.assertRegex(content, r"(?m)^for cmd in .*dbus-daemon; do$")
+
+    def run_fake_install_build(self, active_state, active_rc, autostart_state, autostart_rc):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            script = scripts / "vm-build-test.sh"
+            script.write_text(VM_BUILD_TEST.read_text())
+            script.chmod(0o755)
+            write_executable(scripts / "build-rpm.sh", r'''#!/usr/bin/env bash
+set -euo pipefail
+topdir=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --topdir)
+            topdir="$2"
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+mkdir -p "${topdir}/RPMS/x86_64"
+printf 'fake rpm\n' > "${topdir}/RPMS/x86_64/secure-profiled-1.6.0-alpha5.fc45.x86_64.rpm"
+''')
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            write_executable(fake_bin / "sudo", "#!/usr/bin/env bash\nexec \"$@\"\n")
+            write_executable(fake_bin / "dnf", "#!/usr/bin/env bash\nexit 0\n")
+            write_executable(fake_bin / "cargo", r'''#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    printf '%s\n' 'cargo 1.100.1 (fake)'
+fi
+exit 0
+''')
+            write_executable(fake_bin / "rustc", r'''#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    printf '%s\n' 'rustc 1.100.1 (fake)'
+fi
+exit 0
+''')
+            write_executable(fake_bin / "meson", r'''#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    printf '%s\n' '1.12.1'
+fi
+exit 0
+''')
+            for name in ("ninja", "dbus-daemon"):
+                write_executable(fake_bin / name, "#!/usr/bin/env bash\nexit 0\n")
+            write_executable(fake_bin / "secureprofilectl", r'''#!/usr/bin/env bash
+case " $* " in
+    *" --version "*)
+        printf '%s\n' 'secureprofilectl 1.6.0-alpha5'
+        ;;
+    *" --offline list "*)
+        printf '%s\n' base
+        ;;
+    *" status "*)
+        printf '%s\n' '{"active_profile":null,"pending_transaction":null,"recovery_required":false,"signature_policy":"warn"}'
+        ;;
+esac
+exit 0
+''')
+            write_executable(fake_bin / "systemctl", r'''#!/usr/bin/env bash
+case "${1:-}" in
+    is-active)
+        printf '%s\n' "${FAKE_ACTIVE_STATE}"
+        exit "${FAKE_ACTIVE_RC}"
+        ;;
+    is-enabled)
+        printf '%s\n' "${FAKE_AUTOSTART_STATE}" "${FAKE_AUTOSTART_STATE}"
+        exit "${FAKE_AUTOSTART_RC}"
+        ;;
+esac
+exit 2
+''')
+            os_release = root / "os-release"
+            os_release.write_text('ID="fedora"\nVERSION_ID="45"\n')
+            log_file = root / "build.log"
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(fake_bin) + os.pathsep + env["PATH"],
+                "OS_RELEASE_FILE": str(os_release),
+                "FAKE_ACTIVE_STATE": active_state,
+                "FAKE_ACTIVE_RC": str(active_rc),
+                "FAKE_AUTOSTART_STATE": autostart_state,
+                "FAKE_AUTOSTART_RC": str(autostart_rc),
+            })
+            result = run_command(
+                [
+                    str(script),
+                    "--install-deps",
+                    "--install-package",
+                    "--yes-disposable-vm",
+                    "--work-dir",
+                    str(root),
+                    "--min-free-gb",
+                    "0",
+                    "--log",
+                    str(log_file),
+                ],
+                env=env,
+                timeout=30,
+            )
+            log = log_file.read_text() if log_file.exists() else ""
+            return result, log
+
+    def test_install_build_accepts_disabled_autostart_with_active_daemon(self):
+        result, log = self.run_fake_install_build("active", 0, "disabled", 1)
+        output = result.stdout + result.stderr + log
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("boot autostart is not required for this build test", output)
+        self.assertIn("VM build/test finished successfully", output)
+
+    def test_install_build_still_rejects_inactive_daemon(self):
+        result, log = self.run_fake_install_build("inactive", 1, "disabled", 1)
+        output = result.stdout + result.stderr + log
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertNotIn("VM build/test finished successfully", output)
 
     def test_vm_script_rejects_unsupported_os(self):
         with tempfile.TemporaryDirectory() as temp:

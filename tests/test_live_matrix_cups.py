@@ -43,6 +43,12 @@ def save():
     state_path.write_text(json.dumps(state))
 
 if cmd == "status":
+    if os.environ.get("FAIL_STATUS") == "1":
+        print("simulated status failure", file=sys.stderr)
+        raise SystemExit(1)
+    if os.environ.get("INVALID_STATUS") == "1":
+        print("not-json")
+        raise SystemExit(0)
     print(json.dumps({
         "active_profile": state["active_profile"],
         "pending_transaction": state["pending_transaction"],
@@ -169,6 +175,8 @@ printf '%s\n' "${FAKE_SELINUX_MODE:-Enforcing}"
         extra_args=(),
         selinux_mode="Enforcing",
         fail_start_once="",
+        fail_status=False,
+        invalid_status=False,
     ):
         self.state_file.write_text(json.dumps({
             "active_profile": initial_active,
@@ -192,6 +200,8 @@ printf '%s\n' "${FAKE_SELINUX_MODE:-Enforcing}"
             "CUPS_PRESENT": "1" if cups_present else "0",
             "FAKE_SELINUX_MODE": selinux_mode,
             "FAIL_START_ONCE": fail_start_once,
+            "FAIL_STATUS": "1" if fail_status else "0",
+            "INVALID_STATUS": "1" if invalid_status else "0",
         })
         args = ["bash", str(SCRIPT)]
         if guards:
@@ -305,6 +315,26 @@ printf '%s\n' "${FAKE_SELINUX_MODE:-Enforcing}"
         result = self.run_matrix(initial_active=None, restore=None)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--restore", result.stdout + result.stderr)
+        self.assertFalse(any(call.startswith("ctl apply ") for call in self.calls()))
+        log = (self.root / "matrix.log").read_text()
+        self.assertIn("No active profile is available for restoration", log)
+        self.assertIn('"active_profile": null', log)
+
+    def test_initial_status_failure_is_written_to_log(self):
+        result = self.run_matrix(fail_status=True)
+        self.assertNotEqual(result.returncode, 0)
+        log = (self.root / "matrix.log").read_text()
+        self.assertIn("simulated status failure", log)
+        self.assertIn("Cannot read initial secureprofilectl status", log)
+        self.assertFalse(any(call.startswith("ctl apply ") for call in self.calls()))
+
+    def test_invalid_initial_status_json_is_written_to_log(self):
+        result = self.run_matrix(invalid_status=True)
+        self.assertNotEqual(result.returncode, 0)
+        log = (self.root / "matrix.log").read_text()
+        self.assertIn("not-json", log)
+        self.assertIn("Cannot parse initial secureprofilectl status JSON", log)
+        self.assertNotIn("A transaction is already pending", log)
         self.assertFalse(any(call.startswith("ctl apply ") for call in self.calls()))
 
     def test_selinux_permissive_returns_nonzero_and_restores(self):

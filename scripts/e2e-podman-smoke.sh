@@ -154,6 +154,11 @@ EOF
 echo "==> [6/6] Verifying Polkit fail-closed authorization for unprivileged users..."
 podman exec -i "${CONTAINER_NAME}" bash -euo pipefail << 'EOF'
 useradd -m e2e-unpriv
+CURSOR="$(journalctl -u secure-profiled.service -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+if [[ -z "${CURSOR}" ]]; then
+    echo "ERROR: Cannot capture secure-profiled journal cursor before the Polkit test" >&2
+    exit 1
+fi
 POLKIT_RC=0
 POLKIT_OUT="$(su -s /bin/bash e2e-unpriv -c "busctl call io.github.namar66.SecureProfile1 /io/github/namar66/SecureProfile1 io.github.namar66.SecureProfile1.Manager ApplyProfile st e2e-smoke 15" 2>&1)" || POLKIT_RC=$?
 printf '%s\n' "${POLKIT_OUT}"
@@ -161,13 +166,30 @@ if [[ "${POLKIT_RC}" -eq 0 ]]; then
     echo "ERROR: Unprivileged user was unexpectedly allowed to call ApplyProfile!" >&2
     exit 1
 fi
-if ! grep -Fq 'AccessDenied' <<< "${POLKIT_OUT}" ||
-    ! grep -Fq 'Not authorized by Polkit' <<< "${POLKIT_OUT}" ||
-    ! grep -Fq 'io.github.namar66.SecureProfile1.apply' <<< "${POLKIT_OUT}"; then
-    echo "ERROR: ApplyProfile failed without the expected Polkit AccessDenied for the apply action" >&2
+if ! grep -Eiq 'Access denied|AccessDenied|Not authorized' <<< "${POLKIT_OUT}"; then
+    echo "ERROR: ApplyProfile failed without an access-denied result" >&2
     exit 1
 fi
-echo "    Unprivileged D-Bus ApplyProfile properly denied by Polkit."
+DENIAL_FOUND=0
+for _ in $(seq 1 5); do
+    JOURNAL_RC=0
+    JOURNAL_OUT="$(journalctl -u secure-profiled.service --after-cursor "${CURSOR}" --no-pager 2>&1)" || JOURNAL_RC=$?
+    printf '%s\n' "${JOURNAL_OUT}"
+    if [[ "${JOURNAL_RC}" -ne 0 ]]; then
+        echo "ERROR: Cannot read secure-profiled journal after the ApplyProfile call" >&2
+        exit 1
+    fi
+    if grep -Fq "Polkit denied action 'io.github.namar66.SecureProfile1.apply'" <<< "${JOURNAL_OUT}"; then
+        DENIAL_FOUND=1
+        break
+    fi
+    sleep 1
+done
+if [[ "${DENIAL_FOUND}" -ne 1 ]]; then
+    echo "ERROR: ApplyProfile was denied, but the daemon did not log a new Polkit denial for the apply action" >&2
+    exit 1
+fi
+echo "    Unprivileged D-Bus ApplyProfile was denied and the daemon logged the Polkit apply-action denial."
 EOF
 
 echo "==> SUCCESS: All secure-profiled E2E Podman/systemd checks passed!"
