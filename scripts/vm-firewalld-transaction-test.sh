@@ -570,8 +570,8 @@ log "Copying and linting generated standalone profiles"
 scp "${SSH_BASE_OPTS[@]}" "${LOCAL_DIR}/${TARGET_PROFILE}.toml" "${LOCAL_DIR}/${RESTORE_PROFILE}.toml" "${VM_TARGET}:${REMOTE_PROFILE_DIR}/"
 remote chmod 0644 "$REMOTE_TARGET" "$REMOTE_RESTORE"
 remote restorecon "$REMOTE_TARGET" "$REMOTE_RESTORE"
-remote secureprofilectl lint "$TARGET_PROFILE"
-remote secureprofilectl lint "$RESTORE_PROFILE"
+remote secureprofilectl --offline lint "$TARGET_PROFILE"
+remote secureprofilectl --offline lint "$RESTORE_PROFILE"
 
 log "Scenario 1/4: apply, firewalld reload, explicit rollback"
 apply_profile "$TARGET_PROFILE" 60
