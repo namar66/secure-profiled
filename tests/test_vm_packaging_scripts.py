@@ -250,6 +250,12 @@ class VmPackagingScriptTest(unittest.TestCase):
                 self.assertIn(path, paths)
         self.assertIn("RemoveIPC=yes", main)
         self.assertIn("CAP_SETGID", main)
+        systemd_script = VM_SYSTEMD_TEST.read_text()
+        self.assertIn(
+            'FIXTURE_UNIT="secure-profiled-least-privilege-fixture-${RUN_ID}.service"',
+            systemd_script,
+        )
+        self.assertIn('[[ ! -e "$path" ]] || fail "Refusing to overwrite existing test path', systemd_script)
 
         tmpfiles = (ROOT / "systemd" / "secure-profiled-tmpfiles.conf").read_text()
         for path in (

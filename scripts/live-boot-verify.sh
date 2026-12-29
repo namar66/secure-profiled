@@ -9,22 +9,29 @@ set -euo pipefail
 # and that `pending_reboot` automatically cleared for the new `boot_id`.
 
 LOG_FILE=""
+REQUIRE_SELINUX_ENFORCING=0
 
 usage() {
     cat << 'EOF'
 Usage: ./scripts/live-boot-verify.sh [OPTIONS]
 
 Options:
-  --log <path>   Output log file path (default: ./secure-profiled-boot-verify-<profile>-<ts>.log)
-  -h, --help     Show this help message
+  --log <path>                    Output log file path (default: ./secure-profiled-boot-verify-<profile>-<ts>.log)
+  --require-selinux-enforcing     Require Enforcing mode and no AVC denials since boot
+  -h, --help                      Show this help message
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --log)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "--log requires a non-empty path" >&2; exit 1; }
             LOG_FILE="$2"
             shift 2
+            ;;
+        --require-selinux-enforcing)
+            REQUIRE_SELINUX_ENFORCING=1
+            shift
             ;;
         -h|--help)
             usage
@@ -38,8 +45,37 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+for cmd in secureprofilectl python3; do
+    command -v "${cmd}" >/dev/null 2>&1 || { echo "Required command '${cmd}' is unavailable" >&2; exit 1; }
+done
+
+json_query() {
+    local document="$1" path="$2"
+    printf '%s' "$document" | python3 -c '
+import json
+import sys
+value = json.load(sys.stdin)
+for component in sys.argv[1].split("."):
+    if not isinstance(value, dict):
+        value = None
+        break
+    value = value.get(component)
+if value is None:
+    print("null")
+elif value is True:
+    print("true")
+elif value is False:
+    print("false")
+elif isinstance(value, (dict, list)):
+    print(json.dumps(value, sort_keys=True, separators=(",", ":")))
+else:
+    print(value)
+' "$path"
+}
+
 STATUS_JSON="$(secureprofilectl status)"
-ACTIVE_PROFILE="$(printf '%s\n' "${STATUS_JSON}" | sed -n 's/.*"active_profile":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+ACTIVE_PROFILE="$(json_query "${STATUS_JSON}" active_profile)"
+[[ "${ACTIVE_PROFILE}" != "null" ]] || ACTIVE_PROFILE=""
 PROFILE_LABEL="${ACTIVE_PROFILE:-none}"
 
 if [[ -z "${LOG_FILE}" ]]; then
@@ -80,8 +116,8 @@ log_line ""
 log_line ">>> [status] secureprofilectl status"
 printf '%s\n' "${STATUS_JSON}" | tee -a "${LOG_FILE}"
 
-PENDING_REBOOT="$(printf '%s\n' "${STATUS_JSON}" | grep -Eo '"pending_reboot":[[:space:]]*(true|false)' | awk '{print $2}')"
-RECOVERY_REQ="$(printf '%s\n' "${STATUS_JSON}" | grep -Eo '"recovery_required":[[:space:]]*(true|false)' | awk '{print $2}')"
+PENDING_REBOOT="$(json_query "${STATUS_JSON}" pending_reboot)"
+RECOVERY_REQ="$(json_query "${STATUS_JSON}" recovery_required)"
 
 if [[ "${PENDING_REBOOT}" == "false" && "${RECOVERY_REQ}" == "false" ]]; then
     PASS_CHECKS=$((PASS_CHECKS + 1))
@@ -97,11 +133,15 @@ else
 fi
 
 # 3. Daemon & systemd-sysctl boot service state
-run_logged "systemd units" systemctl is-active secure-profiled.service systemd-sysctl.service || true
+if run_logged "systemd units" systemctl is-active secure-profiled.service systemd-sysctl.service; then
+    PASS_CHECKS=$((PASS_CHECKS + 1))
+else
+    FAIL_CHECKS=$((FAIL_CHECKS + 1))
+fi
 
 # 4. Audit & diff against confirmed active profile (read-only)
 if [[ -n "${ACTIVE_PROFILE}" ]]; then
-    if run_logged "lint ${ACTIVE_PROFILE}" secureprofilectl lint "${ACTIVE_PROFILE}"; then
+    if run_logged "lint ${ACTIVE_PROFILE}" secureprofilectl --offline lint "${ACTIVE_PROFILE}"; then
         PASS_CHECKS=$((PASS_CHECKS + 1))
     else
         FAIL_CHECKS=$((FAIL_CHECKS + 1))
@@ -120,7 +160,8 @@ if [[ -n "${ACTIVE_PROFILE}" ]]; then
     fi
 else
     log_line ""
-    log_line "WARNING: No active profile is currently confirmed; skipping lint/diff/audit."
+    log_line "ERROR: No active profile is currently confirmed; lint/diff/audit cannot pass."
+    FAIL_CHECKS=$((FAIL_CHECKS + 1))
 fi
 
 # 5. Live posture evaluation
@@ -133,6 +174,42 @@ if [[ "${POSTURE_RC}" -eq 0 ]]; then
     PASS_CHECKS=$((PASS_CHECKS + 1))
 else
     FAIL_CHECKS=$((FAIL_CHECKS + 1))
+fi
+
+if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 ]]; then
+    if ! command -v getenforce >/dev/null 2>&1; then
+        log_line "ERROR: getenforce is required for --require-selinux-enforcing"
+        FAIL_CHECKS=$((FAIL_CHECKS + 1))
+    else
+        SELINUX_RC=0
+        SELINUX_MODE="$(getenforce 2>&1)" || SELINUX_RC=$?
+        log_line "SELinux mode: ${SELINUX_MODE}"
+        if [[ "${SELINUX_RC}" -eq 0 && "${SELINUX_MODE}" == "Enforcing" ]]; then
+            PASS_CHECKS=$((PASS_CHECKS + 1))
+        else
+            log_line "ERROR: SELinux is not Enforcing"
+            FAIL_CHECKS=$((FAIL_CHECKS + 1))
+        fi
+    fi
+
+    if ! command -v ausearch >/dev/null 2>&1; then
+        log_line "ERROR: ausearch is required for --require-selinux-enforcing"
+        FAIL_CHECKS=$((FAIL_CHECKS + 1))
+    else
+        AVC_RC=0
+        AVC_OUT="$(ausearch -m AVC,USER_AVC -ts boot 2>&1)" || AVC_RC=$?
+        printf '%s\n' "${AVC_OUT}" | tee -a "${LOG_FILE}"
+        if printf '%s\n' "${AVC_OUT}" | grep -Eq 'type=(AVC|USER_AVC)|avc:.*denied'; then
+            log_line "ERROR: SELinux AVC denial found since boot"
+            FAIL_CHECKS=$((FAIL_CHECKS + 1))
+        elif [[ ("${AVC_RC}" -ne 0 && "${AVC_OUT}" != *"<no matches>"*) ||
+                (-n "${AVC_OUT}" && "${AVC_OUT}" != *"<no matches>"*) ]]; then
+            log_line "ERROR: ausearch did not return a usable empty result"
+            FAIL_CHECKS=$((FAIL_CHECKS + 1))
+        else
+            PASS_CHECKS=$((PASS_CHECKS + 1))
+        fi
+    fi
 fi
 
 # 6. Kernel dmesg / journalctl -k diagnostics (errors, warnings, SELinux AVC, lockdown)
