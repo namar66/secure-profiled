@@ -11,10 +11,10 @@ YES_DISPOSABLE_VM=0
 BASELINE_READY=0
 SUCCESS=0
 TX=""
-RUN_ID="$$"
+RUN_ID="$(date +%s%N)-$$-${RANDOM}"
 TEST_PROFILE="systemd-least-privilege-test-${RUN_ID}"
 RESTORE_PROFILE="systemd-least-privilege-restore-${RUN_ID}"
-FIXTURE_UNIT="secure-profiled-least-privilege-fixture.service"
+FIXTURE_UNIT="secure-profiled-least-privilege-fixture-${RUN_ID}.service"
 PROFILE_PATH="/etc/secure-profiled/profiles/${TEST_PROFILE}.toml"
 RESTORE_PATH="/etc/secure-profiled/profiles/${RESTORE_PROFILE}.toml"
 FIXTURE_PATH="/etc/systemd/system/${FIXTURE_UNIT}"
@@ -214,6 +214,9 @@ fi
 [[ -n "$facts_probe" ]] || fail "Facts export must be enabled for the audit-service test"
 printf '%s' "$facts_probe" | python3 -m json.tool >/dev/null || fail "Facts export returned invalid JSON"
 
+for path in "$PROFILE_PATH" "$RESTORE_PATH" "$FIXTURE_PATH"; do
+    [[ ! -e "$path" ]] || fail "Refusing to overwrite existing test path '$path'"
+done
 mkdir -p /etc/secure-profiled/profiles
 cat > "$FIXTURE_PATH" << EOF
 [Unit]

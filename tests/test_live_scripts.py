@@ -1,0 +1,557 @@
+import json
+import os
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def write_executable(path, content):
+    path.write_text(textwrap.dedent(content))
+    path.chmod(0o755)
+
+
+def output(result):
+    return result.stdout + result.stderr
+
+
+class LiveBootVerifyTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env bash
+printf 'ctl %s\n' "$*" >> "${CALL_LOG}"
+case " $* " in
+    *" status "*)
+        if [[ "${FAKE_ACTIVE_PROFILE}" == "null" ]]; then
+            active=null
+        else
+            active="\"${FAKE_ACTIVE_PROFILE}\""
+        fi
+        printf '{"active_profile":%s,"pending_reboot":false,"recovery_required":false}\n' "${active}"
+        ;;
+    *" posture "*)
+        printf '%s\n' 'Score: 100'
+        ;;
+esac
+exit 0
+''')
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env bash
+printf 'sys %s\n' "$*" >> "${CALL_LOG}"
+printf '%s\n' "${FAKE_UNIT_STATE}"
+[[ "${FAKE_UNIT_STATE}" == "active" ]]
+''')
+        write_executable(self.bin / "getenforce", r'''#!/usr/bin/env bash
+printf 'getenforce\n' >> "${CALL_LOG}"
+printf '%s\n' "${FAKE_BOOT_SELINUX}"
+''')
+        write_executable(self.bin / "ausearch", r'''#!/usr/bin/env bash
+printf 'ausearch %s\n' "$*" >> "${CALL_LOG}"
+printf '%s\n' "${FAKE_AVC_OUTPUT}"
+exit "${FAKE_AVC_RC}"
+''')
+        write_executable(self.bin / "dmesg", "#!/usr/bin/env bash\nexit 1\n")
+        write_executable(self.bin / "journalctl", "#!/usr/bin/env bash\nexit 0\n")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_verify(self, active="base", unit_state="active", extra_args=(), selinux="Enforcing", avc="<no matches>", avc_rc=0):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_ACTIVE_PROFILE": active,
+            "FAKE_UNIT_STATE": unit_state,
+            "FAKE_BOOT_SELINUX": selinux,
+            "FAKE_AVC_OUTPUT": avc,
+            "FAKE_AVC_RC": str(avc_rc),
+        })
+        return subprocess.run(
+            ["bash", str(ROOT / "scripts" / "live-boot-verify.sh"), "--log", str(self.root / "boot.log"), *extra_args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_success_uses_offline_lint(self):
+        result = self.run_verify()
+        self.assertEqual(result.returncode, 0, output(result))
+        calls = self.call_log.read_text()
+        self.assertIn("ctl --offline lint base", calls)
+        self.assertNotIn("ctl lint base", calls)
+
+    def test_inactive_units_return_nonzero(self):
+        result = self.run_verify(unit_state="inactive")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed: 1", output(result))
+
+    def test_missing_active_profile_returns_nonzero(self):
+        result = self.run_verify(active="null")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No active profile", output(result))
+
+    def test_selinux_enforcing_without_avc_passes(self):
+        result = self.run_verify(extra_args=("--require-selinux-enforcing",))
+        self.assertEqual(result.returncode, 0, output(result))
+        calls = self.call_log.read_text()
+        self.assertIn("getenforce", calls)
+        self.assertIn("ausearch -m AVC,USER_AVC -ts boot", calls)
+
+    def test_selinux_permissive_returns_nonzero(self):
+        result = self.run_verify(extra_args=("--require-selinux-enforcing",), selinux="Permissive")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SELinux is not Enforcing", output(result))
+
+    def test_avc_denial_returns_nonzero(self):
+        result = self.run_verify(
+            extra_args=("--require-selinux-enforcing",),
+            avc="type=AVC msg=audit(1): avc: denied { read } for pid=1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AVC denial found", output(result))
+
+    def test_ausearch_error_does_not_pass_as_empty_result(self):
+        result = self.run_verify(
+            extra_args=("--require-selinux-enforcing",),
+            avc="permission denied",
+            avc_rc=1,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("usable empty result", output(result))
+
+
+class PodmanSmokeTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        write_executable(self.bin / "useradd", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "su", r'''#!/usr/bin/env bash
+printf 'su %s\n' "$*" >> "${CALL_LOG}"
+printf '%s\n' "${FAKE_POLKIT_OUTPUT}"
+exit "${FAKE_POLKIT_RC}"
+''')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def polkit_block(self):
+        content = (ROOT / "scripts" / "e2e-podman-smoke.sh").read_text()
+        marker = 'echo "==> [6/6]'
+        start = content.index(marker)
+        heredoc = content.index("<< 'EOF'\n", start) + len("<< 'EOF'\n")
+        end = content.index("\nEOF", heredoc)
+        return content[heredoc:end]
+
+    def run_polkit_block(self, rc, stdout):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_POLKIT_RC": str(rc),
+            "FAKE_POLKIT_OUTPUT": stdout,
+        })
+        return subprocess.run(
+            ["bash", "-euo", "pipefail"],
+            input=self.polkit_block(),
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_expected_apply_access_denied_passes(self):
+        result = self.run_polkit_block(
+            1,
+            "AccessDenied: Not authorized by Polkit for action 'io.github.namar66.SecureProfile1.apply'",
+        )
+        self.assertEqual(result.returncode, 0, output(result))
+        calls = self.call_log.read_text()
+        self.assertIn("ApplyProfile st e2e-smoke 15", calls)
+        self.assertNotIn("secureprofilectl apply", calls)
+
+    def test_unrelated_failure_does_not_pass_as_polkit_denial(self):
+        result = self.run_polkit_block(1, "Failed to connect to bus: No such file or directory")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("without the expected Polkit AccessDenied", output(result))
+
+    def test_unexpected_apply_success_fails(self):
+        result = self.run_polkit_block(0, "apply unexpectedly allowed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpectedly allowed", output(result))
+
+    def test_read_denial_does_not_prove_apply_denial(self):
+        result = self.run_polkit_block(
+            1,
+            "AccessDenied: Not authorized by Polkit for action 'io.github.namar66.SecureProfile1.read'",
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_readiness_timeout_returns_nonzero_before_build(self):
+        write_executable(self.bin / "podman", r'''#!/usr/bin/env bash
+printf 'podman %s\n' "$*" >> "${CALL_LOG}"
+if [[ " $* " == *" busctl list "* ]]; then
+    exit 1
+fi
+if [[ "${1:-}" == "build" ]]; then
+    cat >/dev/null
+fi
+exit 0
+''')
+        write_executable(self.bin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+        })
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "e2e-podman-smoke.sh")],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not become ready after 30 attempts", output(result))
+        calls = self.call_log.read_text().splitlines()
+        self.assertEqual(sum("busctl list" in call for call in calls), 30)
+        self.assertFalse(any("podman exec -i" in call for call in calls))
+
+    def test_image_and_service_failures_are_not_ignored(self):
+        content = (ROOT / "scripts" / "e2e-podman-smoke.sh").read_text()
+        self.assertIn("registry.fedoraproject.org/fedora:45", content)
+        self.assertNotIn("fedora:latest", content)
+        self.assertIn("systemctl reload dbus\nsystemctl restart polkit", content)
+        self.assertNotIn("systemctl restart polkit || true", content)
+        self.assertIn("secureprofilectl --offline lint e2e-smoke", content)
+
+
+class ResolvedRollbackScriptTest(unittest.TestCase):
+    def cleanup_functions(self):
+        content = (ROOT / "scripts" / "e2e-resolved-rollback.sh").read_text()
+        json_start = content.index("json_query() {")
+        json_end = content.index("\n}\n\nwhile", json_start) + 2
+        cleanup_start = content.index("cleanup() {")
+        cleanup_end = content.index('\n}\n\necho "==> [1/5]', cleanup_start) + 2
+        return content[json_start:json_end] + "\n" + content[cleanup_start:cleanup_end]
+
+    def run_cleanup(self, pending, active, invalid_json=False):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            call_log = root / "calls.log"
+            state_file = root / "state.json"
+            state_file.write_text(json.dumps({"pending": pending, "active": active, "target": None}))
+            write_executable(bin_dir / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["CALL_LOG"]).open("a") as stream:
+    stream.write("ctl " + " ".join(args) + "\n")
+state_path = Path(os.environ["STATE_FILE"])
+state = json.loads(state_path.read_text())
+cmd = args[0] if args else ""
+if cmd == "status":
+    if os.environ.get("FAKE_INVALID_JSON") == "1":
+        print("not-json")
+    else:
+        print(json.dumps({"pending_transaction": state["pending"], "active_profile": state["active"]}))
+elif cmd == "rollback":
+    state["pending"] = None
+    state["target"] = None
+    state_path.write_text(json.dumps(state))
+elif cmd == "apply":
+    state["pending"] = {"transaction_id": "tx-restore"}
+    state["target"] = args[1]
+    state_path.write_text(json.dumps(state))
+elif cmd == "confirm":
+    state["active"] = state["target"]
+    state["pending"] = None
+    state["target"] = None
+    state_path.write_text(json.dumps(state))
+''')
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                "CALL_LOG": str(call_log),
+                "STATE_FILE": str(state_file),
+                "FAKE_INVALID_JSON": "1" if invalid_json else "0",
+            })
+            harness = self.cleanup_functions() + r'''
+INITIAL_ACTIVE="base"
+APPLY_ATTEMPTED=1
+SUCCESS=0
+KEEP_PROFILE=0
+PROFILE_CREATED=0
+PROFILE_PATH="/nonexistent"
+set +e
+false
+cleanup
+'''
+            result = subprocess.run(
+                ["bash", "-u"],
+                input=harness,
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            calls = call_log.read_text() if call_log.exists() else ""
+            state = json.loads(state_file.read_text())
+            return result, calls, state
+
+    def test_cleanup_rolls_back_pending_transaction(self):
+        result, calls, state = self.run_cleanup({"transaction_id": "tx-1"}, "base")
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("ctl rollback --transaction tx-1", calls)
+        self.assertNotIn("ctl apply", calls)
+        self.assertIsNone(state["pending"])
+
+    def test_cleanup_restores_changed_active_profile(self):
+        result, calls, state = self.run_cleanup(None, "other")
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("ctl apply base --timeout 20", calls)
+        self.assertIn("ctl confirm", calls)
+        self.assertEqual(state["active"], "base")
+        self.assertIsNone(state["pending"])
+
+    def test_cleanup_rejects_invalid_status_json(self):
+        result, calls, state = self.run_cleanup({"transaction_id": "tx-1"}, "base", invalid_json=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot parse", output(result))
+        self.assertNotIn("ctl rollback", calls)
+        self.assertNotIn("ctl apply", calls)
+
+    def test_disposable_guard_runs_before_any_live_command(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            call_log = root / "calls.log"
+            for name in ("secureprofilectl", "systemctl", "resolvectl"):
+                write_executable(bin_dir / name, r'''#!/usr/bin/env bash
+printf '%s\n' "$0 $*" >> "${CALL_LOG}"
+exit 99
+''')
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                "CALL_LOG": str(call_log),
+            })
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts" / "e2e-resolved-rollback.sh")],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--yes-disposable-vm", output(result))
+            self.assertFalse(call_log.exists())
+
+    def test_unique_profile_noclobber_offline_lint_and_baseline_are_present(self):
+        content = (ROOT / "scripts" / "e2e-resolved-rollback.sh").read_text()
+        for expected in (
+            'RUN_ID="$(date +%s%N)-$$-${RANDOM}"',
+            'PROFILE_NAME="e2e-resolved-rollback-${RUN_ID}"',
+            "set -o noclobber",
+            "PROFILE_CREATED=1",
+            "secureprofilectl --offline lint",
+            'PREV_RESOLVED_STATUS="$(resolvectl status)"',
+            'POST_RESOLVED_STATUS="$(resolvectl status)"',
+            "secureprofilectl rollback --transaction",
+            'secureprofilectl apply "${INITIAL_ACTIVE}" --timeout 20',
+            "trap cleanup EXIT",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, content)
+        self.assertNotIn('PROFILE_NAME="e2e-resolved-rollback-tmp"', content)
+        self.assertNotIn("secureprofilectl lint", content)
+
+
+class LiveSystemDiffTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        self.state_file = self.root / "state.json"
+        self.state_file.write_text(json.dumps({"pending": None, "target": None}))
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["CALL_LOG"]).open("a") as stream:
+    stream.write("ctl " + " ".join(args) + "\n")
+state_path = Path(os.environ["STATE_FILE"])
+state = json.loads(state_path.read_text())
+if args and args[0] == "--offline":
+    args = args[1:]
+cmd = args[0] if args else ""
+if cmd == "status":
+    print(json.dumps({
+        "active_profile": "base",
+        "pending_transaction": state["pending"],
+        "recovery_required": False,
+    }))
+elif cmd == "apply":
+    state["pending"] = {"transaction_id": "tx-1"}
+    state["target"] = args[1]
+    state_path.write_text(json.dumps(state))
+elif cmd == "confirm":
+    rc = int(os.environ.get("FAKE_CONFIRM_RC", "0"))
+    if rc == 0:
+        state["pending"] = None
+        state["target"] = None
+        state_path.write_text(json.dumps(state))
+    raise SystemExit(rc)
+elif cmd == "rollback":
+    state["pending"] = None
+    state["target"] = None
+    state_path.write_text(json.dumps(state))
+elif cmd == "posture":
+    print("Score: 100")
+''')
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env bash
+printf 'sys %s\n' "$*" >> "${CALL_LOG}"
+case "${1:-}" in
+    is-system-running)
+        printf '%s\n' running
+        ;;
+    is-active)
+        exit 1
+        ;;
+esac
+exit 0
+''')
+        write_executable(self.bin / "sysctl", "#!/usr/bin/env bash\nprintf '%s\\n' 'kernel.kptr_restrict = 1'\n")
+        write_executable(self.bin / "find", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "ip", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "ss", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "journalctl", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "dmesg", "#!/usr/bin/env bash\nexit 1\n")
+        write_executable(self.bin / "resolvectl", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "getenforce", "#!/usr/bin/env bash\nprintf '%s\\n' Enforcing\n")
+        write_executable(self.bin / "sestatus", "#!/usr/bin/env bash\nprintf '%s\\n' 'SELinux status: enabled'\n")
+        write_executable(self.bin / "ausearch", "#!/usr/bin/env bash\nprintf '%s\\n' '<no matches>'\n")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_diff(self, args, confirm_rc=0):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "STATE_FILE": str(self.state_file),
+            "FAKE_CONFIRM_RC": str(confirm_rc),
+        })
+        return subprocess.run(
+            ["bash", str(ROOT / "scripts" / "live-system-diff.sh"), *args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_capture_and_apply_requires_disposable_guard(self):
+        out = self.root / "guarded"
+        result = self.run_diff(["capture-and-apply", "--profile", "base", "--dir", str(out)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--yes-disposable-vm", output(result))
+        self.assertFalse(out.exists())
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_existing_output_directory_is_not_overwritten(self):
+        out = self.root / "existing"
+        out.mkdir()
+        sentinel = out / "sentinel"
+        sentinel.write_text("preserve")
+        result = self.run_diff([
+            "capture-and-apply",
+            "--profile",
+            "base",
+            "--dir",
+            str(out),
+            "--yes-disposable-vm",
+        ])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to overwrite", output(result))
+        self.assertEqual(sentinel.read_text(), "preserve")
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_confirm_failure_rolls_back_pending_transaction(self):
+        out = self.root / "rollback"
+        result = self.run_diff([
+            "capture-and-apply",
+            "--profile",
+            "base",
+            "--dir",
+            str(out),
+            "--yes-disposable-vm",
+            "--acknowledge-one-way",
+        ], confirm_rc=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        calls = self.call_log.read_text()
+        self.assertIn("ctl apply base --timeout 60 --acknowledge-one-way", calls)
+        self.assertIn("ctl confirm", calls)
+        self.assertIn("ctl rollback", calls)
+        self.assertIsNone(json.loads(self.state_file.read_text())["pending"])
+
+    def test_snapshot_contains_selinux_and_refuses_overwrite(self):
+        out = self.root / "snapshots"
+        args = ["snapshot", "--dir", str(out), "--label", "baseline"]
+        result = self.run_diff(args)
+        self.assertEqual(result.returncode, 0, output(result))
+        selinux = out / "baseline" / "selinux.txt"
+        original = selinux.read_bytes()
+        self.assertIn(b"Enforcing", original)
+        self.assertIn(b"SELinux status: enabled", original)
+        self.assertIn(b"<no matches>", original)
+        result = self.run_diff(args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to overwrite", output(result))
+        self.assertEqual(selinux.read_bytes(), original)
+
+    def test_selinux_is_included_in_diff_reports(self):
+        content = (ROOT / "scripts" / "live-system-diff.sh").read_text()
+        self.assertIn("sysctl.txt selinux.txt journal-errors.txt", content)
+        self.assertIn("trap cleanup_capture_apply EXIT", content)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

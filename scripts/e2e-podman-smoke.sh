@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # End-to-end smoke test for secure-profiled inside a rootless Podman container running systemd.
-# Base OCI images (e.g. fedora:latest) omit systemd (/sbin/init), so this script builds a cached
+# Base OCI images (e.g. fedora:45) omit systemd (/sbin/init), so this script builds a cached
 # test image (`localhost/secure-profiled-e2e-<sanitized-base>:latest`) with systemd + Rust/Meson
 # toolchain first, then boots `/usr/sbin/init` and verifies:
 #   1. System D-Bus daemon startup (`io.github.namar66.SecureProfile1`), `doctor`, `diff`, `posture`
@@ -13,7 +13,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-BASE_IMAGE="${E2E_IMAGE:-registry.fedoraproject.org/fedora:latest}"
+BASE_IMAGE="${E2E_IMAGE:-registry.fedoraproject.org/fedora:45}"
 SANITIZED_BASE="$(printf '%s' "${BASE_IMAGE}" | tr '/:@' '---')"
 E2E_TAG="localhost/secure-profiled-e2e-${SANITIZED_BASE}:latest"
 CONTAINER_NAME="secure-profiled-e2e-$$"
@@ -47,12 +47,18 @@ podman run -d --name "${CONTAINER_NAME}" \
     -v "${REPO_DIR}:/src:ro,Z" \
     "${E2E_TAG}" >/dev/null
 
+READY=0
 for _ in $(seq 1 30); do
     if podman exec "${CONTAINER_NAME}" busctl list >/dev/null 2>&1; then
+        READY=1
         break
     fi
     sleep 1
 done
+if [[ "${READY}" -ne 1 ]]; then
+    echo "ERROR: systemd D-Bus did not become ready after 30 attempts" >&2
+    exit 1
+fi
 
 echo "==> [3/6] Compiling and installing secure-profiled via Meson inside container..."
 podman exec -i "${CONTAINER_NAME}" bash -euo pipefail << 'EOF'
@@ -62,8 +68,8 @@ meson setup /tmp/meson-build --prefix=/usr
 meson compile -C /tmp/meson-build
 meson install -C /tmp/meson-build
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/secure-profiled.conf
-systemctl reload dbus || true
-systemctl restart polkit || true
+systemctl reload dbus
+systemctl restart polkit
 systemctl enable --now secure-profiled.service
 EOF
 
@@ -115,7 +121,7 @@ PrivateTmp = true
 NoNewPrivileges = true
 PROF
 
-secureprofilectl lint e2e-smoke
+secureprofilectl --offline lint e2e-smoke
 secureprofilectl diff e2e-smoke
 
 # Phase A: Apply with 6s timeout and do NOT confirm -> verify transient timer triggers rollback
@@ -148,11 +154,20 @@ EOF
 echo "==> [6/6] Verifying Polkit fail-closed authorization for unprivileged users..."
 podman exec -i "${CONTAINER_NAME}" bash -euo pipefail << 'EOF'
 useradd -m e2e-unpriv
-if su -s /bin/bash e2e-unpriv -c "secureprofilectl apply e2e-smoke --timeout 15" >/dev/null 2>&1; then
-    echo "ERROR: Unprivileged user was unexpectedly allowed to apply a profile!" >&2
+POLKIT_RC=0
+POLKIT_OUT="$(su -s /bin/bash e2e-unpriv -c "busctl call io.github.namar66.SecureProfile1 /io/github/namar66/SecureProfile1 io.github.namar66.SecureProfile1.Manager ApplyProfile st e2e-smoke 15" 2>&1)" || POLKIT_RC=$?
+printf '%s\n' "${POLKIT_OUT}"
+if [[ "${POLKIT_RC}" -eq 0 ]]; then
+    echo "ERROR: Unprivileged user was unexpectedly allowed to call ApplyProfile!" >&2
     exit 1
 fi
-echo "    Unprivileged D-Bus apply properly denied by Polkit."
+if ! grep -Fq 'AccessDenied' <<< "${POLKIT_OUT}" ||
+    ! grep -Fq 'Not authorized by Polkit' <<< "${POLKIT_OUT}" ||
+    ! grep -Fq 'io.github.namar66.SecureProfile1.apply' <<< "${POLKIT_OUT}"; then
+    echo "ERROR: ApplyProfile failed without the expected Polkit AccessDenied for the apply action" >&2
+    exit 1
+fi
+echo "    Unprivileged D-Bus ApplyProfile properly denied by Polkit."
 EOF
 
 echo "==> SUCCESS: All secure-profiled E2E Podman/systemd checks passed!"

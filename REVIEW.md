@@ -67,5 +67,5 @@ For packaging, scripts, or frontend changes:
 
 For changes affecting live systemd/network/rollback behavior:
 - `./scripts/e2e-podman-smoke.sh`
-- `sudo ./scripts/e2e-resolved-rollback.sh`
-- `sudo ./scripts/live-profile-matrix-test.sh` (on a disposable VM)
+- `sudo ./scripts/e2e-resolved-rollback.sh --yes-disposable-vm`
+- `sudo ./scripts/live-profile-matrix-test.sh --yes-disposable-vm --acknowledge-one-way` (on a disposable VM with a fresh snapshot)
