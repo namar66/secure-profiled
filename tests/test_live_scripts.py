@@ -1480,5 +1480,488 @@ exit 0
         self.assertIn("trap cleanup_capture_apply EXIT", content)
 
 
+class RebootPendingScriptTest(unittest.TestCase):
+    TX = "33333333-3333-3333-3333-333333333333"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        self.etc = self.root / "etc"
+        self.state_dir = self.root / "state"
+        self.run_root = self.root / "run"
+        self.profile_dir = self.etc / "secure-profiled" / "profiles"
+        self.profile_dir.mkdir(parents=True)
+        self.state_dir.mkdir()
+        self.run_root.mkdir()
+        (self.state_dir / "snapshots").mkdir()
+        (self.run_root / "systemd" / "transient").mkdir(parents=True)
+        (self.run_root / "systemd" / "system").mkdir(parents=True)
+        self.managed_sysctl = self.etc / "sysctl.d" / "80-secure-profiled-managed.conf"
+        self.managed_sysctl.parent.mkdir(parents=True)
+        self.managed_sysctl.write_text("# Managed by secure-profiled (profile: base)\nkernel.kptr_restrict = 1\n")
+        self.managed_resolved = self.etc / "systemd" / "resolved.conf.d" / "80-secure-profiled-managed.conf"
+        self.managed_resolved.parent.mkdir(parents=True)
+        self.managed_resolved.write_text("# Managed by secure-profiled (profile: base)\n[Resolve]\nLLMNR=no\n")
+        self.boot_id = self.root / "boot-id"
+        self.boot_id.write_text("boot-reboot-1\n")
+        self.uptime = self.root / "uptime"
+        self.uptime.write_text("1.0 1.0\n")
+        self.kptr = self.root / "kptr-restrict"
+        self.kptr.write_text("1\n")
+        self.state_file = self.state_dir / "state.json"
+        self.state_file.write_text(json.dumps({
+            "active_profile": "base",
+            "profile_sha256": "base-sha",
+            "pending_transaction": None,
+            "recovery_required": False,
+            "recovery_reason": None,
+            "pending_reboot": False,
+            "pending_reboot_reasons": [],
+            "last_transaction": None,
+            "signature_policy": "warn",
+            "watchdog_active": None,
+            "history": [],
+        }))
+        (self.state_dir / "firewalld-owned.json").write_text(json.dumps({
+            "managed_zone": "public",
+            "owned_runtime_services": [],
+            "owned_permanent_services": [],
+            "managed_services": ["ssh"],
+        }))
+        self.sys_class_net = self.root / "sys-class-net"
+        self.proc_conf = self.root / "proc-conf"
+        for scope, log_martians, secure_redirects in (
+            ("all", "1", "0"),
+            ("default", "1", "0"),
+            ("lo", "0", "1"),
+            ("enp2s0", "1", "0"),
+        ):
+            if scope not in {"all", "default"}:
+                (self.sys_class_net / scope).mkdir(parents=True)
+            scope_conf = self.proc_conf / scope
+            scope_conf.mkdir(parents=True)
+            (scope_conf / "log_martians").write_text(log_martians + "\n")
+            (scope_conf / "secure_redirects").write_text(secure_redirects + "\n")
+        write_executable(self.bin / "id", "#!/usr/bin/env bash\nprintf '0\\n'\n")
+        write_executable(self.bin / "sync", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "getenforce", "#!/usr/bin/env bash\nprintf 'Enforcing\\n'\n")
+        write_executable(self.bin / "ausearch", "#!/usr/bin/env bash\nprintf '<no matches>\\n'\n")
+        write_executable(self.bin / "journalctl", "#!/usr/bin/env bash\nprintf 'startup completed\\n'\n")
+        (self.bin / "fake_common.py").write_text(textwrap.dedent(r'''
+            import json
+            import os
+            from pathlib import Path
+
+            ETC_ROOT = Path(os.environ["FAKE_ETC_ROOT"])
+            STATE_DIR = Path(os.environ["FAKE_STATE_DIR"])
+            RUN_ROOT = Path(os.environ["FAKE_RUN_ROOT"])
+            BOOT_ID = Path(os.environ["FAKE_BOOT_ID"])
+            UPTIME = Path(os.environ["FAKE_UPTIME"])
+            KPTR = Path(os.environ["FAKE_KPTR"])
+            TX = os.environ["FAKE_TX"]
+            STATE_FILE = STATE_DIR / "state.json"
+
+
+            def load():
+                return json.loads(STATE_FILE.read_text())
+
+
+            def save(state):
+                STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+            def log(kind, args):
+                with Path(os.environ["CALL_LOG"]).open("a") as stream:
+                    stream.write(kind + " " + " ".join(args) + "\n")
+
+
+            def status(state):
+                keys = (
+                    "active_profile",
+                    "profile_sha256",
+                    "pending_transaction",
+                    "recovery_required",
+                    "recovery_reason",
+                    "pending_reboot",
+                    "pending_reboot_reasons",
+                    "last_transaction",
+                    "signature_policy",
+                )
+                return {key: state.get(key) for key in keys}
+
+
+            def watchdog_units():
+                for suffix in ("", "-confirm"):
+                    for kind in ("timer", "service"):
+                        yield suffix, kind, f"secure-profile-rollback-{TX}{suffix}.{kind}"
+
+
+            def remove_watchdogs():
+                for _, _, unit in watchdog_units():
+                    for sub in ("systemd/system", "systemd/transient"):
+                        (RUN_ROOT / sub / unit).unlink(missing_ok=True)
+
+
+            def watchdog_is_active(unit, state):
+                if not unit.endswith(".timer"):
+                    return False
+                suffix = "-confirm" if unit.endswith("-confirm.timer") else ""
+                return unit.startswith(f"secure-profile-rollback-{TX}") and state.get("watchdog_active") == suffix
+
+
+            def simulate_reboot():
+                state = load()
+                if os.environ.get("FAKE_SKIP_BOOT_ID_CHANGE") != "1":
+                    BOOT_ID.write_text("boot-reboot-2\n")
+                UPTIME.write_text("0.0 0.0\n")
+                for path in RUN_ROOT.rglob("*"):
+                    if path.is_file():
+                        path.unlink()
+                state["watchdog_active"] = None
+                mode = os.environ.get("FAKE_STARTUP_MODE", "rollback")
+                pending = state.get("pending_transaction")
+                if mode == "rollback" and isinstance(pending, dict):
+                    KPTR.write_text("1\n")
+                    state["pending_transaction"] = None
+                    state["recovery_required"] = False
+                    state["recovery_reason"] = None
+                    state["last_transaction"] = {
+                        "transaction_id": TX,
+                        "target_profile": pending["target_profile"],
+                        "outcome": "rolled_back",
+                        "reason": "Rolled back via daemon-startup (user: root)",
+                    }
+                    state["history"].append({
+                        "transaction_id": TX,
+                        "action": "rollback",
+                        "outcome": "success",
+                        "source": "daemon-startup",
+                    })
+                elif mode == "confirm" and isinstance(pending, dict):
+                    state["active_profile"] = pending["target_profile"]
+                    state["profile_sha256"] = "temporary-sha"
+                    state["pending_transaction"] = None
+                    state["last_transaction"] = {
+                        "transaction_id": TX,
+                        "target_profile": pending["target_profile"],
+                        "outcome": "confirmed",
+                        "reason": None,
+                    }
+                    state["history"].append({
+                        "transaction_id": TX,
+                        "action": "confirm",
+                        "outcome": "success",
+                        "source": "daemon-startup",
+                    })
+                if os.environ.get("FAKE_SURVIVING_WATCHDOG") == "1":
+                    for _, _, unit in watchdog_units():
+                        (RUN_ROOT / "systemd" / "transient" / unit).write_text("[Unit]\n")
+                    state["watchdog_active"] = "-confirm"
+                save(state)
+        '''))
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import shutil
+import sys
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("ctl", args)
+state = c.load()
+if args[:2] in (["--offline", "lint"], ["--offline", "verify"]):
+    raise SystemExit(int(os.environ.get("FAKE_OFFLINE_RC", "0")))
+cmd = args[0] if args else ""
+if cmd == "status":
+    print(json.dumps(c.status(state)))
+elif cmd == "history":
+    print(json.dumps(state.get("history", [])))
+elif cmd == "apply":
+    apply_rc = int(os.environ.get("FAKE_APPLY_RC", "0"))
+    if apply_rc:
+        raise SystemExit(apply_rc)
+    profile = args[1]
+    snapshot = c.STATE_DIR / "snapshots" / c.TX
+    snapshot.mkdir(parents=True)
+    shutil.copyfile(c.ETC_ROOT / "secure-profiled" / "profiles" / f"{profile}.toml", snapshot / "resolved-profile.toml")
+    (snapshot / "sysctl-live.json").write_text('{"kernel.kptr_restrict": "1"}\n')
+    (snapshot / "sysctl-interfaces-live.json").write_text('[]\n')
+    (snapshot / "units-manifest.json").write_text('{"previous_units": [], "new_units": []}\n')
+    (snapshot / "resolved-snapshot.flag").write_text("1\n")
+    (snapshot / "firewalld.json").write_text('{"previous_zone": "public"}\n')
+    pending_sysctl = c.RUN_ROOT / "sysctl.d" / "85-secure-profiled-pending.conf"
+    pending_sysctl.parent.mkdir(parents=True, exist_ok=True)
+    pending_sysctl.write_text("kernel.kptr_restrict = 2\n")
+    for _, _, unit in c.watchdog_units():
+        (c.RUN_ROOT / "systemd" / "transient" / unit).write_text("[Unit]\n")
+    state["watchdog_active"] = "-confirm"
+    state["pending_transaction"] = {
+        "transaction_id": c.TX,
+        "target_profile": profile,
+        "target_sha256": "temporary-sha",
+        "timeout_secs": 120,
+        "phase": "RuntimeApplied",
+        "started_epoch_secs": 1,
+    }
+    state["history"].append({
+        "transaction_id": c.TX,
+        "action": "apply",
+        "outcome": "success",
+        "source": "local",
+    })
+    c.KPTR.write_text("2\n")
+    c.save(state)
+elif cmd == "audit":
+    actual = c.KPTR.read_text().strip()
+    drift = actual != "1"
+    print(json.dumps([{
+        "subsystem": "sysctl",
+        "key": "kernel.kptr_restrict",
+        "expected": "1",
+        "actual": actual,
+        "status": "Drift" if drift else "Pass",
+        "compliant": not drift,
+    }]))
+    raise SystemExit(1 if drift else 0)
+elif cmd in ("confirm", "rollback", "repair"):
+    raise SystemExit(97)
+else:
+    raise SystemExit(2)
+''')
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env python3
+import os
+import sys
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("sys", args)
+state = c.load()
+cmd = args[0] if args else ""
+if cmd == "is-active":
+    units = [arg for arg in args[1:] if arg != "--quiet"]
+    for unit in units:
+        if unit in ("secure-profiled.service", "systemd-resolved.service"):
+            continue
+        if not c.watchdog_is_active(unit, state):
+            raise SystemExit(1)
+    raise SystemExit(0)
+if cmd == "show":
+    unit = args[1]
+    loaded = any((c.RUN_ROOT / sub / unit).exists() for sub in ("systemd/system", "systemd/transient"))
+    active = c.watchdog_is_active(unit, state)
+    print(f"LoadState={'loaded' if loaded else 'not-found'}")
+    print(f"ActiveState={'active' if active else 'inactive'}")
+    print(f"SubState={'running' if active else 'dead'}")
+    raise SystemExit(0)
+if cmd == "reboot":
+    rc = int(os.environ.get("FAKE_REBOOT_RC", "0"))
+    if rc:
+        raise SystemExit(rc)
+    c.simulate_reboot()
+    raise SystemExit(0)
+raise SystemExit(2)
+''')
+        write_executable(self.bin / "sleep", r'''#!/usr/bin/env python3
+import os
+import sys
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("sleep", args)
+if os.environ.get("FAKE_LATE_ROLLBACK") == "1":
+    state = c.load()
+    state["history"].append({
+        "transaction_id": c.TX,
+        "action": "rollback",
+        "outcome": "success",
+        "source": "watchdog",
+    })
+    c.save(state)
+''')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_script(self, name, out, disposable=True, acknowledge=True, selinux=True, **fake_env):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_ETC_ROOT": str(self.etc),
+            "FAKE_STATE_DIR": str(self.state_dir),
+            "FAKE_RUN_ROOT": str(self.run_root),
+            "FAKE_BOOT_ID": str(self.boot_id),
+            "FAKE_UPTIME": str(self.uptime),
+            "FAKE_KPTR": str(self.kptr),
+            "FAKE_TX": self.TX,
+            "SECURE_PROFILED_TEST_ETC_ROOT": str(self.etc),
+            "SECURE_PROFILED_TEST_STATE_DIR": str(self.state_dir),
+            "SECURE_PROFILED_TEST_RUN_ROOT": str(self.run_root),
+            "SECURE_PROFILED_TEST_BOOT_ID_FILE": str(self.boot_id),
+            "SECURE_PROFILED_TEST_UPTIME_FILE": str(self.uptime),
+            "SECURE_PROFILED_TEST_KPTR_FILE": str(self.kptr),
+            "SECURE_PROFILED_TEST_SYS_CLASS_NET": str(self.sys_class_net),
+            "SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF": str(self.proc_conf),
+            "SECURE_PROFILED_TEST_RUN_ID": "test-run",
+            "SECURE_PROFILED_TEST_OBSERVE_SECONDS": "135",
+        })
+        env.update({key: str(value) for key, value in fake_env.items()})
+        args = ["bash", str(ROOT / "scripts" / name), "--dir", str(out)]
+        if disposable:
+            args.append("--yes-disposable-vm")
+        if acknowledge and name.endswith("apply.sh"):
+            args.append("--acknowledge-reboot")
+        if selinux:
+            args.append("--require-selinux-enforcing")
+        return subprocess.run(
+            args,
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def run_apply(self, out, **kwargs):
+        return self.run_script("vm-reboot-pending-apply.sh", out, **kwargs)
+
+    def run_verify(self, out, **kwargs):
+        return self.run_script("vm-reboot-pending-verify.sh", out, acknowledge=False, **kwargs)
+
+    def test_reboot_workflow_preserves_evidence_and_cleans_watchdog(self):
+        out = self.root / "evidence"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        self.assertIn("APPLY_PHASE_OK", output(applied))
+        verified = self.run_verify(out)
+        self.assertEqual(verified.returncode, 0, output(verified))
+        self.assertIn("REBOOT_PENDING_E2E_PASS", output(verified))
+        exit_codes = (out / "exit-kody.txt").read_text()
+        for expected in (
+            "APPLY_EXIT=0\n",
+            "APPLIED_AUDIT_CLI_EXIT=1\n",
+            "REBOOT_COMMAND_EXIT=0\n",
+            "APPLY_PHASE_EXIT=0\n",
+            "BOOT_ID_CHANGED_EXIT=0\n",
+            "INITIAL_HISTORY_EXIT=0\n",
+            "FINAL_HISTORY_EXIT=0\n",
+            "INITIAL_WATCHDOG_CLEANUP_EXIT=0\n",
+            "FINAL_WATCHDOG_CLEANUP_EXIT=0\n",
+            "SNAPSHOT_DIFF_EXIT=0\n",
+            "FINAL_AUDIT_CLI_EXIT=0\n",
+            "SELINUX_FINAL_EXIT=0\n",
+            "VERIFY_PHASE_EXIT=0\n",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, exit_codes)
+        self.assertEqual((out / "snapshot-after-reboot.diff").read_text(), "")
+        self.assertEqual((out / "baseline-persistent.json").read_bytes(), (out / "final-persistent.json").read_bytes())
+        final = json.loads((out / "final-status.json").read_text())
+        self.assertEqual(final["active_profile"], "base")
+        self.assertEqual(final["profile_sha256"], "base-sha")
+        self.assertIsNone(final["pending_transaction"])
+        self.assertEqual(final["last_transaction"]["outcome"], "rolled_back")
+        history = json.loads((out / "final-history.json").read_text())
+        self.assertEqual(len([entry for entry in history if entry["action"] == "rollback"]), 1)
+        self.assertFalse([entry for entry in history if entry["action"] == "confirm"])
+        self.assertFalse((self.profile_dir / "reboot-pending-test-run.toml").exists())
+        self.assertTrue((self.state_dir / "snapshots" / self.TX).is_dir())
+        calls = self.call_log.read_text()
+        self.assertIn("sys reboot --no-block", calls)
+        self.assertNotIn("ctl confirm", calls)
+        self.assertNotIn("ctl rollback", calls)
+
+    def test_apply_guards_precede_live_commands(self):
+        for disposable, acknowledge in ((False, True), (True, False), (False, False)):
+            with self.subTest(disposable=disposable, acknowledge=acknowledge):
+                out = self.root / f"guard-{disposable}-{acknowledge}"
+                result = self.run_apply(out, disposable=disposable, acknowledge=acknowledge)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(out.exists())
+                self.assertEqual(self.call_log.read_text(), "")
+
+    def test_verify_guard_precedes_live_commands(self):
+        out = self.root / "verify-guard"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        self.call_log.write_text("")
+        result = self.run_verify(out, disposable=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--yes-disposable-vm", output(result))
+        self.assertEqual(self.call_log.read_text(), "")
+
+    def test_silent_confirm_fails_and_preserves_temporary_profile(self):
+        out = self.root / "silent-confirm"
+        applied = self.run_apply(out, FAKE_STARTUP_MODE="confirm")
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+        self.assertNotIn("TEMP_PROFILE_CLEANUP_EXIT=0", (out / "exit-kody.txt").read_text())
+
+    def test_pending_transaction_after_reboot_fails(self):
+        out = self.root / "still-pending"
+        applied = self.run_apply(out, FAKE_STARTUP_MODE="pending")
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIsNotNone(json.loads(self.state_file.read_text())["pending_transaction"])
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+
+    def test_surviving_watchdog_fails(self):
+        out = self.root / "surviving-watchdog"
+        applied = self.run_apply(out, FAKE_SURVIVING_WATCHDOG="1")
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("Watchdog", output(result))
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+
+    def test_changed_snapshot_evidence_fails(self):
+        out = self.root / "changed-snapshot"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        snapshot_profile = self.state_dir / "snapshots" / self.TX / "resolved-profile.toml"
+        snapshot_profile.write_text("changed\n")
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("SNAPSHOT_DIFF_EXIT=1", (out / "exit-kody.txt").read_text())
+        self.assertNotEqual((out / "snapshot-after-reboot.diff").read_text(), "")
+
+    def test_late_watchdog_history_fails(self):
+        out = self.root / "late-watchdog"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out, FAKE_LATE_ROLLBACK="1")
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertNotIn("FINAL_HISTORY_EXIT=0", (out / "exit-kody.txt").read_text())
+
+    def test_same_boot_is_rejected(self):
+        out = self.root / "same-boot"
+        applied = self.run_apply(out, FAKE_SKIP_BOOT_ID_CHANGE="1")
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("Boot ID did not change", output(result))
+
+    def test_reboot_failure_preserves_exit_code_and_evidence(self):
+        out = self.root / "reboot-failure"
+        result = self.run_apply(out, FAKE_REBOOT_RC="42")
+        self.assertEqual(result.returncode, 42, output(result))
+        exit_codes = (out / "exit-kody.txt").read_text()
+        self.assertIn("REBOOT_COMMAND_EXIT=42\n", exit_codes)
+        self.assertIn("APPLY_PHASE_EXIT=42\n", exit_codes)
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+        self.assertIsNotNone(json.loads(self.state_file.read_text())["pending_transaction"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
