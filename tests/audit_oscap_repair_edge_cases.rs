@@ -68,6 +68,9 @@ impl SystemOps for MockSystemOps {
             .insert(key.to_string(), value.to_string());
         Ok(())
     }
+    fn network_interfaces(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
     fn selinux_enforce(&self) -> Result<Option<String>> {
         Ok(Some("1".to_string()))
     }

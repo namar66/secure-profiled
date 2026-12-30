@@ -39,8 +39,10 @@ Options:
   --acknowledge-one-way    Acknowledge reviewed one-way sysctl values for capture-and-apply
   -h, --help               Show this help message
 
-Reports are informational and do not restore a confirmed profile. Revert the VM snapshot
-to recover the original state, including one-way kernel locks.
+Reports are informational and do not restore a confirmed profile. After apply and reboot,
+managed log_martians/secure_redirects values are asserted on every non-loopback interface;
+lo is intentionally excluded and a mismatch returns nonzero. Revert the VM snapshot to
+recover the original state, including one-way kernel locks.
 
 Typical workflow on a clean VM:
   1. sudo ./scripts/live-system-diff.sh capture-and-apply --profile cis-server-l1 --dir /var/tmp/sp-diff --yes-disposable-vm --acknowledge-one-way
@@ -232,6 +234,83 @@ capture_snapshot() {
     fi
 }
 
+verify_interface_sysctls() {
+    local snap_name="$1"
+    local snap_dir="${OUT_DIR}/${snap_name}"
+    local audit_file="${snap_dir}/interface-sysctl-audit.json"
+    local output_file="${snap_dir}/interface-sysctl.txt"
+    local class_net="${SECURE_PROFILED_TEST_SYS_CLASS_NET:-/sys/class/net}"
+    local conf_root="${SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF:-/proc/sys/net/ipv4/conf}"
+    local requirements=""
+    local interface_path interface parameter expected path actual
+    local found=0 failed=0
+    : > "${output_file}"
+    printf 'Scope: managed non-loopback interfaces; lo is intentionally excluded\n' | tee -a "${output_file}"
+
+    if ! secureprofilectl audit --json > "${audit_file}" 2>&1; then
+        printf 'ERROR: secureprofilectl audit --json failed; see %s\n' "${audit_file}" | tee -a "${output_file}"
+        return 1
+    fi
+    if ! requirements="$(python3 - "${audit_file}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    items = json.load(stream)
+keys = {
+    item.get("key")
+    for item in items
+    if item.get("subsystem") == "sysctl"
+}
+for key, parameter, expected in (
+    ("net.ipv4.conf.all.log_martians", "log_martians", "1"),
+    ("net.ipv4.conf.all.secure_redirects", "secure_redirects", "0"),
+):
+    if key in keys:
+        print(f"{parameter}={expected}")
+PY
+)"; then
+        printf 'ERROR: Cannot parse audit JSON from %s\n' "${audit_file}" | tee -a "${output_file}"
+        return 1
+    fi
+    if [[ -z "${requirements}" ]]; then
+        printf 'SKIP: active profile does not manage all.log_martians or all.secure_redirects\n' | tee -a "${output_file}"
+        return 0
+    fi
+
+    for interface_path in "${class_net}"/*; do
+        [[ -e "${interface_path}" ]] || continue
+        interface="${interface_path##*/}"
+        [[ "${interface}" == "lo" ]] && continue
+        while IFS='=' read -r parameter expected; do
+            [[ -n "${parameter}" ]] || continue
+            found=1
+            path="${conf_root}/${interface}/${parameter}"
+            if [[ ! -r "${path}" ]]; then
+                printf 'FAIL %s %s is not readable\n' "${interface}" "${path}" | tee -a "${output_file}"
+                failed=1
+                continue
+            fi
+            actual="$(< "${path}")"
+            if [[ "${actual}" == "${expected}" ]]; then
+                printf 'PASS %s %s=%s\n' "${interface}" "${parameter}" "${actual}" | tee -a "${output_file}"
+            else
+                printf 'FAIL %s %s=%s expected=%s\n' "${interface}" "${parameter}" "${actual}" "${expected}" | tee -a "${output_file}"
+                failed=1
+            fi
+        done <<< "${requirements}"
+    done
+
+    if [[ "${found}" -eq 0 ]]; then
+        printf 'ERROR: No non-loopback interface was available for required sysctl checks\n' | tee -a "${output_file}"
+        return 1
+    fi
+    if [[ "${failed}" -ne 0 ]]; then
+        return 1
+    fi
+    printf 'PASS: all managed non-loopback interface sysctls match\n' | tee -a "${output_file}"
+}
+
 generate_diff_report() {
     local from_snap="$1"
     local to_snap="$2"
@@ -253,6 +332,13 @@ generate_diff_report() {
         echo ""
         echo ">>> [${to_snap}] secureprofilectl audit"
         cat "${dir_b}/sp-audit.txt"
+        echo ""
+        echo ">>> [${to_snap}] non-loopback interface sysctls"
+        if [[ -f "${dir_b}/interface-sysctl.txt" ]]; then
+            cat "${dir_b}/interface-sysctl.txt"
+        else
+            echo "(not asserted for this snapshot)"
+        fi
         echo ""
         echo ">>> [${to_snap}] Posture Score Summary"
         grep -E '^(Summary|Score):' "${dir_b}/sp-posture.txt" || true
@@ -358,10 +444,13 @@ case "${COMMAND}" in
         secureprofilectl confirm
         CONFIRMED=1
 
-        echo "==> [3/4] Capturing post-apply snapshot..."
+        echo "==> [3/5] Capturing post-apply snapshot..."
         capture_snapshot "after-apply"
 
-        echo "==> [4/4] Generating baseline -> after-apply diff report..."
+        echo "==> [4/5] Verifying managed non-loopback interface sysctls..."
+        verify_interface_sysctls "after-apply"
+
+        echo "==> [5/5] Generating baseline -> after-apply diff report..."
         REPORT_APPLY="${OUT_DIR}/report-after-apply.txt"
         generate_diff_report "baseline" "after-apply" "${REPORT_APPLY}"
 
@@ -383,10 +472,13 @@ case "${COMMAND}" in
             exit 1
         fi
 
-        echo "==> [1/2] Capturing post-reboot snapshot..."
+        echo "==> [1/3] Capturing post-reboot snapshot..."
         capture_snapshot "after-reboot"
 
-        echo "==> [2/2] Generating after-apply -> after-reboot and baseline -> after-reboot reports..."
+        echo "==> [2/3] Verifying managed non-loopback interface sysctls..."
+        verify_interface_sysctls "after-reboot"
+
+        echo "==> [3/3] Generating after-apply -> after-reboot and baseline -> after-reboot reports..."
         REPORT_BOOT="${OUT_DIR}/report-after-reboot.txt"
         REPORT_TOTAL="${OUT_DIR}/report-baseline-to-reboot.txt"
         generate_diff_report "after-apply" "after-reboot" "${REPORT_BOOT}"

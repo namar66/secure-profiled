@@ -4,8 +4,9 @@ use super::{
 };
 use crate::profile::{Profile, SysctlRule};
 use crate::validation::is_irreversible_sysctl;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,22 @@ const MANAGED_FILE: &str = "80-secure-profiled-managed.conf";
 const PENDING_FILE: &str = "85-secure-profiled-pending.conf";
 const MANAGED_REL: &str = "sysctl.d/80-secure-profiled-managed.conf";
 const PENDING_REL: &str = "sysctl.d/85-secure-profiled-pending.conf";
+const INTERFACE_SNAPSHOT_FILE: &str = "sysctl-interfaces-live.json";
+const INTERFACE_PARAMETERS: &[&str] = &["log_martians", "secure_redirects"];
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InterfaceLiveValue {
+    interface: String,
+    parameter: String,
+    value: String,
+}
+
+struct InterfaceSysctl<'a> {
+    key: String,
+    interface: String,
+    parameter: &'static str,
+    rule: &'a SysctlRule,
+}
 
 /// The setting a `sysctl.d` file applied after our managed drop-in would impose on reboot.
 struct Shadow {
@@ -28,6 +45,61 @@ struct Shadow {
 }
 
 impl SysctlBackend {
+    fn interface_sysctls<'a>(
+        profile: &'a Profile,
+        paths: &SystemPaths,
+    ) -> Result<Vec<InterfaceSysctl<'a>>> {
+        if paths.dry_run_mode
+            || !INTERFACE_PARAMETERS.iter().any(|parameter| {
+                profile
+                    .kernel
+                    .sysctl
+                    .contains_key(&format!("net.ipv4.conf.all.{parameter}"))
+            })
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut interfaces = paths.ops.network_interfaces()?;
+        interfaces.retain(|interface| interface != "lo");
+        interfaces.sort();
+        interfaces.dedup();
+
+        let mut entries = Vec::new();
+        for &parameter in INTERFACE_PARAMETERS {
+            let Some(rule) = profile
+                .kernel
+                .sysctl
+                .get(&format!("net.ipv4.conf.all.{parameter}"))
+            else {
+                continue;
+            };
+            for interface in &interfaces {
+                entries.push(InterfaceSysctl {
+                    key: format!("net.ipv4.conf.{interface}.{parameter}"),
+                    interface: interface.clone(),
+                    parameter,
+                    rule,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    fn write_live_interface_key(
+        paths: &SystemPaths,
+        interface: &str,
+        parameter: &str,
+        value: &str,
+    ) -> Result<()> {
+        if paths.dry_run_mode {
+            return Ok(());
+        }
+        paths
+            .ops
+            .write_ipv4_interface_sysctl(interface, parameter, value)
+    }
+
     /// Renders only kernel-supported keys and preserves already-compliant host values for
     /// directional (`min` / `max`) and `OneOf` rules so reboot persistence never downgrades
     /// stronger distro defaults or fails on disabled subsystems (such as `ipv6.disable=1`).
@@ -332,6 +404,27 @@ impl SubsystemBackend for SysctlBackend {
             serde_json::to_string_pretty(&live_values)?,
         )?;
 
+        let mut interface_values = Vec::new();
+        for entry in Self::interface_sysctls(profile, paths)? {
+            if let Some(value) = paths
+                .ops
+                .read_ipv4_interface_sysctl(&entry.interface, entry.parameter)
+            {
+                interface_values.push(InterfaceLiveValue {
+                    interface: entry.interface,
+                    parameter: entry.parameter.to_string(),
+                    value,
+                });
+            }
+        }
+        if !interface_values.is_empty() {
+            crate::dry_run::write_with_root(
+                paths.dry_run_root_opt(),
+                snap_dir.join(INTERFACE_SNAPSHOT_FILE),
+                serde_json::to_string_pretty(&interface_values)?,
+            )?;
+        }
+
         let etc_file = paths.etc_root.join(MANAGED_REL);
         if etc_file.exists() {
             crate::dry_run::copy_with_root(
@@ -388,6 +481,25 @@ impl SubsystemBackend for SysctlBackend {
                 continue;
             }
             Self::write_live_key(paths, key, &target)?;
+        }
+
+        for entry in Self::interface_sysctls(profile, paths)? {
+            let Some(live) = paths
+                .ops
+                .read_ipv4_interface_sysctl(&entry.interface, entry.parameter)
+            else {
+                warn!("Sysctl key '{}' is unsupported on this kernel", entry.key);
+                continue;
+            };
+            if entry.rule.is_compliant_for_key(&entry.key, &live) {
+                continue;
+            }
+            Self::write_live_interface_key(
+                paths,
+                &entry.interface,
+                entry.parameter,
+                &entry.rule.target_string(),
+            )?;
         }
 
         for (key, live, target) in deferred_irreversible {
@@ -462,6 +574,38 @@ impl SubsystemBackend for SysctlBackend {
                 }
                 debug!("Restoring live sysctl {} = {}", k, v);
                 Self::write_live_key(paths, &k, &v)?;
+            }
+        }
+
+        let interface_bak = snap_dir.join(INTERFACE_SNAPSHOT_FILE);
+        if interface_bak.exists() {
+            let content = fs::read_to_string(&interface_bak)?;
+            let values: Vec<InterfaceLiveValue> = serde_json::from_str(&content)?;
+            for item in values {
+                if !INTERFACE_PARAMETERS.contains(&item.parameter.as_str()) {
+                    bail!(
+                        "Unsupported per-interface sysctl parameter '{}' in snapshot",
+                        item.parameter
+                    );
+                }
+                if let Some(current) = paths
+                    .ops
+                    .read_ipv4_interface_sysctl(&item.interface, &item.parameter)
+                {
+                    if current == item.value {
+                        continue;
+                    }
+                }
+                debug!(
+                    "Restoring live sysctl net.ipv4.conf.{}.{} = {}",
+                    item.interface, item.parameter, item.value
+                );
+                Self::write_live_interface_key(
+                    paths,
+                    &item.interface,
+                    &item.parameter,
+                    &item.value,
+                )?;
             }
         }
         Ok(outcome)

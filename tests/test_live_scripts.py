@@ -583,6 +583,11 @@ elif cmd == "rollback":
     state_path.write_text(json.dumps(state))
 elif cmd == "posture":
     print("Score: 100")
+elif cmd == "audit":
+    print(json.dumps([
+        {"subsystem": "sysctl", "key": "net.ipv4.conf.all.log_martians"},
+        {"subsystem": "sysctl", "key": "net.ipv4.conf.all.secure_redirects"},
+    ]))
 ''')
         write_executable(self.bin / "systemctl", r'''#!/usr/bin/env bash
 printf 'sys %s\n' "$*" >> "${CALL_LOG}"
@@ -606,6 +611,17 @@ exit 0
         write_executable(self.bin / "getenforce", "#!/usr/bin/env bash\nprintf '%s\\n' Enforcing\n")
         write_executable(self.bin / "sestatus", "#!/usr/bin/env bash\nprintf '%s\\n' 'SELinux status: enabled'\n")
         write_executable(self.bin / "ausearch", "#!/usr/bin/env bash\nprintf '%s\\n' '<no matches>'\n")
+        self.sys_class_net = self.root / "sys-class-net"
+        self.proc_conf = self.root / "proc-conf"
+        for interface, log_martians, secure_redirects in (
+            ("lo", "0", "1"),
+            ("enp2s0", "1", "0"),
+        ):
+            (self.sys_class_net / interface).mkdir(parents=True)
+            interface_conf = self.proc_conf / interface
+            interface_conf.mkdir(parents=True)
+            (interface_conf / "log_martians").write_text(log_martians + "\n")
+            (interface_conf / "secure_redirects").write_text(secure_redirects + "\n")
 
     def tearDown(self):
         self.temp.cleanup()
@@ -617,6 +633,8 @@ exit 0
             "CALL_LOG": str(self.call_log),
             "STATE_FILE": str(self.state_file),
             "FAKE_CONFIRM_RC": str(confirm_rc),
+            "SECURE_PROFILED_TEST_SYS_CLASS_NET": str(self.sys_class_net),
+            "SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF": str(self.proc_conf),
         })
         return subprocess.run(
             ["bash", str(ROOT / "scripts" / "live-system-diff.sh"), *args],
@@ -686,6 +704,61 @@ exit 0
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("refusing to overwrite", output(result))
         self.assertEqual(selinux.read_bytes(), original)
+
+    def test_capture_and_apply_asserts_non_loopback_interfaces(self):
+        out = self.root / "interface-pass"
+        result = self.run_diff([
+            "capture-and-apply",
+            "--profile",
+            "base",
+            "--dir",
+            str(out),
+            "--yes-disposable-vm",
+            "--acknowledge-one-way",
+        ])
+        self.assertEqual(result.returncode, 0, output(result))
+        evidence = (out / "after-apply" / "interface-sysctl.txt").read_text()
+        self.assertIn("PASS enp2s0 log_martians=1", evidence)
+        self.assertIn("PASS enp2s0 secure_redirects=0", evidence)
+        self.assertNotIn("PASS lo ", evidence)
+        self.assertNotIn("FAIL lo ", evidence)
+        report = (out / "report-after-apply.txt").read_text()
+        self.assertIn("non-loopback interface sysctls", report)
+        self.assertIn("PASS enp2s0 secure_redirects=0", report)
+
+    def test_interface_mismatch_returns_nonzero_after_confirm(self):
+        (self.proc_conf / "enp2s0" / "secure_redirects").write_text("1\n")
+        out = self.root / "interface-failure"
+        result = self.run_diff([
+            "capture-and-apply",
+            "--profile",
+            "base",
+            "--dir",
+            str(out),
+            "--yes-disposable-vm",
+            "--acknowledge-one-way",
+        ])
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("FAIL enp2s0 secure_redirects=1 expected=0", output(result))
+        self.assertIn("confirmed profile remains applied", output(result))
+
+    def test_post_reboot_asserts_non_loopback_interfaces(self):
+        out = self.root / "interface-reboot"
+        for label in ("baseline", "after-apply"):
+            result = self.run_diff([
+                "snapshot",
+                "--dir",
+                str(out),
+                "--label",
+                label,
+            ])
+            self.assertEqual(result.returncode, 0, output(result))
+        result = self.run_diff(["post-reboot", "--dir", str(out)])
+        self.assertEqual(result.returncode, 0, output(result))
+        evidence = (out / "after-reboot" / "interface-sysctl.txt").read_text()
+        self.assertIn("PASS enp2s0 log_martians=1", evidence)
+        self.assertIn("PASS enp2s0 secure_redirects=0", evidence)
+        self.assertNotIn("PASS lo ", evidence)
 
     def test_selinux_is_included_in_diff_reports(self):
         content = (ROOT / "scripts" / "live-system-diff.sh").read_text()
