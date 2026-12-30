@@ -692,3 +692,133 @@ open_services = ["mdns"]
         assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
     }
 }
+
+fn inject_default_zone_errors(host: &FakeHost, remaining: usize, message: &str) {
+    let mut st = host.inner.lock().unwrap();
+    st.fw_default_zone_error_remaining = remaining;
+    st.fw_default_zone_error_message = message.to_string();
+    st.fw_default_zone_calls = 0;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_retries_firewalld_service_unknown_until_dbus_is_ready() {
+    use secure_profiled::audit_log::AuditActor;
+    use secure_profiled::transaction::TransactionOutcome;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+    let (profile, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+    inject_default_zone_errors(
+        &host,
+        2,
+        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+    );
+
+    mgr.rollback_with_actor(
+        Some(&tx.transaction_id),
+        &AuditActor::system("daemon-startup"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(host.inner.lock().unwrap().fw_default_zone_calls, 4);
+    let state = mgr.load_state().unwrap();
+    assert!(!state.recovery_required);
+    assert!(state.pending_transaction.is_none());
+    let last = state.last_transaction.unwrap();
+    assert_eq!(last.outcome, TransactionOutcome::RolledBack);
+    assert!(last.reason.unwrap().contains("daemon-startup"));
+    let history = mgr.read_audit_history(None).unwrap();
+    let rollbacks: Vec<_> = history
+        .iter()
+        .filter(|entry| {
+            entry.transaction_id.as_deref() == Some(tx.transaction_id.as_str())
+                && entry.action == "rollback"
+        })
+        .collect();
+    assert_eq!(rollbacks.len(), 1);
+    assert_eq!(rollbacks[0].outcome, "success");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_service_unknown_retry_is_bounded_and_fail_closed() {
+    use secure_profiled::audit_log::AuditActor;
+    use secure_profiled::transaction::{TransactionOutcome, TransactionPhase};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+    let (profile, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+    inject_default_zone_errors(
+        &host,
+        usize::MAX,
+        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+    );
+
+    let error = mgr
+        .rollback_with_actor(
+            Some(&tx.transaction_id),
+            &AuditActor::system("daemon-startup"),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("ServiceUnknown"));
+    assert_eq!(host.inner.lock().unwrap().fw_default_zone_calls, 300);
+    let state = mgr.load_state().unwrap();
+    assert!(state.recovery_required);
+    assert_eq!(
+        state.pending_transaction.unwrap().phase,
+        TransactionPhase::RecoveryRequired
+    );
+    assert_eq!(
+        state.last_transaction.unwrap().outcome,
+        TransactionOutcome::RollbackFailed
+    );
+    let history = mgr.read_audit_history(None).unwrap();
+    let rollbacks: Vec<_> = history
+        .iter()
+        .filter(|entry| {
+            entry.transaction_id.as_deref() == Some(tx.transaction_id.as_str())
+                && entry.action == "rollback"
+        })
+        .collect();
+    assert_eq!(rollbacks.len(), 1);
+    assert_eq!(rollbacks[0].outcome, "failed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_does_not_retry_other_firewalld_errors() {
+    use secure_profiled::audit_log::AuditActor;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+    let (profile, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+    inject_default_zone_errors(&host, 1, "org.freedesktop.DBus.Error.AuthFailed: denied");
+
+    let error = mgr
+        .rollback_with_actor(
+            Some(&tx.transaction_id),
+            &AuditActor::system("daemon-startup"),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("AuthFailed"));
+    assert_eq!(host.inner.lock().unwrap().fw_default_zone_calls, 1);
+    assert!(mgr.load_state().unwrap().recovery_required);
+}

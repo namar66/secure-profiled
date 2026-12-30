@@ -33,6 +33,9 @@ pub(crate) struct FakeHostState {
 
     /// Simulated firewalld zones -> enabled services (runtime and permanent).
     pub(crate) fw_default_zone: String,
+    pub(crate) fw_default_zone_error_remaining: usize,
+    pub(crate) fw_default_zone_error_message: String,
+    pub(crate) fw_default_zone_calls: usize,
     pub(crate) fw_permanent_default_zone: String,
     pub(crate) fw_runtime_zones: BTreeMap<String, BTreeSet<String>>,
     pub(crate) fw_permanent_zones: BTreeMap<String, BTreeSet<String>>,
@@ -422,7 +425,18 @@ impl SystemOps for FakeHost {
     }
 
     async fn firewalld_default_zone(&self) -> Result<String> {
-        Ok(self.inner.lock().unwrap().fw_default_zone.clone())
+        let mut st = self.inner.lock().unwrap();
+        st.fw_default_zone_calls += 1;
+        if st.fw_default_zone_error_remaining > 0 {
+            st.fw_default_zone_error_remaining -= 1;
+            let message = if st.fw_default_zone_error_message.is_empty() {
+                "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable".to_string()
+            } else {
+                st.fw_default_zone_error_message.clone()
+            };
+            bail!("{}", message);
+        }
+        Ok(st.fw_default_zone.clone())
     }
 
     async fn firewalld_set_default_zone(&self, zone: &str) -> Result<()> {

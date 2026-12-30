@@ -181,6 +181,34 @@ sudo ./scripts/e2e-sysctl-rollback-verify.sh --dir "${OUT}" --yes-disposable-vm
 
 The first script captures `all`, `default`, and every interface, including `lo`, for `log_martians` and `secure_redirects`. After apply it requires `1`/`0` on `all`, `default`, and every non-`lo` interface, requires `lo` to remain unchanged, and validates the original non-`lo` values in `sysctl-interfaces-live.json`. The second script requires the same boot ID and pending transaction, performs an explicit D-Bus rollback, requires an empty before/after diff for every captured value, and verifies `last_transaction.outcome=rolled_back`, no pending transaction or recovery, and an active daemon. Evidence and explicit exit codes are stored beneath `--dir`.
 
+### Live Reboot with a Pending Transaction
+
+**Warning:** these two scripts apply a temporary child of `base` to live runtime state and reboot the VM. Run them only on a disposable SELinux-capable VM with a fresh snapshot, a confirmed `base` profile with zero drift, active `secure-profiled` and `systemd-resolved`, no pending transaction/recovery/reboot/dirty marker, signature policy `off` or `warn`, and `kernel.kptr_restrict=1`. The temporary profile changes only the reversible `kernel.kptr_restrict` value from `1` to `2`; it does not use a one-way kernel lock. Never run this test on a production host or in the development sandbox.
+
+```bash
+OUT="/var/tmp/reboot-pending-$(date +%Y%m%d-%H%M%S)"
+sudo ./scripts/vm-reboot-pending-apply.sh \
+  --dir "${OUT}" \
+  --yes-disposable-vm \
+  --acknowledge-reboot \
+  --require-selinux-enforcing
+```
+
+The first script preserves the `RuntimeApplied` status, transaction snapshot, audit history, persistent-file hashes, interface sysctls, and active watchdog evidence, then requests an immediate reboot with a 120-second watchdog. It never runs `confirm`. The completion marker is written and synced before the reboot, so verification does not depend on an exit trap running during shutdown; any reboot-command or apply-phase exit code that was recorded must be zero, and a changed boot ID is always required. After logging back in, run the second script with the **same concrete evidence path printed as `Evidence:`**; the shell variable `OUT` may not survive the reboot:
+
+```bash
+sudo ./scripts/vm-reboot-pending-verify.sh \
+  --dir /var/tmp/reboot-pending-RUN_ID \
+  --yes-disposable-vm \
+  --require-selinux-enforcing
+```
+
+The expected contract derived from `src/main.rs` and `src/transaction.rs` is an automatic **daemon-startup rollback**, not a silent confirm. The second script performs no apply, confirm, rollback, repair, or reboot. It requires a changed boot ID, active `base` with its original profile hash, no pending/recovery/reboot state, `last_transaction.outcome=rolled_back` with a `daemon-startup` reason, exactly one apply success and one startup rollback in history, no confirm entry, unchanged managed persistent files and firewall ownership, and an unchanged retained transaction snapshot. It also requires restored `kernel.kptr_restrict=1`, zero final audit drift, `log_martians=1` and `secure_redirects=0` on `all`, `default`, and every non-`lo` interface, unchanged `lo`, and SELinux Enforcing without AVC when the flag is used.
+
+During rollback, the initial firewalld default-zone read retries `org.freedesktop.DBus.Error.ServiceUnknown` for up to 30 seconds so daemon startup can wait for firewalld to register its D-Bus name. Other firewalld errors are not retried, and exhausting the limit remains fail-closed with `RecoveryRequired`.
+
+Transient watchdog units are expected to disappear with `/run`. The verifier checks that none is active or file-backed before and after an observation window ending at least 135 seconds after boot, longer than the 120-second test watchdog, and requires status and history to remain unchanged throughout that window. Success removes only the temporary child profile; transaction evidence is retained. Preserve the evidence directory and revert the VM snapshot after success or failure.
+
 ### Live RecoveryRequired and Exit-Recovery Test
 
 **Warning:** `scripts/vm-recovery-required-test.sh` deliberately breaks `systemd-resolved` reloads with a temporary `ExecReload=` drop-in, applies a temporary child of `base`, and forces an explicit rollback to fail. Run it only on a disposable VM with a fresh snapshot and both explicit flags; never run it on a production host or in the development sandbox. Establish a confirmed `base` profile with zero drift first, then create the fresh snapshot from that clean baseline.
