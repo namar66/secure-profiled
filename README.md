@@ -194,7 +194,7 @@ sudo ./scripts/vm-reboot-pending-apply.sh \
   --require-selinux-enforcing
 ```
 
-The first script preserves the `RuntimeApplied` status, transaction snapshot, audit history, persistent-file hashes, interface sysctls, and active watchdog evidence, then requests an immediate reboot with a 120-second watchdog. It never runs `confirm`. After logging back in, run the second script with the **same concrete evidence path printed as `Evidence:`**; the shell variable `OUT` may not survive the reboot:
+The first script preserves the `RuntimeApplied` status, transaction snapshot, audit history, persistent-file hashes, interface sysctls, and active watchdog evidence, then requests an immediate reboot with a 120-second watchdog. It never runs `confirm`. The completion marker is written and synced before the reboot, so verification does not depend on an exit trap running during shutdown; any reboot-command or apply-phase exit code that was recorded must be zero, and a changed boot ID is always required. After logging back in, run the second script with the **same concrete evidence path printed as `Evidence:`**; the shell variable `OUT` may not survive the reboot:
 
 ```bash
 sudo ./scripts/vm-reboot-pending-verify.sh \

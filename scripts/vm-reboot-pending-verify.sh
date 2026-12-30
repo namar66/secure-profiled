@@ -33,7 +33,9 @@ transaction snapshot evidence, restored kptr_restrict=1, required per-interface
 sysctls, zero audit drift, and no active or file-backed watchdog before and after
 the observation window. The default window is 135 seconds since boot, longer than
 the 120-second test watchdog; set SECURE_PROFILED_TEST_OBSERVE_SECONDS only for
-hermetic tests.
+hermetic tests. Completion markers are required from before the reboot, while the
+post-shutdown exit trap and reboot-command status are optional but must be zero
+when present. A changed boot ID is always required.
 
 On success the temporary child profile is removed, but the transaction snapshot
 is retained as evidence. Preserve the evidence directory and revert the VM
@@ -97,8 +99,13 @@ for file in transaction-id.txt target-profile.txt boot-id.txt preflight-status.j
     [[ -r "${OUT}/${file}" ]] || fail "Missing readable evidence file ${OUT}/${file}"
 done
 [[ -d "${OUT}/snapshot-before-reboot" ]] || fail "Preserved transaction snapshot is missing"
-for code in APPLY_PHASE_EXIT=0 REBOOT_COMMAND_EXIT=0 PRE_REBOOT_SYNC_EXIT=0 REBOOT_SYNC_EXIT=0; do
+for code in EVIDENCE_COMPLETE_EXIT=0 PRE_REBOOT_SYNC_EXIT=0; do
     grep -qx "${code}" "${OUT}/exit-kody.txt" || fail "Apply phase did not complete successfully: missing ${code}"
+done
+for optional_code in APPLY_PHASE_EXIT REBOOT_COMMAND_EXIT; do
+    if grep -q "^${optional_code}=" "${OUT}/exit-kody.txt"; then
+        grep -qx "${optional_code}=0" "${OUT}/exit-kody.txt" || fail "Apply phase recorded ${optional_code} failure"
+    fi
 done
 if [[ -e "${OUT}/selinux-required" && "${REQUIRE_SELINUX_ENFORCING}" -ne 1 ]]; then
     fail "The apply phase required --require-selinux-enforcing"

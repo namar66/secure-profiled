@@ -1848,6 +1848,7 @@ if os.environ.get("FAKE_LATE_ROLLBACK") == "1":
         for expected in (
             "APPLY_EXIT=0\n",
             "APPLIED_AUDIT_CLI_EXIT=1\n",
+            "EVIDENCE_COMPLETE_EXIT=0\n",
             "REBOOT_COMMAND_EXIT=0\n",
             "APPLY_PHASE_EXIT=0\n",
             "BOOT_ID_CHANGED_EXIT=0\n",
@@ -1878,6 +1879,53 @@ if os.environ.get("FAKE_LATE_ROLLBACK") == "1":
         self.assertIn("sys reboot --no-block", calls)
         self.assertNotIn("ctl confirm", calls)
         self.assertNotIn("ctl rollback", calls)
+
+    def test_verify_accepts_loss_of_post_reboot_exit_trap(self):
+        out = self.root / "lost-exit-trap"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        exit_codes = out / "exit-kody.txt"
+        lines = [
+            line for line in exit_codes.read_text().splitlines()
+            if not line.startswith(("APPLY_PHASE_EXIT=", "REBOOT_COMMAND_EXIT=", "REBOOT_SYNC_EXIT="))
+        ]
+        exit_codes.write_text("\n".join(lines) + "\n")
+        verified = self.run_verify(out)
+        self.assertEqual(verified.returncode, 0, output(verified))
+        remaining = exit_codes.read_text()
+        self.assertIn("EVIDENCE_COMPLETE_EXIT=0\n", remaining)
+        self.assertIn("PRE_REBOOT_SYNC_EXIT=0\n", remaining)
+        self.assertNotIn("APPLY_PHASE_EXIT=", remaining)
+        self.assertNotIn("REBOOT_COMMAND_EXIT=", remaining)
+
+    def test_verify_rejects_legacy_log_without_pre_reboot_completion_marker(self):
+        out = self.root / "legacy-incomplete-log"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        exit_codes = out / "exit-kody.txt"
+        lines = [
+            line for line in exit_codes.read_text().splitlines()
+            if not line.startswith(("EVIDENCE_COMPLETE_EXIT=", "APPLY_PHASE_EXIT=", "REBOOT_SYNC_EXIT="))
+        ]
+        exit_codes.write_text("\n".join(lines) + "\n")
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("missing EVIDENCE_COMPLETE_EXIT=0", output(result))
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+
+    def test_verify_rejects_recorded_reboot_failure(self):
+        out = self.root / "recorded-reboot-failure"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        exit_codes = out / "exit-kody.txt"
+        original = exit_codes.read_text()
+        updated = original.replace("REBOOT_COMMAND_EXIT=0\n", "REBOOT_COMMAND_EXIT=42\n")
+        self.assertNotEqual(original, updated)
+        exit_codes.write_text(updated)
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("REBOOT_COMMAND_EXIT failure", output(result))
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
 
     def test_apply_guards_precede_live_commands(self):
         for disposable, acknowledge in ((False, True), (True, False), (False, False)):

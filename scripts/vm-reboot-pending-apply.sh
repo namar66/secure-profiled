@@ -419,13 +419,13 @@ assert not [entry for entry in selected if entry.get("action") == "rollback"], s
 PY
 record SNAPSHOT_EVIDENCE_EXIT=0
 : > "${OUT}/reboot-requested.txt"
+record EVIDENCE_COMPLETE_EXIT=0
 sync
 record PRE_REBOOT_SYNC_EXIT=0
+sync
+REBOOT_REQUESTED=1
+echo "APPLY_PHASE_OK: evidence complete; requesting reboot; do not run confirm"
 REBOOT_EXIT=0
 systemctl reboot --no-block || REBOOT_EXIT=$?
 record REBOOT_COMMAND_EXIT="${REBOOT_EXIT}"
 [[ "${REBOOT_EXIT}" -eq 0 ]] || exit "${REBOOT_EXIT}"
-sync
-record REBOOT_SYNC_EXIT=0
-REBOOT_REQUESTED=1
-echo "APPLY_PHASE_OK: reboot requested; do not run confirm"
