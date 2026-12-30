@@ -181,6 +181,25 @@ sudo ./scripts/e2e-sysctl-rollback-verify.sh --dir "${OUT}" --yes-disposable-vm
 
 The first script captures `all`, `default`, and every interface, including `lo`, for `log_martians` and `secure_redirects`. After apply it requires `1`/`0` on `all`, `default`, and every non-`lo` interface, requires `lo` to remain unchanged, and validates the original non-`lo` values in `sysctl-interfaces-live.json`. The second script requires the same boot ID and pending transaction, performs an explicit D-Bus rollback, requires an empty before/after diff for every captured value, and verifies `last_transaction.outcome=rolled_back`, no pending transaction or recovery, and an active daemon. Evidence and explicit exit codes are stored beneath `--dir`.
 
+### Live RecoveryRequired and Exit-Recovery Test
+
+**Warning:** `scripts/vm-recovery-required-test.sh` deliberately breaks `systemd-resolved` reloads with a temporary `ExecReload=` drop-in, applies a temporary child of `base`, and forces an explicit rollback to fail. Run it only on a disposable VM with a fresh snapshot and both explicit flags; never run it on a production host or in the development sandbox. Establish a confirmed `base` profile with zero drift first, then create the fresh snapshot from that clean baseline.
+
+```bash
+sudo secureprofilectl apply base --timeout 1800
+sudo secureprofilectl confirm
+sudo secureprofilectl audit --quiet
+OUT="/var/tmp/recovery-required-$(date +%Y%m%d-%H%M%S)"
+sudo ./scripts/vm-recovery-required-test.sh \
+  --dir "${OUT}" \
+  --yes-disposable-vm \
+  --acknowledge-resolved-reload-fault
+```
+
+The script changes only LLMNR in the temporary profile. After the deliberate reload fault it requires `RecoveryRequired` and `rollback_failed`, then proves that the first `secureprofilectl --offline repair --exit-recovery` refuses the resolved drift without changing `state.json`, status, watchdogs, or the transaction snapshot. It subsequently removes the fault, restores and audits the exact resolved baseline, and requires the second exit-recovery to clear pending state and watchdogs. The final `last_transaction.outcome=rollback_failed` is intentional evidence that recovery came from repair, not from a successful rollback.
+
+Cleanup never invokes rollback or repair automatically. The transaction snapshot is retained as evidence, and `RECOVERY_E2E_PASS` still requires an immediate VM snapshot revert because the test does not prove whole-VM restoration. On failure, preserve the evidence directory and revert the snapshot rather than retrying blindly.
+
 ### Live Firewalld Transaction Test on a Disposable VM (F-04)
 
 **Warning:** `scripts/vm-firewalld-transaction-test.sh` changes live firewall state, reloads or restarts `firewalld`, and applies/confirms/rolls back transactions. Run it only from a second control host against a disposable AlmaLinux/RHEL 10 VM with a fresh snapshot; never run it against a production host or from the development sandbox.
