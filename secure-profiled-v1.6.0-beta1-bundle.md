@@ -11,12 +11,14 @@ secure-profiled/LICENSE
 secure-profiled/README.md
 secure-profiled/REVIEW.md
 secure-profiled/SECURITY.md
+secure-profiled/TODO-FIX.md
 secure-profiled/deny.toml
 secure-profiled/meson.build
 secure-profiled/meson_options.txt
 secure-profiled/.cargo/audit.toml
 secure-profiled/.github/copilot-instructions.md
 secure-profiled/.github/workflows/ci.yml
+secure-profiled/.github/workflows/codeql.yml
 secure-profiled/cockpit/index.html
 secure-profiled/cockpit/manifest.json
 secure-profiled/cockpit/secure-profiled.css
@@ -32,6 +34,9 @@ secure-profiled/keys/namar66-2026.pub
 secure-profiled/man/secure-profiled.8
 secure-profiled/man/secureprofilectl.1
 secure-profiled/packaging/secure-profiled.spec
+secure-profiled/packaging/debian/secure-profiled.postinst
+secure-profiled/packaging/debian/secure-profiled.postrm
+secure-profiled/packaging/debian/secure-profiled.prerm
 secure-profiled/polkit/50-secure-profiled.rules
 secure-profiled/polkit/io.github.namar66.SecureProfile1.policy
 secure-profiled/profiles/base.toml
@@ -52,13 +57,22 @@ secure-profiled/profiles/laptop-mobile.toml
 secure-profiled/profiles/laptop-mobile.toml.sig
 secure-profiled/profiles/server-hardened.toml
 secure-profiled/profiles/server-hardened.toml.sig
+secure-profiled/scripts/build-deb.sh
 secure-profiled/scripts/build-rpm.sh
 secure-profiled/scripts/bundle.py
 secure-profiled/scripts/e2e-podman-smoke.sh
 secure-profiled/scripts/e2e-resolved-rollback.sh
+secure-profiled/scripts/e2e-sysctl-rollback-apply.sh
+secure-profiled/scripts/e2e-sysctl-rollback-verify.sh
 secure-profiled/scripts/live-boot-verify.sh
 secure-profiled/scripts/live-profile-matrix-test.sh
 secure-profiled/scripts/live-system-diff.sh
+secure-profiled/scripts/vm-build-test.sh
+secure-profiled/scripts/vm-firewalld-transaction-test.sh
+secure-profiled/scripts/vm-reboot-pending-apply.sh
+secure-profiled/scripts/vm-reboot-pending-verify.sh
+secure-profiled/scripts/vm-recovery-required-test.sh
+secure-profiled/scripts/vm-systemd-least-privilege-test.sh
 secure-profiled/src/audit_log.rs
 secure-profiled/src/capabilities.rs
 secure-profiled/src/dbus_service.rs
@@ -71,9 +85,11 @@ secure-profiled/src/polkit.rs
 secure-profiled/src/ports.rs
 secure-profiled/src/posture.rs
 secure-profiled/src/profile.rs
+secure-profiled/src/profile_review.rs
 secure-profiled/src/repair.rs
 secure-profiled/src/signing.rs
 secure-profiled/src/sysctl_catalog.rs
+secure-profiled/src/system_command.rs
 secure-profiled/src/transaction.rs
 secure-profiled/src/validation.rs
 secure-profiled/src/advisor/mod.rs
@@ -103,17 +119,23 @@ secure-profiled/tests/audit_oscap_repair_edge_cases.rs
 secure-profiled/tests/capabilities_doctor.rs
 secure-profiled/tests/concurrent_rollback.rs
 secure-profiled/tests/dbus_interaction.rs
+secure-profiled/tests/dbus_policy_semantics.rs
 secure-profiled/tests/facts_and_audit.rs
 secure-profiled/tests/firewalld_scenarios.rs
+secure-profiled/tests/legacy_warning_logging.rs
 secure-profiled/tests/posture_scenarios.rs
 secure-profiled/tests/profile_matrix.rs
 secure-profiled/tests/regressions.rs
 secure-profiled/tests/signing_paths.rs
 secure-profiled/tests/startup_order.rs
+secure-profiled/tests/sysctl_interface.rs
 secure-profiled/tests/test_bundle.py
 secure-profiled/tests/test_cockpit_frontend.js
+secure-profiled/tests/test_dbus_policy.py
 secure-profiled/tests/test_kde_frontend.py
 secure-profiled/tests/test_live_matrix_cups.py
+secure-profiled/tests/test_live_scripts.py
+secure-profiled/tests/test_vm_packaging_scripts.py
 secure-profiled/tests/transaction_flow.rs
 secure-profiled/tests/units_restarts.rs
 secure-profiled/tests/wizard_and_dbus.rs
@@ -144,8 +166,14 @@ All notable changes to `secure-profiled` are documented in this file.
 
 ## Unreleased
 
+- **Firewalld default-zone transaction safety:** Deferred `setDefaultZone` from apply to confirm because both D-Bus and `firewall-cmd` change runtime and permanent state. Apply now prepares only target runtime services; confirm persists anti-lockout services first, switches both default-zone configurations, rechecks runtime services, removes stale previous-zone rules, and repeats connectivity/DNS health checks before confirm completes. Stateful tests cover separate runtime/permanent state, reload between apply and confirm, rollback, and post-switch health-check failure.
+- **RecoveryRequired transaction repair:** `--exit-recovery` is now the sole permitted mutating repair for a pending `RecoveryRequired` transaction. After the confirmed active profile passes validation, signature policy, and live audit, recovery stops and removes both watchdog generations before clearing the pending transaction and recovery flags. Cleanup failures or drift preserve the recovery state; a first apply without a previously active profile requires explicit rollback rather than an unverified state reset.
+- **Systemd rollback state restoration:** Snapshots now record which managed units were active before a transaction. Rollback uses `restart` to revive those units after `reset-failed`, while previously inactive units retain `try-restart` semantics and are not started unintentionally. `reset-failed` failures now propagate into `RECOVERY_REQUIRED` instead of being ignored, with stateful regression coverage for both cases.
+- **D-Bus policy isolation:** Scoped every send rule to `io.github.namar66.SecureProfile1` and limited default clients to the Manager, Introspectable, and Peer interfaces. Properties remain root-only, and policy decision tests cover both the service and an unrelated destination.
+- **D-Bus dependency security (`zbus`):** Upgraded `zbus` and `zbus_macros` to 6.9.0 to address RUSTSEC-2026-0724, where an unknown message header field could stop connection processing. The minimum Rust toolchain is now 1.89; CI builds with that MSRV.
 - **D-Bus interaction separation (`src/dbus_service.rs`, CLI, KDE, Cockpit):** Added quiet/interactive read variants while preserving the existing Polkit actions and fail-closed authorization. Background KDE/Cockpit posture polling uses `GetPostureQuiet`; explicit CLI reads use interactive variants; transaction status checks and notifier polling remain quiet. Older daemons are rejected explicitly rather than silently falling back to interactive polling.
-- **Legacy sysctl validation (`src/validation.rs`, `src/profile.rs`):** Separated strict candidate/save/import validation from loading older profiles. Safe legacy range rules can load with a warning when their target value is allowed; exact/`OneOf` catalog violations and all unsafe values remain fatal.
+- **One-way Apply acknowledgment:** `ApplyProfile` now rejects resolved one-way sysctl targets without explicit acknowledgment under the daemon's mutation lock. `ApplyProfileWithOneWayAcknowledgment` preserves the `.apply` Polkit action, online and offline CLI apply support `apply --acknowledge-one-way`, and KDE/Cockpit use the acknowledged method after review. Older automation must opt in explicitly.
+- **Legacy sysctl validation (`src/validation.rs`, `src/profile.rs`):** Separated strict candidate/save/import validation from loading older profiles. Safe legacy range rules can load with a warning when their target value is allowed. For finite-domain keys, compliance now also requires membership in the key's catalog choices, so negative and off-catalog live values are drift; range-capable keys without finite choices retain numeric `Min`/`Max` semantics. Exact/`OneOf` catalog violations and all unsafe values remain fatal.
 - **`desktop-gaming` BPF decision:** Kept the vendor-signed profile unchanged. Regression coverage now documents that diff/apply/audit do not force `net.core.bpf_jit_harden`, while posture keeps live `0`/`1` visible as `VULNERABLE` and `2` as `SECURED`.
 - **Ports domain separation (`src/ports.rs`, `src/posture/ports.rs`):** Moved `ListeningPort`, posture service mapping, and listening-socket evaluation into dedicated modules. Preserved the `sys_ops::ListeningPort` re-export, posture behavior, advisor mapping, and all signed profile files.
 - **Wizard parent-rule semantics (`src/advisor/wizard.rs`):** Compliant `sysctl_overrides` of parent `OneOf`/`Min`/`Max` rules now emit an explicit warning before narrowing them to `ExactInt`; values outside the effective inherited rule are rejected. Exact parent replacement is unchanged, with regression coverage across multiple inheritance levels.
@@ -1000,9 +1028,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "4.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "00ec63202285a38b173f6a32e4d8accb41002d00329bffad4e59b9f2741dc8e2"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -1469,7 +1497,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "secure-profiled"
-version = "1.6.0-alpha4"
+version = "1.6.0-beta1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1992,9 +2020,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.7.0"
+version = "6.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a8c461d636f331358562cc0c05910b6d63ab7303b60924a0700519c8897b12e"
+checksum = "8be2b504253f0d71dd7b6ac3c8e192b8074715b8a1ab368be6701223a8f35788"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -2008,7 +2036,7 @@ dependencies = [
  "tokio",
  "uds_windows",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winnow 1.0.5",
  "zbus_macros",
  "zbus_utils",
@@ -2019,9 +2047,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.7.0"
+version = "6.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6bc57be3bd8340a795ebb65f39c3ba2af7d154fdebb1956b3f45df9343f1810"
+checksum = "18e51f77d7cf7051b9b5857d3e9b96f441b6465aa7b32c50010ee87b67b9b404"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2031,9 +2059,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.2.0"
+version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
+checksum = "a7e8e49bed430910cae6500b5908ba2ed2cecdcf7a1a545a28cf0b7b31bc7434"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2065,19 +2093,19 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zocket"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
+checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "zruntime"
-version = "0.2.5"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
+checksum = "e2cd8a3fd6e3ebdf7f59450972a15f22d86fb97c6e6b07b574f9c7391ec20e4f"
 dependencies = [
  "futures-core",
  "futures-io",
@@ -2091,8 +2119,9 @@ dependencies = [
 ```toml
 [package]
 name = "secure-profiled"
-version = "1.6.0-alpha4"
+version = "1.6.0-beta1"
 edition = "2021"
+rust-version = "1.89"
 description = "Declarative security profile orchestrator for systemd-based Linux systems"
 license = "GPL-3.0-or-later"
 
@@ -2131,7 +2160,10 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
-zbus = { version = "6.0", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = { version = "6.10.0", default-features = false, features = ["tokio", "proxy", "service"] }
+
+[dev-dependencies]
+tokio = { version = "1.40", features = ["test-util"] }
 
 [profile.release]
 opt-level = 3
@@ -2184,7 +2216,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 ## `secure-profiled/README.md`
 
 ````markdown
-# secure-profiled (v1.6.0-alpha4)
+# secure-profiled (v1.6.0-beta1)
 
 Transactional security profile orchestrator for `systemd`-based Linux systems. It combines a thin privileged D-Bus daemon (`io.github.namar66.SecureProfile1`), the `secureprofilectl` CLI (supporting both live D-Bus and `--offline` operation), preflight diagnostics (`doctor`), exposure scoring (`posture`), service sandbox advisor (`analyze-unit` / `suggest-profile`), an interactive & Cockpit custom profile builder (`wizard`), FleetDM / `osquery` JSON host facts export (`export-facts`), detached Ed25519 profile signing, and curated profiles (`base`, `desktop-gaming`, `developer-workstation`, `laptop-mobile`, `container-host`, `server-hardened`, `cis-workstation-l1`, `cis-server-l1`, `cis-server-l2`).
 
@@ -2193,12 +2225,16 @@ See [`CHANGES.md`](CHANGES.md) for the full release history.
 ## Key Features
 
 - **Two-Phase Transactional Apply (`apply` → `confirm` / Dead-Man-Switch Rollback):**
-  - Changes are first applied strictly to runtime state (`/proc/sys`, transient drop-ins in `/run`, runtime `firewalld` zones with anti-lockout `ssh` / `cockpit` preservation enabled *before* switching the default zone).
+  - Changes are first applied strictly to runtime state (`/proc/sys`, transient drop-ins in `/run`, and target runtime `firewalld` services with anti-lockout `ssh` / `cockpit` preservation). The `firewalld` default zone remains unchanged during apply because `setDefaultZone` changes runtime and permanent state together.
+  - During confirm, `secure-profiled` first persists anti-lockout services, then switches both runtime and permanent default-zone configurations, rechecks runtime services, removes stale previous-zone rules, and repeats connectivity/DNS health checks before confirm completes.
   - Simultaneously, `secure-profiled` arms an external transient `systemd` timer (`secure-profile-rollback-<tx>.timer`, `AccuracySec=100ms`). If the administrator does not run `secureprofilectl confirm` before the timeout expires (for example, after losing SSH connectivity), `systemd` triggers an offline rollback from the pre-apply snapshot.
   - Supports `--auto-confirm` for idempotent configuration management (exits `0` without changes when the target profile is already active with zero drift).
   - In online system-bus mode, `--auto-confirm` refuses to confirm when `pending_reboot` or `pending_reboot_reasons` is set. This guard leaves the transaction pending and the rollback watchdog armed; it does **not** issue an immediate rollback. Use `secureprofilectl confirm --transaction <tx>` to persist explicitly or `secureprofilectl rollback --transaction <tx>` for an explicit immediate rollback. Otherwise, the watchdog attempts rollback when the timer expires. Status-check, status-parse, and confirm failures follow a different path: the CLI attempts an immediate rollback. One-way kernel locks can remain until reboot even after rollback. Session-bus dry-run has no rollback watchdog, so explicit confirm or rollback is required.
+- **Per-Interface IPv4 Sysctl Apply & Rollback:**
+  - When a profile manages `net.ipv4.conf.all.log_martians` or `net.ipv4.conf.all.secure_redirects`, runtime apply also sets the corresponding target on every existing non-`lo` interface that exposes the key. In particular, this prevents an interface-level `secure_redirects=1` from keeping redirect acceptance enabled while `all=0`.
+  - Original interface values are stored in `sysctl-interfaces-live.json` in the transaction snapshot and restored by rollback. The loopback interface `lo` is intentionally excluded, so its raw values may remain at distribution defaults. Interface-specific runtime values are not added to the persistent managed drop-in; the profile's `all/default` entries remain unchanged and boot convergence is verified separately.
 - **Active Post-Apply Connectivity & DNS Health Checks (`[checks]`):**
-  - `verify_default_route = true` and `verify_dns_host = "..."` verify IPv4/IPv6 default routing and DNS resolution over `systemd-resolved` immediately after runtime apply, rolling back automatically on failure before confirmation.
+  - `verify_default_route = true` and `verify_dns_host = "..."` verify IPv4/IPv6 default routing and DNS resolution over `systemd-resolved` immediately after runtime apply, rolling back automatically on failure before confirmation. Firewalld health checks are repeated during confirm after the default-zone switch.
   - When setting `[network.resolved].dns_stub_listener = "no"`, also enable `verify_dns_host` so broken name resolution triggers automatic rollback before confirmation. Note that interface-scoped IPv6 DNS literals (such as `fe80::1%eth0` / `ADDRESS%IFNAME`) are currently rejected by `std::net::IpAddr` validation.
   - Starting with `1.3.1`, `profiles/base.toml` sets `net.mptcp.enabled = 0` (inherited by all curated profiles); override it back to `1` in a derived profile or `overrides.d` drop-in if Multipath TCP is needed.
 - **Preflight Diagnostics (`doctor`), Posture Scoring (`posture`), & Recovery Inspection (`recovery-status`):**
@@ -2226,12 +2262,12 @@ secureprofilectl lint <profile>                # Offline schema, inheritance, an
 secureprofilectl keygen                        # Generate an Ed25519 signing keypair
 secureprofilectl sign <profile>                # Sign a profile TOML file (.toml.sig)
 secureprofilectl verify <profile>              # Verify signatures across the full inheritance chain
-secureprofilectl wizard [--non-interactive]    # Interactive or scripted custom profile builder
+secureprofilectl wizard [--non-interactive] [--acknowledge-one-way] [--out PATH] # Build and save a custom profile
 secureprofilectl analyze-unit <unit> [--probe] # Suggest & test systemd sandbox directives
 secureprofilectl import-oscap <arf.xml>        # Heuristic partial import of OpenSCAP ARF/XCCDF XML into TOML
 secureprofilectl suggest-profile <name>        # Generate a host-tailored profile template
 secureprofilectl diff <profile>                # Preview changes required for <profile>
-secureprofilectl apply <profile> [--timeout 30] [--auto-confirm] # Apply (+ optional idempotent confirm)
+secureprofilectl apply <profile> [--timeout 30] [--auto-confirm] [--acknowledge-one-way] # Apply (+ optional idempotent confirm)
 secureprofilectl confirm                       # Persist confirmed profile permanently to /etc
 secureprofilectl rollback                      # Immediately revert pending transaction
 secureprofilectl audit [--quiet]               # Audit live system against confirmed active profile
@@ -2244,21 +2280,29 @@ secureprofilectl support-bundle [--redact]     # Export diagnostic .tar.gz suppo
 secureprofilectl completions bash|zsh|fish     # Generate shell tab-completions
 ```
 
+### Wizard Preview, Export, and Save
+
+`secureprofilectl wizard` does not provide an unvalidated draft export. `--out PATH` only changes the destination of the validated profile write; it does not suppress saving. KDE and Cockpit previews are editable but are not draft stores. Saving through the CLI or `SaveCustomProfile` validates the complete merged candidate before writing to `/etc`; preview alone must not be treated as proof that the merged candidate is valid.
+
+Before Save or Apply, KDE and Cockpit ask the daemon to review the actual TOML with `ReviewCustomProfile` or the resolved target values with `ReviewProfile`. Manual TOML edits are marked dirty and are not silently overwritten by regeneration. One-way values require explicit confirmation; non-interactive CLI `wizard` and `apply` usage requires `--acknowledge-one-way` after review. The original `SaveCustomProfile` and `ApplyProfile` reject unacknowledged one-way content, while `SaveCustomProfileWithOneWayAcknowledgment` and `ApplyProfileWithOneWayAcknowledgment` record the client's explicit acknowledgment and preserve the original Polkit actions. The daemon evaluates Apply targets under `mutation_lock`; older automation must opt in explicitly. Acknowledgment is an authorized client's assertion, not independent proof of user identity.
+
 ---
 
 ## Session-Bus Dry-Run Confinement
 
 `--session-bus` is a non-destructive mode, but every writable path must still be explicitly confined. Set `--dry-run-root` and place `--etc-root`, `--run-root`, `--state-dir`, `--etc-profiles-dir`, `--signatures-dir`, `--trusted-keys-dir`, and all command output paths beneath that same root. Read-only vendor profile and trust-anchor directories may remain in their system locations.
 
-The default root is `$XDG_RUNTIME_DIR/secure-profiled` when `XDG_RUNTIME_DIR` is absolute, otherwise `/tmp/secure-profiled-<uid>`. The root must be a direct child of an approved parent:
+The default root is `$XDG_RUNTIME_DIR/secure-profiled` only when `XDG_RUNTIME_DIR` is absolute, has no symlinked ancestors, is owned by the effective UID, and has exact mode `0700`. If any of these checks fails, including when the path is missing, the default falls back to `/tmp/secure-profiled-<uid>`. An explicitly supplied `--dry-run-root` is never replaced by the fallback and is rejected when invalid.
+
+The root must be a direct child of an approved parent:
 
 - `/tmp`, `/var/tmp`, or `/dev/shm` with the sticky bit set; or
-- `$XDG_RUNTIME_DIR`, owned by the effective UID with exact mode `0700`.
+- the validated `$XDG_RUNTIME_DIR` described above.
 
-The dry-run root itself must be owned by the effective UID and have exact mode `0700`; an existing root with different ownership or permissions is rejected rather than silently changed. `$HOME` is not used to select or approve a root. Dry-run mutations use descriptor-relative Linux `openat2()` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, and support-bundle staging also stays beneath the configured root. Live mode retains its existing system-path behavior.
+The dry-run root itself must be owned by the effective UID and have exact mode `0700`; an existing root with different ownership or permissions is rejected rather than silently changed. `$HOME` is not used to select or approve a root. Dry-run mutations use descriptor-relative Linux `openat2()` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, and support-bundle staging also stays beneath the configured root. These descriptor-relative operations require Linux 5.6 or newer. If the kernel returns `ENOSYS`, the operation fails closed with an explicit version error; there is no fallback to weaker path resolution. Live mode retains its existing system-path behavior.
 
 ```bash
-root="${XDG_RUNTIME_DIR:-/tmp}/secure-profiled-${UID}"
+root="/tmp/secure-profiled-${UID}"
 secureprofilectl --session-bus \
   --dry-run-root "$root" \
   --etc-root "$root/etc" \
@@ -2274,6 +2318,12 @@ secureprofilectl --session-bus \
 
 ## Building, Meson Options & Installation (Fedora / RHEL / AlmaLinux)
 
+### Rust Toolchain
+
+Rust 1.89 or newer is required by `zbus 6.11`. Debian 14 (forky) and current AlmaLinux/RHEL 10 AppStream repositories provide newer suitable toolchains. Older RHEL/AlmaLinux 10 minor repositories must be updated to a current AppStream toolchain, or Rust 1.89+ must be installed through `rustup`.
+
+The full test suite also requires `dbus-daemon` (Debian package `dbus`, AlmaLinux/RHEL package `dbus-daemon`). `tests/dbus_policy_semantics.rs` starts private system-type buses on temporary Unix sockets, includes the real project policy, and compares them with a negative control; it does not connect to or reload the host's system or session bus.
+
 ### Compile-Time Meson Options (`meson_options.txt`)
 
 | Option | Default | Description |
@@ -2288,6 +2338,8 @@ secureprofilectl --session-bus \
 All four policy/facts defaults can also be overridden at runtime via CLI flags (`--signature-policy`, `--facts-export`, `--facts-mode`, `--facts-group`) on both `secure-profiled` and `secureprofilectl`.
 
 RPM builds additionally accept `--without oscap` (see `packaging/secure-profiled.spec`) to build the `secure-profiled` daemon without OpenSCAP support while the CLI keeps `import-oscap`.
+
+When the optional Podman smoke test fails in phase 6, it prints daemon, D-Bus, and Polkit diagnostics and retains the privileged test container for inspection. After collecting the logs, remove it explicitly with `podman rm -f <container>`; successful runs and failures before phase 6 keep the normal automatic cleanup. The daemon unit keeps the default ERROR log filter and enables WARN only for `secure_profiled::polkit`, so authorization failures are visible without enabling verbose logging for every module.
 
 ```bash
 # 1. Static analysis and full unit + FakeHost integration test suite
@@ -2318,6 +2370,112 @@ sudo systemctl reload dbus
 sudo systemctl restart polkit
 sudo systemctl enable --now secure-profiled.service
 ```
+
+### Disposable VM Builds & Debian Packages
+
+`scripts/vm-build-test.sh` auto-detects Debian 14 using either `VERSION_ID=14` or `VERSION_CODENAME=forky`, AlmaLinux/RHEL 10 using `VERSION_ID`, and Fedora 45 using `VERSION_ID=45`. Debian 14 and AlmaLinux/RHEL 10 are the oldest supported disposable-VM platforms; Fedora 45 is also accepted for additional verification. Ubuntu is not part of this script's support matrix. The script requires Rust 1.89 or newer and `dbus-daemon`, and performs clean Cargo and Meson builds with both test configurations. It writes a timestamped log under `build/` and does not apply, confirm, or roll back security profiles.
+
+```bash
+./scripts/vm-build-test.sh
+./scripts/vm-build-test.sh --package
+./scripts/vm-build-test.sh --install-deps --yes-disposable-vm
+./scripts/vm-build-test.sh --install-package --yes-disposable-vm
+./scripts/vm-build-test.sh --work-dir /var/tmp --min-free-gb 20 --package
+```
+
+Build targets and package staging use `/tmp` by default. Before building, the script checks for at least 10 GiB of free space and prints available inodes; `--min-free-gb 0` disables that space check. `--work-dir` selects an existing writable parent on a larger filesystem, and the same absolute `TMPDIR` is passed to child package builds only; Cargo tests keep their original temporary-directory semantics. Clean VM builds default to `CARGO_INCREMENTAL=0` to reduce disk usage. The script sets `umask 0022` so test fixtures and package outputs have deterministic permissions even when the invoking shell uses a permissive umask.
+
+`--package` builds distribution packages without installing them. `--install-deps` and `--install-package` change the host and therefore require explicit `--yes-disposable-vm` confirmation. Package installation uses `apt-get` on Debian and `dnf` on AlmaLinux/RHEL, followed only by read-only CLI and systemd smoke checks. Package artifacts are written to a new timestamped directory under `build/vm-packages-<os>-<timestamp>/`.
+
+### Live First-Apply and Explicit Sysctl Rollback Test
+
+**Warning:** these two scripts apply the curated `base` profile to live runtime state and then explicitly roll it back. Run them only on a disposable VM with a fresh snapshot, no active profile, and no pending transaction, recovery, or reboot. They intentionally do not run `confirm`; the second script must run within 30 minutes on the same boot. Revert the snapshot after collecting evidence because exact restoration of the captured sysctls does not prove that the whole VM returned to its original state.
+
+```bash
+OUT="/var/tmp/sp-interface-rollback-$(date +%Y%m%d-%H%M%S)"
+sudo ./scripts/e2e-sysctl-rollback-apply.sh --dir "${OUT}" --yes-disposable-vm
+sudo ./scripts/e2e-sysctl-rollback-verify.sh --dir "${OUT}" --yes-disposable-vm
+```
+
+The first script captures `all`, `default`, and every interface, including `lo`, for `log_martians` and `secure_redirects`. After apply it requires `1`/`0` on `all`, `default`, and every non-`lo` interface, requires `lo` to remain unchanged, and validates the original non-`lo` values in `sysctl-interfaces-live.json`. The second script requires the same boot ID and pending transaction, performs an explicit D-Bus rollback, requires an empty before/after diff for every captured value, and verifies `last_transaction.outcome=rolled_back`, no pending transaction or recovery, and an active daemon. Evidence and explicit exit codes are stored beneath `--dir`.
+
+### Live Reboot with a Pending Transaction
+
+**Warning:** these two scripts apply a temporary child of `base` to live runtime state and reboot the VM. Run them only on a disposable SELinux-capable VM with a fresh snapshot, a confirmed `base` profile with zero drift, active `secure-profiled` and `systemd-resolved`, no pending transaction/recovery/reboot/dirty marker, signature policy `off` or `warn`, and `kernel.kptr_restrict=1`. The temporary profile changes only the reversible `kernel.kptr_restrict` value from `1` to `2`; it does not use a one-way kernel lock. Never run this test on a production host or in the development sandbox.
+
+```bash
+OUT="/var/tmp/reboot-pending-$(date +%Y%m%d-%H%M%S)"
+sudo ./scripts/vm-reboot-pending-apply.sh \
+  --dir "${OUT}" \
+  --yes-disposable-vm \
+  --acknowledge-reboot \
+  --require-selinux-enforcing
+```
+
+The first script preserves the `RuntimeApplied` status, transaction snapshot, audit history, persistent-file hashes, interface sysctls, and active watchdog evidence, then requests an immediate reboot with a 120-second watchdog. It never runs `confirm`. The completion marker is written and synced before the reboot, so verification does not depend on an exit trap running during shutdown; any reboot-command or apply-phase exit code that was recorded must be zero, and a changed boot ID is always required. After logging back in, run the second script with the **same concrete evidence path printed as `Evidence:`**; the shell variable `OUT` may not survive the reboot:
+
+```bash
+sudo ./scripts/vm-reboot-pending-verify.sh \
+  --dir /var/tmp/reboot-pending-RUN_ID \
+  --yes-disposable-vm \
+  --require-selinux-enforcing
+```
+
+The expected contract derived from `src/main.rs` and `src/transaction.rs` is an automatic **daemon-startup rollback**, not a silent confirm. The second script performs no apply, confirm, rollback, repair, or reboot. It requires a changed boot ID, active `base` with its original profile hash, no pending/recovery/reboot state, `last_transaction.outcome=rolled_back` with a `daemon-startup` reason, exactly one apply success and one startup rollback in history, no confirm entry, unchanged managed persistent files and firewall ownership, and an unchanged retained transaction snapshot. It also requires restored `kernel.kptr_restrict=1`, zero final audit drift, `log_martians=1` and `secure_redirects=0` on `all`, `default`, and every non-`lo` interface, unchanged `lo`, and SELinux Enforcing without AVC when the flag is used.
+
+During rollback, the initial firewalld default-zone read retries `org.freedesktop.DBus.Error.ServiceUnknown` for up to 30 seconds so daemon startup can wait for firewalld to register its D-Bus name. Other firewalld errors are not retried, and exhausting the limit remains fail-closed with `RecoveryRequired`.
+
+Transient watchdog units are expected to disappear with `/run`. The verifier checks that none is active or file-backed before and after an observation window ending at least 135 seconds after boot, longer than the 120-second test watchdog, and requires status and history to remain unchanged throughout that window. Success removes only the temporary child profile; transaction evidence is retained. Preserve the evidence directory and revert the VM snapshot after success or failure.
+
+### Live RecoveryRequired and Exit-Recovery Test
+
+**Warning:** `scripts/vm-recovery-required-test.sh` deliberately breaks `systemd-resolved` reloads with a temporary `ExecReload=` drop-in, applies a temporary child of `base`, and forces an explicit rollback to fail. Run it only on a disposable VM with a fresh snapshot and both explicit flags; never run it on a production host or in the development sandbox. Establish a confirmed `base` profile with zero drift first, then create the fresh snapshot from that clean baseline.
+
+```bash
+sudo secureprofilectl apply base --timeout 1800
+sudo secureprofilectl confirm
+sudo secureprofilectl audit --quiet
+OUT="/var/tmp/recovery-required-$(date +%Y%m%d-%H%M%S)"
+sudo ./scripts/vm-recovery-required-test.sh \
+  --dir "${OUT}" \
+  --yes-disposable-vm \
+  --acknowledge-resolved-reload-fault
+```
+
+The script changes only LLMNR in the temporary profile. After the deliberate reload fault it requires `RecoveryRequired` and `rollback_failed`, then proves that the first `secureprofilectl --offline repair --exit-recovery` refuses the resolved drift without changing `state.json`, status, watchdogs, or the transaction snapshot. It subsequently removes the fault, restores and audits the exact resolved baseline, and requires the second exit-recovery to clear pending state and watchdogs. The final `last_transaction.outcome=rollback_failed` is intentional evidence that recovery came from repair, not from a successful rollback.
+
+Cleanup never invokes rollback or repair automatically. The transaction snapshot is retained as evidence, and `RECOVERY_E2E_PASS` still requires an immediate VM snapshot revert because the test does not prove whole-VM restoration. On failure, preserve the evidence directory and revert the snapshot rather than retrying blindly.
+
+### Live Firewalld Transaction Test on a Disposable VM (F-04)
+
+**Warning:** `scripts/vm-firewalld-transaction-test.sh` changes live firewall state, reloads or restarts `firewalld`, and applies/confirms/rolls back transactions. Run it only from a second control host against a disposable AlmaLinux/RHEL 10 VM with a fresh snapshot; never run it against a production host or from the development sandbox.
+
+The VM must have active `firewalld.service`, `secure-profiled.service`, `polkit.service`, `sshd.service`, and `cockpit.socket`. No `org.fedoraproject.FirewallD1.*` JavaScript rule may be present under `/etc/polkit-1/rules.d` or `/usr/share/polkit-1/rules.d`; the script checks this precondition and restarts Polkit before running the scenarios. Root SSH key authentication must work with strict host-key checking, and the signature policy must be `off` or `warn` because the generated standalone profiles are unsigned. The initial runtime and permanent default zones and service lists must match; the initial zone must contain both `ssh` and `cockpit`. The target zone must already exist and differ from the initial zone. SSH and Cockpit are checked from the control host before any change and after each scenario.
+
+```bash
+./scripts/vm-firewalld-transaction-test.sh \
+  --vm-target root@192.0.2.50 \
+  --cockpit-url https://192.0.2.50:9090 \
+  --cockpit-ca /path/to/control-host-ca.pem \
+  --yes-disposable-vm \
+  --log /tmp/secure-profiled-f04.log
+```
+
+Cockpit TLS is verified by default. For a self-signed disposable-VM certificate, `--cockpit-insecure` disables verification for the reachability check only; the accepted HTTP statuses are `200`, `301`, `302`, `401`, and `403`. `--target-zone` defaults to `drop`.
+
+The script covers explicit rollback after `firewall-cmd --reload`, confirm after reload, confirm after `systemctl restart firewalld.service`, and watchdog rollback after a simulated controller outage with no confirm. It checks runtime and permanent zones/services, exact restoration of the captured firewall baseline, `secureprofilectl audit --quiet`, and fresh SSH/Cockpit connections. It does not use curated profiles or change sysctl, resolved, or systemd-unit hardening.
+
+Generated profiles are deliberately retained and the generated restore profile remains active so the VM is not left with a deleted active profile. Revert the VM snapshot to restore the original active profile and all non-firewall state. If automatic failure cleanup cannot restore a consistent baseline, the script prints manual recovery steps and preserves its original exit code.
+
+Build Debian packages directly without installing them:
+
+```bash
+./scripts/build-deb.sh
+./scripts/build-deb.sh --output-dir /tmp/secure-profiled-debs
+./scripts/build-deb.sh --no-oscap
+```
+
+The default output directory is `build/deb/`. The script uses the canonical Meson installation and produces `secure-profiled`, `secure-profiled-notifier`, `secure-profiled-cockpit`, and `secure-profiled-kde` packages with root-owned files, signed profiles, vendor public keys, and Debian maintainer scripts. It requires Meson, Ninja, Cargo, Rust, and `dpkg-deb`; it does not require root and does not run `systemctl`. Package removal preserves administrator profiles and state under `/etc/secure-profiled` and `/var/lib/secure-profiled`.
 
 ---
 
@@ -2361,7 +2519,7 @@ Distributions shipping their own signed profiles inside an RPM or OSTree image c
 
 ## `secure-profiled/REVIEW.md`
 
-```markdown no-eof-newline
+```markdown
 # Code Review Guidelines for `secure-profiled`
 
 This document defines architecture invariants, security requirements, and intentional design exceptions for human reviewers and AI assistants reviewing `secure-profiled`.
@@ -2370,7 +2528,7 @@ This document defines architecture invariants, security requirements, and intent
 
 ### Compiler & Supply Chain
 - Keep `unsafe_code = "forbid"`, `unused_must_use = "deny"`, and `let_underscore_must_use = "deny"` in `Cargo.toml`.
-- Build and test with the `stable` Rust toolchain (not `nightly`).
+- Build and test with Rust 1.89 or newer on the `stable` toolchain (not `nightly`).
 - Keep `Cargo.lock` committed and use `--locked` in CI, Meson, and RPM packaging.
 - Do not add new runtime dependencies without a clear security and maintenance justification.
 
@@ -2383,6 +2541,7 @@ This document defines architecture invariants, security requirements, and intent
 - Read methods are split by interaction, not by a client-controlled global flag: `ListProfiles`, `GetCapabilities`, `GetStatus`, and `GetPostureQuiet` use `allow_user_interaction=false`; `ListProfilesInteractive`, `GetCapabilitiesInteractive`, `GetStatusInteractive`, and the compatibility method `GetPosture` use `true`. Every variant uses the same `.read` action and remains fail-closed.
 - Background clients must use quiet variants and must never fall back to an interactive method when a quiet variant is unavailable. New clients require a matching daemon and must surface version-skew errors explicitly. Apply/confirm/rollback status reads and the notifier remain on quiet `GetStatus`.
 - Keep `org.freedesktop.DBus.Properties` restricted to `user="root"` in `dbus/io.github.namar66.SecureProfile1.conf`.
+- Keep every D-Bus send rule scoped with `send_destination="io.github.namar66.SecureProfile1"`; default clients may use only Manager, Introspectable, and Peer, with policy decision tests covering an unrelated destination.
 - Broadcast signals (`DriftDetected`, `TransactionEvent`) must not carry sensitive payloads such as profile names, transaction IDs, or drift JSON. Clients (such as `secure-profile-notifier`) must re-sync state via `GetStatus()`.
 - Note: if a D-Bus signal signature changes, remember that already running `secure-profile-notifier.service` user instances must be restarted to match.
 
@@ -2392,13 +2551,16 @@ This document defines architecture invariants, security requirements, and intent
 - In `src/transaction.rs`, `revert_after_concurrent_rollback_unlocked()` must propagate `save_state()` failures and preserve snapshots instead of ignoring errors before pruning.
 - `resolve_ctl_binary()` must fail closed and refuse `apply` if no root-owned, non-writable `secureprofilectl` helper is found.
 - Directory `fsync()` errors in `atomic_write_synced_with_mode()` must be propagated so `confirm` cannot disarm the rollback watchdog without confirmed durability.
+- For a pending `RecoveryRequired` transaction, `--exit-recovery` must be the only mutating repair option. Clear pending/recovery state only after the previously active profile passes validation, signature policy, and live audit, and only after both watchdog generations are stopped and removed. Drift or watchdog cleanup failure must preserve the recovery state. Without a previously active profile, require explicit rollback instead of clearing unverified state.
 
 ### Subsystems & Backends
-- **`firewalld` (`src/backends/firewalld.rs`):** Add required/anti-lockout services (`ssh`, `cockpit`, and non-standard SSH listeners detected via `has_ssh_listener()`) and switch `default_zone` *before* removing stale runtime services from the previous zone. Never remove preexisting admin rules that are not tracked in the ownership manifest.
+- **`firewalld` (`src/backends/firewalld.rs`):** `setDefaultZone` and `firewall-cmd --set-default-zone` change runtime and permanent state, so apply must not switch `default_zone`. Apply prepares target runtime services; confirm must persist required/anti-lockout services (`ssh`, `cockpit`, and detected non-standard SSH listeners) before switching both default-zone configurations, then recheck runtime services, remove stale previous-zone rules, and repeat connectivity/DNS health checks before confirm completes. Never remove preexisting admin rules that are not tracked in the ownership manifest.
+- **`systemd-units` (`src/backends/units.rs`):** Snapshots must record units active before the transaction. Apply and confirm retain `try-restart`; rollback must use `restart` only for previously active units so `reset-failed` cannot leave a production service stopped, while previously inactive units must not be started. Propagate `reset-failed` failures instead of reporting a successful rollback.
 - **`systemd-resolved` (`src/backends/resolved.rs`, `systemd/secure-profiled.service`):** Keep `UMask=0022` and explicit `0644` file / `0755` directory permissions so the unprivileged `systemd-resolve` user can read managed drop-ins. Keep `parse_resolved_file()` scoped strictly to `[Resolve]` sections.
-- **`sysctl` (`src/backends/sysctl.rs`, `src/validation.rs`):** Keep semantic compliance checks (`parse_managed_conf()` + `managed_file_problems()`) instead of byte-for-byte comparison, and do not re-introduce skipping keys absent from `/proc/sys` when auditing `/etc/sysctl.d/80-secure-profiled-managed.conf`. Keep dangerous/secret keys denied and reject insecure network values (`ip_forward=1`, `accept_redirects=1`, `rp_filter=0`, etc.). Strict `validate_profile()` remains mandatory for candidate/save/wizard/import paths. `ProfileLoader::load_resolved()` may accept a legacy `Min`/`Max` rule only with a warning, an allowed target value, and all safety guards passing; exact/`OneOf` catalog violations, `kernel.sysrq` ranges, and unsafe values remain fatal.
+- **`sysctl` (`src/backends/sysctl.rs`, `src/validation.rs`):** Keep semantic compliance checks (`parse_managed_conf()` + `managed_file_problems()`) instead of byte-for-byte comparison, and do not re-introduce skipping keys absent from `/proc/sys` when auditing `/etc/sysctl.d/80-secure-profiled-managed.conf`. Keep dangerous/secret keys denied and reject insecure network values (`ip_forward=1`, `accept_redirects=1`, `rp_filter=0`, etc.). Strict `validate_profile()` remains mandatory for candidate/save/wizard/import paths. `ProfileLoader::load_resolved()` may accept a legacy `Min`/`Max` rule only with a warning, an allowed target value, and all safety guards passing. For finite-domain keys, compliance is the intersection of the rule and `finite_numeric_choices(key)`, so negative or off-catalog live values are drift even when the raw numeric comparison passes; range-capable keys without finite choices keep their numeric `Min`/`Max` semantics. Apply, diff, audit, posture, and wizard checks must use `is_compliant_for_key()`. Exact/`OneOf` catalog violations, `kernel.sysrq` ranges, and unsafe values remain fatal.
 - **`ports` (`src/ports.rs`, `src/posture/ports.rs`):** Keep `ListeningPort`, service mapping, and listening-socket posture evaluation separate from `kernel.sysctl` and the signed profile schema. Preserve the `sys_ops::ListeningPort` compatibility re-export used by `SystemOps` and test doubles. Do not unify the advisor's different service map with posture without an explicit behavior review.
 - **Wizard sysctl inheritance (`src/advisor/wizard.rs`):** `sysctl_overrides` intentionally remains `ExactInt`. A compliant override of a parent `OneOf`/`Min`/`Max` rule must emit an explicit narrowing warning in `WizardBuildReport.warnings` (visible in CLI, KDE, and Cockpit); a value outside the effective parent rule must be rejected. Exact parent replacement remains allowed, and deduplication must not hide an intentional narrowed override. An override removed because it exactly matches the parent must emit an explicit filtering note. KDE and Cockpit one-way warnings/confirmations must use the selected `SysctlChoice.irreversible` metadata rather than treating every value of a `one_way_lock` key as irreversible.
+- **Actual TOML one-way review (`src/profile_review.rs`, `src/dbus_service.rs`):** Parse edited TOML with the Rust TOML parser, never a frontend regex parser. `ReviewCustomProfile` validates the merged candidate and reports one-way choices in the edited child; `ReviewProfile` evaluates resolved target values before Apply, so a `OneOf` target is its first value rather than every allowed value. Manual frontend edits must remain dirty until reviewed and must not be silently regenerated. `SaveCustomProfile` rejects unacknowledged one-way child values; `SaveCustomProfileWithOneWayAcknowledgment` requires the client's explicit acknowledgment and keeps the original Polkit action. The acknowledgment is a client assertion, not independent proof of user identity. `ApplyProfile` independently evaluates resolved targets under `mutation_lock` and rejects one-way values without acknowledgment; `ApplyProfileWithOneWayAcknowledgment` keeps the `.apply` Polkit action. Online and offline CLI apply require interactive confirmation or `apply --acknowledge-one-way`; older automation must opt in explicitly.
 - **Signing & Trust Anchors (`src/signing.rs`):** Trusted public keys and directories in `trusted-keys.d` must reject symlinks, group/world-writable modes (`mode & 0o022 != 0`), non-root/non-self owners, and files exceeding 4 KiB. Private key reads must stay bounded.
 - **Support Bundle (`src/bin/secureprofilectl.rs`):** Keep `redact_support_json()` masking sensitive JSON keys recursively, and keep its invalid-JSON fallback calling `redact_support_text_inner(input, cfg, true, true)` so sensitive lines are still redacted. Keep archive parent/ancestor symlink checks and absolute `/usr/bin`/`/bin` binary lookup.
 
@@ -2427,8 +2589,8 @@ For packaging, scripts, or frontend changes:
 
 For changes affecting live systemd/network/rollback behavior:
 - `./scripts/e2e-podman-smoke.sh`
-- `sudo ./scripts/e2e-resolved-rollback.sh`
-- `sudo ./scripts/live-profile-matrix-test.sh` (on a disposable VM)
+- `sudo ./scripts/e2e-resolved-rollback.sh --yes-disposable-vm`
+- `sudo ./scripts/live-profile-matrix-test.sh --yes-disposable-vm --acknowledge-one-way` (on a disposable VM with a fresh snapshot)
 ```
 
 ---
@@ -2442,7 +2604,8 @@ For changes affecting live systemd/network/rollback behavior:
 
 | Version | Supported |
 | :--- | :--- |
-| `1.5.x` | Yes (active maintenance) |
+| `1.6.x` | Yes (active development) |
+| `1.5.x` | Yes (security maintenance) |
 | `< 1.5.0` | No — please upgrade |
 
 ## Reporting a Vulnerability
@@ -2458,12 +2621,297 @@ Do not open public issues for unpatched vulnerabilities. Include:
 ## Trust Model Summary
 
 - **Privileged daemon (`secure-profiled`)** runs as `root` on the system D-Bus (`io.github.namar66.SecureProfile1`), hardened with `systemd` sandboxing directives and `unsafe_code = "forbid"`.
-- **Authorization** is enforced fail-closed via Polkit (`polkit/io.github.namar66.SecureProfile1.policy`) with separate actions for `.read`, `.audit`, `.wizard`, `.apply`, `.confirm`, `.rollback`, `.sign`, and `.manage-keys`. The bundled `polkit/50-secure-profiled.rules` lets active local sessions of the distribution admin group (`wheel` on Fedora/RHEL, `sudo` on Debian/Ubuntu) use `.read` and `.audit` without repeated prompts; on multi-user systems or servers, administrators can override `io.github.namar66.SecureProfile1.read` and `.audit` in `/etc/polkit-1/rules.d/`. D-Bus properties are restricted to root. Background polling uses quiet `GetStatus`, `ListProfiles`, `GetCapabilities`, and `GetPostureQuiet` calls with no user interaction; explicit CLI reads use the corresponding `*Interactive` variants, while compatibility `GetPosture` remains interactive. All variants enforce the same Polkit action and fail closed. New clients do not fall back to interactive polling when used with an older daemon; they report the version mismatch instead. Broadcast signals contain no profile names, transaction IDs, or drift details.
+- **Authorization** is enforced fail-closed via Polkit (`polkit/io.github.namar66.SecureProfile1.policy`) with separate actions for `.read`, `.audit`, `.wizard`, `.apply`, `.confirm`, `.rollback`, `.sign`, and `.manage-keys`. The bundled `polkit/50-secure-profiled.rules` lets active local sessions of the distribution admin group (`wheel` on Fedora/RHEL, `sudo` on Debian/Ubuntu) use `.read` and `.audit` without repeated prompts; on multi-user systems or servers, administrators can override `io.github.namar66.SecureProfile1.read` and `.audit` in `/etc/polkit-1/rules.d/`. D-Bus properties are restricted to root. Firewalld calls from the root daemon use Polkit's native UID-0 authorization; the project deliberately installs no `org.fedoraproject.FirewallD1.*` JavaScript rule. Background polling uses quiet `GetStatus`, `ListProfiles`, `GetCapabilities`, and `GetPostureQuiet` calls with no user interaction; explicit CLI reads use the corresponding `*Interactive` variants, while compatibility `GetPosture` remains interactive. All variants enforce the same Polkit action and fail closed. New clients do not fall back to interactive polling when used with an older daemon; they report the version mismatch instead. Broadcast signals contain no profile names, transaction IDs, or drift details.
+- **One-way review and acknowledgment:** `ReviewCustomProfile` uses `.wizard`, `ReviewProfile` uses `.apply`, and `SaveCustomProfileWithOneWayAcknowledgment` keeps the original Save action (`.wizard` or `.sign`). The original `SaveCustomProfile` rejects one-way child values without acknowledgment. `ApplyProfile` independently rejects resolved one-way targets without acknowledgment under `mutation_lock`; `ApplyProfileWithOneWayAcknowledgment` keeps the `.apply` action. The acknowledgment records an authorized client's assertion and is not independent proof of user identity; interactive clients must show the actual reviewed values before setting it.
 - **Session-bus dry-run** requires temporary writable paths for `etc_root`, `run_root`, `state_dir`, `etc_profiles_dir`, `signatures_dir`, and `trusted_keys_dir`; system paths are rejected before any mutation or facts export.
 - **Profile signing** (default `--signature-policy warn`; use `enforce` to block unsigned or invalid profiles) verifies detached Ed25519 `.sig` files across the full inheritance and `overrides.d` chain. Note that the default `warn` policy only logs invalid or missing signatures and does not block tampered profiles; use `--signature-policy enforce` (or `-Dsignature_policy=enforce`) when integrity enforcement is required. Trusted public keys in `trusted-keys.d` must be owned by root (or the running process UID in tests) and must not be symlinks or writable by group/others (`mode & 0o022 == 0`).
   - Bundled upstream vendor key: `keys/namar66-2026.pub` (`key_id: 469c20fa8c8de592`, SHA-256: `469c20fa8c8de5920e5c2d02fd8e1748bb891f968580b79450e4bc7f258b9d62`).
 - **Host facts** (`/run/secure-profiled/facts.json`) default to mode `0640` with optional `--facts-group` for non-root collectors such as `osquery`/FleetDM.
-- **Release toolchain:** Build with the `stable` Rust toolchain (not `nightly`). `curve25519-dalek 4.1.3` (pinned via `ed25519-dalek 2.2.0`) is affected by `RUSTSEC-2026-0620` only when compiled on `nightly` with AVX-512 IFMA/VL; the exception in `deny.toml` and `.cargo/audit.toml` can be dropped once `ed25519-dalek` supports `curve25519-dalek >= 5.1.0`.
+- **Release toolchain:** Build with Rust 1.89 or newer on the `stable` toolchain (not `nightly`). `curve25519-dalek 4.1.3` (pinned via `ed25519-dalek 2.2.0`) is affected by `RUSTSEC-2026-0620` only when compiled on `nightly` with AVX-512 IFMA/VL; the exception in `deny.toml` and `.cargo/audit.toml` can be dropped once `ed25519-dalek` supports `curve25519-dalek >= 5.1.0`.
+```
+
+---
+
+## `secure-profiled/TODO-FIX.md`
+
+```markdown
+# TODO-FIX – cesta k beta1
+
+Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na následném ověření nálezů proti zdrojovému kódu. Dokument sjednocuje duplicity a odděluje potvrzené chyby od hardeningu a bodů, které ještě vyžadují ověření.
+
+**Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
+
+**Historie kontrol kódu:** výchozí stav byl ověřen proti commitu `e637eca6755e4f4ee8ac889ffded6edeaa12ff3f` (merge PR #76); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44 a #62), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50), živý firewalld test F-04 (PR #51 a #52), CLI testy chybných rodičů F-05 (PR #54) a rozhodnutí o exportu F-05 (PR #56 a #57), UI-01 (PR #58, #63 a #64) a LEG-01 (PR #60 a #61) jsou níže označené jako hotové. Všechny P1 body jsou uzavřené. Testy `read_proc_tcp_table()` jsou sloučené v PR #65. Oprava TOCTOU u klíčů a podpisů je sloučená v PR #67. Oprava blokování async workeru při NSS/getent je sloučená v PR #69 a její dokumentace v PR #70. Systemd least privilege je sloučený a uzavřený v PR #71; doplňková Fedora 45 podpora v PR #72 je popsaná níže. Polkit firewalld rule je sloučený v PR #73 a dokumentačně uzavřený v PR #74. DT_UNKNOWN je sloučený v PR #75; aktuální verze je v1.6.0-alpha5 z PR #76. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done. Navazující dokumentační PR #80, per-interface sysctl PR #81, dvojfázové rollback skripty PR #82 a live RecoveryRequired scénář PR #83 jsou popsány v aktuálním stavu níže.
+
+## Aktuální stav po PR #83
+
+Aktuální `main` je merge commit `bba0b4fb1edddede4b2bc90ca4527890f7b93283` (PR #83). Bezprostředně předchozí historie obsahuje PR #82 s merge `a64ad9b2bec21c6fb6f09b3ce3c04772475e2a73`, PR #81 s merge `bcf85ea3b5139bea5997d4da70d61767aaca9f2b` a dokumentační PR #80 s merge `02ed95c862aa59f1df8ca5eca38cb48c7d31a35d`. Live důkazy jsou evidované proti konkrétním PR headům, nikoli automaticky proti každému pozdějšímu merge commitu.
+
+### Sloučené změny po PR #79
+
+- **PR #80:** aktualizace TODO-FIX po PR #79; merge `02ed95c862aa59f1df8ca5eca38cb48c7d31a35d`.
+- **PR #81:** runtime apply profilovaných `log_martians` a `secure_redirects` i na existující non-`lo` rozhraní, uložení původních hodnot do `sysctl-interfaces-live.json` a jejich obnova při rollbacku. Head `eda5ff79062eec714c4fd62ef7164d59b639bb2e`, merge `bcf85ea3b5139bea5997d4da70d61767aaca9f2b`. `lo` zůstává zdokumentovaná výjimka; curated profily, signatury, klíče a trust anchors se neměnily.
+- **PR #82:** dvojfázové skripty `e2e-sysctl-rollback-apply.sh` a `e2e-sysctl-rollback-verify.sh` pro baseline + apply a explicitní rollback s exact-restore kontrolou. Head `01857d5faf5f3c1e50aed064db00c74a1d7151bd`, merge `a64ad9b2bec21c6fb6f09b3ce3c04772475e2a73`; všech 10 CI/CodeQL kontrol prošlo. **Live validace těchto repozitářových verzí zatím není doložená.**
+- **PR #83:** `vm-recovery-required-test.sh` pro vynucený rollback failure, negativní a následnou úspěšnou `--exit-recovery`, včetně opravy zpracování `audit --json` exit `1` při driftu. Head `892b4137c076749da33d0faea260001ee8f1ca40`, merge `bba0b4fb1edddede4b2bc90ca4527890f7b93283`; na tomto head prošlo 111 Python testů, 52 live-script testů a všech 10 CI/CodeQL kontrol.
+
+### Nově doložené live důkazy
+
+- Na `bcf85ea` prošla apply/reboot matrix všech **devíti curated profilů**: `base` 33/33, `cis-workstation-l1` 47/47, `desktop-gaming` 50/50, `developer-workstation` 51/51, `laptop-mobile` 47/47, `container-host` 50/50, `cis-server-l1` 48/48, `cis-server-l2` 51/51 a `server-hardened` 44/44, vše s 0 drift po apply i rebootu. Všech 27 baseline/apply/reboot snapshotů mělo SELinux Enforcing bez AVC; očekávané one-way stavy po apply se po rebootu vyčistily. Na `enp2s0` se `log_martians`/`secure_redirects` změnily z `0/1` na `1/0` a zůstaly tak i po rebootu, `lo` zůstalo `0/1` a raw `rp_filter=2` se nezměnil.
+- Dočasná testovací resolved konfigurace pro DoT odstranila dřívější DNS failure a NetworkManager connectivity penalty. Retest `cis-server-l2` a `server-hardened` po apply i rebootu skončil se všemi exit kódy `0`, auditem 51/51 a 44/44, authenticated/encrypted DNS `yes/yes` a route metric `100`. Dočasný drop-in nebyl změnou curated profilů; případné zpřesnění controlled-baseline dokumentace nevyžaduje opakování celé devítiprofilové matrix.
+- Na `bcf85ea` prošel first-apply `base` → explicitní rollback transakce `55c86d40-d152-4585-8323-ad380dc7fe65`: všechny zachycené hodnoty se vrátily přesně na baseline, `active_profile=null`, `pending_transaction=null`, `recovery_required=false` a outcome `rolled_back`. Šlo o důkaz předchůdce skriptů, nikoli o live validaci nových repozitářových verzí z PR #82; rollback navíc neprokazuje obnovu celého VM.
+- Na `bcf85ea` prošel na fresh snapshotu resolved DNS health-check failure → automatický rollback transakce `09e0e245-1a98-4376-83c8-c21463e5a2cd` s `RESOLVED_ROLLBACK_EXIT=0`, exact resolved baseline, žádnou pending transakcí nebo recovery a aktivními `secure-profiled` i `systemd-resolved`.
+- Na PR #83 head `892b413` prošel na clean snapshotu live RecoveryRequired scénář transakce `09bb9df5-d409-45ee-9f55-689bfddfddf9`: vynucený resolved reload failure vedl k `rollback_failed` a `RecoveryRequired`; první `--exit-recovery` skončil `1` na `resolved:LLMNR` a zachoval state/status/watchdogy i snapshot; po obnovení baseline druhý repair skončil `0`, s `pending_transaction=null`, `recovery_required=false` a auditem 33/33. Uživatel následně potvrdil úspěšný snapshot revert. Tím je live F-02 scénář uzavřený, nikoli celá zbývající beta1 matrix.
+
+### Stále otevřené před beta1
+
+- Reboot s pending transakcí a ověření watchdog/state-machine chování bez silent confirm a se zachovanými důkazy.
+- Live validace dvojfázových repozitářových skriptů z PR #82 na fresh snapshotu.
+- Případný F-04 4/4 na přesném finálním release head; poslední final-head důkaz je na `48946fb`.
+- Instalace `.deb` a post-install smoke test na Debian 14 VM.
+- Beta1 source bundle až při release.
+
+## Historický stav po PR #79
+
+V této historické sekci tehdejší `main` obsahoval sloučenou PR #79, merge commit `1923641bb2a13834705bc93c0e28446381b4a7f4`, s head `48946fb08e9e1ef834b9f766f869f56c758e4517`. Historii mezi původním stavem a touto kontrolou doplňují PR #77 s dokumentací DT_UNKNOWN a PR #78 s hardeningem live skriptů.
+
+- Závislosti jsou opravené proti RUSTSEC-2026-0740: minimální `zbus` je 6.10.0, lockfile používá `zbus 6.11.0` a `curve25519-dalek 4.1.4`; zastaralá výjimka RUSTSEC-2026-0620 je odstraněná.
+- Na head PR #79 prošly formátování, oba Clippy běhy, Rust testy 206/202, kontroly na Rust 1.89, 88 Python testů, `cargo deny check`, `cargo audit` 0.23.0 a všech 10 CI kontrol.
+- Clean Fedora 45 build/install na fresh VM provedl 408 Rust testů napříč oběma konfiguracemi bez chyby, nainstaloval čtyři projektové RPM a ověřil aktivní daemon. `disabled` autostart byl pouze poznámka; navazující systemd least-privilege test skončil `SYSTEMD_EXIT=0` a `SYSTEMD LEAST-PRIVILEGE PASS`.
+- Podman E2E skončil `PODMAN_EXIT=0` včetně nového action-specific Polkit denial záznamu. Profilová matrix skončila `MATRIX_EXIT=0`, `passed=10, failed=0`, se 0 drift a SELinux Enforcing po každém profilu; v dodaném logu nebyl AVC záznam. Fokusovaný F-04 na fresh AlmaLinux/RHEL 10 VM skončil `F04_EXIT=0` a obnovil původní firewall stav.
+- **V té době otevřená byla širší live/reboot transakční, rollback, firewalld a SELinux matrix před beta1; aktuální stav je popsán výše.** Beta1 source bundle se má generovat až při release. Historické body původního alpha4 patchi jsou níže uzavřené jako neaplikované nebo nahrazené aktuálním kódem.
+
+## Priority
+
+- **P0:** blokuje beta1; opravit před jakýmkoli RC/beta vydáním.
+- **P1:** opravit před beta1, případně výslovně zdokumentovat přijaté riziko a odklad.
+- **P2:** nízká závažnost, spolehlivost a konzistence; naplánovat za P0/P1.
+- **Hardening:** podmíněná rizika a least-privilege; nejprve ověřit exploitabilitu a dopad na podporované platformy.
+
+Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendor trust anchors. Neměnit `desktop-gaming.toml` ani otevírat odložené rozhodnutí o `net.core.bpf_jit_harden` bez samostatného zadání.
+
+## P0 – blokující nálezy pro beta1
+
+**Stav P0:** všechny nálezy SEC-01 až F-04 jsou uzavřené. F-04 byl živě ověřený a sloučený v PR #52.
+
+### SEC-01 – RUSTSEC-2026-0724 v `zbus`
+
+- [x] Povýšit `zbus` a `zbus_macros` na 6.9.0 nebo novější, aby unknown header field nemohl zastavit čtení D-Bus spojení.
+- [x] Nastavit projektové MSRV na Rust 1.89 a ověřit build tímto minimem v CI.
+- [x] Ověřit build na Debian 14 a aktuálním AlmaLinux/RHEL 10 AppStream; starší minor repozitáře aktualizovat nebo použít Rust 1.89+ přes `rustup`. Externí logy z 28. 12. 2026 potvrdily Debian 14 s Rustem/Cargo 1.99.1 a AlmaLinux 10.3 s Rustem/Cargo 1.97.1; `cargo build --locked --all-targets` i Meson compile proběhly na obou platformách.
+
+**Soubory:** `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `packaging/secure-profiled.spec`, `scripts/vm-build-test.sh`, `scripts/build-deb.sh`, `packaging/debian/`, dokumentace toolchainu.
+
+**Poznámka ke kontrole:** CI ověřuje MSRV, ale její joby běží na `ubuntu-latest`. Reprodukovatelný VM build/test skript a `.deb` build jsou sloučené v PR #46 a následné portability opravy v PR #47 a #48. Externí logy z 28. 12. 2026 potvrdily úspěšný kompletní běh `./scripts/vm-build-test.sh --work-dir /var/tmp --min-free-gb 20 --package` na AlmaLinux 10.3 i Debian 14: obě Cargo testovací konfigurace, Meson compile/test a Clippy prošly; AlmaLinux vytvořil čtyři RPM a Debian čtyři `.deb` balíčky. Tento běh balíčky neinstaloval; dřívější instalace RPM a chybějící instalace `.deb` jsou evidované samostatně níže.
+
+**Navazující advisory RUSTSEC-2026-0740:** PR #79 zvýšila minimální verzi `zbus` na 6.10.0 a lockfile na `zbus 6.11.0`, aktualizovala `curve25519-dalek` na 4.1.4 a odstranila už nepotřebnou výjimku RUSTSEC-2026-0620. Oprava advisory, které mohlo jednou D-Bus zprávou vyčerpat paměť, ukončit spojení nebo způsobit panic, prošla `cargo deny check`, `cargo audit` 0.23.0, oběma kontrolami na Rust 1.89 a všemi 10 CI kontrolami. Sloučeno v PR #79, merge commit `1923641bb2a13834705bc93c0e28446381b4a7f4`.
+
+### F-01 – Globální D-Bus pravidla bez `send_destination`
+
+- [x] Svázat všechna relevantní `allow`/`deny` pravidla s `send_destination="io.github.namar66.SecureProfile1"`.
+- [x] Pro neprivilegované volající povolit pouze explicitně potřebná rozhraní; Properties ponechat root-only.
+- [x] Nahradit nebo doplnit současný XML/model test skutečným sémantickým testem, který ověří, že politika neovlivní jinou službu na systémové sběrnici. Sloučeno v PR #50; privátní `dbus-daemon` ověřil i negativní kontrolu a druhou službu `org.example.OtherService`.
+
+**Soubory:** `dbus/io.github.namar66.SecureProfile1.conf`, `tests/test_dbus_policy.py`, `tests/dbus_policy_semantics.rs`, `.github/workflows/ci.yml`, `scripts/vm-build-test.sh`.
+
+**Důvod a výsledek:** původní allow/deny pravidla na `send_interface` mohla ovlivnit celou systémovou sběrnici. Pravidla jsou svázaná s destinací a PR #50 doplnila sémantický test se skutečným `dbus-daemon` v privátním system-type režimu, negativní kontrolu bez include a druhou službu `org.example.OtherService`. Test ověřuje Manager allow, Properties deny pro neprivilegovaného uživatele, Properties allow pro root a funkčnost druhé služby; hostitelská sběrnice se nemění. PR #50 měl head `3eecce0`, merge commit `857497b5b080b957adac2e307136a14bb06a579f` a všechny CI kontroly úspěšné. Externí Debian 14 i AlmaLinux 10.3 logy z 28. 12. 2026 také obsahují úspěšný běh `tests/dbus_policy_semantics.rs`.
+
+### F-02 – Recovery po neúspěšném rollbacku (opraveno)
+
+- [x] Povolit úzce vymezený `--exit-recovery` pro pending transakci ve fázi `RecoveryRequired`.
+- [x] Po ověření profilu, podpisů a živého auditu vymazat pending transakci a uklidit případný watchdog.
+- [x] Vyřešit první apply bez předchozího `active_profile`; nepovolit neověřené „force“ vymazání stavu.
+- [x] Zachovat funkční explicitní rollback jako samostatnou recovery cestu.
+- [x] Doplnit testy pro pending `RecoveryRequired`, chybějící `active_profile` a selhání úklidu watchdogu.
+
+**Soubory:** `src/repair.rs`, `src/transaction.rs`, `tests/facts_and_audit.rs`.
+
+**Poznámka:** explicitní rollback zůstává použitelný jako samostatná cesta. Doporučená `--exit-recovery` cesta je nyní implementovaná a testy pokrývají skutečnou pending transakci, nikoli pouze ručně nastavený příznak.
+
+**Live doplněk z PR #83:** na head `892b413` prošel scénář se skutečným rollback failure v resolved backendu. Negativní `--exit-recovery` při `resolved:LLMNR` driftu zachoval pending `RecoveryRequired`, state, watchdogy a snapshot; teprve po obnovení profilu, signatur a živého auditu druhý repair pending transakci a watchdogy vyčistil. Clean snapshot a následný revert jsou potvrzené. Tím je doplněný živý důkaz k již sloučené implementaci F-02; reboot s pending transakcí zůstává samostatný otevřený scénář.
+
+### F-03 – `reset-failed` + `try-restart` nechával službu vypnutou (opraveno)
+
+- [x] Do snapshotu uložit, které jednotky byly před transakcí skutečně aktivní.
+- [x] Při rollbacku tyto jednotky znovu spustit pomocí `restart`; nespouštět jednotky, které předtím neběžely.
+- [x] Ošetřit chybu `reset-failed` místo jejího tichého ignorování.
+- [x] Doplnit stavový fake systemd pro `failed → inactive → try-restart no-op` a ověřit skutečné spuštění služby.
+
+**Soubory:** `src/backends/units.rs`, `tests/units_restarts.rs`.
+
+**Původní důvod:** rollback mohl hlásit úspěch a přesto nechat původně běžící produkční službu inactive. Stavový fake systemd nyní modeluje `failed`/`inactive` stavy i skutečný efekt `restart` příkazů.
+
+### F-04 – Permanentní firewalld default zone při apply (opraveno)
+
+- [x] Předělat transakční návrh default zone tak, aby se změna zóny odložila do confirm a permanentní anti-lockout služby měly přesný ownership a rollback.
+- [x] Zaznamenávat dočasné runtime i permanentní změny do manifestu a snapshotu.
+- [x] Pokryt fake testy reload mezi apply a confirm, rollback a simulovaný výpadek/částečně provedený confirm.
+- [x] Ve fake scénářích ověřit, že SSH a Cockpit zůstanou dostupné v runtime i permanentní konfiguraci.
+- [x] Na disposable VM ověřit skutečný reload/restart firewalld mezi apply a confirm, výpadek před confirm a dostupnost SSH/Cockpit. Úspěšný živý běh ze druhého hostitele proběhl 28. 12. 2026 na commitu `acfe4454f63cf6e76e34669a07a2a15c134f3a08`: všechny čtyři scénáře prošly, výchozí firewall stav byl obnoven a SSH i Cockpit zůstaly dostupné. Sloučeno v PR #52, merge commit `4ab36d96ad05701aabafabc70a0895199e952219`.
+
+**Soubory:** `src/backends/firewalld.rs`, `src/sys_ops/mod.rs`, `tests/fake_host_common/mod.rs`, firewalld scénáře, `scripts/vm-firewalld-transaction-test.sh`, `tests/test_vm_packaging_scripts.py`, `README.md`.
+
+**Původní důvod:** oficiální firewalld dokumentace označuje `setDefaultZone()` jako runtime **a permanent** změnu. V aktuálním kódu `apply` default zone nemění; permanentní anti-lockout služby a přepnutí runtime i permanentní zóny probíhají až při `confirm`.
+
+**Stav F-04:** skript pro AlmaLinux/RHEL 10 VM vyžaduje root SSH, strict host-key checking, aktivní SSH/Cockpit/firewalld/daemon, shodný runtime a permanentní výchozí stav a výslovné `--yes-disposable-vm`. Pokryvá explicitní rollback po reloadu, confirm po reloadu, confirm po restartu a watchdog rollback po simulovaném výpadku controlleru bez confirm. Ověřuje runtime/permanent zóny a služby, obnovení přesného výchozího firewall stavu a SSH/Cockpit ze druhého hostitele. První živé běhy odhalily neplatný dotaz na permanentní zónu a příliš brzký D-Bus dotaz po reloadu; PR #52 obojí opravilo. Finální externí log `secure-profiled-f04.log` z 28. 12. 2026 pro commit `acfe445` končí `F-04 PASS` po všech čtyřech scénářích. Živý běh ve vývojovém sandboxu neproběhl a záměrně se tam nespouští.
+
+**Novější final-head důkaz:** na head `48946fb08e9e1ef834b9f766f869f56c758e4517` proběhl po čisté instalaci na fresh AlmaLinux/RHEL 10 VM další běh se `F04_EXIT=0`. Všechny čtyři scénáře prošly, SSH a Cockpit zůstaly dostupné a původní firewall stav byl obnoven; původní aktivní profil byl `null`. Tento běh doplňuje historický záznam PR #52 a je součástí sloučené PR #79.
+
+## P1 – opravit před beta1
+
+### F-05 – Wizard a offline uložení profilů obcházejí kontroly rodiče a D-Bus cesty
+
+- [x] Ve wizardu načítat rodiče jednou a chyby `load_resolved()` propagovat místo `.ok()`; pokrýt chybějící, nečitelný a podpisově neplatný rodič. Sloučeno v PR #39; rodič se načte jednou a regresní test pokrývá všechny tři chybové cesty.
+- [x] Validovat `meta.inherits` a sjednotit chování OpenSCAP importu. Sloučeno v PR #43; rodič se načítá i při `--no-dedup`, jeho chyby se propagují a sloučený kandidát prochází strict validací.
+- [x] Případný export nedokončeného konceptu oddělit od uložení do `/etc`. Rozhodnuto prozatím neimplementovat export nevalidního draftu: CLI `--out` zůstává zápisem validovaného profilu a KDE/Cockpit nemají draft export. Rozhodnutí a dokumentace jsou sloučené v PR #56, merge commit `6c70fa8adf1ff3c2c500a3dd017bfb714935a5f6`. Případný budoucí export bude samostatný návrh se stejnou validací sloučeného kandidáta jako Save.
+- [x] Před D-Bus zápisem volat `validate_candidate_profile()`.
+- [x] Před offline/přímým wizard zápisem volat také `validate_candidate_profile()`. Sloučeno v PR #40; CLI regresní test ověřuje nevytvoření ani nepřepsání souboru při neplatném sloučeném kandidátovi.
+- [x] V D-Bus cestě chránit aktivní/pending profil a celý jeho inheritance chain proti přepsání.
+- [x] Stejnou ochranu vynutit i v offline/přímém wizard zápisu. Sloučeno v PR #41; aktivní/pending inheritance chain je chráněný a poškozený stav blokuje zápis fail-closed.
+- [x] Po D-Bus vytvoření `.sig` zavolat `restorecon`.
+- [x] Po offline vytvoření `.sig` zavolat `restorecon`. Sloučeno v PR #42; společný helper volá relabel po úspěšném podpisu a fake `SystemOps` test ověřuje cestu `.sig`.
+- [x] Doplnit testy, že při chybě validace nedojde k vytvoření ani přepsání souboru, zejména pro offline cestu a chybné rodiče. CLI test pro chybějící, nečitelný a podpisově neplatný rodič ověřuje pokaždé jak nevytvoření cíle, tak zachování původního obsahu existujícího souboru. Sloučeno v PR #54, merge commit `434b50823dbd5f62973245f09d599934d11d0bad`; obě testovací konfigurace prošly se 180 a 176 testy.
+
+**Soubory:** `src/advisor/wizard.rs`, `src/oscap.rs`, `src/validation.rs`, `src/dbus_service.rs`, `src/bin/secureprofilectl/wizard_cli.rs`, wizard testy.
+
+**Stav kontroly:** D-Bus `SaveCustomProfile` už validaci, ochranu inheritance chain a `restorecon` signatury má. Propagace chyb rodiče je sloučená v PR #39, offline validace kandidáta v PR #40, ochrana offline inheritance chain v PR #41, relabel offline signatury v PR #42 a validace OpenSCAP rodiče a sloučeného kandidáta v PR #43. CLI testy chybných rodičů a zachování cílových souborů jsou sloučené v PR #54. Export nevalidního konceptu byl explicitně odložen a rozhodnutí je sloučené v PR #56. Všechny body F-05 jsou uzavřené.
+
+### UI-01 – Ruční úprava TOML obchází one-way potvrzení (opraveno)
+
+- [x] Před save/apply kontrolovat skutečný obsah TOML, ne pouze hodnoty katalogových checkboxů.
+- [x] Ruční úpravu označit jako dirty a znovu vyhodnotit irreversible sysctl hodnoty.
+- [x] Centrálně vyžadovat explicitní acknowledgment resolved one-way cílů v daemonu proti náhodnému obejití jiným D-Bus klientem.
+- [x] Doplnit KDE a Cockpit test pro ručně přidaný one-way lock.
+
+**Soubory:** `src/profile_review.rs`, `src/dbus_service.rs`, `src/bin/secureprofilectl/main.rs`, `src/bin/secureprofilectl/wizard_cli.rs`, `kde/builder_tab.py`, `kde/secure-profiled-kde`, `cockpit/secure-profiled.js`, Rust, KDE a Cockpit testy.
+
+**Stav kontroly:** sloučené části jsou ověřené v PR #58, merge commit `32e2d867af671baf566fdfa3707b502d6fd427e6`; všech 10 CI kontrol prošlo. Rust TOML parser vyhodnocuje skutečně editovaný obsah přes `ReviewCustomProfile`; `ReviewProfile` před Apply vyhodnocuje resolved cílové hodnoty. KDE a Cockpit označují ruční úpravu jako dirty, neregenerují ji tiše a před Save/Apply zobrazí skutečné one-way hodnoty ke potvrzení. Původní `SaveCustomProfile` odmítne nepotvrzený one-way obsah child profilu; nová metoda `SaveCustomProfileWithOneWayAcknowledgment` zachovává původní Polkit akci. CLI používá `wizard --acknowledge-one-way`. KDE behaviorální test a Cockpit behaviorální test s mock D-Bus proxy pokrývají ručně vložený `kernel.yama.ptrace_scope = 3`; obě Cargo konfigurace prošly se 186 a 182 testy a KDE má 17 testů. Frontend a Save části jsou uzavřené.
+
+**Stav centrální kontroly:** centrální vynucení je sloučené v PR #63, merge commit `a14ca6b3008758ecae44ad61ce80b724d25daad9`; všech 10 CI kontrol prošlo. Původní `ApplyProfile` odmítne resolved one-way cíle bez potvrzení; `ApplyProfileWithOneWayAcknowledgment` zachovává Polkit akci `.apply`. Daemon kontroluje stejné resolved hodnoty pod `mutation_lock`, které následně předá transakci. Online i offline CLI podporují `apply --acknowledge-one-way` a interaktivní potvrzení s výchozím „No“; neinteraktivní běh bez flagu skončí před mutací. Všechna tři KDE apply volání a Cockpit použijí acknowledged metodu po review. Focusované i kompletní Rust, KDE a behaviorální Cockpit testy prošly; obě Cargo konfigurace mají 191 a 187 testů a Clippy prošel v obou režimech. Všechny čtyři checkboxy jsou uzavřené. Starší automatizace musí acknowledgment doplnit explicitně; jde o tvrzení autorizovaného klienta, nikoli ochranu před škodlivým privilegovaným klientem ani nezávislý důkaz identity uživatele.
+
+### DRY-01 – Nevhodný `XDG_RUNTIME_DIR` nemá bezpečný fallback (opraveno)
+
+- [x] Při `DryRunRoot::create()`/`open()` ověřit absolutní cestu, žádné symlinkované předky, vlastníka eUID a přesný mód `0700`.
+- [x] Před výběrem výchozí runtime adresáře vyhodnotit všechny tyto podmínky, ne až při pozdějším vytvoření/otevření kořene.
+- [x] Při jakékoli nevyhovující cestě použít `/tmp/secure-profiled-<uid>` místo pozdějšího selhání.
+- [x] Aktualizovat README a obě man stránky pro skutečné chování fallbacku.
+- [x] Doplnit integrační testy pro cizí UID, mód `0755`, missing path, symlink a symlinkovaného předka včetně volby výchozího kořene.
+
+**Soubory:** `src/dry_run.rs`, `README.md`, `man/secure-profiled.8`, `man/secureprofilectl.1`.
+
+**Stav:** sloučeno v PR #26. Implicitní výběr nyní fallbackuje na `/tmp/secure-profiled-<uid>` při neplatné, chybějící nebo neadresářové cestě; explicitní `--dry-run-root` zůstává fail-closed. Testy pokrývají cizí UID, mód `0755`, missing path, obyčejný soubor, symlink i symlinkovaného předka.
+
+### COMPAT-01 – Nedokumentovaný minimální kernel pro `openat2()` (ověřeno)
+
+- [x] Rozhodnout mezi dokumentovaným požadavkem Linux ≥ 5.6 a fallbackem při `ENOSYS`. Sloučeno v PR #44; zvolený je dokumentovaný požadavek bez slabšího fallbacku.
+- [x] Pokud zůstane `openat2` povinné, uvést požadavek v README, man stránkách a případně RPM metadatech. Sloučeno v PR #44; požadavek je v README, obou man stránkách a RPM popisu.
+- [x] Otestovat chování na nejstarších podporovaných platformách. Externí logy z 28. 12. 2026 potvrdily úspěšné dry-run a `openat2` testy na AlmaLinux 10.3 s kernelem `6.12.0-264.29.1.el10_3.x86_64` a Debian 14 s kernelem `7.3.9+deb14-amd64`.
+
+**Soubory:** `src/dry_run.rs`, `README.md`, man stránky, `packaging/secure-profiled.spec`.
+
+**Stav:** sloučeno v PR #44. Zvoleno dokumentované minimum Linux ≥ 5.6 bez fallbacku při `ENOSYS`, aby se neoslabilo `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Společný mapper pro všechna `openat2()` volání hlásí srozumitelnou chybu a ostatní errno zachovává; požadavek je uveden v README, obou man stránkách a RPM popisu. Nejstarší deklarované VM platformy jsou AlmaLinux/RHEL 10 a Debian 14. Logy `vm-test-almalinux-20261228-143804.log` a `vm-test-debian-20261228-143956.log` skončily `VM build/test finished successfully`; v obou Cargo konfiguracích prošly mimo jiné `descriptor_operations_roundtrip`, `open_root_descriptor_survives_path_replacement`, `rename_between_roots_uses_descriptors`, `operations_reject_symlinks_and_escape` a `openat2_nosys_explains_minimum_kernel_and_preserves_other_errors`. Testovaná baseline `34bd1b0c9a2e60772754e5e130885dfb31435fab` je předchůdcem aktuálního `main` a `src/dry_run.rs` se od ní nezměnil, takže důkazy platí i pro aktuální kód. Ubuntu 26.04 není součástí deklarované VM matrix a nebylo tímto ověřením pokryté. Globální RPM `Requires: kernel >= 5.6` se nepřidává, protože požadavek se týká descriptor-relative dry-run operací, nikoli live režimu.
+
+### LEG-01 – Legacy Min/Max validace nekontroluje celý rozsah (opraveno)
+
+- [x] Ve strict candidate validaci odmítnout range rules pro kurátorské sysctl klíče a správně vyhodnocovat `Min`/`Max` bezpečnostní predikáty.
+- [x] V legacy load cestě ověřovat cíl a bezpečnostní predikáty celého rozsahu a při compliance uplatnit konečnou katalogovou doménu včetně záporných a mimo-katalogových hodnot.
+- [x] Zachovat stávající bezpečnostní limity pro nulu a další nebezpečné hodnoty.
+- [x] Doplněné testy pro `Min`, `Max`, záporné hodnoty a hodnoty těsně mimo katalog pokrývají strict odmítnutí, bezpečnostní limit pro nulu, hranice a skutečný audit.
+
+**Soubory:** `src/validation.rs`, `src/profile.rs`, `src/backends/sysctl.rs`, `src/posture.rs`, `src/advisor/wizard.rs`, `tests/regressions.rs`, `tests/facts_and_audit.rs`, `REVIEW.md`, `CHANGES.md`.
+
+**Stav kontroly:** oprava je sloučená v PR #60, merge commit `2ad0aa66f2740a25c6c57337545c500f8eada124`; všech 10 CI kontrol prošlo. Pro výčtové klíče je compliance průnikem původního číselného pravidla a sdílené konečné domény `finite_numeric_choices(key)`. Kompatibilní zápisy ASLR `{ min = 1 }` a kexec `{ max = 1 }` zůstávají platné, ale živé hodnoty ASLR `3` nebo kexec `-1` jsou nyní drift. Apply, diff, audit, posture a wizard používají `is_compliant_for_key()`. Původní bezpečnostní predikáty zůstávají přísné nad celým zapsaným rozsahem, takže například ASLR `{ max = 2 }` se stále zamítá kvůli nule. Klíče pro skutečné číselné rozsahy bez konečné domény, například `vm.mmap_min_addr`, zachovávají původní sémantiku. Focusované testy pokrývají `Min`, `Max`, záporné hranice, hodnoty těsně mimo katalog a skutečný audit; kompletní kontroly prošly se 188 a 184 testy a Clippy v obou konfiguracích. Všechny čtyři checkboxy jsou uzavřené.
+
+**Poznámka:** původně nebyl potvrzen bezpečnostní bypass; šlo o logickou nekonzistenci validace a compliance. Zvolená sémantika zachovává existující legacy profily a zároveň označuje hodnoty mimo konečnou doménu jako necompliant.
+
+### KDE-01 – Neplatný číselný vstup se tiše nahradí doporučenou hodnotou (opraveno)
+
+- [x] Odstranit fallback na `recommended`; neplatný vstup označit jako chybu a zablokovat save.
+- [x] Zachovat one-way varování podle skutečně zadané hodnoty.
+- [x] Doplnit test pro překlep a prázdný vstup.
+
+**Soubory:** `kde/builder_tab.py`, `tests/test_kde_frontend.py`.
+
+**Stav:** sloučeno v PR #25. Neplatný vstup se označí jako chyba a zablokuje save před preview/D-Bus voláním; po opravě nebo vypnutí override lze profil uložit. Testy pokrývají překlep, prázdný vstup, následnou korekci a blokaci save.
+
+## P2 – nízká závažnost, spolehlivost a konzistence
+
+- [x] **KDE TOML escaping:** opravit `_toml_escape()` pro non-BMP Unicode a zakázané kontrolní znaky; přidat test s emoji a DEL (`kde/helpers.py`, `tests/test_kde_frontend.py`). Sloučeno v PR #27; round-trip testy pokrývají emoji, NUL, BEL, DEL a odmítnutí unpaired surrogates.
+- [x] **DNS volby v KDE:** oddělit povolené hodnoty DNSSEC (`yes/no/allow-downgrade`) a DNSOverTLS (`yes/no/opportunistic`) (`kde/secure-profiled-kde`, `src/validation.rs`). Sloučeno v PR #28; přímé testy ověřují oddělené volby i nezměněné chování ostatních resolved kontrol.
+- [x] **Legacy log spam:** deduplikovat varování s ohraničenou cache nebo rate-limitem; ošetřit poisoned mutex a testovat skutečné logování přes `load_resolved()` (`src/validation.rs`). Sloučeno v PR #37; FIFO cache pro 128 záznamů deduplikuje varování, obnovuje poisoned mutex a regresní testy pokrývají eviction i skutečné logování.
+- [x] **Keygen úklid:** při každé chybě odstranit oba nedokončené soubory; ideálně zapisovat do temporary souborů a atomicky přejmenovat. Doplnit failure-injection testy (`src/signing.rs`). Sloučeno v PR #34; testy pro live i dry-run režim pokrývají chyby zápisu obou klíčů a zachování cizího veřejného klíče při souběžném vytvoření.
+- [x] **Atomický dry-run zápis:** nahradit `write_file()` s `set_len(0)` existujícím `atomic_write()` (`src/dry_run.rs`). Sloučeno v PR #31; hard-link regresní test ověřuje atomickou náhradu a zachování módu existujícího souboru.
+- [x] **Lock soubor:** sjednotit `create_lock_with_root()` s `open_lock_with_root()`, respektovat mode a zbytečně netruncovat; ověřit souběh (`src/dry_run.rs`). Sloučeno v PR #32; testy pro live i dry-run režim ověřují obsah, módy a vzájemné vyloučení pomocí `flock`.
+- [x] **Cockpit timeout:** vyžadovat celé číslo v rozsahu 5–3600 před voláním `ApplyProfile` (`cockpit/secure-profiled.js`). Sloučeno v PR #30; testy pokrývají hranice, prázdný a neplatný vstup a blokaci před D-Bus voláním.
+- [x] **Posture chyby:** zachovat typovanou D-Bus chybu a nerozlišovat Polkit AccessDenied ani neplatný JSON jako „daemon unreachable“; lokální fallback povolit jen pro skutečné chyby spojení (`src/bin/secureprofilectl/main.rs`). Sloučeno v PR #29; regresní testy pokrývají I/O, `ServiceUnknown`, odpojení, Polkit `AccessDenied` i neplatný JSON a CI ověřila formátování, Clippy a testy.
+- [x] **Support-bundle:** dokončit hlášení neúplnosti bundle; `warnings.txt` už zachycuje část chyb, ale D-Bus audit/history chyby se mohou tiše ztratit a konzole následně hlásí pouze vytvoření bundle (`src/bin/secureprofilectl/support_bundle.rs`). Sloučeno v PR #36; D-Bus chyby se zaznamenají a konzole explicitně hlásí neúplný archiv s počtem varování.
+- [x] **Notifier:** po manuální drift kontrole obnovit status před sestavením notifikace, včetně cooldown větve (`src/bin/secure_profile_notifier.rs`). Sloučeno v PR #35; regresní test ověřuje pořadí drift checku, status syncu, čtení stavu a notifikace.
+- [x] **Kosmetika:** sjednotit číslování interaktivních kroků wizardu; krok `11` byl duplicitní (`src/bin/secureprofilectl/wizard_cli.rs`). Sloučeno v PR #38; podpis profilu je nyní krok `12`.
+
+## Hardening a body k ověření
+
+- [x] **TOCTOU u klíčů/podpisů:** otevírat s `O_NOFOLLOW|O_CLOEXEC` a kontrolovat metadata otevřeného deskriptoru; u privátního klíče doplnit kontrolu vlastníka (`src/signing.rs`). Stávající kontroly symlinků, módů a vlastnictví tuto descriptor-based ochranu nenahrazují. Sloučeno v PR #67, merge commit `f4bf14398ab58a9a3574761276dfddc271556b9e`; všech 10 CI kontrol prošlo. Privátní klíče, důvěryhodné veřejné klíče a detached podpisy používají společný descriptor-based open s `O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK`, metadata i omezené čtení pocházejí ze stejného deskriptoru a privátní klíč musí být vlastněný rootem nebo procesovým UID. Čtyři regresní testy pokrývají `FD_CLOEXEC`, symlink/adresář, výměnu cesty po otevření a symlinkovaný podpis; kompletní kontroly prošly se 198 a 194 testy.
+- [x] **D-Bus confinement:** odmítnout `ParentDir`/`CurDir`; u existujícího adresáře fail-closed při chybě canonicalize, missing adresář povolit pouze tam, kde je to nutné pro první keygen (`src/dbus_service.rs`). Sloučeno v PR #45; společná kontrola keygenu a signování odmítá surové `.`/`..` komponenty, canonicalizační chyby jsou fail-closed a `NotFound` povoluje pouze pro první keygen. Integrační test před opravou prokázal vytvoření klíčů přes `/./`; po opravě se klíče nevytvoří a normální první keygen nadále funguje.
+- [x] **Blokování async workeru:** přesunout NSS/getent do `spawn_blocking` s timeoutem a používat absolutní cesty systémových binárek bez tichého PATH fallbacku (`src/audit_log.rs`, `src/polkit.rs`, `src/sys_ops/mod.rs`). `resolve_group()` už absolutní cesty používá; synchronní `getent` v `audit_log.rs` zůstává. Sloučeno v PR #69, merge commit `421cf5a65c9044d0621227259b1926597a221c65`; všech 10 CI kontrol prošlo. Async varianty `AuditActor` používají `spawn_blocking` s timeoutem 3 s, `getent` má vlastní deadline 2 s a při vypršení je proces ukončený a reapnutý; výstup se čte bez druhého čekání na proces. Systémové binárky se vybírají pouze z absolutních kandidátů; fake `systemctl` v `units_restarts` a `capabilities_doctor` se předává explicitní absolutní cestou. Pět nových testů pokrývá absolutní cesty, úspěšný a timeoutový `getent` a zahození pozdního blocking výsledku; kompletní kontroly prošly se 203 a 199 testy.
+- [x] **Systemd least privilege:** zúžit `ReadWritePaths=/run`, posoudit `CAP_SETGID` a doplnit capabilities/`RemoveIPC` pro audit službu (`systemd/*.service`). Zúžení na konkrétní runtime adresáře pro facts, sysctl, resolved, systemd drop-iny a transient watchdog je sloučené v PR #71; v PR #72 na větvi `vibe/fedora45-vm-tests-dc1792` je připravená doplňková Fedora 45 podpora pro oba VM skripty, DNF/RPM větve a jednotnou sadu balíčků bez debug RPM; potřebné adresáře nově vytváří `systemd/secure-profiled-tmpfiles.conf`, aby je systemd měl k dispozici už při startu. `CAP_SETGID` zůstává v hlavní službě kvůli volitelnému `chgrp` exportu facts. Audit služba má `RemoveIPC=yes` a bounding set `CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETGID CAP_SYS_PTRACE`; tato sada se při živém běhu na AlmaLinux 10.3 osvědčila, Debian 14 zatím testován nebyl. Nový `scripts/vm-systemd-least-privilege-test.sh` pokrývá apply/confirm, cross-profile rollback, obnovení generovaného restore profilu, restart daemonu, audit službu a nově vytvořený facts JSON. Oba generované profily prošly skutečným offline parserem; hermetických VM/balíčkovacích testů je 20 a prošly, stejně jako fmt, oba Clippy běhy a 203/199 Rust testů. **Živé běhy na AlmaLinux 10.3 na commitech `6dac4c7` a `6f5a313` prošly včetně `systemd-analyze verify`, apply/confirm, cross-profile rollbacku, restartu daemonu, auditu a facts exportu; druhý běh už byl bez cleanup varování. Na `6f5a313` prošly pod rootem také obě Cargo konfigurace (203/199 testů), Meson a build čtyř RPM. RPM bylo vytvořené a nainstalované před spuštěním `vm-build-test.sh`, takže následné `dnf install` oprávněně hlásilo „již nainstalován“; výstup `active` potvrdil běžící daemon a `disabled` označoval pouze vypnutý autostart, nikoli selhání build/test. PR #71 je sloučený merge commitem `9921a2083cc970f498399d65ace7115cc3555a6e`. AlmaLinux i Fedora 45 live důkazy jsou dokončené. Na Fedora 45 commitu `8f96ec4684a46621ac24d6c06fcb626ea5629223` prošly obě Cargo konfigurace (203/199 testů), Meson, build a instalace čtyř RPM bez debug balíčků a živý systemd scénář skončil `PASS`; `dbus-daemon` se doinstaloval bez odebrání `dbus-broker`. Checkbox je uzavřený na základě sloučeného PR #71 a těchto live důkazů.** Skript po úspěchu nechá aktivní a zachovaný generovaný restore profil; původní stav VM se obnoví revertom snapshotu.
+- [x] **Polkit firewalld rule:** ověřit potřebu pravidla pro root; pokud je redundantní, odstranit ho a otestovat daemon bez něj (`polkit/50-secure-profiled.rules`). **Redundance je prokázaná a odstranění je sloučené v PR #73, merge commit `c058d69c4a0f0e8d19de182f81597958477d2e8c`, finální head `0f8f4dbd0fc63b664747a7e73f150e134d280adc`:** upstream Polkit v `src/polkitbackend/polkitbackendinteractiveauthority.c` výslovně vrací autorizaci `TRUE` pro UID 0 ještě před vyhodnocením JavaScriptových pravidel (kontrolovaný upstream commit `d19a62d5f94add1beb325fe29e5fba4fb5e9f126`); daemon se k firewalld připojuje jako root přes system bus. Projektové pravidlo pro `org.fedoraproject.FirewallD1.*` je proto odstraněné, zatímco samostatné admin pravidlo pro `.read` a `.audit` zůstává beze změny. Regresní test kontroluje nepřítomnost firewalld override a zachování admin pravidla. Upravený `scripts/vm-firewalld-transaction-test.sh` nově vyžaduje aktivní Polkit, odmítne jakýkoli firewalld JavaScript override v `/etc` i `/usr/share`, restartuje Polkit a teprve potom spustí všechny čtyři živé scénáře; validace generovaných profilů používá `secureprofilectl --offline lint`. **Živý důkaz z 29. 12. 2026 pro větev PR #73 s head `0e3314ec84956dd5ccb4c111594f660d9778f02a`:** preflight potvrdil aktivní firewalld, daemon, Polkit, SSH i Cockpit, shodné runtime/permanent služby `cockpit dhcpv6-client mdns ssh` v zóně `public`, signature policy `warn` a žádný firewalld override. Po restartu Polkitu prošly všechny čtyři scénáře, SSH a Cockpit odpovídaly HTTP 200, watchdog rollback proběhl a log skončil `F-04 PASS` po obnovení výchozího firewall stavu. Následná úprava lint režimu a dokumentace nemění autorizační ani firewalld cestu. Hermetická verifikace prošla: `cargo fmt --all -- --check`, oba Clippy běhy, 203/199 Rust testů, 7 D-Bus/Polkit testů, 20 VM/balíčkovacích testů, KDE/Cockpit, CUPS, bundle, JSON/XML a syntaxe všech shell skriptů i výsledného JavaScriptu. **Checkbox je uzavřený na základě sloučeného PR #73 a úspěšného živého běhu daemonu bez pravidla na disposable VM.**
+- [x] **DT_UNKNOWN:** ověřit chování rustix a filesystémů; případně doplnit fallback pro `EISDIR` při rekurzivním mazání (`src/dry_run.rs`). **Problém je potvrzený a fallback je sloučený v PR #75, merge commit `82da25bf3397b2d91c08a27cab653654793711b8`, finální head `dc7e95c0e426ceeccef1f9febedbf8b6b697f4ac`:** `rustix 1.1.6` mapuje `DT_UNKNOWN` na `FileType::Unknown`, jeho `file_type()` neprovádí `stat` a `is_dir()` je proto false. Přímý `getdents64` průzkum dostupných `virtiofs`, `tmpfs`, `procfs` a `sysfs` vrátil pouze známé typy, takže přirozený `DT_UNKNOWN` nebyl na těchto filesystémech reprodukovatelný. Přímý syscall test potvrdil `EISDIR=21` při `unlinkat` adresáře bez `REMOVEDIR` a úspěšné odstranění symlinku na adresář bez zásahu do cíle. Deterministický regresní test proto vstřikuje `FileType::Unknown`; před opravou skončil přesně na `Is a directory (os error 21)`, po opravě projde. Fallback retryuje adresářovou větev pouze při `Errno::ISDIR`, používá stávající `openat2` s `NOFOLLOW`, `BENEATH` a `NO_SYMLINKS` a ostatní chyby propaguje. Dva testy pokrývají rekurzivní odstranění vnořeného adresáře a obyčejného souboru při neznámém typu a odstranění symlinku bez sledování cíle. Prošlo `cargo fmt --all -- --check`, oba Clippy běhy, 205/201 Rust testů, 17 `dry_run` testů, 7 D-Bus/Polkit testů, 20 VM/balíčkovacích testů a KDE/Cockpit/CUPS/bundle/JSON/XML/shell kontroly. **Checkbox je uzavřený na základě sloučeného PR #75; přirozený běh na filesystému vracejícím `DT_UNKNOWN` nebyl dostupný, chování je pokryté deterministickou injekcí a syscall důkazy.**
+
+## Testovací mezery k uzavření
+
+- [x] **VM build portabilita:** Debian `os-release` bez `VERSION_ID` používá `VERSION_CODENAME=forky`, volné místo se kontroluje před clean buildem, VM skript nastavuje `umask 0022` a logging capture test běží izolovaně od paralelních testů. Sloučeno v PR #47 a #48. Externí běhy z 28. 12. 2026 úspěšně prošly na Debian 14 i AlmaLinux 10.3 včetně obou Cargo testovacích konfigurací, Meson testů a sestavení čtyř balíčků na každé platformě.
+- [x] Doplnit `read_proc_tcp_table()` testy pro `Present`, `Absent` a `Unreadable` (`src/sys_ops/proc_net.rs`). Sloučeno v PR #65, merge commit `ad0411facf8aea9c4e7260733adefb29685d916a`; CI kontroly prošly. `Present` ověřuje přesný obsah, `Absent` chybějící cestu a `Unreadable` deterministický read error při čtení adresáře, nezávisle na root oprávněních. Fokusované i kompletní kontroly prošly se 194 a 190 testy.
+- [x] Fake firewalld modeluje runtime i permanentní default zone a reload.
+- [x] Fake systemd modeluje failed/inactive stavy a skutečný efekt restart příkazů.
+- [x] Recovery testy pokrývají pending `RecoveryRequired`, ne pouze ručně nastavený příznak bez pending transakce.
+- [x] D-Bus politika má sémantický test s druhou službou, ne pouze XML parse/model s výchozím `deny`. Sloučeno v PR #50; `tests/dbus_policy_semantics.rs` používá privátní `dbus-daemon`, negativní kontrolu a `org.example.OtherService`.
+- [x] One-way testy používají skutečný editovaný TOML, ne jen katalogové checkboxy nebo kontrolu textu zdrojáku. Rust, KDE a behaviorální Cockpit testy jsou sloučené v PR #58.
+- [x] **Reboot s pending transakcí:** Uzavřeno live důkazem na tested daemon head `4a61f8d3bf89fd32ce4c8c8ccab269fc740e6ce5` v PR #85; následný commit je dokumentační. Dvoufázové skripty `vm-reboot-pending-apply.sh` a `vm-reboot-pending-verify.sh` použily potvrzený `base` a dočasného potomka s reverzibilní změnou `kernel.kptr_restrict 1 -> 2`, watchdog 120 s a pozorovací okno 135 s. Live transakce `02b86a16-3806-4997-80d2-0e032d5e35c9` na fresh Fedora 45 snapshotu po instalaci a potvrzení `base` skončila `BUILD_EXIT=0`, `VERIFY_EXIT=0` a `REBOOT_PENDING_E2E_PASS`; clean build/install vytvořil a nainstaloval čtyři RPM a prošel 212/208 Rust testy. Historie obsahuje právě jeden apply success a jeden `daemon-startup` rollback bez confirm a failed záznamu. Zůstal původní `base` hash, žádný pending/recovery/reboot stav, obnovené `kptr_restrict=1`, baseline i finální audit 33/33 Pass, shodné persistentní soubory a firewall ownership, prázdný snapshot diff, interface hodnoty 1/0 se nezměněným `lo`, SELinux Enforcing bez AVC a žádné aktivní ani souborové watchdog jednotky před i po pozorovacím okně. Startup race dříve prokázaný na `2947579` řeší retry prvního firewalld rollback čtení pouze pro `ServiceUnknown`, maximálně 300× po 100 ms; jiné chyby a vyčerpání limitu zůstávají fail-closed a regresní testy pokrývají dočasný i trvalý výpadek i neretryovatelnou chybu. Uživatel explicitně potvrdil fresh snapshot po instalaci a potvrzení `base` i následný úspěšný snapshot revert. Dřívější neúplné běhy `a529850` a `2947579` se jako finální důkaz nepoužily.
+- [x] **Live validace repozitářových skriptů z PR #82:** Uzavřeno live důkazem na commitu `81a2df7872f152652365103cc160f6a1836e62ee` (tehdejší `main`). Na fresh snapshotu preflight potvrdil `active_profile=null` a žádný pending/recovery/reboot stav. `e2e-sysctl-rollback-apply.sh` a následně na stejném bootu `e2e-sysctl-rollback-verify.sh` provedly transakci `f7e3a995-f0f0-4238-9be9-26a94fe0cfb0`; všechny vypsané exit kódy obou fází jsou `0`. Apply nastavil `all/default` a `enp2s0` na `log_martians=1` a `secure_redirects=0`, zatímco `sysctl-interfaces-live.json` zachytil původní hodnoty `0/1`. Explicitní rollback obnovil všechny zachycené hodnoty na původní `0/1`, `interface-restore.diff` je prázdný a `lo` zůstalo nezměněné `0/1`. Finální status má `active_profile=null`, `last_transaction.outcome=rolled_back` a žádný pending/recovery/reboot stav. Daemon je `active`, SELinux `Enforcing` a `ausearch -m avc,user_avc -ts boot` vypsal `<no matches>`; jeho exit `1` odpovídá prázdnému výsledku, nikoli AVC nálezu. Uživatel explicitně potvrdil následný úspěšný snapshot revert. Dřívější pokus s `active_profile=base` preflight odmítl před apply a jako důkaz se nepoužil.
+- [x] **Final-head F-04:** Uzavřeno live důkazem na commitu `1c2ee3ac4d4320827c1d94f9ce04d1e2f6e72274` (tehdejší `main`; od produkčně testovaného `81a2df7` se změnilo pouze `TODO-FIX.md`). Uživatel potvrdil stejný checkout na čistě nainstalované disposable AlmaLinux/RHEL 10 VM i druhém kontrolním hostiteli a následný úspěšný snapshot revert. Build skončil `BUILD_EXIT=0` a test `F04_EXIT=0`. Skript provedl explicitní rollback po firewalld reloadu (transakce `fd4ee3e2-f9fd-43d0-90dd-6eacc4bfbb38`), confirm po reloadu (`d12bdf5e-7403-4776-84cf-c05277f244e4`), confirm po restartu firewalld (`145f0d9c-6f3e-4885-b7b8-e4c767f1b35b`) a watchdog rollback po simulovaném výpadku kontrolního hostitele (`8d950211-b418-4b93-859b-4489a4effbde`). SSH bylo v kontrolních bodech dostupné a Cockpit vracel HTTP 200; použitý `--cockpit-insecure` dokládá dostupnost, nikoli ověření TLS certifikátu. Asserty skriptu potvrdily obnovení přesného původního runtime/permanent firewall stavu. Generated restore profil `f04-restore-20261230-233335-366819` zůstal aktivní podle očekávání, poslední transakce má `outcome=rolled_back` a žádný pending/recovery/reboot stav nezůstal. SELinux byl `Enforcing` a `ausearch -m avc,user_avc -ts boot` vypsal `<no matches>`; jeho exit `1` odpovídá prázdnému výsledku, nikoli AVC nálezu.
+
+Pro všechny zbývající live scénáře platí fresh snapshot, before/after logy s explicitními exit kódy, audit 0 drift, žádný unexpected pending/recovery stav, SELinux Enforcing bez AVC a per-interface asserty `log_martians=1` a `secure_redirects=0` na každém existujícím non-`lo` rozhraní ihned po apply i po rebootu (`lo` je zdokumentovaná výjimka). One-way profily patří až na konec a po důkazech následuje snapshot revert. Destruktivní scénáře se nespouštějí ve vývojovém sandboxu ani na hlavním pracovním stroji.
+
+## Původně přiložený patch `secure-profiled-v160-alpha4-fixes.patch` – historický, neaplikovaný
+
+**Stav:** patch soubor není v klonu kontrolovaného commitu a původní patch se nepoužil. Následující checkboxy jsou uzavřené jako **neaplikované, nahrazené nebo neaplikovatelné**; neznamenají úspěšnou kompilaci původního patchi. Při případném záměru patch znovu použít je nutná nová samostatná revize.
+
+- [x] **XDG část je nahrazená aktuálním kódem:** původní patch se neaplikoval. Symlinkované předky řeší aktuální `src/dry_run.rs` a fallback, dokumentace i testy byly doplněny v PR #26.
+- [x] **Cache varování je nahrazená aktuálním kódem:** aktuální kód používá ohraničenou FIFO cache a poison recovery z PR #37; neomezená `HashSet` cache z původního patchi se nepoužila.
+- [x] **Integrační testy aktuálního kódu jsou doplněné:** logování je pokryté PR #37 a výběr dry-run kořene PR #26. Nejde o dodatečné testy původního patchi.
+- [x] **Kontrola původního patchi není aplikovatelná:** patch se neupravoval ani nekompiloval. Aktuální `main` má samostatně ověřené formátování, Clippy a obě testovací konfigurace; na head PR #79 prošly Rust testy 206/202 a všech 10 CI kontrol.
+
+## Co není potvrzeným nálezem
+
+- CI už obsahuje `--no-default-features`.
+- `resolve_group()` používá absolutní cesty a chyby propaguje.
+- Root Polkit pravidlo samo o sobě neprokazuje eskalaci pro neprivilegovaného uživatele.
+- Finální `..` v D-Bus cestě zatím nevede k potvrzenému úniku díky navazujícím kontrolám; hardening `CurDir` a canonicalize fallbacku je sloučený v PR #45.
+- KDE fallback na `recommended` neobcházel one-way dialog úplně, ale tiše měnil vstup; od PR #25 je neplatný vstup chybou blokující save.
+- U F-02 existovalo obejití přes explicitní rollback; recovery cesta je nyní opravená a testovaná.
+
+## Definition of Done pro beta1
+
+- [x] Všechny P0 body jsou uzavřené; F-04 byl živě ověřený a sloučený v PR #52.
+- [x] P1 body jsou uzavřené; poslední centrální UI-01 Apply acknowledgment bylo sloučené v PR #63.
+- [x] `cargo fmt --all -- --check` — na head `48946fb` prošlo.
+- [x] `cargo clippy --locked --all-targets -- -D warnings` — na head `48946fb` prošlo.
+- [x] `cargo test --locked` — na head `48946fb` prošlo 206 testů; clean VM běh napříč oběma konfiguracemi provedl celkem 408 testů bez chyby.
+- [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — na head `48946fb` prošlo.
+- [x] `cargo test --locked --no-default-features` — na head `48946fb` prošlo 202 testů.
+- [x] KDE, Cockpit včetně behaviorálního testu ručně editovaného TOML, JSON/XML, bash, D-Bus policy, bundle a hermetické CUPS testy procházejí. `python3 -m unittest discover -s tests -p 'test_*.py'` provedlo 88 testů; samostatné běhy potvrdily 29 live-script a 22 VM/packaging testů. ShellCheck 0.10.0 prošel na všech `scripts/*.sh`.
+- [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
+- [x] `cargo-deny check` a `cargo audit` 0.23.0 nemají nové nálezy na head `48946fb`; po opravě `zbus 6.11.0` a `curve25519-dalek 4.1.4` prošel v PR #79 i CI job `Dependency Audit & Deny` včetně `cargo-deny-action` a `cargo audit`.
+- [x] Nové stavové regresní testy pro F-02 až F-04 procházejí.
+- [x] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML. D-Bus část je sloučená a ověřená v PR #50; UI-01 testy jsou sloučené a ověřené v PR #58.
+- [x] Na head `48946fb` prošly final-head Podman E2E, clean build/install, systemd least-privilege, profilová matrix 10/10 a fokusovaný F-04 4/4. Podman prokázal action-specific Polkit denial, matrix měla 0 drift a SELinux Enforcing a F-04 obnovila původní firewall stav.
+- [x] Na `bcf85ea` prošla apply/reboot matrix všech devíti curated profilů s 0 drift, per-interface kontrolami a SELinux Enforcing bez AVC. Samostatně prošly first-apply explicitní rollback a resolved health-check automatický rollback; ani jeden z těchto důkazů se nevydává za live validaci nových skriptů z PR #82.
+- [x] Na PR #83 head `892b413` prošel live RecoveryRequired scénář včetně negativního repairu bez změny stavu a následné verified `--exit-recovery`; clean snapshot a revert jsou potvrzené. Na stejném head prošlo 111 Python testů, 52 live-script testů a všech 10 CI/CodeQL kontrol. PR #83 je sloučená merge `bba0b4fb1edddede4b2bc90ca4527890f7b93283`.
+- [x] **Širší** live transakční, rollback, firewalld a SELinux ověření je uzavřené. Devítiprofilová reboot/persistence matrix, first-apply explicitní rollback, resolved automatický rollback a live RecoveryRequired jsou doložené; reboot s pending transakcí je doložený na `4a61f8d`, live validace repozitářových skriptů z PR #82 na `81a2df7` a final-head F-04 4/4 na `1c2ee3a`. Tím jsou uzavřené zbývající transakční, rollback, firewalld a SELinux scénáře; Debian `.deb` instalace je evidovaná samostatně níže.
+- [x] RPM validace proběhla pomocí `rpmbuild` — externí AlmaLinux 10.3 log potvrdil sestavení a instalaci čtyř RPM balíčků. Na head `48946fb` navíc clean Fedora 45 VM vytvořila a fresh instalací ověřila čtyři projektové RPM `1.6.0-0.5.alpha5`, aktivní daemon a `BUILD_EXIT=0`.
+- [x] Kompletní externí VM build/test z 28. 12. 2026 prošel na Debian 14 i AlmaLinux 10.3 a vytvořil čtyři `.deb`, respektive čtyři RPM balíčky. Volba `--install-package` v tomto běhu použitá nebyla.
+- [x] Lokální `.deb` build vytvořil čtyři balíčky se 9 signaturami a 1 vendor klíčem; binárka z rozbaleného balíčku prošla `--version`.
+- [x] **Debian 14 instalace a post-install smoke:** Uzavřeno na čisté Debian 14/forky VM s checkout `e8ad7ebd3b798344962d7560e0ff4ea288dc7a9b` (tehdejší `main`). `vm-build-test.sh --install-deps --install-package --yes-disposable-vm` skončil `BUILD_EXIT=0`, sestavil a nainstaloval všechny čtyři balíčky `secure-profiled`, `secure-profiled-notifier`, `secure-profiled-cockpit` a `secure-profiled-kde` ve verzi `1.6.0-0.5.alpha5`. Následný read-only smoke skončil `PROFILE_COUNT=9`, `SMOKE_FAILURES=0` a `SMOKE_EXIT=0`; všech devět curated profilů prošlo `secureprofilectl --offline lint` i `secureprofilectl --offline verify` se zachovanými detached podpisy a vendor klíčem `469c20fa8c8de592`. Všechny balíčky hlásí `install ok installed`, `dpkg --audit` ani `dpkg -V` nevypsaly žádný problém a kontroly spustitelných/binárních i Cockpit souborů prošly. `secureprofilectl --version` hlásí `1.6.0-alpha5`; status má `active_profile=null` a žádný pending/recovery/reboot stav. `secure-profiled.service` i `secure-profile-audit.timer` jsou `active` a `enabled`. `systemd-analyze verify` projektových system/user jednotek skončil exit `0`; tři doprovodná varování se týkají pouze odstraněné volby `CPUAccounting=` v systémových XFS jednotkách, nikoli projektových souborů. Doplňkový smoke byl read-only, takže nevyžadoval snapshot revert.
+- [x] **Beta1 source bundle:** Vygenerován `secure-profiled-v1.6.0-beta1-bundle.md` z větve `vibe/version-beta1-dc1792`; starý `secure-profiled-v1.6.0-alpha4-bundle.md` je odstraněný. Nový bundle neobsahuje sebe ani žádný starý bundle a jeho round-trip odpovídá zdrojovému stromu.
 ```
 
 ---
@@ -2477,11 +2925,6 @@ Do not open public issues for unpatched vulnerabilities. Include:
 version = 2
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-ignore = [
-    # curve25519-dalek 4.1.3 (pinned via ed25519-dalek 2.2.0 ^4): affects only nightly + AVX-512 IFMA/VL.
-    # Release and CI builds use stable Rust. Remove once ed25519-dalek supports curve25519-dalek >= 5.1.0.
-    "RUSTSEC-2026-0620",
-]
 
 [licenses]
 version = 2
@@ -2513,7 +2956,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 project(
   'secure-profiled',
   'rust',
-  version: '1.6.0-alpha4',
+  version: '1.6.0-beta1',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
 )
@@ -2833,12 +3276,21 @@ jobs:
         run: cargo fmt --check
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Install D-Bus daemon for semantic policy tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus
       - name: Run unit & integration tests
         run: cargo test --locked
       - name: Clippy & tests without default features (daemon without oscap)
         run: |
           cargo clippy --locked --no-default-features --all-targets -- -D warnings
           cargo test --locked --no-default-features
+      - name: Check minimum supported Rust (1.89)
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 check --locked --all-targets
+          cargo +1.89.0 check --locked --no-default-features --all-targets
       - name: Verify bundled profile signatures (when keys/*.pub are present)
         run: |
           if compgen -G "keys/*.pub" > /dev/null; then
@@ -2871,6 +3323,7 @@ jobs:
         run: |
           python3 -m json.tool cockpit/manifest.json > /dev/null
           python3 -c 'import xml.etree.ElementTree as ET; ET.parse("polkit/io.github.namar66.SecureProfile1.policy"); ET.parse("dbus/io.github.namar66.SecureProfile1.conf")'
+          python3 tests/test_dbus_policy.py
       - name: Compile & test KDE/Cockpit frontends
         run: |
           python3 -m py_compile kde/secure-profiled-kde kde/builder_tab.py kde/helpers.py
@@ -2878,8 +3331,12 @@ jobs:
           node tests/test_cockpit_frontend.js
       - name: Test live matrix CUPS handling with fake system binaries
         run: python3 tests/test_live_matrix_cups.py
+      - name: Test live and E2E script safety with fake system binaries
+        run: python3 tests/test_live_scripts.py
       - name: Test Markdown bundle roundtrip
         run: python3 tests/test_bundle.py
+      - name: Test VM & Debian packaging scripts
+        run: python3 tests/test_vm_packaging_scripts.py
 
   supply-chain:
     name: Dependency Audit & Deny
@@ -2891,6 +3348,137 @@ jobs:
         run: |
           cargo install cargo-audit --locked --version 0.23.0
           cargo audit
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, rust]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          languages: ${{ matrix.language }}
+      - uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+```
+
+---
+
+## `secure-profiled/.github/workflows/codeql.yml`
+
+```yaml
+# For most projects, this workflow file will not need changing; you simply need
+# to commit it to your repository.
+#
+# You may wish to alter this file to override the set of languages analyzed,
+# or to provide custom queries or build logic.
+#
+# ******** NOTE ********
+# We have attempted to detect the languages in your repository. Please check
+# the `language` matrix defined below to confirm you have the correct set of
+# supported CodeQL languages.
+#
+name: "CodeQL Advanced"
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  schedule:
+    - cron: '40 13 * * 4'
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    # Runner size impacts CodeQL analysis time. To learn more, please see:
+    #   - https://gh.io/recommended-hardware-resources-for-running-codeql
+    #   - https://gh.io/supported-runners-and-hardware-resources
+    #   - https://gh.io/using-larger-runners (GitHub.com only)
+    # Consider using larger runners or machines with greater resources for possible analysis time improvements.
+    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+    permissions:
+      # required for all workflows
+      security-events: write
+
+      # required to fetch internal or private CodeQL packs
+      packages: read
+
+      # only required for workflows in private repositories
+      actions: read
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - language: actions
+          build-mode: none
+        - language: javascript-typescript
+          build-mode: none
+        - language: python
+          build-mode: none
+        - language: rust
+          build-mode: none
+        # CodeQL supports the following values keywords for 'language': 'actions', 'c-cpp', 'csharp', 'go', 'java-kotlin', 'javascript-typescript', 'python', 'ruby', 'rust', 'swift'
+        # Use `c-cpp` to analyze code written in C, C++ or both
+        # Use 'java-kotlin' to analyze code written in Java, Kotlin or both
+        # Use 'javascript-typescript' to analyze code written in JavaScript, TypeScript or both
+        # To learn more about changing the languages that are analyzed or customizing the build mode for your analysis,
+        # see https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/customizing-your-advanced-setup-for-code-scanning.
+        # If you are analyzing a compiled language, you can modify the 'build-mode' for that language to customize how
+        # your codebase is analyzed, see https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/codeql-code-scanning-for-compiled-languages
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    # Add any setup steps before running the `github/codeql-action/init` action.
+    # This includes steps like installing compilers or runtimes (`actions/setup-node`
+    # or others). This is typically only required for manual builds.
+    # - name: Setup runtime (example)
+    #   uses: actions/setup-example@v1
+
+    # Initializes the CodeQL tools for scanning.
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@v4
+      with:
+        languages: ${{ matrix.language }}
+        build-mode: ${{ matrix.build-mode }}
+        # If you wish to specify custom queries, you can do so here or in a config file.
+        # By default, queries listed here will override any specified in a config file.
+        # Prefix the list here with "+" to use these queries and those in the config file.
+
+        # For more details on CodeQL's query packs, refer to: https://docs.github.com/en/code-security/code-scanning/automatically-scanning-your-code-for-vulnerabilities-and-errors/configuring-code-scanning#using-queries-in-ql-packs
+        # queries: security-extended,security-and-quality
+
+    # If the analyze step fails for one of the languages you are analyzing with
+    # "We were unable to automatically build your code", modify the matrix above
+    # to set the build mode to "manual" for that language. Then modify this step
+    # to build your code.
+    # ℹ️ Command-line programs to run using the OS shell.
+    # 📚 See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsrun
+    - name: Run manual build steps
+      if: matrix.build-mode == 'manual'
+      shell: bash
+      run: |
+        echo 'If you are using a "manual" build mode for one or more of the' \
+          'languages you are analyzing, replace this with the commands to build' \
+          'your code, for example:'
+        echo '  make bootstrap'
+        echo '  make release'
+        exit 1
+
+    - name: Perform CodeQL Analysis
+      uses: github/codeql-action/analyze@v4
+      with:
+        category: "/language:${{matrix.language}}"
 ```
 
 ---
@@ -3417,7 +4005,15 @@ const SecureProfileOneWay = (() => {
     return selection.key + "=" + selection.value + detail + "; lowering this value requires a reboot.";
   }
 
-  return { irreversibleSysctlSelections, formatOneWaySelection };
+  function parseApplyTimeout(raw) {
+    const value = String(raw === null || raw === undefined ? "" : raw).trim();
+    if (!/^\d+$/.test(value)) return null;
+    const timeout = Number(value);
+    if (!Number.isSafeInteger(timeout) || timeout < 5 || timeout > 3600) return null;
+    return timeout;
+  }
+
+  return { irreversibleSysctlSelections, formatOneWaySelection, parseApplyTimeout };
 })();
 
 if (typeof module !== "undefined" && module.exports) {
@@ -3442,6 +4038,7 @@ if (typeof document !== "undefined") {
   let sysctlCatalog = [];
   const selectedSysctlOverrides = {};
   let wizardPreviewDirty = true;
+  let wizardTomlDirty = false;
 
   function selectedOneWayValues() {
     return SecureProfileOneWay.irreversibleSysctlSelections(
@@ -3450,24 +4047,25 @@ if (typeof document !== "undefined") {
     );
   }
 
-  function updateOneWayWarning() {
+  function updateOneWayWarning(selections = null) {
     const warningEl = document.getElementById("wiz-one-way-warning");
     if (!warningEl) return;
-    const lines = selectedOneWayValues().map(SecureProfileOneWay.formatOneWaySelection);
+    const effectiveSelections = selections === null ? selectedOneWayValues() : selections;
+    const lines = effectiveSelections.map(SecureProfileOneWay.formatOneWaySelection);
     warningEl.textContent = lines.length > 0
       ? "ONE-WAY selection until reboot: " + lines.join(" | ")
       : "";
     warningEl.classList.toggle("hidden", lines.length === 0);
   }
 
-  function confirmOneWayOverrides() {
-    const selections = selectedOneWayValues();
-    if (selections.length === 0) return true;
-    const details = selections.map(SecureProfileOneWay.formatOneWaySelection).join("\n");
+  function confirmOneWayOverrides(selections = null, action = "Save") {
+    const effectiveSelections = selections === null ? selectedOneWayValues() : selections;
+    if (effectiveSelections.length === 0) return true;
+    const details = effectiveSelections.map(SecureProfileOneWay.formatOneWaySelection).join("\n");
     return window.confirm(
       "The selected overrides include one-way kernel values:\n\n" + details +
       "\n\nApplying these values can prevent lowering them until reboot; " +
-      "a profile rollback does not undo the kernel lock.\n\nSave this profile anyway?"
+      "a profile rollback does not undo the kernel lock.\n\n" + action + " this profile anyway?"
     );
   }
 
@@ -3827,10 +4425,19 @@ if (typeof document !== "undefined") {
   document.getElementById("btn-apply").addEventListener("click", () => withButtonBusy("btn-apply", async () => {
     clearBanner();
     const target = document.getElementById("profile-select").value;
-    const timeout = parseInt(document.getElementById("timeout-input").value, 10) || 30;
+    const timeout = SecureProfileOneWay.parseApplyTimeout(document.getElementById("timeout-input").value);
+    if (timeout === null) {
+      showBanner("Apply failed: Timeout must be a whole number between 5 and 3600 seconds.", false, false);
+      return;
+    }
     try {
       const proxy = await ensureManagerReady();
-      const txId = await proxy.ApplyProfile(target, timeout);
+      const reviewRaw = await proxy.ReviewProfile(target);
+      const selections = JSON.parse(reviewRaw);
+      if (!confirmOneWayOverrides(selections, "Apply")) return;
+      const txId = selections.length > 0
+        ? await proxy.ApplyProfileWithOneWayAcknowledgment(target, timeout, true)
+        : await proxy.ApplyProfile(target, timeout);
       showBanner("Applied runtime profile '" + target + "' (tx: " + txId + "). Confirm before timer expires.", true, false);
       await refreshAll();
     } catch (err) {
@@ -4031,6 +4638,8 @@ if (typeof document !== "undefined") {
       document.getElementById("wiz-preview-box").classList.remove("hidden");
       document.getElementById("wiz-toml-output").value = rep.rendered_profile_toml;
       wizardPreviewDirty = false;
+      wizardTomlDirty = false;
+      updateOneWayWarning();
       const notesEl = document.getElementById("wiz-notes");
       notesEl.textContent = (rep.warnings.concat(rep.notes)).join(" | ");
       showBanner("Generated profile preview for '" + rep.name + "'. Review and click 'Save Profile to /etc'.", true, false);
@@ -4049,26 +4658,47 @@ if (typeof document !== "undefined") {
         return;
       }
       let tomlText = document.getElementById("wiz-toml-output").value;
-      if (wizardPreviewDirty || !tomlText.trim()) {
+      if (!tomlText.trim() || (wizardPreviewDirty && !wizardTomlDirty)) {
         const spec = collectWizardSpec();
         const raw = await proxy.SuggestWizardProfile(JSON.stringify(spec));
         const rep = JSON.parse(raw);
         tomlText = rep.rendered_profile_toml;
         wizardPreviewDirty = false;
+        wizardTomlDirty = false;
         document.getElementById("wiz-preview-box").classList.remove("hidden");
         document.getElementById("wiz-toml-output").value = tomlText;
         document.getElementById("wiz-notes").textContent =
           (rep.warnings.concat(rep.notes)).join(" | ");
+        updateOneWayWarning();
       }
-      if (!confirmOneWayOverrides()) return;
+      const reviewRaw = await proxy.ReviewCustomProfile(name, tomlText);
+      const selections = JSON.parse(reviewRaw);
+      updateOneWayWarning(selections);
+      if (!confirmOneWayOverrides(selections)) return;
       const sign = document.getElementById("wiz-sign").checked;
-      const savedPath = await proxy.SaveCustomProfile(name, tomlText, sign);
+      const savedPath = selections.length > 0
+        ? await proxy.SaveCustomProfileWithOneWayAcknowledgment(name, tomlText, sign, true)
+        : await proxy.SaveCustomProfile(name, tomlText, sign);
+      wizardTomlDirty = false;
+      wizardPreviewDirty = false;
       showBanner("Saved custom profile '" + name + "' to " + savedPath + ".", true, false);
       await refreshAll();
     } catch (err) {
       handleActionError("Saving custom profile failed", err);
     }
   }));
+
+  const tomlOutput = document.getElementById("wiz-toml-output");
+  if (tomlOutput) {
+    tomlOutput.addEventListener("input", () => {
+      wizardTomlDirty = true;
+      const warningEl = document.getElementById("wiz-one-way-warning");
+      if (warningEl) {
+        warningEl.textContent = "TOML changed — one-way review is required before Save.";
+        warningEl.classList.remove("hidden");
+      }
+    });
+  }
 
   for (const wid of ["wiz-name", "wiz-role", "wiz-inherits", "wiz-zone", "wiz-services", "wiz-units", "wiz-containers", "wiz-secure-boot"]) {
     const el = document.getElementById(wid);
@@ -4098,13 +4728,17 @@ if (typeof document !== "undefined") {
   <policy user="root">
     <allow own="io.github.namar66.SecureProfile1"/>
     <allow send_destination="io.github.namar66.SecureProfile1"/>
-    <allow send_interface="org.freedesktop.DBus.Properties"/>
   </policy>
 
   <policy context="default">
-    <allow send_destination="io.github.namar66.SecureProfile1"/>
-    <allow send_interface="org.freedesktop.DBus.Introspectable"/>
-    <deny send_interface="org.freedesktop.DBus.Properties"/>
+    <allow send_destination="io.github.namar66.SecureProfile1"
+           send_interface="io.github.namar66.SecureProfile1.Manager"/>
+    <allow send_destination="io.github.namar66.SecureProfile1"
+           send_interface="org.freedesktop.DBus.Introspectable"/>
+    <allow send_destination="io.github.namar66.SecureProfile1"
+           send_interface="org.freedesktop.DBus.Peer"/>
+    <deny send_destination="io.github.namar66.SecureProfile1"
+          send_interface="org.freedesktop.DBus.Properties"/>
   </policy>
 </busconfig>
 ```
@@ -4152,6 +4786,23 @@ from helpers import (
     format_one_way_selection,
     irreversible_sysctl_selections,
 )
+
+
+def update_sysctl_selection(
+    selected: dict[str, int],
+    invalid_keys: set[str],
+    key: str,
+    raw_value: str,
+) -> bool:
+    try:
+        value = int(raw_value.strip())
+    except ValueError:
+        selected.pop(key, None)
+        invalid_keys.add(key)
+        return False
+    selected[key] = value
+    invalid_keys.discard(key)
+    return True
 
 
 def create_profile_builder_mixin():
@@ -4277,7 +4928,10 @@ def create_profile_builder_mixin():
 
             self.sysctl_catalog: list[dict[str, Any]] = []
             self.bld_selected_values: dict[str, int] = {}
+            self.bld_invalid_sysctl_keys: set[str] = set()
             self.bld_preview_dirty = True
+            self.bld_toml_dirty = False
+            self.bld_toml_edit.textChanged.connect(self._mark_toml_dirty)
             for _w in (self.bld_name_edit, self.bld_desc_edit, self.bld_services_edit, self.bld_units_edit):
                 _w.textChanged.connect(self._mark_builder_dirty)
             for _cb in (self.bld_role_combo, self.bld_inherits_combo, self.bld_zone_combo, self.bld_strictness_combo):
@@ -4304,10 +4958,6 @@ def create_profile_builder_mixin():
             for row, entry in enumerate(entries):
                 key = str(entry.get("key", ""))
                 rec_str = str(entry.get("recommended", "0"))
-                try:
-                    rec_int = int(rec_str)
-                except ValueError:
-                    rec_int = 0
 
                 use_chk = QCheckBox()
                 use_chk.setChecked(key in self.bld_selected_values)
@@ -4326,16 +4976,19 @@ def create_profile_builder_mixin():
                 if not choices:
                     val_combo.addItem(rec_str, rec_str)
 
-                def _parse_combo_int(cb: QComboBox, fallback: int = rec_int) -> int:
+                def _raw_combo_value(cb: QComboBox) -> str:
                     idx = cb.currentIndex()
                     if idx >= 0 and cb.itemData(idx) is not None and cb.currentText() == cb.itemText(idx):
-                        raw_v = str(cb.itemData(idx))
-                    else:
-                        raw_v = cb.currentText().split("—", 1)[0].strip()
-                    try:
-                        return int(raw_v)
-                    except ValueError:
-                        return fallback
+                        return str(cb.itemData(idx))
+                    return cb.currentText().split("—", 1)[0].strip()
+
+                def _store_value(k: str, cb: QComboBox) -> None:
+                    update_sysctl_selection(
+                        self.bld_selected_values,
+                        self.bld_invalid_sysctl_keys,
+                        k,
+                        _raw_combo_value(cb),
+                    )
 
                 if key in self.bld_selected_values:
                     target_str = str(self.bld_selected_values[key])
@@ -4356,16 +5009,17 @@ def create_profile_builder_mixin():
                 def _make_toggle(k: str, cb: QComboBox, chk: QCheckBox) -> Any:
                     def _on_toggle(checked: bool) -> None:
                         if checked:
-                            self.bld_selected_values[k] = _parse_combo_int(cb)
+                            _store_value(k, cb)
                         else:
                             self.bld_selected_values.pop(k, None)
+                            self.bld_invalid_sysctl_keys.discard(k)
                         self._mark_builder_dirty()
                     return _on_toggle
 
                 def _make_val_changed(k: str, cb: QComboBox, chk: QCheckBox) -> Any:
                     def _on_change(_text: str) -> None:
                         if chk.isChecked():
-                            self.bld_selected_values[k] = _parse_combo_int(cb)
+                            _store_value(k, cb)
                             self._mark_builder_dirty()
                     return _on_change
 
@@ -4387,11 +5041,14 @@ def create_profile_builder_mixin():
                 self.bld_catalog_table.setItem(row, 4, desc_item)
             self.update_builder_one_way_warnings()
 
-        def update_builder_one_way_warnings(self) -> None:
-            selections = irreversible_sysctl_selections(
-                self.sysctl_catalog,
-                self.bld_selected_values,
-            )
+        def update_builder_one_way_warnings(
+            self, selections: list[dict[str, Any]] | None = None
+        ) -> None:
+            if selections is None:
+                selections = irreversible_sysctl_selections(
+                    self.sysctl_catalog,
+                    self.bld_selected_values,
+                )
             lines = [format_one_way_selection(selection) for selection in selections]
             self.bld_one_way_label.setText(
                 "ONE-WAY selection until reboot:\n" + "\n".join(lines) if lines else ""
@@ -4401,8 +5058,27 @@ def create_profile_builder_mixin():
         def _mark_builder_dirty(self, *_args: Any) -> None:
             self.update_builder_one_way_warnings()
             self.bld_preview_dirty = True
-            if self.bld_toml_edit.toPlainText().strip():
-                self.bld_notes_label.setText("Preview outdated — click 'Scan & Preview TOML' or 'Save' to regenerate.")
+            if self.bld_invalid_sysctl_keys:
+                self.bld_notes_label.setStyleSheet("color: #b00020; font-size: 11px;")
+                self.bld_notes_label.setText(
+                    "Invalid integer value for: "
+                    + ", ".join(sorted(self.bld_invalid_sysctl_keys))
+                    + ". Save is blocked."
+                )
+            else:
+                self.bld_notes_label.setStyleSheet("color: #666; font-size: 11px;")
+                self.bld_notes_label.setText(
+                    "Preview outdated — click 'Scan & Preview TOML' or 'Save' to regenerate."
+                    if self.bld_toml_edit.toPlainText().strip()
+                    else ""
+                )
+
+        def _mark_toml_dirty(self) -> None:
+            self.bld_toml_dirty = True
+            self.bld_one_way_label.setText(
+                "TOML changed — one-way review is required before Save."
+            )
+            self.bld_one_way_label.setVisible(True)
 
         def collect_builder_spec(self) -> dict[str, Any]:
             name = self.bld_name_edit.text().strip()
@@ -4435,16 +5111,23 @@ def create_profile_builder_mixin():
                 rep = json.loads(raw)
                 self.bld_toml_edit.setPlainText(rep.get("rendered_profile_toml", ""))
                 self.bld_preview_dirty = False
+                self.bld_toml_dirty = False
+                self.update_builder_one_way_warnings()
                 msgs = list(rep.get("warnings", [])) + list(rep.get("notes", []))
                 self.bld_notes_label.setText(" | ".join(msgs))
             except Exception as exc:
                 QMessageBox.critical(self, "Profile Builder Preview Failed", str(exc))
 
-        def _confirm_builder_one_way(self) -> bool:
-            selections = irreversible_sysctl_selections(
-                self.sysctl_catalog,
-                self.bld_selected_values,
-            )
+        def _confirm_builder_one_way(
+            self,
+            selections: list[dict[str, Any]] | None = None,
+            action: str = "Save",
+        ) -> bool:
+            if selections is None:
+                selections = irreversible_sysctl_selections(
+                    self.sysctl_catalog,
+                    self.bld_selected_values,
+                )
             if not selections:
                 return True
             details = "\n".join(
@@ -4457,7 +5140,7 @@ def create_profile_builder_mixin():
                 f"{details}\n\n"
                 "Applying these values can prevent lowering them until reboot; "
                 "a profile rollback does not undo the kernel lock.\n\n"
-                "Save this profile anyway?",
+                f"{action} this profile anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -4468,29 +5151,60 @@ def create_profile_builder_mixin():
             if not name:
                 QMessageBox.warning(self, "Invalid Profile Name", "Please enter a profile name first.")
                 return
+            if self.bld_invalid_sysctl_keys:
+                QMessageBox.warning(
+                    self,
+                    "Invalid Sysctl Value",
+                    "Enter a valid integer for: "
+                    + ", ".join(sorted(self.bld_invalid_sysctl_keys))
+                    + ". Save is blocked.",
+                )
+                return
             toml_text = self.bld_toml_edit.toPlainText()
-            if self.bld_preview_dirty or not toml_text.strip():
+            if not toml_text.strip() or (self.bld_preview_dirty and not self.bld_toml_dirty):
                 self.on_builder_preview()
                 if self.bld_preview_dirty:
                     return
                 toml_text = self.bld_toml_edit.toPlainText()
                 if not toml_text.strip():
                     return
-            if not self._confirm_builder_one_way():
+            try:
+                raw_review = bus_call(
+                    "ReviewCustomProfile", "ss", name, toml_text, timeout=120
+                )
+                selections = json.loads(raw_review) if isinstance(raw_review, str) else raw_review
+            except Exception as exc:
+                QMessageBox.critical(self, "Profile Review Failed", str(exc))
+                return
+            self.update_builder_one_way_warnings(selections)
+            if not self._confirm_builder_one_way(selections):
                 return
             sign_after = self.bld_sign_chk.isChecked()
             try:
-                saved_path = bus_call(
-                    "SaveCustomProfile",
-                    "ssb",
-                    name,
-                    toml_text,
-                    "true" if sign_after else "false",
-                    timeout=120,
-                )
+                if selections:
+                    saved_path = bus_call(
+                        "SaveCustomProfileWithOneWayAcknowledgment",
+                        "ssbb",
+                        name,
+                        toml_text,
+                        "true" if sign_after else "false",
+                        "true",
+                        timeout=120,
+                    )
+                else:
+                    saved_path = bus_call(
+                        "SaveCustomProfile",
+                        "ssb",
+                        name,
+                        toml_text,
+                        "true" if sign_after else "false",
+                        timeout=120,
+                    )
             except Exception as exc:
                 QMessageBox.critical(self, "Save Custom Profile Failed", str(exc))
                 return
+            self.bld_toml_dirty = False
+            self.bld_preview_dirty = False
             reply = QMessageBox.question(
                 self,
                 "Custom Profile Saved",
@@ -4499,13 +5213,28 @@ def create_profile_builder_mixin():
             )
             if reply == QMessageBox.StandardButton.Yes:
                 try:
-                    bus_call(
-                        "ApplyProfile",
-                        "st",
-                        name,
-                        str(self.timeout_spin.value()),
-                        timeout=120,
+                    raw_review = bus_call("ReviewProfile", "s", name, timeout=120)
+                    selections = (
+                        json.loads(raw_review) if isinstance(raw_review, str) else raw_review
                     )
+                    if self._confirm_builder_one_way(selections, action="Apply"):
+                        if selections:
+                            bus_call(
+                                "ApplyProfileWithOneWayAcknowledgment",
+                                "stb",
+                                name,
+                                str(self.timeout_spin.value()),
+                                "true",
+                                timeout=120,
+                            )
+                        else:
+                            bus_call(
+                                "ApplyProfile",
+                                "st",
+                                name,
+                                str(self.timeout_spin.value()),
+                                timeout=120,
+                            )
                 except Exception as exc:
                     QMessageBox.critical(self, "Apply Failed", str(exc))
             self.refresh_all(refresh_repair=True)
@@ -4583,7 +5312,9 @@ def bus_call(method: str, *args: str, timeout: int = 10) -> Any:
 
 
 def _toml_escape(value: str) -> str:
-    return json.dumps(value, ensure_ascii=True)[1:-1]
+    value.encode("utf-8")
+    escaped = json.dumps(value, ensure_ascii=False)[1:-1]
+    return escaped.replace("\x7f", "\\u007F")
 
 
 def suggest_custom_profile_name(
@@ -4806,6 +5537,15 @@ from helpers import (  # noqa: E402
 )
 from builder_tab import create_profile_builder_mixin  # noqa: E402
 
+
+def resolved_value_choices(key: str) -> list[str]:
+    if key == "DNSSEC":
+        return ["yes", "no", "allow-downgrade"]
+    if key == "DNSOverTLS":
+        return ["yes", "no", "opportunistic"]
+    return ["no", "resolve", "yes"]
+
+
 def try_pyqt6() -> bool:
     try:
         from PyQt6.QtCore import Qt, QTimer
@@ -4885,10 +5625,7 @@ def try_pyqt6() -> bool:
                     form.addRow("New sysctl value:", spin)
                 elif subsystem == "resolved":
                     combo = QComboBox()
-                    if key in ("DNSSEC", "DNSOverTLS"):
-                        combo.addItems(["yes", "opportunistic", "allow-downgrade", "no"])
-                    else:
-                        combo.addItems(["no", "resolve", "yes"])
+                    combo.addItems(resolved_value_choices(key))
                     if rec in [combo.itemText(i) for i in range(combo.count())]:
                         combo.setCurrentText(rec)
                     self.value_widget = combo
@@ -5316,13 +6053,28 @@ def try_pyqt6() -> bool:
             )
             if reply == QMessageBox.StandardButton.Yes:
                 try:
-                    bus_call(
-                        "ApplyProfile",
-                        "st",
-                        prof_name,
-                        str(self.timeout_spin.value()),
-                        timeout=120,
+                    raw_review = bus_call("ReviewProfile", "s", prof_name, timeout=120)
+                    selections = (
+                        json.loads(raw_review) if isinstance(raw_review, str) else raw_review
                     )
+                    if self._confirm_builder_one_way(selections, action="Apply"):
+                        if selections:
+                            bus_call(
+                                "ApplyProfileWithOneWayAcknowledgment",
+                                "stb",
+                                prof_name,
+                                str(self.timeout_spin.value()),
+                                "true",
+                                timeout=120,
+                            )
+                        else:
+                            bus_call(
+                                "ApplyProfile",
+                                "st",
+                                prof_name,
+                                str(self.timeout_spin.value()),
+                                timeout=120,
+                            )
                 except Exception as exc:
                     QMessageBox.critical(self, "Apply Failed", str(exc))
             self.refresh_all(refresh_repair=True)
@@ -5455,7 +6207,23 @@ def try_pyqt6() -> bool:
             if not target:
                 return
             try:
-                bus_call("ApplyProfile", "st", target, str(self.timeout_spin.value()), timeout=120)
+                raw_review = bus_call("ReviewProfile", "s", target, timeout=120)
+                selections = json.loads(raw_review) if isinstance(raw_review, str) else raw_review
+                if not self._confirm_builder_one_way(selections, action="Apply"):
+                    return
+                if selections:
+                    bus_call(
+                        "ApplyProfileWithOneWayAcknowledgment",
+                        "stb",
+                        target,
+                        str(self.timeout_spin.value()),
+                        "true",
+                        timeout=120,
+                    )
+                else:
+                    bus_call(
+                        "ApplyProfile", "st", target, str(self.timeout_spin.value()), timeout=120
+                    )
                 self.refresh_all(refresh_repair=False)
             except Exception as exc:
                 QMessageBox.critical(self, "Apply Failed", str(exc))
@@ -5525,7 +6293,7 @@ if __name__ == "__main__":
 ## `secure-profiled/man/secure-profiled.8`
 
 ```text
-.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.6.0-alpha4" "System Administration"
+.TH SECURE-PROFILED 8 "December 2026" "secure-profiled 1.6.0-beta1" "System Administration"
 .SH NAME
 secure-profiled \- declarative security profile orchestrator D-Bus daemon
 .SH SYNOPSIS
@@ -5555,7 +6323,7 @@ Optional group owner for exported \fIfacts.json\fR (e.g. osquery).
 Run on the session bus in non-destructive dry-run mode for testing. Every writable path must be beneath the configured dry-run root; system paths are rejected.
 .TP
 .B --dry-run-root \fIPATH\fR
-Private dry-run root owned by the effective UID with exact mode 0700. The default is $XDG_RUNTIME_DIR/secure-profiled for an absolute XDG_RUNTIME_DIR, otherwise /tmp/secure-profiled-<uid>. The root must be a direct child of sticky /tmp, /var/tmp, or /dev/shm, or of an XDG_RUNTIME_DIR owned by the effective UID with exact mode 0700. $HOME is not implicitly trusted. Mutations use openat2() with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS.
+Private dry-run root owned by the effective UID with exact mode 0700. The default is $XDG_RUNTIME_DIR/secure-profiled only when XDG_RUNTIME_DIR is absolute, has no symlinked ancestors, is owned by the effective UID, and has exact mode 0700. Any non-compliant or missing path falls back to /tmp/secure-profiled-<uid>. An explicitly supplied --dry-run-root is never replaced and is rejected when invalid. The root must be a direct child of sticky /tmp, /var/tmp, or /dev/shm, or of the validated XDG_RUNTIME_DIR. $HOME is not implicitly trusted. Mutations use openat2() with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS and require Linux 5.6 or newer. ENOSYS is fatal and reported as an unmet kernel requirement; no weaker path-resolution fallback is used.
 .SH SEE ALSO
 .BR secureprofilectl (1)
 ```
@@ -5565,7 +6333,7 @@ Private dry-run root owned by the effective UID with exact mode 0700. The defaul
 ## `secure-profiled/man/secureprofilectl.1`
 
 ```text
-.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.6.0-alpha4" "User Commands"
+.TH SECUREPROFILECTL 1 "December 2026" "secure-profiled 1.6.0-beta1" "User Commands"
 .SH NAME
 secureprofilectl \- declarative security profile CLI for secure-profiled
 .SH SYNOPSIS
@@ -5580,7 +6348,7 @@ inspects host security capabilities, evaluates live system posture against a har
 Connect to the user D-Bus session bus in non-destructive dry-run mode. All writable paths and command outputs must be beneath the same dry-run root.
 .TP
 .B --dry-run-root \fIPATH\fR
-Private dry-run root owned by the effective UID with exact mode 0700. The default is $XDG_RUNTIME_DIR/secure-profiled for an absolute XDG_RUNTIME_DIR, otherwise /tmp/secure-profiled-<uid>. Approved parents are sticky /tmp, /var/tmp, and /dev/shm, plus an XDG_RUNTIME_DIR owned by the effective UID with exact mode 0700; the root must be their direct child. $HOME is not implicitly trusted. Descriptor-relative mutations reject symlink and parent-directory escapes with openat2() RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS.
+Private dry-run root owned by the effective UID with exact mode 0700. The default is $XDG_RUNTIME_DIR/secure-profiled only when XDG_RUNTIME_DIR is absolute, has no symlinked ancestors, is owned by the effective UID, and has exact mode 0700. Any non-compliant or missing path falls back to /tmp/secure-profiled-<uid>. An explicitly supplied --dry-run-root is never replaced and is rejected when invalid. Approved parents are sticky /tmp, /var/tmp, and /dev/shm, plus the validated XDG_RUNTIME_DIR; the root must be their direct child. $HOME is not implicitly trusted. Descriptor-relative mutations reject symlink and parent-directory escapes with openat2() RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS and require Linux 5.6 or newer. ENOSYS is fatal and reported as an unmet kernel requirement; no weaker path-resolution fallback is used.
 .SH COMMANDS
 .TP
 .B list
@@ -5598,11 +6366,11 @@ Validate profile inheritance, overrides, schema, and security allowlists offline
 .B diff \fIPROFILE\fR [\fB--json\fR]
 Preview changes required to transition the host to \fIPROFILE\fR.
 .TP
-.B apply \fIPROFILE\fR [\fB--timeout\fR \fISECONDS\fR] [\fB--auto-confirm\fR]
-Apply \fIPROFILE\fR to the live runtime state and arm a transient \fBsystemd\fR dead-man-switch rollback timer (with \fB--auto-confirm\fR, skip if already compliant or immediately persist to \fI/etc\fR once health checks pass). In online system-bus mode, \fB--auto-confirm\fR with \fBpending_reboot\fR or \fBpending_reboot_reasons\fR leaves the transaction pending and the watchdog armed; this guard does not issue an immediate rollback. Use \fBsecureprofilectl confirm --transaction \fITX\fR to persist or \fBsecureprofilectl rollback --transaction \fITX\fR for an explicit immediate rollback; otherwise the watchdog attempts rollback at expiry. Status-check, status-parse, and confirm failures instead trigger an immediate rollback attempt. One-way kernel locks can remain until reboot even after rollback. Session-bus dry-run has no rollback watchdog, so explicit confirm or rollback is required.
+.B apply \fIPROFILE\fR [\fB--timeout\fR \fISECONDS\fR] [\fB--auto-confirm\fR] [\fB--acknowledge-one-way\fR]
+Apply \fIPROFILE\fR to the live runtime state and arm a transient \fBsystemd\fR dead-man-switch rollback timer (with \fB--auto-confirm\fR, skip if already compliant or immediately persist to \fI/etc\fR once health checks pass). Resolved one-way sysctl targets require interactive confirmation or \fB--acknowledge-one-way\fR; the daemon rejects unacknowledged direct D-Bus ApplyProfile calls under its mutation lock. Firewalld default-zone switching is deferred to confirm because it changes runtime and permanent state together. In online system-bus mode, \fB--auto-confirm\fR with \fBpending_reboot\fR or \fBpending_reboot_reasons\fR leaves the transaction pending and the watchdog armed; this guard does not issue an immediate rollback. Use \fBsecureprofilectl confirm --transaction \fITX\fR to persist or \fBsecureprofilectl rollback --transaction \fITX\fR for an explicit immediate rollback; otherwise the watchdog attempts rollback at expiry. Status-check, status-parse, and confirm failures instead trigger an immediate rollback attempt. One-way kernel locks can remain until reboot even after rollback. Session-bus dry-run has no rollback watchdog, so explicit confirm or rollback is required.
 .TP
 .B confirm \fR[\fB--transaction\fR \fIUUID\fR]
-Persist the pending runtime profile permanently into \fI/etc\fR and disarm the rollback timer.
+Persist the pending runtime profile permanently into \fI/etc\fR and disarm the rollback timer. For firewalld, persist anti-lockout services before switching runtime and permanent default-zone configurations, then recheck runtime services, remove stale previous-zone rules, and repeat health checks before confirm completes.
 .TP
 .B rollback \fR[\fB--transaction\fR \fIUUID\fR]
 Immediately revert the pending transaction from its pre-apply snapshot.
@@ -5617,7 +6385,7 @@ Display active profile state, pending transactions, recovery flags, and reboot r
 Display recovery status and details/reason of the most recent transaction or rollback.
 .TP
 .B repair \fR[\fB--fix-safe\fR] [\fB--rebuild-state\fR] [\fB--rebuild-firewalld-manifest\fR] [\fB--exit-recovery\fR] [\fB--force\fR] [\fB--json\fR]
-Diagnose state, audit journal, signatures, and firewalld manifest consistency, and perform explicit safe recovery operations.
+Diagnose state, audit journal, signatures, and firewalld manifest consistency, and perform explicit safe recovery operations. For a pending RecoveryRequired transaction, --exit-recovery must be the sole mutating option and clears pending/recovery state only after verified live audit and successful watchdog cleanup. Without a previously active profile, explicit rollback is required.
 .TP
 .B history \fR[\fB--since\fR \fIDURATION\fR] [\fB--json\fR]
 Display structured audit log entries (timestamp, Unix UID, username, source, action, profile, outcome).
@@ -5631,8 +6399,8 @@ Generate a compressed \fI.tar.gz\fR diagnostic archive containing \fBdoctor\fR, 
 .B analyze-unit \fIUNIT\fR [\fB--strictness\fR \fIbalanced|strict\fR] [\fB--probe\fR] [\fB--test-cmd\fR \fICMD\fR] [\fB--json\fR]
 Inspect \fBsystemd-analyze security\fR for \fIUNIT\fR, optionally probe sandboxing directives in \fI/run\fR, and output TOML overrides.
 .TP
-.B wizard \fR[\fB--name\fR \fINAME\fR] [\fB--role\fR \fIserver|workstation\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--probe-units\fR] [\fB--sign\fR] [\fB--non-interactive\fR]
-Build a custom profile from host capabilities, optional service sandbox probing, and \fIsysctl\fR overrides, save it to \fI/etc/secure-profiled/profiles/\fR, and optionally sign it. The CLI \fBwizard\fR is primarily intended for scripted \fB--non-interactive\fR usage; for interactive editing and browsing the \fIsysctl\fR catalog, use \fBsecure-profiled-kde\fR or the Cockpit web console.
+.B wizard \fR[\fB--name\fR \fINAME\fR] [\fB--role\fR \fIserver|workstation\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--probe-units\fR] [\fB--sign\fR] [\fB--non-interactive\fR] [\fB--acknowledge-one-way\fR] [\fB--out\fR \fIPATH\fR]
+Build a custom profile from host capabilities, optional service sandbox probing, and \fIsysctl\fR overrides, save it to \fI/etc/secure-profiled/profiles/\fR, and optionally sign it. \fB--out\fR only changes the destination of the validated profile write; it does not suppress saving or provide an unvalidated draft export. Non-interactive saves containing one-way sysctl values require \fB--acknowledge-one-way\fR after reviewing their reboot impact. The CLI \fBwizard\fR is primarily intended for scripted \fB--non-interactive\fR usage; for interactive editing and browsing the \fIsysctl\fR catalog, use \fBsecure-profiled-kde\fR or the Cockpit web console. Their editable previews are not draft stores, and saving validates the complete merged candidate before writing to \fI/etc\fR. KDE and Cockpit review actual edited TOML before Save and resolved target values before Apply. \fBApplyProfile\fR and \fBSaveCustomProfile\fR reject unacknowledged one-way content; their acknowledgment variants preserve the original Polkit actions. Older automation must use \fBapply --acknowledge-one-way\fR or the acknowledged D-Bus methods explicitly.
 .TP
 .B import-oscap \fIREPORT.XML\fR [\fB--name\fR \fINAME\fR] [\fB--inherits\fR \fIPROFILE\fR] [\fB--include-passed\fR] [\fB--test-result-id\fR \fIID\fR] [\fB--out\fR \fIPATH\fR] [\fB--json\fR]
 Heuristically map supported failed (or all) XCCDF rules from an OpenSCAP ARF / TestResult XML report into a validated TOML security profile (partial mapping, not full SCAP compliance).
@@ -5672,13 +6440,13 @@ Persistent transaction state and rollback snapshots.
 ## `secure-profiled/packaging/secure-profiled.spec`
 
 ```rpm-spec
-%if 0%{?rhel}
+%if 0%{?rhel} || 0%{?fedora}
 %global debug_package %{nil}
 %endif
 
 Name:           secure-profiled
 Version:        1.6.0
-Release:        0.4.alpha4%{?dist}
+Release:        0.6.beta1%{?dist}
 Summary:        Transactional security profile orchestrator for systemd-based Linux systems
 
 License:        GPL-3.0-or-later
@@ -5689,7 +6457,7 @@ Source0:        %{name}-v%{version}.tar.xz
 Source1:        %{name}-%{version}-vendor.tar.xz
 
 BuildRequires:  cargo
-BuildRequires:  rust >= 1.82
+BuildRequires:  rust >= 1.89
 BuildRequires:  meson >= 0.63.0
 BuildRequires:  systemd-rpm-macros
 
@@ -5707,7 +6475,8 @@ Recommends:     firewalld
 Declarative security profile orchestrator for systemd-based Linux systems
 supporting transactional two-phase apply (runtime -> confirm / dead-man-switch
 rollback), offline CLI management, security posture inspection, and D-Bus
-integration with Polkit.
+integration with Polkit. Descriptor-relative dry-run operations require
+Linux 5.6 or newer for openat2(); live mode retains system-path behavior.
 
 %package cockpit
 Summary:        Cockpit web console module for %{name}
@@ -6273,18 +7042,69 @@ done
 
 ---
 
+## `secure-profiled/packaging/debian/secure-profiled.postinst`
+
+```text
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    systemctl enable secure-profiled.service secure-profile-audit.timer
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/secure-profiled.conf
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl reload dbus.service
+        systemctl restart secure-profiled.service
+        systemctl restart secure-profile-audit.timer
+    fi
+
+    if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -R /etc/secure-profiled /usr/share/secure-profiled /usr/lib/secure-profiled
+            restorecon /usr/libexec/secure-profiled /usr/bin/secureprofilectl
+        fi
+    fi
+fi
+```
+
+---
+
+## `secure-profiled/packaging/debian/secure-profiled.postrm`
+
+```text
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    systemctl disable secure-profiled.service secure-profile-audit.timer 2>/dev/null || true
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+```
+
+---
+
+## `secure-profiled/packaging/debian/secure-profiled.prerm`
+
+```text
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "upgrade" ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl stop secure-profiled.service secure-profile-audit.timer || true
+    fi
+fi
+```
+
+---
+
 ## `secure-profiled/polkit/50-secure-profiled.rules`
 
 ```text
-// Allow the root-owned secure-profiled system daemon (already authorized via
-// io.github.namar66.SecureProfile1.*) to manage firewalld zones and services.
-polkit.addRule(function(action, subject) {
-    if (subject.user === "root" &&
-        action.id.indexOf("org.fedoraproject.FirewallD1.") === 0) {
-        return polkit.Result.YES;
-    }
-});
-
 // Allow active local members of the distribution admin group (wheel on
 // Fedora/RHEL, sudo on Debian/Ubuntu) to read status/posture/audit without
 // repeated prompts; other local users and non-local sessions require admin
@@ -7042,6 +7862,246 @@ SystemCallFilter = ["@system-service", "@resources", "~@privileged"]
 
 ---
 
+## `secure-profiled/scripts/build-deb.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SPEC_SRC="${REPO_DIR}/packaging/secure-profiled.spec"
+OUTPUT_DIR="${REPO_DIR}/build/deb"
+OSCAP="true"
+MAINTAINER="namar66 <132931319+namar66@users.noreply.github.com>"
+
+usage() {
+    cat << 'EOF'
+Usage: ./scripts/build-deb.sh [OPTIONS]
+
+Options:
+  --output-dir <dir>  Directory for .deb packages (default: <repo>/build/deb)
+  --no-oscap          Build the daemon without OpenSCAP support
+  -h, --help          Show this help message
+
+The script builds secure-profiled, secure-profiled-notifier,
+secure-profiled-cockpit, and secure-profiled-kde without changing the host.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --output-dir)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "ERROR: --output-dir requires a non-empty directory argument" >&2
+                exit 1
+            fi
+            OUTPUT_DIR="$2"
+            shift 2
+            ;;
+        --no-oscap)
+            OSCAP="false"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown option '$1'" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+for cmd in meson ninja cargo rustc dpkg-deb dpkg awk sed install cp du find sort chmod; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        echo "ERROR: Required tool '${cmd}' is not installed." >&2
+        exit 1
+    fi
+done
+
+if [[ ! -f "${SPEC_SRC}" ]]; then
+    echo "ERROR: Spec file not found at ${SPEC_SRC}" >&2
+    exit 1
+fi
+
+PKG_NAME="$(awk '/^Name:/ {print $2; exit}' "${SPEC_SRC}")"
+PKG_VER="$(awk '/^Version:/ {print $2; exit}' "${SPEC_SRC}")"
+PKG_RELEASE="$(awk '/^Release:/ {print $2; exit}' "${SPEC_SRC}" | sed 's/%{?dist}//')"
+DEB_VERSION="${PKG_VER}-${PKG_RELEASE}"
+ARCH="$(dpkg --print-architecture)"
+
+if [[ -z "${PKG_NAME}" || -z "${PKG_VER}" || -z "${PKG_RELEASE}" ]]; then
+    echo "ERROR: Failed to parse package metadata from ${SPEC_SRC}" >&2
+    exit 1
+fi
+
+if [[ ! "${DEB_VERSION}" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]]; then
+    echo "ERROR: Invalid Debian package version '${DEB_VERSION}'" >&2
+    exit 1
+fi
+
+mkdir -p "${OUTPUT_DIR}"
+OUTPUT_DIR="$(cd -- "${OUTPUT_DIR}" && pwd)"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${PKG_NAME}-deb.XXXXXX")"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+MESON_BUILD="${WORK_DIR}/meson"
+FULL_ROOT="${WORK_DIR}/root"
+mkdir -p "${FULL_ROOT}"
+
+echo "==> [1/5] Configuring Meson build (oscap=${OSCAP})..."
+meson setup "${MESON_BUILD}" "${REPO_DIR}" --prefix=/usr -Doscap="${OSCAP}"
+
+echo "==> [2/5] Compiling release binaries..."
+meson compile -C "${MESON_BUILD}"
+
+echo "==> [3/5] Staging Meson installation..."
+DESTDIR="${FULL_ROOT}" meson install -C "${MESON_BUILD}"
+install -d -m 0755 "${FULL_ROOT}/etc/secure-profiled/profiles/overrides.d"
+install -d -m 0755 "${FULL_ROOT}/etc/secure-profiled/trusted-keys.d"
+install -d -m 0755 "${FULL_ROOT}/etc/secure-profiled/signatures"
+install -d -m 0755 "${FULL_ROOT}/usr/share/secure-profiled/trusted-keys.d"
+install -d -m 0700 "${FULL_ROOT}/var/lib/secure-profiled"
+
+stage_path() {
+    local package_root="$1"
+    local relative="$2"
+    if [[ ! -e "${FULL_ROOT}/${relative}" ]]; then
+        echo "ERROR: Expected install path is missing: ${relative}" >&2
+        exit 1
+    fi
+    (
+        cd "${FULL_ROOT}"
+        cp -a --parents "${relative}" "${package_root}/"
+    )
+}
+
+stage_docs() {
+    local package_root="$1"
+    local package="$2"
+    local doc_dir="${package_root}/usr/share/doc/${package}"
+    install -d -m 0755 "${doc_dir}"
+    install -m 0644 "${REPO_DIR}/README.md" "${REPO_DIR}/CHANGES.md" "${doc_dir}/"
+    install -m 0644 "${REPO_DIR}/LICENSE" "${doc_dir}/copyright"
+}
+
+write_control() {
+    local package_root="$1"
+    local package="$2"
+    local arch="$3"
+    local depends="$4"
+    local recommends="$5"
+    local description="$6"
+    local installed_size
+    installed_size="$(du -sk --exclude=DEBIAN "${package_root}" | awk '{print $1}')"
+
+    {
+        printf 'Package: %s\n' "${package}"
+        printf 'Version: %s\n' "${DEB_VERSION}"
+        printf 'Section: admin\n'
+        printf 'Priority: optional\n'
+        printf 'Architecture: %s\n' "${arch}"
+        printf 'Maintainer: %s\n' "${MAINTAINER}"
+        printf 'Installed-Size: %s\n' "${installed_size}"
+        printf 'Depends: %s\n' "${depends}"
+        if [[ -n "${recommends}" ]]; then
+            printf 'Recommends: %s\n' "${recommends}"
+        fi
+        printf 'Homepage: https://github.com/namar66/secure-profiled\n'
+        printf 'Description: %s\n' "${description}"
+        printf ' Transactional security profile orchestration with runtime apply, confirm, and rollback.\n'
+    } > "${package_root}/DEBIAN/control"
+    chmod 0644 "${package_root}/DEBIAN/control"
+}
+
+build_package() {
+    local package="$1"
+    local arch="$2"
+    local depends="$3"
+    local recommends="$4"
+    local description="$5"
+    shift 5
+    local package_root="${WORK_DIR}/${package}"
+    local relative
+    mkdir -p "${package_root}/DEBIAN"
+
+    for relative in "$@"; do
+        stage_path "${package_root}" "${relative}"
+    done
+    stage_docs "${package_root}" "${package}"
+    write_control "${package_root}" "${package}" "${arch}" "${depends}" "${recommends}" "${description}"
+
+    if [[ "${package}" == "${PKG_NAME}" ]]; then
+        local script
+        for script in postinst prerm postrm; do
+            install -m 0755 "${REPO_DIR}/packaging/debian/${PKG_NAME}.${script}" "${package_root}/DEBIAN/${script}"
+        done
+    fi
+
+    local deb_path="${OUTPUT_DIR}/${package}_${DEB_VERSION}_${arch}.deb"
+    dpkg-deb --build --root-owner-group "${package_root}" "${deb_path}" >/dev/null
+    printf '  DEB: %s\n' "${deb_path}"
+}
+
+echo "==> [4/5] Building Debian packages ${DEB_VERSION}..."
+build_package \
+    "${PKG_NAME}" "${ARCH}" \
+    "systemd, dbus, polkitd | policykit-1, policycoreutils, libc6, libgcc-s1" \
+    "firewalld" \
+    "Transactional security profile orchestrator for systemd-based Linux systems" \
+    usr/bin/secureprofilectl \
+    usr/libexec/secure-profiled \
+    usr/lib/secure-profiled \
+    usr/lib/systemd/system/secure-profiled.service \
+    usr/lib/systemd/system/secure-profile-audit.service \
+    usr/lib/systemd/system/secure-profile-audit.timer \
+    usr/lib/tmpfiles.d/secure-profiled.conf \
+    usr/share/dbus-1/system.d/io.github.namar66.SecureProfile1.conf \
+    usr/share/dbus-1/system-services/io.github.namar66.SecureProfile1.service \
+    usr/share/polkit-1/actions/io.github.namar66.SecureProfile1.policy \
+    usr/share/polkit-1/rules.d/50-secure-profiled.rules \
+    usr/share/bash-completion/completions/secureprofilectl.bash \
+    usr/share/zsh/site-functions/_secureprofilectl \
+    usr/share/fish/vendor_completions.d/secureprofilectl.fish \
+    usr/share/man/man1/secureprofilectl.1 \
+    usr/share/man/man8/secure-profiled.8 \
+    usr/share/secure-profiled/trusted-keys.d \
+    etc/secure-profiled \
+    var/lib/secure-profiled
+
+build_package \
+    "${PKG_NAME}-notifier" "${ARCH}" \
+    "${PKG_NAME} (= ${DEB_VERSION}), systemd, libc6, libgcc-s1" \
+    "libnotify-bin, xdg-utils" \
+    "Desktop session notification and system tray agent for secure-profiled" \
+    usr/bin/secure-profile-notifier \
+    usr/lib/systemd/user/secure-profile-notifier.service \
+    usr/share/applications/io.github.namar66.SecureProfile1.desktop
+
+build_package \
+    "${PKG_NAME}-cockpit" all \
+    "${PKG_NAME} (= ${DEB_VERSION}), cockpit-bridge" \
+    "" \
+    "Cockpit web console module for secure-profiled" \
+    usr/share/cockpit/secure-profiled
+
+build_package \
+    "${PKG_NAME}-kde" all \
+    "${PKG_NAME} (= ${DEB_VERSION}), ${PKG_NAME}-notifier (= ${DEB_VERSION}), python3" \
+    "python3-pyqt6, kdialog" \
+    "KDE Plasma desktop and System Settings integration for secure-profiled" \
+    usr/bin/secure-profiled-kde \
+    usr/share/secure-profiled/kde \
+    usr/share/applications/io.github.namar66.SecureProfile1.kde.desktop
+
+echo "==> [5/5] Debian package build finished:"
+find "${OUTPUT_DIR}" -maxdepth 1 -type f -name '*.deb' -print | sort
+```
+
+---
+
 ## `secure-profiled/scripts/build-rpm.sh`
 
 ```bash
@@ -7410,7 +8470,7 @@ if __name__ == "__main__":
 set -euo pipefail
 
 # End-to-end smoke test for secure-profiled inside a rootless Podman container running systemd.
-# Base OCI images (e.g. fedora:latest) omit systemd (/sbin/init), so this script builds a cached
+# Base OCI images (e.g. fedora:45) omit systemd (/sbin/init), so this script builds a cached
 # test image (`localhost/secure-profiled-e2e-<sanitized-base>:latest`) with systemd + Rust/Meson
 # toolchain first, then boots `/usr/sbin/init` and verifies:
 #   1. System D-Bus daemon startup (`io.github.namar66.SecureProfile1`), `doctor`, `diff`, `posture`
@@ -7421,15 +8481,48 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-BASE_IMAGE="${E2E_IMAGE:-registry.fedoraproject.org/fedora:latest}"
+BASE_IMAGE="${E2E_IMAGE:-registry.fedoraproject.org/fedora:45}"
 SANITIZED_BASE="$(printf '%s' "${BASE_IMAGE}" | tr '/:@' '---')"
 E2E_TAG="localhost/secure-profiled-e2e-${SANITIZED_BASE}:latest"
 CONTAINER_NAME="secure-profiled-e2e-$$"
+PRESERVE_CONTAINER=0
 
 cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [[ "${PRESERVE_CONTAINER}" -eq 1 ]]; then
+        printf 'Container %s retained for diagnostics. Remove it with: podman rm -f %s\n' \
+            "${CONTAINER_NAME}" "${CONTAINER_NAME}" >&2
+        exit "$rc"
+    fi
     podman rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    exit "$rc"
 }
 trap cleanup EXIT
+
+diagnostic_exec() {
+    local label="$1"
+    shift
+    printf '\n--- %s ---\n' "$label"
+    podman exec "${CONTAINER_NAME}" "$@" 2>&1 || true
+}
+
+collect_phase6_diagnostics() {
+    printf '\n==> Collecting phase 6 diagnostics from %s\n' "${CONTAINER_NAME}"
+    diagnostic_exec 'secure-profiled service status' systemctl status secure-profiled.service --no-pager
+    diagnostic_exec 'secure-profiled journal' journalctl -u secure-profiled.service -n 200 --no-pager
+    diagnostic_exec 'D-Bus names' busctl list
+    diagnostic_exec 'D-Bus service status' systemctl status dbus.service dbus-broker.service --no-pager
+    diagnostic_exec 'D-Bus journal' journalctl -u dbus.service -u dbus-broker.service -n 200 --no-pager
+    diagnostic_exec 'Polkit service status' systemctl status polkit.service --no-pager
+    diagnostic_exec 'Polkit journal' journalctl -u polkit.service -n 200 --no-pager
+    diagnostic_exec 'D-Bus policy (/etc)' cat /etc/dbus-1/system.d/io.github.namar66.SecureProfile1.conf
+    diagnostic_exec 'D-Bus policy (/usr)' cat /usr/share/dbus-1/system.d/io.github.namar66.SecureProfile1.conf
+    diagnostic_exec 'Polkit action policy' cat /usr/share/polkit-1/actions/io.github.namar66.SecureProfile1.policy
+    diagnostic_exec 'Polkit rules (/etc)' cat /etc/polkit-1/rules.d/50-secure-profiled.rules
+    diagnostic_exec 'Polkit rules (/usr)' cat /usr/share/polkit-1/rules.d/50-secure-profiled.rules
+    diagnostic_exec 'Daemon status' secureprofilectl status
+}
 
 if ! command -v podman >/dev/null 2>&1; then
     echo "ERROR: podman is required for E2E systemd smoke tests." >&2
@@ -7455,12 +8548,18 @@ podman run -d --name "${CONTAINER_NAME}" \
     -v "${REPO_DIR}:/src:ro,Z" \
     "${E2E_TAG}" >/dev/null
 
+READY=0
 for _ in $(seq 1 30); do
     if podman exec "${CONTAINER_NAME}" busctl list >/dev/null 2>&1; then
+        READY=1
         break
     fi
     sleep 1
 done
+if [[ "${READY}" -ne 1 ]]; then
+    echo "ERROR: systemd D-Bus did not become ready after 30 attempts" >&2
+    exit 1
+fi
 
 echo "==> [3/6] Compiling and installing secure-profiled via Meson inside container..."
 podman exec -i "${CONTAINER_NAME}" bash -euo pipefail << 'EOF'
@@ -7470,8 +8569,8 @@ meson setup /tmp/meson-build --prefix=/usr
 meson compile -C /tmp/meson-build
 meson install -C /tmp/meson-build
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/secure-profiled.conf
-systemctl reload dbus || true
-systemctl restart polkit || true
+systemctl reload dbus
+systemctl restart polkit
 systemctl enable --now secure-profiled.service
 EOF
 
@@ -7523,7 +8622,7 @@ PrivateTmp = true
 NoNewPrivileges = true
 PROF
 
-secureprofilectl lint e2e-smoke
+secureprofilectl --offline lint e2e-smoke
 secureprofilectl diff e2e-smoke
 
 # Phase A: Apply with 6s timeout and do NOT confirm -> verify transient timer triggers rollback
@@ -7554,14 +8653,54 @@ secureprofilectl posture
 EOF
 
 echo "==> [6/6] Verifying Polkit fail-closed authorization for unprivileged users..."
-podman exec -i "${CONTAINER_NAME}" bash -euo pipefail << 'EOF'
+PHASE6_RC=0
+podman exec -i "${CONTAINER_NAME}" bash -euo pipefail << 'EOF' || PHASE6_RC=$?
 useradd -m e2e-unpriv
-if su -s /bin/bash e2e-unpriv -c "secureprofilectl apply e2e-smoke --timeout 15" >/dev/null 2>&1; then
-    echo "ERROR: Unprivileged user was unexpectedly allowed to apply a profile!" >&2
+CURSOR="$(journalctl -u secure-profiled.service -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+if [[ -z "${CURSOR}" ]]; then
+    echo "ERROR: Cannot capture secure-profiled journal cursor before the Polkit test" >&2
     exit 1
 fi
-echo "    Unprivileged D-Bus apply properly denied by Polkit."
+POLKIT_RC=0
+POLKIT_OUT="$(su -s /bin/bash e2e-unpriv -c "busctl call io.github.namar66.SecureProfile1 /io/github/namar66/SecureProfile1 io.github.namar66.SecureProfile1.Manager ApplyProfile st e2e-smoke 15" 2>&1)" || POLKIT_RC=$?
+printf '%s\n' "${POLKIT_OUT}"
+if [[ "${POLKIT_RC}" -eq 0 ]]; then
+    echo "ERROR: Unprivileged user was unexpectedly allowed to call ApplyProfile!" >&2
+    exit 1
+fi
+if ! grep -Eiq 'Access denied|AccessDenied|Not authorized' <<< "${POLKIT_OUT}"; then
+    echo "ERROR: ApplyProfile failed without an access-denied result" >&2
+    exit 1
+fi
+DENIAL_FOUND=0
+for _ in $(seq 1 5); do
+    JOURNAL_RC=0
+    JOURNAL_OUT="$(journalctl -u secure-profiled.service --after-cursor "${CURSOR}" --no-pager 2>&1)" || JOURNAL_RC=$?
+    printf '%s\n' "${JOURNAL_OUT}"
+    if [[ "${JOURNAL_RC}" -ne 0 ]]; then
+        echo "ERROR: Cannot read secure-profiled journal after the ApplyProfile call" >&2
+        exit 1
+    fi
+    if grep -Fq "Polkit denied action 'io.github.namar66.SecureProfile1.apply'" <<< "${JOURNAL_OUT}"; then
+        DENIAL_FOUND=1
+        break
+    fi
+    sleep 1
+done
+if [[ "${DENIAL_FOUND}" -ne 1 ]]; then
+    echo "ERROR: ApplyProfile was denied, but the daemon did not log a new Polkit denial for the apply action" >&2
+    exit 1
+fi
+echo "    Unprivileged D-Bus ApplyProfile was denied and the daemon logged the Polkit apply-action denial."
 EOF
+
+if [[ "${PHASE6_RC}" -ne 0 ]]; then
+    PRESERVE_CONTAINER=1
+    printf 'ERROR: Phase 6 failed with exit %d; retaining %s for diagnostics.\n' \
+        "${PHASE6_RC}" "${CONTAINER_NAME}" >&2
+    collect_phase6_diagnostics
+    exit "${PHASE6_RC}"
+fi
 
 echo "==> SUCCESS: All secure-profiled E2E Podman/systemd checks passed!"
 ```
@@ -7584,27 +8723,70 @@ set -euo pipefail
 # Intended to be run as root inside a disposable test VM (Fedora / AlmaLinux)
 # with an active `systemd-resolved.service` and `secure-profiled.service`.
 
-PROFILE_NAME="e2e-resolved-rollback-tmp"
+RUN_ID="$(date +%s%N)-$$-${RANDOM}"
+PROFILE_NAME="e2e-resolved-rollback-${RUN_ID}"
 PROFILE_PATH="/etc/secure-profiled/profiles/${PROFILE_NAME}.toml"
 PENDING_DROPIN="/run/systemd/resolved.conf.d/85-secure-profiled-pending.conf"
 MANAGED_DROPIN="/etc/systemd/resolved.conf.d/80-secure-profiled-managed.conf"
 VERIFY_HOST="nonexistent.example.invalid"
+YES_DISPOSABLE_VM=0
 KEEP_PROFILE=0
+PROFILE_CREATED=0
+APPLY_ATTEMPTED=0
+SUCCESS=0
+INITIAL_ACTIVE=""
 
 usage() {
     cat << 'EOF'
-Usage: sudo ./scripts/e2e-resolved-rollback.sh [OPTIONS]
+Usage: sudo ./scripts/e2e-resolved-rollback.sh --yes-disposable-vm [OPTIONS]
 
 Options:
+  --yes-disposable-vm     Confirm that live changes are allowed on a disposable VM
   --verify-host <domain>  Domain for [checks].verify_dns_host (default: nonexistent.example.invalid)
-  --keep-profile          Keep the temporary test profile in /etc/secure-profiled/profiles/
+  --keep-profile          Keep the unique temporary profile in /etc/secure-profiled/profiles/
   -h, --help              Show this help message
+
+A fresh VM snapshot is required. If rollback or baseline restoration fails, revert the snapshot.
 EOF
+}
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    return 1
+}
+
+json_query() {
+    local document="$1" path="$2"
+    printf '%s' "$document" | python3 -c '
+import json
+import sys
+value = json.load(sys.stdin)
+for component in sys.argv[1].split("."):
+    if not isinstance(value, dict):
+        value = None
+        break
+    value = value.get(component)
+if value is None:
+    print("null")
+elif value is True:
+    print("true")
+elif value is False:
+    print("false")
+elif isinstance(value, (dict, list)):
+    print(json.dumps(value, sort_keys=True, separators=(",", ":")))
+else:
+    print(value)
+' "$path"
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
         --verify-host)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--verify-host requires a non-empty domain"
             VERIFY_HOST="$2"
             shift 2
             ;;
@@ -7617,46 +8799,112 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
-            echo "ERROR: Unknown option '$1'" >&2
+            fail "Unknown option '$1'"
             usage >&2
             exit 1
             ;;
     esac
 done
 
-if [[ "${EUID}" -ne 0 ]]; then
-    echo "ERROR: Run this live VM E2E script as root (sudo)." >&2
-    exit 1
-fi
+[[ "${YES_DISPOSABLE_VM}" -eq 1 ]] || fail "Refusing live resolved changes without --yes-disposable-vm"
+[[ "${EUID}" -eq 0 ]] || fail "Run this live VM E2E script as root (sudo)."
+[[ -n "${VERIFY_HOST}" && ${#VERIFY_HOST} -le 253 && "${VERIFY_HOST}" =~ ^[a-zA-Z0-9.-]+$ ]] ||
+    fail "Invalid verify host '${VERIFY_HOST}'"
 
-for cmd in secureprofilectl systemctl resolvectl; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        echo "ERROR: Required command '${cmd}' not found." >&2
-        exit 1
-    fi
+for cmd in secureprofilectl systemctl resolvectl python3 sha256sum awk; do
+    command -v "${cmd}" >/dev/null 2>&1 || fail "Required command '${cmd}' is unavailable"
 done
 
-if ! systemctl is-active --quiet systemd-resolved.service; then
-    echo "ERROR: systemd-resolved.service must be active for this test." >&2
-    exit 1
-fi
+systemctl is-active --quiet systemd-resolved.service || fail "systemd-resolved.service must be active for this test"
+systemctl is-active --quiet secure-profiled.service || fail "secure-profiled.service must be active for this test"
+[[ ! -e "${PENDING_DROPIN}" ]] || fail "Pending drop-in '${PENDING_DROPIN}' already exists"
+[[ ! -e "${PROFILE_PATH}" ]] || fail "Refusing to overwrite existing profile '${PROFILE_PATH}'"
+
+INITIAL_STATUS="$(secureprofilectl status)"
+[[ "$(json_query "${INITIAL_STATUS}" pending_transaction)" == "null" ]] || fail "A transaction is already pending"
+[[ "$(json_query "${INITIAL_STATUS}" recovery_required)" == "false" ]] || fail "The VM is in recovery-required state"
+INITIAL_ACTIVE="$(json_query "${INITIAL_STATUS}" active_profile)"
+[[ "${INITIAL_ACTIVE}" != "null" ]] || INITIAL_ACTIVE=""
 
 cleanup() {
-    if [[ "${KEEP_PROFILE}" -eq 0 ]]; then
-        rm -f "${PROFILE_PATH}"
+    local rc=$? status status_rc query_rc pending current_active restore_rc
+    trap - EXIT
+    set +e
+    if [[ "${APPLY_ATTEMPTED}" -eq 1 && "${SUCCESS}" -eq 0 ]]; then
+        status_rc=0
+        status="$(secureprofilectl status 2>/dev/null)" || status_rc=$?
+        if [[ "${status_rc}" -ne 0 ]]; then
+            printf 'ERROR: Cannot read status during cleanup; revert the VM snapshot\n' >&2
+            [[ "${rc}" -ne 0 ]] || rc=1
+        else
+            pending="$(json_query "${status}" pending_transaction.transaction_id 2>/dev/null)"
+            query_rc=$?
+            if [[ "${query_rc}" -ne 0 ]]; then
+                printf 'ERROR: Cannot parse status during cleanup; revert the VM snapshot\n' >&2
+                [[ "${rc}" -ne 0 ]] || rc=1
+            elif [[ -n "${pending}" && "${pending}" != "null" ]]; then
+                secureprofilectl rollback --transaction "${pending}"
+                restore_rc=$?
+                if [[ "${restore_rc}" -ne 0 ]]; then
+                    printf 'ERROR: Rollback during cleanup failed; revert the VM snapshot\n' >&2
+                    [[ "${rc}" -ne 0 ]] || rc=1
+                fi
+            fi
+            status_rc=0
+            status="$(secureprofilectl status 2>/dev/null)" || status_rc=$?
+            if [[ "${status_rc}" -ne 0 ]]; then
+                printf 'ERROR: Cannot refresh status during cleanup; revert the VM snapshot\n' >&2
+                [[ "${rc}" -ne 0 ]] || rc=1
+            else
+                current_active="$(json_query "${status}" active_profile 2>/dev/null)"
+                query_rc=$?
+                if [[ "${query_rc}" -ne 0 ]]; then
+                    printf 'ERROR: Cannot parse refreshed status during cleanup; revert the VM snapshot\n' >&2
+                    [[ "${rc}" -ne 0 ]] || rc=1
+                else
+                    [[ "${current_active}" != "null" ]] || current_active=""
+                    if [[ "${current_active}" != "${INITIAL_ACTIVE}" && -n "${INITIAL_ACTIVE}" ]]; then
+                        secureprofilectl apply "${INITIAL_ACTIVE}" --timeout 20 && secureprofilectl confirm
+                        restore_rc=$?
+                        if [[ "${restore_rc}" -ne 0 ]]; then
+                            printf 'ERROR: Failed to restore active profile %s; revert the VM snapshot\n' "${INITIAL_ACTIVE}" >&2
+                            [[ "${rc}" -ne 0 ]] || rc=1
+                        fi
+                    elif [[ "${current_active}" != "${INITIAL_ACTIVE}" ]]; then
+                        printf 'ERROR: Active profile changed and no original profile was available; revert the VM snapshot\n' >&2
+                        [[ "${rc}" -ne 0 ]] || rc=1
+                    fi
+                fi
+            fi
+        fi
     fi
+    if [[ "${KEEP_PROFILE}" -eq 0 && "${PROFILE_CREATED}" -eq 1 ]]; then
+        rm -f -- "${PROFILE_PATH}"
+        restore_rc=$?
+        if [[ "${restore_rc}" -ne 0 ]]; then
+            printf 'ERROR: Failed to remove temporary profile %s\n' "${PROFILE_PATH}" >&2
+            [[ "${rc}" -ne 0 ]] || rc=1
+        fi
+    fi
+    if [[ "${rc}" -ne 0 ]]; then
+        printf 'ERROR: Resolved E2E failed; revert the disposable VM snapshot to guarantee baseline restoration\n' >&2
+    fi
+    exit "${rc}"
 }
-trap cleanup EXIT
 
 echo "==> [1/5] Recording baseline systemd-resolved state..."
 PREV_MANAGED_EXISTS=0
+PREV_MANAGED_HASH=""
 if [[ -f "${MANAGED_DROPIN}" ]]; then
     PREV_MANAGED_EXISTS=1
     PREV_MANAGED_HASH="$(sha256sum "${MANAGED_DROPIN}" | awk '{print $1}')"
 fi
+PREV_RESOLVED_STATUS="$(resolvectl status)"
+trap cleanup EXIT
 
-echo "==> [2/5] Writing temporary profile ${PROFILE_PATH} (dns_stub_listener=\"no\" + verify_dns_host)..."
+echo "==> [2/5] Writing unique temporary profile ${PROFILE_PATH} (dns_stub_listener=\"no\" + verify_dns_host)..."
 mkdir -p "$(dirname "${PROFILE_PATH}")"
+set -o noclobber
 cat > "${PROFILE_PATH}" << EOF
 [meta]
 name = "${PROFILE_NAME}"
@@ -7677,54 +8925,442 @@ fallback_dns = ["198.51.100.1"]
 verify_default_route = false
 verify_dns_host = "${VERIFY_HOST}"
 EOF
+set +o noclobber
+PROFILE_CREATED=1
 
-secureprofilectl lint "${PROFILE_NAME}"
+secureprofilectl --offline lint "${PROFILE_NAME}"
 echo "==> [3/5] Previewing diff..."
 secureprofilectl diff "${PROFILE_NAME}" || true
 
 echo "==> [4/5] Applying ${PROFILE_NAME} (expecting automatic rollback due to verify_dns_host failure)..."
-set +e
-APPLY_OUT="$(secureprofilectl apply "${PROFILE_NAME}" --timeout 20 2>&1)"
-APPLY_RC=$?
-set -e
+APPLY_RC=0
+APPLY_ATTEMPTED=1
+APPLY_OUT="$(secureprofilectl apply "${PROFILE_NAME}" --timeout 20 2>&1)" || APPLY_RC=$?
 printf '%s\n' "${APPLY_OUT}"
-
 if [[ "${APPLY_RC}" -eq 0 ]]; then
-    echo "ERROR: apply unexpectedly succeeded! Rolling back manually..." >&2
-    secureprofilectl rollback || true
+    fail "apply unexpectedly succeeded; cleanup will roll back the pending transaction"
     exit 1
 fi
 
-echo "==> [5/5] Verifying clean rollback and systemd-resolved health..."
-if [[ -f "${PENDING_DROPIN}" ]]; then
-    echo "ERROR: Pending drop-in ${PENDING_DROPIN} was NOT removed by rollback!" >&2
-    exit 1
-fi
+echo "==> [5/5] Verifying clean rollback and exact systemd-resolved baseline..."
+[[ ! -f "${PENDING_DROPIN}" ]] || fail "Pending drop-in ${PENDING_DROPIN} was NOT removed by rollback!"
 
 if [[ "${PREV_MANAGED_EXISTS}" -eq 1 ]]; then
+    [[ -f "${MANAGED_DROPIN}" ]] || fail "Persistent ${MANAGED_DROPIN} disappeared during failed apply"
     NOW_MANAGED_HASH="$(sha256sum "${MANAGED_DROPIN}" | awk '{print $1}')"
-    if [[ "${PREV_MANAGED_HASH}" != "${NOW_MANAGED_HASH}" ]]; then
-        echo "ERROR: Persistent ${MANAGED_DROPIN} changed during failed apply!" >&2
-        exit 1
-    fi
+    [[ "${PREV_MANAGED_HASH}" == "${NOW_MANAGED_HASH}" ]] || fail "Persistent ${MANAGED_DROPIN} changed during failed apply"
 elif [[ -f "${MANAGED_DROPIN}" ]]; then
-    echo "ERROR: Persistent ${MANAGED_DROPIN} was created despite failed health check!" >&2
-    exit 1
+    fail "Persistent ${MANAGED_DROPIN} was created despite failed health check"
 fi
 
 POST_STATUS="$(secureprofilectl status)"
-if ! printf '%s\n' "${POST_STATUS}" | grep -Eq '"pending_transaction"[[:space:]]*:[[:space:]]*null'; then
-    echo "ERROR: pending_transaction is still set after rollback!" >&2
-    printf '%s\n' "${POST_STATUS}" >&2
-    exit 1
+[[ "$(json_query "${POST_STATUS}" pending_transaction)" == "null" ]] || fail "pending_transaction is still set after rollback"
+POST_ACTIVE="$(json_query "${POST_STATUS}" active_profile)"
+[[ "${POST_ACTIVE}" != "null" ]] || POST_ACTIVE=""
+[[ "${POST_ACTIVE}" == "${INITIAL_ACTIVE}" ]] || fail "Active profile changed from '${INITIAL_ACTIVE}' to '${POST_ACTIVE}'"
+
+POST_RESOLVED_STATUS="$(resolvectl status)"
+if [[ "${POST_RESOLVED_STATUS}" != "${PREV_RESOLVED_STATUS}" ]]; then
+    diff -u <(printf '%s\n' "${PREV_RESOLVED_STATUS}") <(printf '%s\n' "${POST_RESOLVED_STATUS}") || true
+    fail "systemd-resolved runtime status differs from the captured baseline"
 fi
 
-if ! systemctl is-active --quiet systemd-resolved.service; then
-    echo "ERROR: systemd-resolved.service is not active after rollback!" >&2
-    exit 1
-fi
+systemctl is-active --quiet systemd-resolved.service || fail "systemd-resolved.service is not active after rollback"
 
-echo "==> SUCCESS: [network.resolved] dns_stub_listener=\"no\" + verify_dns_host triggered a clean rollback."
+SUCCESS=1
+echo "==> SUCCESS: [network.resolved] dns_stub_listener=\"no\" + verify_dns_host triggered a clean rollback and preserved the exact baseline."
+```
+
+---
+
+## `secure-profiled/scripts/e2e-sysctl-rollback-apply.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+OUT=""
+YES_DISPOSABLE_VM=0
+APPLY_ATTEMPTED=0
+
+usage() {
+    cat << 'EOF'
+Usage: sudo ./scripts/e2e-sysctl-rollback-apply.sh --dir /var/tmp/sp-interface-rollback-RUN_ID --yes-disposable-vm
+
+Run on a disposable VM with a fresh snapshot, no active profile, and no pending
+transaction, recovery, or reboot. Captures all/default and per-interface
+log_martians/secure_redirects values, applies base with a 1800-second watchdog,
+and intentionally leaves the transaction pending for the verify script.
+
+The matching next command is:
+  sudo ./scripts/e2e-sysctl-rollback-verify.sh --dir THE_SAME_DIR --yes-disposable-vm
+
+Do not run confirm. Run the second script within 30 minutes and on the same boot.
+Revert the fresh snapshot after collecting evidence.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dir)
+            [[ $# -ge 2 ]] || { echo "ERROR: --dir requires a path" >&2; exit 2; }
+            OUT="$2"
+            shift 2
+            ;;
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+[[ "${YES_DISPOSABLE_VM}" -eq 1 ]] || { echo "ERROR: Use --yes-disposable-vm on a disposable VM with a fresh snapshot" >&2; exit 2; }
+[[ "$(id -u)" -eq 0 ]] || { echo "ERROR: Run this script as root" >&2; exit 2; }
+[[ -n "${OUT}" && "${OUT}" == /* && "${OUT}" != "/" ]] || { echo "ERROR: --dir requires an absolute path other than /" >&2; exit 2; }
+
+for cmd in secureprofilectl systemctl python3 id tee cp sort; do
+    command -v "${cmd}" >/dev/null 2>&1 || { echo "ERROR: Required command '${cmd}' is unavailable" >&2; exit 2; }
+done
+[[ ! -e "${OUT}" ]] || { echo "ERROR: ${OUT} exists; choose a new evidence directory" >&2; exit 2; }
+mkdir -m 700 -- "${OUT}"
+exec > >(tee -a "${OUT}/console.log") 2>&1
+
+cleanup() {
+    local rc=$? status status_rc pending query_rc rollback_rc
+    trap - EXIT
+    set +e
+    if [[ "${rc}" -ne 0 && "${APPLY_ATTEMPTED}" -eq 1 ]]; then
+        status_rc=0
+        status="$(secureprofilectl status 2>/dev/null)" || status_rc=$?
+        if [[ "${status_rc}" -ne 0 ]]; then
+            echo "ERROR: Cannot read status during cleanup; revert the VM snapshot" >&2
+        else
+            query_rc=0
+            pending="$(printf '%s\n' "${status}" | python3 -c 'import json,sys; s=json.load(sys.stdin); p=s.get("pending_transaction"); print(p.get("transaction_id", "") if isinstance(p, dict) else "")' 2>/dev/null)" || query_rc=$?
+            if [[ "${query_rc}" -ne 0 ]]; then
+                echo "ERROR: Cannot parse status during cleanup; revert the VM snapshot" >&2
+            elif [[ -n "${pending}" ]]; then
+                rollback_rc=0
+                secureprofilectl rollback --transaction "${pending}" >"${OUT}/cleanup-rollback.log" 2>&1 || rollback_rc=$?
+                printf 'CLEANUP_ROLLBACK_EXIT=%d\n' "${rollback_rc}" | tee -a "${OUT}/exit-kody.txt"
+                if [[ "${rollback_rc}" -ne 0 ]]; then
+                    echo "ERROR: Cleanup rollback failed; revert the VM snapshot" >&2
+                fi
+            fi
+        fi
+    fi
+    printf 'APPLY_PHASE_EXIT=%d\n' "${rc}" | tee -a "${OUT}/exit-kody.txt"
+    printf 'Evidence: %s\n' "${OUT}"
+    exit "${rc}"
+}
+trap cleanup EXIT
+
+capture_scope() {
+    local scope="$1" out="$2" conf_root="$3" parameter file
+    for parameter in log_martians secure_redirects; do
+        file="${conf_root}/${scope}/${parameter}"
+        [[ -r "${file}" ]] || { echo "ERROR: Required sysctl ${file} is not readable" >&2; return 1; }
+        printf 'net.ipv4.conf.%s.%s=%s\n' "${scope}" "${parameter}" "$(< "${file}")" >> "${out}"
+    done
+}
+
+capture() {
+    local out="$1" scope path
+    local class_net="${SECURE_PROFILED_TEST_SYS_CLASS_NET:-/sys/class/net}"
+    local conf_root="${SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF:-/proc/sys/net/ipv4/conf}"
+    : > "${out}"
+    for scope in all default; do
+        capture_scope "${scope}" "${out}" "${conf_root}"
+    done
+    for path in "${class_net}"/*; do
+        [[ -e "${path}" ]] || continue
+        capture_scope "${path##*/}" "${out}" "${conf_root}"
+    done
+    LC_ALL=C sort -o "${out}" "${out}"
+}
+
+systemctl is-active --quiet secure-profiled.service
+printf 'DAEMON_PREFLIGHT_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+secureprofilectl status > "${OUT}/preflight-status.json"
+python3 - "${OUT}/preflight-status.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+assert status.get("active_profile") is None, status
+assert status.get("pending_transaction") is None, status
+assert status.get("recovery_required") is False, status
+assert status.get("pending_reboot") is False, status
+PY
+printf 'PREFLIGHT_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+
+BOOT_ID_FILE="${SECURE_PROFILED_TEST_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+[[ -r "${BOOT_ID_FILE}" ]] || { echo "ERROR: Boot ID file ${BOOT_ID_FILE} is not readable" >&2; exit 1; }
+cp -- "${BOOT_ID_FILE}" "${OUT}/boot-id.txt"
+capture "${OUT}/baseline-interfaces.txt"
+printf 'BASELINE_CAPTURE_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+printf 'base\n' > "${OUT}/target-profile.txt"
+
+APPLY_EXIT=0
+APPLY_ATTEMPTED=1
+secureprofilectl apply base --timeout 1800 || APPLY_EXIT=$?
+printf 'APPLY_EXIT=%d\n' "${APPLY_EXIT}" | tee -a "${OUT}/exit-kody.txt"
+[[ "${APPLY_EXIT}" -eq 0 ]] || exit "${APPLY_EXIT}"
+
+secureprofilectl status > "${OUT}/applied-status.json"
+TX="$(python3 - "${OUT}/applied-status.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+pending = status.get("pending_transaction")
+assert isinstance(pending, dict) and pending.get("transaction_id"), status
+assert status.get("active_profile") is None, status
+assert status.get("recovery_required") is False, status
+print(pending["transaction_id"])
+PY
+)"
+[[ "${TX}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { echo "ERROR: Invalid transaction ID '${TX}'" >&2; exit 1; }
+printf '%s\n' "${TX}" > "${OUT}/transaction-id.txt"
+printf 'Transaction: %s\n' "${TX}"
+
+capture "${OUT}/applied-interfaces.txt"
+python3 - "${OUT}/baseline-interfaces.txt" "${OUT}/applied-interfaces.txt" <<'PY'
+import sys
+
+
+def load(path):
+    with open(path, encoding="utf-8") as stream:
+        return dict(line.rstrip("\n").rsplit("=", 1) for line in stream)
+
+
+baseline = load(sys.argv[1])
+applied = load(sys.argv[2])
+errors = []
+non_lo_values = 0
+for key in sorted(set(baseline) | set(applied)):
+    scope, parameter = key.removeprefix("net.ipv4.conf.").rsplit(".", 1)
+    before = baseline.get(key)
+    after = applied.get(key)
+    if scope == "lo":
+        if after != before:
+            errors.append(f"{key}: loopback changed from {before} to {after}")
+        continue
+    if scope not in {"all", "default"}:
+        non_lo_values += 1
+    expected = "1" if parameter == "log_martians" else "0"
+    if after != expected:
+        errors.append(f"{key}: got {after}, expected {expected}")
+assert non_lo_values > 0, "No non-loopback interface values were captured"
+assert not errors, "\n".join(errors)
+print(f"PASS: all/default and {non_lo_values} non-lo values are 1/0; lo is unchanged")
+PY
+printf 'APPLY_CHECK_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+
+SNAPSHOTS_ROOT="${SECURE_PROFILED_TEST_SNAPSHOTS_DIR:-/var/lib/secure-profiled/snapshots}"
+SNAP="${SNAPSHOTS_ROOT}/${TX}/sysctl-interfaces-live.json"
+[[ -r "${SNAP}" ]] || { echo "ERROR: Interface snapshot ${SNAP} is not readable" >&2; exit 1; }
+cp -- "${SNAP}" "${OUT}/sysctl-interfaces-live.json"
+python3 - "${OUT}/baseline-interfaces.txt" "${OUT}/sysctl-interfaces-live.json" <<'PY'
+import json
+import sys
+
+
+def load(path):
+    with open(path, encoding="utf-8") as stream:
+        return dict(line.rstrip("\n").rsplit("=", 1) for line in stream)
+
+
+baseline = load(sys.argv[1])
+expected = {}
+for key, value in baseline.items():
+    scope, parameter = key.removeprefix("net.ipv4.conf.").rsplit(".", 1)
+    if scope not in {"all", "default", "lo"}:
+        expected[(scope, parameter)] = value
+with open(sys.argv[2], encoding="utf-8") as stream:
+    entries = json.load(stream)
+assert isinstance(entries, list) and entries, entries
+actual = {}
+for entry in entries:
+    assert isinstance(entry, dict), entry
+    key = (entry.get("interface"), entry.get("parameter"))
+    assert key[0] != "lo", entry
+    assert key not in actual, entry
+    actual[key] = str(entry.get("value"))
+assert actual == expected, {"expected": expected, "actual": actual}
+print(f"PASS: snapshot contains the exact original values for {len(actual)} non-lo sysctls")
+PY
+printf 'SNAPSHOT_CHECK_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+
+echo "APPLY_PHASE_OK: run script 2 within 30 minutes on the same boot; do not run confirm"
+```
+
+---
+
+## `secure-profiled/scripts/e2e-sysctl-rollback-verify.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+OUT=""
+YES_DISPOSABLE_VM=0
+
+usage() {
+    cat << 'EOF'
+Usage: sudo ./scripts/e2e-sysctl-rollback-verify.sh --dir /var/tmp/sp-interface-rollback-RUN_ID --yes-disposable-vm
+
+Run within 30 minutes on the same boot after e2e-sysctl-rollback-apply.sh
+completed successfully with the same --dir. Verifies the pending transaction,
+explicitly rolls it back, and requires exact restoration of every captured
+all/default and per-interface log_martians/secure_redirects value.
+
+Do not run confirm. Preserve the evidence directory and revert the disposable
+VM snapshot after the test. A failure can leave runtime or kernel state that
+this script does not cover, so revert the snapshot rather than retrying blindly.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dir)
+            [[ $# -ge 2 ]] || { echo "ERROR: --dir requires a path" >&2; exit 2; }
+            OUT="$2"
+            shift 2
+            ;;
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+[[ "${YES_DISPOSABLE_VM}" -eq 1 ]] || { echo "ERROR: Use --yes-disposable-vm on a disposable VM with a fresh snapshot" >&2; exit 2; }
+[[ "$(id -u)" -eq 0 ]] || { echo "ERROR: Run this script as root" >&2; exit 2; }
+[[ -n "${OUT}" && "${OUT}" == /* && "${OUT}" != "/" ]] || { echo "ERROR: --dir requires an absolute path other than /" >&2; exit 2; }
+
+for cmd in secureprofilectl systemctl python3 id tee diff grep sort; do
+    command -v "${cmd}" >/dev/null 2>&1 || { echo "ERROR: Required command '${cmd}' is unavailable" >&2; exit 2; }
+done
+[[ -d "${OUT}" ]] || { echo "ERROR: Run script 1 successfully first" >&2; exit 2; }
+for file in transaction-id.txt baseline-interfaces.txt applied-interfaces.txt sysctl-interfaces-live.json boot-id.txt exit-kody.txt; do
+    [[ -r "${OUT}/${file}" ]] || { echo "ERROR: Missing readable evidence file ${OUT}/${file}; run script 1 successfully first" >&2; exit 2; }
+done
+grep -qx 'APPLY_PHASE_EXIT=0' "${OUT}/exit-kody.txt" || { echo "ERROR: Script 1 did not complete successfully" >&2; exit 2; }
+[[ ! -e "${OUT}/after-rollback-status.json" ]] || { echo "ERROR: Rollback evidence already exists in ${OUT}; choose a new test directory" >&2; exit 2; }
+exec > >(tee -a "${OUT}/console.log") 2>&1
+
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    printf 'ROLLBACK_PHASE_EXIT=%d\n' "${rc}" | tee -a "${OUT}/exit-kody.txt"
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "ERROR: Preserve the logs and revert the VM snapshot; do not retry blindly" >&2
+    fi
+    printf 'Evidence: %s\n' "${OUT}"
+    exit "${rc}"
+}
+trap cleanup EXIT
+
+capture_scope() {
+    local scope="$1" out="$2" conf_root="$3" parameter file
+    for parameter in log_martians secure_redirects; do
+        file="${conf_root}/${scope}/${parameter}"
+        [[ -r "${file}" ]] || { echo "ERROR: Required sysctl ${file} is not readable" >&2; return 1; }
+        printf 'net.ipv4.conf.%s.%s=%s\n' "${scope}" "${parameter}" "$(< "${file}")" >> "${out}"
+    done
+}
+
+capture() {
+    local out="$1" scope path
+    local class_net="${SECURE_PROFILED_TEST_SYS_CLASS_NET:-/sys/class/net}"
+    local conf_root="${SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF:-/proc/sys/net/ipv4/conf}"
+    : > "${out}"
+    for scope in all default; do
+        capture_scope "${scope}" "${out}" "${conf_root}"
+    done
+    for path in "${class_net}"/*; do
+        [[ -e "${path}" ]] || continue
+        capture_scope "${path##*/}" "${out}" "${conf_root}"
+    done
+    LC_ALL=C sort -o "${out}" "${out}"
+}
+
+TX="$(< "${OUT}/transaction-id.txt")"
+[[ "${TX}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { echo "ERROR: Invalid transaction ID '${TX}'" >&2; exit 1; }
+BOOT_ID_FILE="${SECURE_PROFILED_TEST_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+[[ -r "${BOOT_ID_FILE}" ]] || { echo "ERROR: Boot ID file ${BOOT_ID_FILE} is not readable" >&2; exit 1; }
+[[ "$(< "${BOOT_ID_FILE}")" == "$(< "${OUT}/boot-id.txt")" ]] || { echo "ERROR: Boot ID changed; revert the snapshot and start with a new evidence directory" >&2; exit 1; }
+printf 'BOOT_ID_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+
+secureprofilectl status > "${OUT}/pre-rollback-status.json"
+python3 - "${OUT}/pre-rollback-status.json" "${TX}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+pending = status.get("pending_transaction")
+assert isinstance(pending, dict) and pending.get("transaction_id") == sys.argv[2], status
+assert status.get("active_profile") is None, status
+assert status.get("recovery_required") is False, status
+PY
+printf 'PRE_ROLLBACK_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+
+ROLLBACK_EXIT=0
+secureprofilectl rollback --transaction "${TX}" || ROLLBACK_EXIT=$?
+printf 'ROLLBACK_EXIT=%d\n' "${ROLLBACK_EXIT}" | tee -a "${OUT}/exit-kody.txt"
+[[ "${ROLLBACK_EXIT}" -eq 0 ]] || exit "${ROLLBACK_EXIT}"
+
+secureprofilectl status > "${OUT}/after-rollback-status.json"
+capture "${OUT}/after-rollback-interfaces.txt"
+INTERFACE_DIFF_EXIT=0
+diff -u "${OUT}/baseline-interfaces.txt" "${OUT}/after-rollback-interfaces.txt" > "${OUT}/interface-restore.diff" || INTERFACE_DIFF_EXIT=$?
+printf 'INTERFACE_DIFF_EXIT=%d\n' "${INTERFACE_DIFF_EXIT}" | tee -a "${OUT}/exit-kody.txt"
+cat "${OUT}/interface-restore.diff"
+[[ "${INTERFACE_DIFF_EXIT}" -eq 0 ]] || exit "${INTERFACE_DIFF_EXIT}"
+
+python3 - "${OUT}/after-rollback-status.json" "${TX}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+assert status.get("active_profile") is None, status
+assert status.get("pending_transaction") is None, status
+assert status.get("recovery_required") is False, status
+assert status.get("pending_reboot") is False, status
+last = status.get("last_transaction")
+assert isinstance(last, dict), status
+assert last.get("transaction_id") == sys.argv[2], status
+assert last.get("outcome") == "rolled_back", status
+PY
+printf 'STATUS_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+systemctl is-active --quiet secure-profiled.service
+printf 'DAEMON_STATUS_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+
+echo "PASS: explicit rollback restored every captured value and preserved clean transaction status"
 ```
 
 ---
@@ -7743,22 +9379,29 @@ set -euo pipefail
 # and that `pending_reboot` automatically cleared for the new `boot_id`.
 
 LOG_FILE=""
+REQUIRE_SELINUX_ENFORCING=0
 
 usage() {
     cat << 'EOF'
 Usage: ./scripts/live-boot-verify.sh [OPTIONS]
 
 Options:
-  --log <path>   Output log file path (default: ./secure-profiled-boot-verify-<profile>-<ts>.log)
-  -h, --help     Show this help message
+  --log <path>                    Output log file path (default: ./secure-profiled-boot-verify-<profile>-<ts>.log)
+  --require-selinux-enforcing     Require Enforcing mode and no AVC denials since boot
+  -h, --help                      Show this help message
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --log)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "--log requires a non-empty path" >&2; exit 1; }
             LOG_FILE="$2"
             shift 2
+            ;;
+        --require-selinux-enforcing)
+            REQUIRE_SELINUX_ENFORCING=1
+            shift
             ;;
         -h|--help)
             usage
@@ -7772,8 +9415,37 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+for cmd in secureprofilectl python3; do
+    command -v "${cmd}" >/dev/null 2>&1 || { echo "Required command '${cmd}' is unavailable" >&2; exit 1; }
+done
+
+json_query() {
+    local document="$1" path="$2"
+    printf '%s' "$document" | python3 -c '
+import json
+import sys
+value = json.load(sys.stdin)
+for component in sys.argv[1].split("."):
+    if not isinstance(value, dict):
+        value = None
+        break
+    value = value.get(component)
+if value is None:
+    print("null")
+elif value is True:
+    print("true")
+elif value is False:
+    print("false")
+elif isinstance(value, (dict, list)):
+    print(json.dumps(value, sort_keys=True, separators=(",", ":")))
+else:
+    print(value)
+' "$path"
+}
+
 STATUS_JSON="$(secureprofilectl status)"
-ACTIVE_PROFILE="$(printf '%s\n' "${STATUS_JSON}" | sed -n 's/.*"active_profile":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+ACTIVE_PROFILE="$(json_query "${STATUS_JSON}" active_profile)"
+[[ "${ACTIVE_PROFILE}" != "null" ]] || ACTIVE_PROFILE=""
 PROFILE_LABEL="${ACTIVE_PROFILE:-none}"
 
 if [[ -z "${LOG_FILE}" ]]; then
@@ -7814,8 +9486,8 @@ log_line ""
 log_line ">>> [status] secureprofilectl status"
 printf '%s\n' "${STATUS_JSON}" | tee -a "${LOG_FILE}"
 
-PENDING_REBOOT="$(printf '%s\n' "${STATUS_JSON}" | grep -Eo '"pending_reboot":[[:space:]]*(true|false)' | awk '{print $2}')"
-RECOVERY_REQ="$(printf '%s\n' "${STATUS_JSON}" | grep -Eo '"recovery_required":[[:space:]]*(true|false)' | awk '{print $2}')"
+PENDING_REBOOT="$(json_query "${STATUS_JSON}" pending_reboot)"
+RECOVERY_REQ="$(json_query "${STATUS_JSON}" recovery_required)"
 
 if [[ "${PENDING_REBOOT}" == "false" && "${RECOVERY_REQ}" == "false" ]]; then
     PASS_CHECKS=$((PASS_CHECKS + 1))
@@ -7831,11 +9503,15 @@ else
 fi
 
 # 3. Daemon & systemd-sysctl boot service state
-run_logged "systemd units" systemctl is-active secure-profiled.service systemd-sysctl.service || true
+if run_logged "systemd units" systemctl is-active secure-profiled.service systemd-sysctl.service; then
+    PASS_CHECKS=$((PASS_CHECKS + 1))
+else
+    FAIL_CHECKS=$((FAIL_CHECKS + 1))
+fi
 
 # 4. Audit & diff against confirmed active profile (read-only)
 if [[ -n "${ACTIVE_PROFILE}" ]]; then
-    if run_logged "lint ${ACTIVE_PROFILE}" secureprofilectl lint "${ACTIVE_PROFILE}"; then
+    if run_logged "lint ${ACTIVE_PROFILE}" secureprofilectl --offline lint "${ACTIVE_PROFILE}"; then
         PASS_CHECKS=$((PASS_CHECKS + 1))
     else
         FAIL_CHECKS=$((FAIL_CHECKS + 1))
@@ -7854,7 +9530,8 @@ if [[ -n "${ACTIVE_PROFILE}" ]]; then
     fi
 else
     log_line ""
-    log_line "WARNING: No active profile is currently confirmed; skipping lint/diff/audit."
+    log_line "ERROR: No active profile is currently confirmed; lint/diff/audit cannot pass."
+    FAIL_CHECKS=$((FAIL_CHECKS + 1))
 fi
 
 # 5. Live posture evaluation
@@ -7867,6 +9544,42 @@ if [[ "${POSTURE_RC}" -eq 0 ]]; then
     PASS_CHECKS=$((PASS_CHECKS + 1))
 else
     FAIL_CHECKS=$((FAIL_CHECKS + 1))
+fi
+
+if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 ]]; then
+    if ! command -v getenforce >/dev/null 2>&1; then
+        log_line "ERROR: getenforce is required for --require-selinux-enforcing"
+        FAIL_CHECKS=$((FAIL_CHECKS + 1))
+    else
+        SELINUX_RC=0
+        SELINUX_MODE="$(getenforce 2>&1)" || SELINUX_RC=$?
+        log_line "SELinux mode: ${SELINUX_MODE}"
+        if [[ "${SELINUX_RC}" -eq 0 && "${SELINUX_MODE}" == "Enforcing" ]]; then
+            PASS_CHECKS=$((PASS_CHECKS + 1))
+        else
+            log_line "ERROR: SELinux is not Enforcing"
+            FAIL_CHECKS=$((FAIL_CHECKS + 1))
+        fi
+    fi
+
+    if ! command -v ausearch >/dev/null 2>&1; then
+        log_line "ERROR: ausearch is required for --require-selinux-enforcing"
+        FAIL_CHECKS=$((FAIL_CHECKS + 1))
+    else
+        AVC_RC=0
+        AVC_OUT="$(ausearch -m AVC,USER_AVC -ts boot 2>&1)" || AVC_RC=$?
+        printf '%s\n' "${AVC_OUT}" | tee -a "${LOG_FILE}"
+        if printf '%s\n' "${AVC_OUT}" | grep -Eq 'type=(AVC|USER_AVC)|avc:.*denied'; then
+            log_line "ERROR: SELinux AVC denial found since boot"
+            FAIL_CHECKS=$((FAIL_CHECKS + 1))
+        elif [[ ("${AVC_RC}" -ne 0 && "${AVC_OUT}" != *"<no matches>"*) ||
+                (-n "${AVC_OUT}" && "${AVC_OUT}" != *"<no matches>"*) ]]; then
+            log_line "ERROR: ausearch did not return a usable empty result"
+            FAIL_CHECKS=$((FAIL_CHECKS + 1))
+        else
+            PASS_CHECKS=$((PASS_CHECKS + 1))
+        fi
+    fi
 fi
 
 # 6. Kernel dmesg / journalctl -k diagnostics (errors, warnings, SELinux AVC, lockdown)
@@ -7907,46 +9620,68 @@ fi
 set -euo pipefail
 
 # Live-host profile matrix verification script for secure-profiled.
-# Cycles through all available security profiles on a live system (e.g. a Fedora VM),
-# applies and confirms each one, records `status` (including `pending_reboot` and
-# `pending_reboot_reasons`), `audit`, and `posture` summaries into a timestamped log,
-# and finally restores the originally active profile (or `--restore <profile>`).
+# Cycles through all available security profiles on a disposable VM, applies and
+# confirms each one, records status, audit, and posture summaries, and restores
+# the originally active profile or the explicit --restore target.
 #
 # NOTE: Applying `cis-server-l1`, `cis-server-l2`, or `server-hardened` writes one-way
 # kernel locks (`kernel.kexec_load_disabled = 1`, `kernel.unprivileged_bpf_disabled = 1`)
-# that remain active in the running kernel until the VM is rebooted.
+# that remain active in the running kernel until the VM is rebooted. Revert the VM
+# snapshot to guarantee restoration of the original machine state.
 
 LOG_FILE="./secure-profiled-live-matrix-$(date +%Y%m%d-%H%M%S).log"
 RESTORE_PROFILE=""
-AUTO_YES=0
+YES_DISPOSABLE_VM=0
+ACKNOWLEDGE_ONE_WAY=0
+REQUIRE_SELINUX_ENFORCING=0
 
 usage() {
     cat << 'EOF'
-Usage: ./scripts/live-profile-matrix-test.sh [OPTIONS]
+Usage: ./scripts/live-profile-matrix-test.sh --yes-disposable-vm --acknowledge-one-way [OPTIONS]
 
 Options:
-  --log <path>        Output log file path (default: ./secure-profiled-live-matrix-<ts>.log)
-  --restore <profile> Profile to restore after testing (default: previously active profile or desktop-gaming)
-  --yes               Skip interactive confirmation prompt
-  -h, --help          Show this help message
+  --log <path>                   Output log file path (default: ./secure-profiled-live-matrix-<ts>.log)
+  --restore <profile>            Profile to restore (default: previously active profile; required if none)
+  --yes-disposable-vm            Confirm that live changes are allowed on a disposable VM with a fresh snapshot
+  --acknowledge-one-way          Acknowledge the reviewed one-way kernel locks used by the matrix
+  --require-selinux-enforcing    Require SELinux Enforcing mode after every confirmed profile
+  -h, --help                     Show this help message
 
 Environment:
   CUPS_QUIET_SECONDS  Delay after CUPS reset before apply (default: 2; use 0 in hermetic tests)
+
+One-way kernel locks survive profile restoration and rollback. Revert the VM snapshot
+to guarantee recovery of the original state.
 EOF
+}
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    return 1
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --log)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--log requires a non-empty path"
             LOG_FILE="$2"
             shift 2
             ;;
         --restore)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--restore requires a non-empty profile"
             RESTORE_PROFILE="$2"
             shift 2
             ;;
-        --yes)
-            AUTO_YES=1
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        --acknowledge-one-way)
+            ACKNOWLEDGE_ONE_WAY=1
+            shift
+            ;;
+        --require-selinux-enforcing)
+            REQUIRE_SELINUX_ENFORCING=1
             shift
             ;;
         -h|--help)
@@ -7954,28 +9689,67 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
-            echo "Unknown option: $1" >&2
+            fail "Unknown option: $1"
             usage >&2
             exit 1
             ;;
     esac
 done
 
+[[ "${YES_DISPOSABLE_VM}" -eq 1 ]] || fail "Refusing live profile changes without --yes-disposable-vm"
+[[ "${ACKNOWLEDGE_ONE_WAY}" -eq 1 ]] || fail "The profile matrix requires explicit --acknowledge-one-way after review"
+for cmd in secureprofilectl systemctl python3; do
+    command -v "${cmd}" >/dev/null 2>&1 || fail "Required command '${cmd}' is unavailable"
+done
+if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 ]]; then
+    command -v getenforce >/dev/null 2>&1 || fail "getenforce is required for --require-selinux-enforcing"
+fi
+
 log_line() {
     printf '%s\n' "$*" | tee -a "${LOG_FILE}"
 }
 
 run_logged() {
-    local desc="$1"
+    local desc="$1" rc=0
+    local -a pipe_status=()
     shift
     log_line ""
     log_line ">>> [${desc}] $*"
-    set +e
-    "$@" 2>&1 | tee -a "${LOG_FILE}"
-    local rc=${PIPESTATUS[0]}
-    set -e
+    if "$@" 2>&1 | tee -a "${LOG_FILE}"; then
+        rc=0
+    else
+        pipe_status=("${PIPESTATUS[@]}")
+        rc="${pipe_status[0]}"
+        if [[ "${rc}" -eq 0 ]]; then
+            rc="${pipe_status[1]}"
+        fi
+    fi
     log_line "<<< exit_code=${rc}"
     return "${rc}"
+}
+
+json_query() {
+    local document="$1" path="$2"
+    printf '%s' "$document" | python3 -c '
+import json
+import sys
+value = json.load(sys.stdin)
+for component in sys.argv[1].split("."):
+    if not isinstance(value, dict):
+        value = None
+        break
+    value = value.get(component)
+if value is None:
+    print("null")
+elif value is True:
+    print("true")
+elif value is False:
+    print("false")
+elif isinstance(value, (dict, list)):
+    print(json.dumps(value, sort_keys=True, separators=(",", ":")))
+else:
+    print(value)
+' "$path"
 }
 
 CUPS_QUIET_SECONDS="${CUPS_QUIET_SECONDS:-2}"
@@ -8023,9 +9797,9 @@ begin_cups_quiet_window() {
     CUPS_QUIET_ACTIVE=1
     if [[ "${#stop_units[@]}" -gt 0 ]]; then
         log_line "Quiescing CUPS activation during profile mutation"
-        run_logged "stop CUPS activation units" systemctl stop "${stop_units[@]}" || true
+        run_logged "stop CUPS activation units" systemctl stop "${stop_units[@]}" || return 1
     fi
-    run_logged "reset CUPS start limits" systemctl reset-failed "${reset_units[@]}" || true
+    run_logged "reset CUPS start limits" systemctl reset-failed "${reset_units[@]}" || return 1
     sleep "${CUPS_QUIET_SECONDS}"
 }
 
@@ -8034,59 +9808,130 @@ end_cups_quiet_window() {
         return 0
     fi
 
-    if [[ "${CUPS_SOCKET_WAS_ACTIVE}" -eq 1 ]] && cups_unit_exists cups.socket; then
-        run_logged "restore cups.socket" systemctl start cups.socket || true
+    local rc=0
+    if [[ "${CUPS_SOCKET_WAS_ACTIVE}" -eq 1 ]]; then
+        if ! cups_unit_exists cups.socket; then
+            log_line "ERROR: cups.socket disappeared before restoration"
+            rc=1
+        elif run_logged "restore cups.socket" systemctl start cups.socket; then
+            CUPS_SOCKET_WAS_ACTIVE=0
+        else
+            rc=1
+        fi
     fi
-    if [[ "${CUPS_PATH_WAS_ACTIVE}" -eq 1 ]] && cups_unit_exists cups.path; then
-        run_logged "restore cups.path" systemctl start cups.path || true
+    if [[ "${CUPS_PATH_WAS_ACTIVE}" -eq 1 ]]; then
+        if ! cups_unit_exists cups.path; then
+            log_line "ERROR: cups.path disappeared before restoration"
+            rc=1
+        elif run_logged "restore cups.path" systemctl start cups.path; then
+            CUPS_PATH_WAS_ACTIVE=0
+        else
+            rc=1
+        fi
     fi
 
-    CUPS_QUIET_ACTIVE=0
-    CUPS_SOCKET_WAS_ACTIVE=0
-    CUPS_PATH_WAS_ACTIVE=0
-    return 0
+    if [[ "${rc}" -eq 0 ]]; then
+        CUPS_QUIET_ACTIVE=0
+    fi
+    return "${rc}"
 }
 
-if [[ "${AUTO_YES}" -ne 1 ]]; then
-    cat << 'WARN'
-WARNING: This test will cycle through all profiles on this live host (including
-`server-hardened`, `cis-server-l1`, and `cis-server-l2`). Those profiles engage
-one-way kernel sysctl locks (`kexec_load_disabled=1`, `unprivileged_bpf_disabled=1`)
-which persist until you reboot the machine. Active cups.socket/cups.path units are briefly
-stopped around each apply/confirm and restored afterwards, so printing may be paused during
-those windows.
-WARN
-    read -r -p "Continue? [y/N] " reply
-    if [[ ! "${reply}" =~ ^[Yy]$ ]]; then
-        echo "Aborted."
-        exit 0
-    fi
-fi
-
 : > "${LOG_FILE}"
+exec 2> >(tee -a "${LOG_FILE}" >&2)
 log_line "========================================================================"
 log_line "secure-profiled Live Profile Matrix Test - $(date -Iseconds)"
 log_line "Host: $(uname -a)"
 log_line "========================================================================"
 
-INITIAL_STATUS="$(secureprofilectl status 2>/dev/null || true)"
-INITIAL_ACTIVE="$(printf '%s\n' "${INITIAL_STATUS}" | sed -n 's/.*"active_profile":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-if [[ -z "${RESTORE_PROFILE}" ]]; then
-    RESTORE_PROFILE="${INITIAL_ACTIVE:-desktop-gaming}"
+INITIAL_STATUS_RC=0
+INITIAL_STATUS="$(secureprofilectl status 2>&1)" || INITIAL_STATUS_RC=$?
+printf '%s\n' "${INITIAL_STATUS}" | tee -a "${LOG_FILE}"
+[[ "${INITIAL_STATUS_RC}" -eq 0 ]] || fail "Cannot read initial secureprofilectl status (exit ${INITIAL_STATUS_RC})"
+INITIAL_ACTIVE_RC=0
+INITIAL_ACTIVE="$(json_query "${INITIAL_STATUS}" active_profile 2>&1)" || INITIAL_ACTIVE_RC=$?
+if [[ "${INITIAL_ACTIVE_RC}" -ne 0 ]]; then
+    printf '%s\n' "${INITIAL_ACTIVE}" | tee -a "${LOG_FILE}"
+    fail "Cannot parse initial secureprofilectl status JSON"
 fi
+[[ "$(json_query "${INITIAL_STATUS}" pending_transaction)" == "null" ]] || fail "A transaction is already pending"
+[[ "$(json_query "${INITIAL_STATUS}" recovery_required)" == "false" ]] || fail "The VM is in recovery-required state"
+[[ "${INITIAL_ACTIVE}" != "null" ]] || INITIAL_ACTIVE=""
+if [[ -z "${RESTORE_PROFILE}" ]]; then
+    RESTORE_PROFILE="${INITIAL_ACTIVE}"
+fi
+[[ -n "${RESTORE_PROFILE}" ]] || fail "No active profile is available for restoration; pass --restore <profile>"
 
 log_line "Initial active profile : ${INITIAL_ACTIVE:-<none>}"
 log_line "Target restore profile : ${RESTORE_PROFILE}"
-
 run_logged "Preflight doctor" secureprofilectl doctor
-
-mapfile -t PROFILES < <(secureprofilectl list)
+run_logged "Lint restore profile" secureprofilectl --offline lint "${RESTORE_PROFILE}"
+PROFILES_OUTPUT="$(secureprofilectl list)"
+mapfile -t PROFILES <<< "${PROFILES_OUTPUT}"
+[[ "${#PROFILES[@]}" -gt 0 && -n "${PROFILES[0]}" ]] || fail "No profiles were discovered"
 log_line "Discovered profiles (${#PROFILES[@]}): ${PROFILES[*]}"
 
 PASS_COUNT=0
 FAIL_COUNT=0
+BASELINE_READY=1
+RESTORE_NEEDED=0
+SUCCESS=0
+TX=""
 declare -a SUMMARY_ROWS=()
-trap end_cups_quiet_window EXIT
+
+restore_baseline() {
+    local status
+    begin_cups_quiet_window || return 1
+    run_logged "apply restore ${RESTORE_PROFILE}" secureprofilectl apply "${RESTORE_PROFILE}" --timeout 60 --acknowledge-one-way || {
+        end_cups_quiet_window || true
+        return 1
+    }
+    status="$(secureprofilectl status)" || {
+        end_cups_quiet_window || true
+        return 1
+    }
+    TX="$(json_query "${status}" pending_transaction.transaction_id)"
+    if [[ -z "${TX}" || "${TX}" == "null" ]]; then
+        log_line "ERROR: No pending transaction after applying restore profile '${RESTORE_PROFILE}'"
+        end_cups_quiet_window || true
+        return 1
+    fi
+    run_logged "confirm restore ${RESTORE_PROFILE}" secureprofilectl confirm --transaction "${TX}" || {
+        end_cups_quiet_window || true
+        return 1
+    }
+    end_cups_quiet_window || return 1
+    status="$(secureprofilectl status)" || return 1
+    [[ "$(json_query "${status}" pending_transaction)" == "null" ]] || return 1
+    [[ "$(json_query "${status}" active_profile)" == "${RESTORE_PROFILE}" ]] || return 1
+    RESTORE_NEEDED=0
+}
+
+cleanup() {
+    local rc=$? cleanup_rc=0 status status_rc pending
+    trap - EXIT
+    set +e
+    end_cups_quiet_window || cleanup_rc=1
+    if [[ "${BASELINE_READY}" -eq 1 && "${SUCCESS}" -eq 0 && "${RESTORE_NEEDED}" -eq 1 ]]; then
+        status_rc=0
+        status="$(secureprofilectl status 2>/dev/null)" || status_rc=$?
+        if [[ "${status_rc}" -ne 0 ]]; then
+            log_line "ERROR: Cannot read status during cleanup"
+            cleanup_rc=1
+        else
+            pending="$(json_query "${status}" pending_transaction.transaction_id 2>/dev/null)"
+            if [[ -n "${pending}" && "${pending}" != "null" ]]; then
+                run_logged "rollback pending transaction ${pending}" secureprofilectl rollback --transaction "${pending}" || cleanup_rc=1
+            fi
+        fi
+        restore_baseline || cleanup_rc=1
+    fi
+    if [[ "${cleanup_rc}" -ne 0 ]]; then
+        log_line "ERROR: Automatic cleanup failed; revert the disposable VM snapshot"
+        [[ "${rc}" -ne 0 ]] || rc=1
+    fi
+    exit "${rc}"
+}
+trap cleanup EXIT
 
 for prof in "${PROFILES[@]}"; do
     log_line ""
@@ -8094,62 +9939,112 @@ for prof in "${PROFILES[@]}"; do
     log_line "TESTING PROFILE: ${prof}"
     log_line "========================================================================"
 
-    if ! run_logged "lint ${prof}" secureprofilectl lint "${prof}"; then
+    if ! run_logged "lint ${prof}" secureprofilectl --offline lint "${prof}"; then
         FAIL_COUNT=$((FAIL_COUNT + 1))
-        SUMMARY_ROWS+=("${prof} | LINT_FAILED | - | -")
+        SUMMARY_ROWS+=("${prof} | LINT_FAILED | - | - | -")
         continue
     fi
 
     run_logged "diff ${prof}" secureprofilectl diff "${prof}" || true
-
-    begin_cups_quiet_window
-    if ! run_logged "apply ${prof}" secureprofilectl apply "${prof}" --timeout 60; then
-        end_cups_quiet_window
+    if ! begin_cups_quiet_window; then
         FAIL_COUNT=$((FAIL_COUNT + 1))
-        SUMMARY_ROWS+=("${prof} | APPLY_FAILED | - | -")
-        continue
+        SUMMARY_ROWS+=("${prof} | CUPS_PREPARE_FAILED | - | - | -")
+        log_line "RESULT: ${prof} | CUPS_PREPARE_FAILED"
+        exit 1
     fi
 
-    if ! run_logged "confirm ${prof}" secureprofilectl confirm; then
-        end_cups_quiet_window
+    RESTORE_NEEDED=1
+    if ! run_logged "apply ${prof}" secureprofilectl apply "${prof}" --timeout 60 --acknowledge-one-way; then
+        end_cups_quiet_window || true
         FAIL_COUNT=$((FAIL_COUNT + 1))
-        SUMMARY_ROWS+=("${prof} | CONFIRM_FAILED | - | -")
-        continue
+        SUMMARY_ROWS+=("${prof} | APPLY_FAILED | - | - | -")
+        log_line "RESULT: ${prof} | APPLY_FAILED"
+        exit 1
     fi
-    end_cups_quiet_window
 
-    AUDIT_OUT="$(secureprofilectl audit 2>&1)" && AUDIT_RC=0 || AUDIT_RC=$?
+    STATUS_JSON="$(secureprofilectl status)" || {
+        end_cups_quiet_window || true
+        exit 1
+    }
+    TX="$(json_query "${STATUS_JSON}" pending_transaction.transaction_id)"
+    if [[ -z "${TX}" || "${TX}" == "null" ]]; then
+        log_line "ERROR: No pending transaction after applying '${prof}'"
+        end_cups_quiet_window || true
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        SUMMARY_ROWS+=("${prof} | NO_TRANSACTION | - | - | -")
+        exit 1
+    fi
+
+    if ! run_logged "confirm ${prof}" secureprofilectl confirm --transaction "${TX}"; then
+        end_cups_quiet_window || true
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        SUMMARY_ROWS+=("${prof} | CONFIRM_FAILED | - | - | -")
+        log_line "RESULT: ${prof} | CONFIRM_FAILED"
+        exit 1
+    fi
+    if ! end_cups_quiet_window; then
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        SUMMARY_ROWS+=("${prof} | CUPS_RESTORE_FAILED | - | - | -")
+        log_line "RESULT: ${prof} | CUPS_RESTORE_FAILED"
+        exit 1
+    fi
+
+    AUDIT_RC=0
+    AUDIT_OUT="$(secureprofilectl audit 2>&1)" || AUDIT_RC=$?
     printf '%s\n' "${AUDIT_OUT}" | tee -a "${LOG_FILE}"
     AUDIT_SUMMARY="$(printf '%s\n' "${AUDIT_OUT}" | tail -n1)"
 
-    POSTURE_OUT="$(secureprofilectl posture --color never 2>&1)"
+    POSTURE_RC=0
+    POSTURE_OUT="$(secureprofilectl posture --color never 2>&1)" || POSTURE_RC=$?
     printf '%s\n' "${POSTURE_OUT}" | tee -a "${LOG_FILE}"
     SCORE_LINE="$(printf '%s\n' "${POSTURE_OUT}" | grep '^Score:' || true)"
 
-    STATUS_JSON="$(secureprofilectl status)"
+    STATUS_RC=0
+    STATUS_JSON="$(secureprofilectl status 2>&1)" || STATUS_RC=$?
     printf '%s\n' "${STATUS_JSON}" | tee -a "${LOG_FILE}"
-    PENDING_REBOOT="$(printf '%s\n' "${STATUS_JSON}" | grep -Eo '"pending_reboot":[[:space:]]*(true|false)' | awk '{print $2}')"
-    REBOOT_REASONS="$(printf '%s\n' "${STATUS_JSON}" | tr '\n' ' ' | sed -n 's/.*"pending_reboot_reasons":[[:space:]]*\[\([^]]*\)\].*/\1/p' | xargs)"
 
-    if [[ "${AUDIT_RC}" -eq 0 ]]; then
+    SELINUX_RC=0
+    SELINUX_MODE=""
+    if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 ]]; then
+        SELINUX_MODE="$(getenforce 2>&1)" || SELINUX_RC=$?
+        log_line "SELinux mode after ${prof}: ${SELINUX_MODE}"
+    fi
+
+    PENDING_REBOOT=""
+    REBOOT_REASONS=""
+    ACTIVE_AFTER=""
+    if [[ "${STATUS_RC}" -eq 0 ]]; then
+        PENDING_REBOOT="$(json_query "${STATUS_JSON}" pending_reboot 2>/dev/null)" || STATUS_RC=$?
+        REBOOT_REASONS="$(json_query "${STATUS_JSON}" pending_reboot_reasons 2>/dev/null)" || STATUS_RC=$?
+        ACTIVE_AFTER="$(json_query "${STATUS_JSON}" active_profile 2>/dev/null)" || STATUS_RC=$?
+        if [[ "${ACTIVE_AFTER}" != "${prof}" ]]; then
+            STATUS_RC=1
+        fi
+    fi
+
+    if [[ "${AUDIT_RC}" -ne 0 || "${POSTURE_RC}" -ne 0 || "${STATUS_RC}" -ne 0 ||
+          "${SELINUX_RC}" -ne 0 || ( "${REQUIRE_SELINUX_ENFORCING}" -eq 1 && "${SELINUX_MODE}" != "Enforcing" ) ]]; then
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        STATE_LABEL="CHECK_FAILED"
+    else
         PASS_COUNT=$((PASS_COUNT + 1))
         STATE_LABEL="OK"
-    else
-        FAIL_COUNT=$((FAIL_COUNT + 1))
-        STATE_LABEL="AUDIT_DRIFT"
     fi
 
     SUMMARY_ROWS+=("${prof} | ${STATE_LABEL} | ${AUDIT_SUMMARY} | ${SCORE_LINE} | pending_reboot=${PENDING_REBOOT} (${REBOOT_REASONS:-none})")
+    if [[ "${STATE_LABEL}" != "OK" ]]; then
+        log_line "RESULT: ${prof} | ${STATE_LABEL}"
+        exit 1
+    fi
 done
 
-log_line ""
-log_line "========================================================================"
-log_line "RESTORING PROFILE: ${RESTORE_PROFILE}"
-log_line "========================================================================"
-begin_cups_quiet_window
-run_logged "apply restore ${RESTORE_PROFILE}" secureprofilectl apply "${RESTORE_PROFILE}" --timeout 60
-run_logged "confirm restore ${RESTORE_PROFILE}" secureprofilectl confirm
-end_cups_quiet_window
+if [[ "${RESTORE_NEEDED}" -eq 1 ]]; then
+    log_line ""
+    log_line "========================================================================"
+    log_line "RESTORING PROFILE: ${RESTORE_PROFILE}"
+    log_line "========================================================================"
+    restore_baseline || exit 1
+fi
 run_logged "final status" secureprofilectl status
 run_logged "final posture" secureprofilectl posture --color never
 log_line ""
@@ -8168,6 +10063,11 @@ for row in "${SUMMARY_ROWS[@]}"; do
     log_line "  - ${row}"
 done
 log_line "Full log saved to: ${LOG_FILE}"
+
+if [[ "${FAIL_COUNT}" -gt 0 ]]; then
+    exit 1
+fi
+SUCCESS=1
 ```
 
 ---
@@ -8192,6 +10092,8 @@ set -euo pipefail
 OUT_DIR=""
 PROFILE=""
 TIMEOUT_SECS=60
+YES_DISPOSABLE_VM=0
+ACKNOWLEDGE_ONE_WAY=0
 
 usage() {
     cat << 'EOF'
@@ -8208,12 +10110,19 @@ Options:
   --profile <name>    Target security profile (required for `capture-and-apply`)
   --dir <path>        Output directory for snapshots and diffs
                       (default: ./sp-system-diff-<distro>-<profile>-<ts>)
-  --timeout <secs>    Dead-man-switch rollback timeout in seconds (default: 60)
-  --label <name>      Snapshot label when using `snapshot` command
-  -h, --help          Show this help message
+  --timeout <secs>         Dead-man-switch rollback timeout in seconds (default: 60)
+  --label <name>           Snapshot label when using `snapshot` command
+  --yes-disposable-vm      Allow capture-and-apply on a disposable VM with a fresh snapshot
+  --acknowledge-one-way    Acknowledge reviewed one-way sysctl values for capture-and-apply
+  -h, --help               Show this help message
+
+Reports are informational and do not restore a confirmed profile. After apply and reboot,
+managed log_martians/secure_redirects values are asserted on every non-loopback interface;
+lo is intentionally excluded and a mismatch returns nonzero. Revert the VM snapshot to
+recover the original state, including one-way kernel locks.
 
 Typical workflow on a clean VM:
-  1. sudo ./scripts/live-system-diff.sh capture-and-apply --profile cis-server-l1 --dir /var/tmp/sp-diff
+  1. sudo ./scripts/live-system-diff.sh capture-and-apply --profile cis-server-l1 --dir /var/tmp/sp-diff --yes-disposable-vm --acknowledge-one-way
   2. sudo reboot
   3. sudo ./scripts/live-system-diff.sh post-reboot --dir /var/tmp/sp-diff
 EOF
@@ -8246,6 +10155,14 @@ while [[ $# -gt 0 ]]; do
             LABEL="$2"
             shift 2
             ;;
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        --acknowledge-one-way)
+            ACKNOWLEDGE_ONE_WAY=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -8271,14 +10188,14 @@ detect_distro_id() {
 DISTRO_TAG="$(detect_distro_id)"
 
 if [[ -z "${OUT_DIR}" ]]; then
-    PROF_TAG="${PROFILE:-${LABEL:-snapshot}}"
+    PROF_TAG="$(printf '%s' "${PROFILE:-${LABEL:-snapshot}}" | tr -cs 'a-zA-Z0-9._-' '-')"
     OUT_DIR="./sp-system-diff-${DISTRO_TAG}-${PROF_TAG}-$(date +%Y%m%d-%H%M%S)"
 fi
 
 capture_snapshot() {
     local snap_name="$1"
     local snap_dir="${OUT_DIR}/${snap_name}"
-    mkdir -p "${snap_dir}"
+    mkdir "${snap_dir}"
 
     {
         echo "Snapshot : ${snap_name}"
@@ -8362,6 +10279,27 @@ capture_snapshot() {
         ss -tulnp > "${snap_dir}/listening-sockets.txt" 2>&1 || true
     fi
 
+    {
+        echo "=== getenforce ==="
+        if command -v getenforce >/dev/null 2>&1; then
+            getenforce 2>&1 || true
+        else
+            echo "getenforce unavailable"
+        fi
+        echo "=== sestatus ==="
+        if command -v sestatus >/dev/null 2>&1; then
+            sestatus 2>&1 || true
+        else
+            echo "sestatus unavailable"
+        fi
+        echo "=== AVC since boot ==="
+        if command -v ausearch >/dev/null 2>&1; then
+            ausearch -m AVC,USER_AVC -ts boot 2>&1 || true
+        else
+            echo "ausearch unavailable"
+        fi
+    } > "${snap_dir}/selinux.txt"
+
     # 7. Recent errors/warnings from journalctl & dmesg
     if command -v journalctl >/dev/null 2>&1; then
         journalctl -b --no-pager -p err..emerg > "${snap_dir}/journal-errors.txt" 2>&1 || true
@@ -8371,6 +10309,83 @@ capture_snapshot() {
     elif command -v journalctl >/dev/null 2>&1; then
         journalctl -k -b --no-pager -p warning > "${snap_dir}/dmesg-warn.txt" 2>&1 || true
     fi
+}
+
+verify_interface_sysctls() {
+    local snap_name="$1"
+    local snap_dir="${OUT_DIR}/${snap_name}"
+    local audit_file="${snap_dir}/interface-sysctl-audit.json"
+    local output_file="${snap_dir}/interface-sysctl.txt"
+    local class_net="${SECURE_PROFILED_TEST_SYS_CLASS_NET:-/sys/class/net}"
+    local conf_root="${SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF:-/proc/sys/net/ipv4/conf}"
+    local requirements=""
+    local interface_path interface parameter expected path actual
+    local found=0 failed=0
+    : > "${output_file}"
+    printf 'Scope: managed non-loopback interfaces; lo is intentionally excluded\n' | tee -a "${output_file}"
+
+    if ! secureprofilectl audit --json > "${audit_file}" 2>&1; then
+        printf 'ERROR: secureprofilectl audit --json failed; see %s\n' "${audit_file}" | tee -a "${output_file}"
+        return 1
+    fi
+    if ! requirements="$(python3 - "${audit_file}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    items = json.load(stream)
+keys = {
+    item.get("key")
+    for item in items
+    if item.get("subsystem") == "sysctl"
+}
+for key, parameter, expected in (
+    ("net.ipv4.conf.all.log_martians", "log_martians", "1"),
+    ("net.ipv4.conf.all.secure_redirects", "secure_redirects", "0"),
+):
+    if key in keys:
+        print(f"{parameter}={expected}")
+PY
+)"; then
+        printf 'ERROR: Cannot parse audit JSON from %s\n' "${audit_file}" | tee -a "${output_file}"
+        return 1
+    fi
+    if [[ -z "${requirements}" ]]; then
+        printf 'SKIP: active profile does not manage all.log_martians or all.secure_redirects\n' | tee -a "${output_file}"
+        return 0
+    fi
+
+    for interface_path in "${class_net}"/*; do
+        [[ -e "${interface_path}" ]] || continue
+        interface="${interface_path##*/}"
+        [[ "${interface}" == "lo" ]] && continue
+        while IFS='=' read -r parameter expected; do
+            [[ -n "${parameter}" ]] || continue
+            found=1
+            path="${conf_root}/${interface}/${parameter}"
+            if [[ ! -r "${path}" ]]; then
+                printf 'FAIL %s %s is not readable\n' "${interface}" "${path}" | tee -a "${output_file}"
+                failed=1
+                continue
+            fi
+            actual="$(< "${path}")"
+            if [[ "${actual}" == "${expected}" ]]; then
+                printf 'PASS %s %s=%s\n' "${interface}" "${parameter}" "${actual}" | tee -a "${output_file}"
+            else
+                printf 'FAIL %s %s=%s expected=%s\n' "${interface}" "${parameter}" "${actual}" "${expected}" | tee -a "${output_file}"
+                failed=1
+            fi
+        done <<< "${requirements}"
+    done
+
+    if [[ "${found}" -eq 0 ]]; then
+        printf 'ERROR: No non-loopback interface was available for required sysctl checks\n' | tee -a "${output_file}"
+        return 1
+    fi
+    if [[ "${failed}" -ne 0 ]]; then
+        return 1
+    fi
+    printf 'PASS: all managed non-loopback interface sysctls match\n' | tee -a "${output_file}"
 }
 
 generate_diff_report() {
@@ -8395,10 +10410,17 @@ generate_diff_report() {
         echo ">>> [${to_snap}] secureprofilectl audit"
         cat "${dir_b}/sp-audit.txt"
         echo ""
+        echo ">>> [${to_snap}] non-loopback interface sysctls"
+        if [[ -f "${dir_b}/interface-sysctl.txt" ]]; then
+            cat "${dir_b}/interface-sysctl.txt"
+        else
+            echo "(not asserted for this snapshot)"
+        fi
+        echo ""
         echo ">>> [${to_snap}] Posture Score Summary"
         grep -E '^(Summary|Score):' "${dir_b}/sp-posture.txt" || true
 
-        for topic in systemd-failed.txt firewalld.txt network-dns.txt managed-files.txt sysctl.txt journal-errors.txt; do
+        for topic in systemd-failed.txt firewalld.txt network-dns.txt managed-files.txt sysctl.txt selinux.txt journal-errors.txt; do
             echo ""
             echo "========================================================================"
             echo "DIFF (${from_snap} -> ${to_snap}): ${topic}"
@@ -8413,9 +10435,43 @@ generate_diff_report() {
     } >> "${report_file}"
 }
 
+cleanup_capture_apply() {
+    local rc=$? status status_rc rollback_rc
+    trap - EXIT
+    set +e
+    if [[ "${APPLY_ATTEMPTED}" -eq 1 && "${CONFIRMED}" -eq 0 ]]; then
+        status_rc=0
+        status="$(secureprofilectl status 2>/dev/null)" || status_rc=$?
+        if [[ "${status_rc}" -ne 0 ]]; then
+            echo "ERROR: Cannot verify pending transaction during cleanup; revert the VM snapshot" >&2
+            [[ "${rc}" -ne 0 ]] || rc=1
+        elif ! printf '%s\n' "${status}" | grep -Eq '"pending_transaction"[[:space:]]*:[[:space:]]*null'; then
+            secureprofilectl rollback
+            rollback_rc=$?
+            if [[ "${rollback_rc}" -ne 0 ]]; then
+                echo "ERROR: Rollback during cleanup failed; revert the VM snapshot" >&2
+                [[ "${rc}" -ne 0 ]] || rc=1
+            fi
+        fi
+    fi
+    if [[ "${rc}" -ne 0 && "${CONFIRMED}" -eq 1 ]]; then
+        echo "ERROR: The confirmed profile remains applied; revert the VM snapshot to restore the original state" >&2
+    fi
+    exit "${rc}"
+}
+
 case "${COMMAND}" in
     snapshot)
         SNAP_LABEL="${LABEL:-manual-$(date +%H%M%S)}"
+        if [[ ! "${SNAP_LABEL}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "ERROR: Invalid snapshot label '${SNAP_LABEL}'" >&2
+            exit 1
+        fi
+        if [[ -e "${OUT_DIR}/${SNAP_LABEL}" ]]; then
+            echo "ERROR: Snapshot '${OUT_DIR}/${SNAP_LABEL}' already exists; refusing to overwrite it" >&2
+            exit 1
+        fi
+        mkdir -p "${OUT_DIR}"
         echo "==> Capturing system snapshot '${SNAP_LABEL}' into ${OUT_DIR}..."
         capture_snapshot "${SNAP_LABEL}"
         echo "Saved snapshot to ${OUT_DIR}/${SNAP_LABEL}"
@@ -8426,20 +10482,52 @@ case "${COMMAND}" in
             echo "ERROR: --profile <name> is required for capture-and-apply" >&2
             exit 1
         fi
-        mkdir -p "${OUT_DIR}"
+        if [[ "${YES_DISPOSABLE_VM}" -ne 1 ]]; then
+            echo "ERROR: capture-and-apply requires --yes-disposable-vm" >&2
+            exit 1
+        fi
+        if [[ ! "${TIMEOUT_SECS}" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: --timeout requires a non-negative integer" >&2
+            exit 1
+        fi
+        if [[ -e "${OUT_DIR}" ]]; then
+            echo "ERROR: Output directory '${OUT_DIR}' already exists; refusing to overwrite baseline data" >&2
+            exit 1
+        fi
+        mkdir -p "$(dirname "${OUT_DIR}")"
+        mkdir "${OUT_DIR}"
+        secureprofilectl status > "${OUT_DIR}/preflight-status.json"
+        if ! grep -Eq '"pending_transaction"[[:space:]]*:[[:space:]]*null' "${OUT_DIR}/preflight-status.json" ||
+            ! grep -Eq '"recovery_required"[[:space:]]*:[[:space:]]*false' "${OUT_DIR}/preflight-status.json"; then
+            echo "ERROR: A pending transaction or recovery-required state is present" >&2
+            exit 1
+        fi
+        secureprofilectl --offline lint "${PROFILE}"
         printf '%s\n' "${PROFILE}" > "${OUT_DIR}/target-profile.txt"
 
         echo "==> [1/4] Capturing pre-apply baseline snapshot..."
         capture_snapshot "baseline"
 
         echo "==> [2/4] Applying and confirming profile '${PROFILE}' (timeout=${TIMEOUT_SECS}s)..."
-        secureprofilectl apply "${PROFILE}" --timeout "${TIMEOUT_SECS}"
+        APPLY_ATTEMPTED=0
+        CONFIRMED=0
+        trap cleanup_capture_apply EXIT
+        APPLY_COMMAND=(secureprofilectl apply "${PROFILE}" --timeout "${TIMEOUT_SECS}")
+        if [[ "${ACKNOWLEDGE_ONE_WAY}" -eq 1 ]]; then
+            APPLY_COMMAND+=(--acknowledge-one-way)
+        fi
+        APPLY_ATTEMPTED=1
+        "${APPLY_COMMAND[@]}"
         secureprofilectl confirm
+        CONFIRMED=1
 
-        echo "==> [3/4] Capturing post-apply snapshot..."
+        echo "==> [3/5] Capturing post-apply snapshot..."
         capture_snapshot "after-apply"
 
-        echo "==> [4/4] Generating baseline -> after-apply diff report..."
+        echo "==> [4/5] Verifying managed non-loopback interface sysctls..."
+        verify_interface_sysctls "after-apply"
+
+        echo "==> [5/5] Generating baseline -> after-apply diff report..."
         REPORT_APPLY="${OUT_DIR}/report-after-apply.txt"
         generate_diff_report "baseline" "after-apply" "${REPORT_APPLY}"
 
@@ -8456,11 +10544,18 @@ case "${COMMAND}" in
             echo "ERROR: ${OUT_DIR} must contain 'baseline' and 'after-apply' snapshots first." >&2
             exit 1
         fi
+        if [[ -e "${OUT_DIR}/after-reboot" || -e "${OUT_DIR}/report-after-reboot.txt" || -e "${OUT_DIR}/report-baseline-to-reboot.txt" ]]; then
+            echo "ERROR: Post-reboot results already exist in '${OUT_DIR}'; refusing to overwrite them" >&2
+            exit 1
+        fi
 
-        echo "==> [1/2] Capturing post-reboot snapshot..."
+        echo "==> [1/3] Capturing post-reboot snapshot..."
         capture_snapshot "after-reboot"
 
-        echo "==> [2/2] Generating after-apply -> after-reboot and baseline -> after-reboot reports..."
+        echo "==> [2/3] Verifying managed non-loopback interface sysctls..."
+        verify_interface_sysctls "after-reboot"
+
+        echo "==> [3/3] Generating after-apply -> after-reboot and baseline -> after-reboot reports..."
         REPORT_BOOT="${OUT_DIR}/report-after-reboot.txt"
         REPORT_TOTAL="${OUT_DIR}/report-baseline-to-reboot.txt"
         generate_diff_report "after-apply" "after-reboot" "${REPORT_BOOT}"
@@ -8483,6 +10578,2640 @@ esac
 
 ---
 
+## `secure-profiled/scripts/vm-build-test.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+umask 0022
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+INSTALL_DEPS=0
+BUILD_PACKAGE=0
+INSTALL_PACKAGE=0
+DISPOSABLE_VM_CONFIRMED=0
+LOG_FILE=""
+WORK_PARENT="${TMPDIR:-/tmp}"
+MIN_FREE_GB="${VM_MIN_FREE_GB:-10}"
+
+usage() {
+    cat << 'EOF'
+Usage: ./scripts/vm-build-test.sh [OPTIONS]
+
+Run on a disposable Debian 14, AlmaLinux/RHEL 10 or Fedora 45 VM. The default
+mode checks the OS and Rust toolchain, then performs clean Cargo and Meson builds
+and test runs without installing packages or applying security profiles.
+
+Options:
+  --install-deps         Install distribution build dependencies (requires --yes-disposable-vm)
+  --package              Also build .deb packages on Debian or RPM packages on AlmaLinux/RHEL/Fedora
+  --install-package      Build and install packages, then run read-only smoke checks
+                         (requires --yes-disposable-vm; implies --package)
+  --yes-disposable-vm    Confirm that system changes are allowed on a disposable VM
+  --work-dir <dir>       Existing parent for build targets and package staging
+  --min-free-gb <n>      Required free space in GiB before building (default: 10; 0 disables)
+  --log <path>           Log path (default: <repo>/build/vm-test-<os>-<timestamp>.log)
+  -h, --help             Show this help message
+
+Environment:
+  OS_RELEASE_FILE        Alternative os-release path for hermetic testing
+  VM_MIN_FREE_GB         Default value for --min-free-gb
+  CARGO_INCREMENTAL      Cargo incremental setting (default: 0 for clean VM builds)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --install-deps)
+            INSTALL_DEPS=1
+            shift
+            ;;
+        --package)
+            BUILD_PACKAGE=1
+            shift
+            ;;
+        --install-package)
+            BUILD_PACKAGE=1
+            INSTALL_PACKAGE=1
+            shift
+            ;;
+        --yes-disposable-vm)
+            DISPOSABLE_VM_CONFIRMED=1
+            shift
+            ;;
+        --work-dir)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "ERROR: --work-dir requires a non-empty directory argument" >&2
+                exit 1
+            fi
+            WORK_PARENT="$2"
+            shift 2
+            ;;
+        --min-free-gb)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "ERROR: --min-free-gb requires a non-negative integer" >&2
+                exit 1
+            fi
+            MIN_FREE_GB="$2"
+            shift 2
+            ;;
+        --log)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "ERROR: --log requires a non-empty path" >&2
+                exit 1
+            fi
+            LOG_FILE="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown option '$1'" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ ! "${MIN_FREE_GB}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --min-free-gb requires a non-negative integer; found '${MIN_FREE_GB}'" >&2
+    exit 1
+fi
+
+if [[ ! -r "${OS_RELEASE_FILE}" ]]; then
+    echo "ERROR: Cannot read OS release file '${OS_RELEASE_FILE}'" >&2
+    exit 1
+fi
+
+OS_ID="$(sed -n 's/^ID=//p' "${OS_RELEASE_FILE}" | head -n 1 | tr -d '"')"
+OS_VERSION_ID="$(sed -n 's/^VERSION_ID=//p' "${OS_RELEASE_FILE}" | head -n 1 | tr -d '"')"
+OS_VERSION_CODENAME="$(sed -n 's/^VERSION_CODENAME=//p' "${OS_RELEASE_FILE}" | head -n 1 | tr -d '"')"
+OS_RELEASE_LABEL="${OS_VERSION_ID:-${OS_VERSION_CODENAME}}"
+
+case "${OS_ID}" in
+    debian)
+        if [[ -n "${OS_VERSION_ID}" && "${OS_VERSION_ID}" != "14" ]]; then
+            echo "ERROR: This script requires Debian 14; found VERSION_ID='${OS_VERSION_ID}'" >&2
+            exit 1
+        fi
+        if [[ -n "${OS_VERSION_CODENAME}" && "${OS_VERSION_CODENAME}" != "forky" ]]; then
+            echo "ERROR: This script requires Debian 14 (forky); found VERSION_CODENAME='${OS_VERSION_CODENAME}'" >&2
+            exit 1
+        fi
+        if [[ -z "${OS_VERSION_ID}" && -z "${OS_VERSION_CODENAME}" ]]; then
+            echo "ERROR: Cannot identify Debian 14; set VERSION_ID=14 or VERSION_CODENAME=forky in os-release." >&2
+            exit 1
+        fi
+        ;;
+    almalinux|rhel)
+        if [[ "${OS_VERSION_ID}" != 10* ]]; then
+            echo "ERROR: This script requires AlmaLinux/RHEL 10; found VERSION_ID='${OS_VERSION_ID}'" >&2
+            exit 1
+        fi
+        ;;
+    fedora)
+        if [[ "${OS_VERSION_ID}" != "45" ]]; then
+            echo "ERROR: This script requires Fedora 45; found VERSION_ID='${OS_VERSION_ID}'" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "ERROR: Unsupported OS ID '${OS_ID}'. Use a disposable Debian 14, AlmaLinux/RHEL 10 or Fedora 45 VM." >&2
+        exit 1
+        ;;
+esac
+
+if [[ $((INSTALL_DEPS + INSTALL_PACKAGE)) -gt 0 && "${DISPOSABLE_VM_CONFIRMED}" -ne 1 ]]; then
+    echo "ERROR: System-changing options require explicit --yes-disposable-vm confirmation." >&2
+    exit 1
+fi
+
+SUDO=()
+if [[ "${EUID}" -ne 0 ]]; then
+    SUDO=(sudo)
+fi
+
+if [[ $((INSTALL_DEPS + INSTALL_PACKAGE)) -gt 0 && "${EUID}" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
+    echo "ERROR: Root privileges are required and sudo is unavailable." >&2
+    exit 1
+fi
+
+if [[ -z "${LOG_FILE}" ]]; then
+    LOG_FILE="${REPO_DIR}/build/vm-test-${OS_ID}-$(date +%Y%m%d-%H%M%S).log"
+fi
+mkdir -p "$(dirname -- "${LOG_FILE}")"
+exec > >(tee -a "${LOG_FILE}") 2>&1
+
+run() {
+    printf '+++ '
+    printf '%q ' "$@"
+    printf '\n'
+    "$@"
+}
+
+if [[ ! -d "${WORK_PARENT}" || ! -w "${WORK_PARENT}" ]]; then
+    echo "ERROR: --work-dir must name an existing writable directory; found '${WORK_PARENT}'" >&2
+    exit 1
+fi
+WORK_PARENT="$(cd -- "${WORK_PARENT}" && pwd)"
+
+if ! command -v df >/dev/null 2>&1; then
+    echo "ERROR: Required tool 'df' is not installed." >&2
+    exit 1
+fi
+
+FREE_KIB="$(df -Pk "${WORK_PARENT}" | awk 'END {print $4}')"
+if [[ ! "${FREE_KIB}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Cannot determine free space for '${WORK_PARENT}'" >&2
+    exit 1
+fi
+FREE_KIB_NUM=$((10#${FREE_KIB}))
+MIN_FREE_KIB=$((10#${MIN_FREE_GB} * 1048576))
+FREE_GIB=$((FREE_KIB_NUM / 1048576))
+FREE_INODES="$(df -Pi "${WORK_PARENT}" | awk 'END {print $4}')"
+printf 'Work parent: %s (free: %s GiB, %s inodes)\n' "${WORK_PARENT}" "${FREE_GIB}" "${FREE_INODES}"
+
+if (( MIN_FREE_KIB > 0 && FREE_KIB_NUM < MIN_FREE_KIB )); then
+    echo "ERROR: Insufficient free space on '${WORK_PARENT}': ${FREE_GIB} GiB available, ${MIN_FREE_GB} GiB required. Use --work-dir <dir> on a larger filesystem or --min-free-gb <n>." >&2
+    exit 1
+fi
+
+WORK_DIR="$(mktemp -d "${WORK_PARENT}/secure-profiled-vm-test.XXXXXX")"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+export CARGO_TARGET_DIR="${WORK_DIR}/cargo-target"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+printf 'Work directory: %s\n' "${WORK_DIR}"
+
+printf 'OS: %s %s\n' "${OS_ID}" "${OS_RELEASE_LABEL}"
+printf 'Kernel: %s\n' "$(uname -a)"
+
+if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
+    case "${OS_ID}" in
+        debian)
+            run "${SUDO[@]}" apt-get update
+            run "${SUDO[@]}" apt-get install -y cargo rustc meson ninja-build build-essential pkg-config dpkg-dev dbus
+            ;;
+        almalinux|rhel|fedora)
+            run "${SUDO[@]}" dnf install -y cargo rust meson ninja-build gcc pkgconf-pkg-config rpm-build dbus-daemon systemd-rpm-macros
+            ;;
+    esac
+fi
+
+for cmd in cargo rustc meson ninja awk sed sort tee date find dbus-daemon; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        echo "ERROR: Required tool '${cmd}' is not installed. Use --install-deps on a disposable VM." >&2
+        exit 1
+    fi
+done
+
+run rustc --version
+run cargo --version
+run meson --version
+
+RUST_VERSION="$(rustc --version | awk '{print $2}')"
+if [[ "$(printf '1.89\n%s\n' "${RUST_VERSION}" | sort -V | head -n 1)" != "1.89" ]]; then
+    echo "ERROR: Rust 1.89 or newer is required; found ${RUST_VERSION}" >&2
+    exit 1
+fi
+
+echo "==> Clean Cargo build and tests..."
+run cargo build --locked --all-targets
+run cargo test --locked
+run cargo test --locked --no-default-features
+
+echo "==> Clean Meson build and tests..."
+run meson setup "${WORK_DIR}/meson" "${REPO_DIR}" --prefix=/usr
+run meson compile -C "${WORK_DIR}/meson"
+run meson test -C "${WORK_DIR}/meson" --print-errorlogs
+
+PACKAGE_ROOT=""
+if [[ "${BUILD_PACKAGE}" -eq 1 ]]; then
+    PACKAGE_ROOT="${REPO_DIR}/build/vm-packages-${OS_ID}-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "${PACKAGE_ROOT}"
+    case "${OS_ID}" in
+        debian)
+            run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-deb.sh" --output-dir "${PACKAGE_ROOT}"
+            ;;
+        almalinux|rhel|fedora)
+            run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-rpm.sh" -bb --topdir "${PACKAGE_ROOT}/rpmbuild"
+            PACKAGE_ROOT="${PACKAGE_ROOT}/rpmbuild/RPMS"
+            ;;
+    esac
+fi
+
+if [[ "${INSTALL_PACKAGE}" -eq 1 ]]; then
+    mapfile -t packages < <(find "${PACKAGE_ROOT}" -type f \( -name '*.deb' -o -name '*.rpm' \) -print | sort)
+    if [[ "${#packages[@]}" -eq 0 ]]; then
+        echo "ERROR: No packages were produced in ${PACKAGE_ROOT}" >&2
+        exit 1
+    fi
+
+    case "${OS_ID}" in
+        debian)
+            run "${SUDO[@]}" apt-get install -y "${packages[@]}"
+            ;;
+        almalinux|rhel|fedora)
+            run "${SUDO[@]}" dnf install -y "${packages[@]}"
+            ;;
+    esac
+
+    run secureprofilectl --version
+    run secureprofilectl --offline list
+    run secureprofilectl status
+    run systemctl is-active secure-profiled.service
+    AUTOSTART_RC=0
+    run systemctl is-enabled secure-profiled.service secure-profile-audit.timer || AUTOSTART_RC=$?
+    if [[ "${AUTOSTART_RC}" -ne 0 ]]; then
+        printf 'Note: systemctl is-enabled returned %d; boot autostart is not required for this build test (the daemon is active).\n' "${AUTOSTART_RC}"
+    fi
+fi
+
+printf 'VM build/test finished successfully. Log: %s\n' "${LOG_FILE}"
+if [[ -n "${PACKAGE_ROOT}" ]]; then
+    printf 'Packages: %s\n' "${PACKAGE_ROOT}"
+fi
+```
+
+---
+
+## `secure-profiled/scripts/vm-firewalld-transaction-test.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+umask 022
+
+VM_TARGET=""
+COCKPIT_URL=""
+TARGET_ZONE="drop"
+LOG_FILE="./secure-profiled-firewalld-$(date +%Y%m%d-%H%M%S).log"
+YES_DISPOSABLE_VM=0
+COCKPIT_CA=""
+COCKPIT_INSECURE=0
+LOCAL_DIR=""
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+TARGET_PROFILE="f04-target-${RUN_ID}"
+RESTORE_PROFILE="f04-restore-${RUN_ID}"
+REMOTE_PROFILE_DIR="/etc/secure-profiled/profiles"
+REMOTE_TARGET="${REMOTE_PROFILE_DIR}/${TARGET_PROFILE}.toml"
+REMOTE_RESTORE="${REMOTE_PROFILE_DIR}/${RESTORE_PROFILE}.toml"
+SSH_BASE_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
+SSH_OPTS=("${SSH_BASE_OPTS[@]}" -T)
+CURL_OPTS=(-sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10)
+ORIGINAL_ACTIVE=""
+INITIAL_ZONE=""
+INITIAL_RUNTIME_SERVICES=""
+INITIAL_PERMANENT_SERVICES=""
+TARGET_RUNTIME_SERVICES=""
+TARGET_PERMANENT_SERVICES=""
+CURRENT_TX=""
+LAST_APPLY_TX=""
+ACTIVE_BEFORE_APPLY=""
+BASELINE_READY=0
+SCENARIO_STARTED=0
+SUCCESS=0
+STATE_RUNTIME_ZONE=""
+STATE_PERMANENT_ZONE=""
+STATE_INITIAL_RUNTIME=""
+STATE_INITIAL_PERMANENT=""
+STATE_TARGET_RUNTIME=""
+STATE_TARGET_PERMANENT=""
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/vm-firewalld-transaction-test.sh --vm-target root@VM --cockpit-url https://VM:9090 --yes-disposable-vm [OPTIONS]
+
+Run from a second control host against a disposable AlmaLinux/RHEL 10 VM.
+
+Required:
+  --vm-target <root@host>       Root SSH target for the disposable VM
+  --cockpit-url <https://url>   Cockpit URL checked from this control host
+  --yes-disposable-vm          Confirm that the target is disposable
+
+Options:
+  --target-zone <zone>         Restrictive target zone (default: drop)
+  --cockpit-ca <path>          CA certificate used to verify Cockpit TLS
+  --cockpit-insecure           Disable Cockpit TLS verification; reachability only
+  --log <path>                 Log path (default: ./secure-profiled-firewalld-<ts>.log)
+  -h, --help                   Show this help
+
+The test applies and confirms only generated standalone firewall profiles. It keeps
+those profiles on the VM and leaves the generated restore profile active. Revert the
+VM snapshot to restore the original active profile and all other system state.
+EOF
+}
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    return 1
+}
+
+log() {
+    printf '\n==> %s\n' "$*"
+}
+
+validate_token() {
+    local value="$1" label="$2"
+    [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || fail "Invalid ${label} '${value}'"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --vm-target)
+            [[ $# -ge 2 ]] || fail "--vm-target requires a value"
+            VM_TARGET="$2"
+            shift 2
+            ;;
+        --cockpit-url)
+            [[ $# -ge 2 ]] || fail "--cockpit-url requires a value"
+            COCKPIT_URL="$2"
+            shift 2
+            ;;
+        --target-zone)
+            [[ $# -ge 2 ]] || fail "--target-zone requires a value"
+            TARGET_ZONE="$2"
+            shift 2
+            ;;
+        --cockpit-ca)
+            [[ $# -ge 2 ]] || fail "--cockpit-ca requires a value"
+            COCKPIT_CA="$2"
+            shift 2
+            ;;
+        --cockpit-insecure)
+            COCKPIT_INSECURE=1
+            shift
+            ;;
+        --log)
+            [[ $# -ge 2 ]] || fail "--log requires a value"
+            LOG_FILE="$2"
+            shift 2
+            ;;
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            fail "Unknown option '$1'"
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+[[ -n "$VM_TARGET" ]] || fail "--vm-target is required"
+[[ -n "$COCKPIT_URL" ]] || fail "--cockpit-url is required"
+[[ "$VM_TARGET" == root@?* && "$VM_TARGET" != *[[:space:]]* ]] || fail "--vm-target must be a root@host SSH target without whitespace"
+[[ "$COCKPIT_URL" == https://?* && "$COCKPIT_URL" != *[[:space:]]* ]] || fail "--cockpit-url must be an HTTPS URL without whitespace"
+validate_token "$TARGET_ZONE" "target zone"
+[[ "$YES_DISPOSABLE_VM" -eq 1 ]] || fail "Refusing live firewall changes without --yes-disposable-vm"
+[[ -z "$COCKPIT_CA" || -r "$COCKPIT_CA" ]] || fail "Cockpit CA '$COCKPIT_CA' is not readable"
+[[ "$COCKPIT_INSECURE" -eq 0 || -z "$COCKPIT_CA" ]] || fail "Use only one of --cockpit-ca and --cockpit-insecure"
+
+for cmd in ssh scp curl python3; do
+    command -v "$cmd" >/dev/null 2>&1 || fail "Required local command '$cmd' not found"
+done
+
+if [[ -n "$COCKPIT_CA" ]]; then
+    CURL_OPTS+=(--cacert "$COCKPIT_CA")
+elif [[ "$COCKPIT_INSECURE" -eq 1 ]]; then
+    CURL_OPTS+=(--insecure)
+fi
+
+: > "$LOG_FILE"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+remote() {
+    command ssh "${SSH_OPTS[@]}" "$VM_TARGET" "$@"
+}
+
+json_query() {
+    local document="$1" path="$2"
+    printf '%s' "$document" | python3 -c '
+import json
+import sys
+value = json.load(sys.stdin)
+for component in sys.argv[1].split("."):
+    if not isinstance(value, dict):
+        value = None
+        break
+    value = value.get(component)
+if value is None:
+    print("null")
+elif value is True:
+    print("true")
+elif value is False:
+    print("false")
+elif isinstance(value, (dict, list)):
+    print(json.dumps(value, sort_keys=True, separators=(",", ":")))
+else:
+    print(value)
+' "$path"
+}
+
+normalize_list() {
+    python3 -c 'import sys; print("\n".join(sorted(set(sys.stdin.read().split()))))'
+}
+
+service_in_list() {
+    local list="$1" expected="$2" item
+    while IFS= read -r item; do
+        [[ "$item" == "$expected" ]] && return 0
+    done <<< "$list"
+    return 1
+}
+
+validate_list() {
+    local list="$1" label="$2" item
+    while IFS= read -r item; do
+        [[ -z "$item" ]] || validate_token "$item" "$label" || return 1
+    done <<< "$list"
+}
+
+toml_array() {
+    python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))' <<< "$1"
+}
+
+runtime_services() {
+    local zone="$1"
+    remote firewall-cmd --zone="$zone" --list-services | normalize_list
+}
+
+permanent_services() {
+    local zone="$1"
+    remote firewall-cmd --permanent --zone="$zone" --list-services | normalize_list
+}
+
+permanent_default_zone() {
+    remote cat /etc/firewalld/firewalld.conf | python3 -c '
+import sys
+values = []
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    key, separator, value = line.partition("=")
+    if separator and key.strip() == "DefaultZone":
+        values.append(value.strip())
+if len(values) != 1 or not values[0]:
+    raise SystemExit("Expected exactly one non-empty DefaultZone in /etc/firewalld/firewalld.conf")
+print(values[0])
+'
+}
+
+read_firewall_state() {
+    STATE_RUNTIME_ZONE="$(remote firewall-cmd --get-default-zone)" || return 1
+    STATE_PERMANENT_ZONE="$(permanent_default_zone)" || return 1
+    validate_token "$STATE_RUNTIME_ZONE" "runtime default zone" || return 1
+    validate_token "$STATE_PERMANENT_ZONE" "permanent default zone" || return 1
+    STATE_INITIAL_RUNTIME="$(runtime_services "$INITIAL_ZONE")" || return 1
+    STATE_INITIAL_PERMANENT="$(permanent_services "$INITIAL_ZONE")" || return 1
+    STATE_TARGET_RUNTIME="$(runtime_services "$TARGET_ZONE")" || return 1
+    STATE_TARGET_PERMANENT="$(permanent_services "$TARGET_ZONE")" || return 1
+}
+
+wait_for_firewalld() {
+    for _ in {1..30}; do
+        if remote systemctl is-active --quiet firewalld.service &&
+            read_firewall_state >/dev/null 2>&1; then
+            log "firewalld is active and its D-Bus configuration queries are ready"
+            return 0
+        fi
+        sleep 1
+    done
+    fail "firewalld did not become ready within 30 seconds; inspect journalctl -u firewalld.service on the VM"
+}
+
+assert_equal() {
+    local expected="$1" actual="$2" label="$3"
+    [[ "$actual" == "$expected" ]] || fail "${label}: expected '${expected}', got '${actual}'"
+}
+
+assert_firewall_baseline() {
+    read_firewall_state || return 1
+    assert_equal "$INITIAL_ZONE" "$STATE_RUNTIME_ZONE" "runtime default zone" || return 1
+    assert_equal "$INITIAL_ZONE" "$STATE_PERMANENT_ZONE" "permanent default zone" || return 1
+    assert_equal "$INITIAL_RUNTIME_SERVICES" "$STATE_INITIAL_RUNTIME" "initial zone runtime services" || return 1
+    assert_equal "$INITIAL_PERMANENT_SERVICES" "$STATE_INITIAL_PERMANENT" "initial zone permanent services" || return 1
+    assert_equal "$TARGET_RUNTIME_SERVICES" "$STATE_TARGET_RUNTIME" "target zone runtime services" || return 1
+    assert_equal "$TARGET_PERMANENT_SERVICES" "$STATE_TARGET_PERMANENT" "target zone permanent services" || return 1
+}
+
+firewall_baseline_matches() {
+    read_firewall_state || return 1
+    [[ "$STATE_RUNTIME_ZONE" == "$INITIAL_ZONE" &&
+       "$STATE_PERMANENT_ZONE" == "$INITIAL_ZONE" &&
+       "$STATE_INITIAL_RUNTIME" == "$INITIAL_RUNTIME_SERVICES" &&
+       "$STATE_INITIAL_PERMANENT" == "$INITIAL_PERMANENT_SERVICES" &&
+       "$STATE_TARGET_RUNTIME" == "$TARGET_RUNTIME_SERVICES" &&
+       "$STATE_TARGET_PERMANENT" == "$TARGET_PERMANENT_SERVICES" ]]
+}
+
+assert_pending() {
+    local tx="$1" profile="$2" status
+    status="$(remote secureprofilectl status)" || return 1
+    assert_equal "$tx" "$(json_query "$status" pending_transaction.transaction_id)" "pending transaction" || return 1
+    assert_equal "$profile" "$(json_query "$status" pending_transaction.target_profile)" "pending profile" || return 1
+    assert_equal "false" "$(json_query "$status" recovery_required)" "recovery_required" || return 1
+}
+
+assert_completed() {
+    local tx="$1" outcome="$2" active="$3" status
+    status="$(remote secureprofilectl status)" || return 1
+    assert_equal "null" "$(json_query "$status" pending_transaction)" "pending_transaction" || return 1
+    assert_equal "false" "$(json_query "$status" recovery_required)" "recovery_required" || return 1
+    assert_equal "$active" "$(json_query "$status" active_profile)" "active_profile" || return 1
+    assert_equal "$tx" "$(json_query "$status" last_transaction.transaction_id)" "last transaction" || return 1
+    assert_equal "$outcome" "$(json_query "$status" last_transaction.outcome)" "last transaction outcome" || return 1
+}
+
+assert_apply_state() {
+    local tx="$1"
+    assert_pending "$tx" "$TARGET_PROFILE" || return 1
+    read_firewall_state || return 1
+    assert_equal "$INITIAL_ZONE" "$STATE_RUNTIME_ZONE" "runtime default zone after apply" || return 1
+    assert_equal "$INITIAL_ZONE" "$STATE_PERMANENT_ZONE" "permanent default zone after apply" || return 1
+    assert_equal "$INITIAL_RUNTIME_SERVICES" "$STATE_INITIAL_RUNTIME" "initial runtime services after apply" || return 1
+    assert_equal "$INITIAL_PERMANENT_SERVICES" "$STATE_INITIAL_PERMANENT" "initial permanent services after apply" || return 1
+    assert_equal "$TARGET_PERMANENT_SERVICES" "$STATE_TARGET_PERMANENT" "target permanent services after apply" || return 1
+    service_in_list "$STATE_TARGET_RUNTIME" ssh || fail "SSH was not prepared in target runtime zone" || return 1
+    service_in_list "$STATE_TARGET_RUNTIME" cockpit || fail "Cockpit was not prepared in target runtime zone" || return 1
+}
+
+assert_reloaded_state() {
+    local tx="$1"
+    assert_pending "$tx" "$TARGET_PROFILE" || return 1
+    assert_firewall_baseline || return 1
+}
+
+assert_target_confirmed() {
+    local tx="$1"
+    assert_completed "$tx" confirmed "$TARGET_PROFILE" || return 1
+    read_firewall_state || return 1
+    assert_equal "$TARGET_ZONE" "$STATE_RUNTIME_ZONE" "confirmed runtime default zone" || return 1
+    assert_equal "$TARGET_ZONE" "$STATE_PERMANENT_ZONE" "confirmed permanent default zone" || return 1
+    assert_equal "$INITIAL_RUNTIME_SERVICES" "$STATE_INITIAL_RUNTIME" "initial runtime services after target confirm" || return 1
+    assert_equal "$INITIAL_PERMANENT_SERVICES" "$STATE_INITIAL_PERMANENT" "initial permanent services after target confirm" || return 1
+    for list_name in STATE_TARGET_RUNTIME STATE_TARGET_PERMANENT; do
+        local list="${!list_name}"
+        service_in_list "$list" ssh || fail "SSH missing from confirmed ${list_name}" || return 1
+        service_in_list "$list" cockpit || fail "Cockpit missing from confirmed ${list_name}" || return 1
+    done
+    remote secureprofilectl audit --quiet || return 1
+}
+
+check_ssh() {
+    if ! remote true; then
+        fail "SSH connectivity from the control host failed"
+        return 1
+    fi
+    log "SSH connectivity from the control host is OK"
+}
+
+check_cockpit() {
+    local code
+    for _ in 1 2 3 4 5 6; do
+        if code="$(curl "${CURL_OPTS[@]}" "$COCKPIT_URL")"; then
+            case "$code" in
+                200|301|302|401|403)
+                    log "Cockpit reachability is OK (HTTP ${code})"
+                    return 0
+                    ;;
+            esac
+        fi
+        sleep 2
+    done
+    fail "Cockpit did not return an accepted HTTP status (200/301/302/401/403)"
+}
+
+check_connectivity() {
+    check_ssh || return 1
+    check_cockpit || return 1
+}
+
+apply_profile() {
+    local profile="$1" timeout="$2" output rc tx status
+    status="$(remote secureprofilectl status)" || return 1
+    ACTIVE_BEFORE_APPLY="$(json_query "$status" active_profile)" || return 1
+    SCENARIO_STARTED=1
+    set +e
+    output="$(remote secureprofilectl apply "$profile" --timeout "$timeout" 2>&1)"
+    rc=$?
+    set -e
+    printf '%s\n' "$output"
+    tx="$(printf '%s\n' "$output" | sed -n 's/.*transaction: \([A-Za-z0-9][A-Za-z0-9_-]*\).*/\1/p' | head -n1)"
+    if [[ -n "$tx" ]]; then
+        CURRENT_TX="$tx"
+        LAST_APPLY_TX="$tx"
+    fi
+    [[ "$rc" -eq 0 ]] || fail "apply '${profile}' failed with exit code ${rc}" || return 1
+    [[ -n "$tx" ]] || fail "Could not parse transaction ID for '${profile}'" || return 1
+    assert_pending "$tx" "$profile" || return 1
+}
+
+confirm_profile() {
+    local tx="$1" profile="$2"
+    remote secureprofilectl confirm --transaction "$tx" || return 1
+    assert_completed "$tx" confirmed "$profile" || return 1
+}
+
+rollback_profile() {
+    local tx="$1"
+    remote secureprofilectl rollback --transaction "$tx" || return 1
+    assert_completed "$tx" rolled_back "$ACTIVE_BEFORE_APPLY" || return 1
+}
+
+clear_completed_scenario() {
+    CURRENT_TX=""
+    LAST_APPLY_TX=""
+    ACTIVE_BEFORE_APPLY=""
+    SCENARIO_STARTED=0
+}
+
+restore_baseline() {
+    local tx
+    log "Restoring the initial firewall state with ${RESTORE_PROFILE}"
+    apply_profile "$RESTORE_PROFILE" 60 || return 1
+    tx="$LAST_APPLY_TX"
+    confirm_profile "$tx" "$RESTORE_PROFILE" || return 1
+    assert_firewall_baseline || return 1
+    remote secureprofilectl audit --quiet || return 1
+    check_connectivity || return 1
+    clear_completed_scenario
+}
+
+manual_recovery() {
+    cat >&2 <<EOF
+MANUAL RECOVERY REQUIRED on ${VM_TARGET}:
+  1. Run: secureprofilectl status
+  2. If a generated target or restore transaction is pending, run:
+     secureprofilectl rollback --transaction <transaction-id>
+  3. If ${TARGET_PROFILE} is active, apply and confirm ${RESTORE_PROFILE}.
+  4. Verify runtime and permanent default zones and service lists with firewall-cmd.
+  5. Revert the disposable VM snapshot to restore the original active profile.
+Generated profiles were retained at ${REMOTE_TARGET} and ${REMOTE_RESTORE}.
+EOF
+}
+
+cleanup() {
+    local rc=$? status pending pending_target active recovery output tx cleanup_ok
+    trap - EXIT
+    set +e
+    if [[ "$SUCCESS" -ne 1 && "$SCENARIO_STARTED" -eq 1 && "$BASELINE_READY" -eq 1 ]]; then
+        printf '\n==> Attempting failure cleanup; original exit code %s will be preserved\n' "$rc" >&2
+        if status="$(remote secureprofilectl status 2>&1)"; then
+            pending="$(json_query "$status" pending_transaction.transaction_id 2>/dev/null)"
+            pending_target="$(json_query "$status" pending_transaction.target_profile 2>/dev/null)"
+            if [[ "$pending" != "null" && -n "$pending" ]]; then
+                if [[ "$pending" == "$CURRENT_TX" || "$pending_target" == "$TARGET_PROFILE" || "$pending_target" == "$RESTORE_PROFILE" ]]; then
+                    remote secureprofilectl rollback --transaction "$pending"
+                else
+                    printf 'ERROR: unexpected pending transaction %s\n' "$pending" >&2
+                fi
+            fi
+            if status="$(remote secureprofilectl status 2>&1)"; then
+                active="$(json_query "$status" active_profile 2>/dev/null)"
+                recovery="$(json_query "$status" recovery_required 2>/dev/null)"
+                pending="$(json_query "$status" pending_transaction 2>/dev/null)"
+                if [[ "$pending" == "null" && "$recovery" == "false" ]] && { [[ "$active" == "$TARGET_PROFILE" ]] || ! firewall_baseline_matches; }; then
+                    output="$(remote secureprofilectl apply "$RESTORE_PROFILE" --timeout 60 2>&1)"
+                    printf '%s\n' "$output" >&2
+                    tx="$(printf '%s\n' "$output" | sed -n 's/.*transaction: \([A-Za-z0-9][A-Za-z0-9_-]*\).*/\1/p' | head -n1)"
+                    if [[ -n "$tx" ]]; then
+                        remote secureprofilectl confirm --transaction "$tx"
+                    fi
+                fi
+            fi
+        fi
+        cleanup_ok=1
+        if ! status="$(remote secureprofilectl status 2>/dev/null)"; then
+            cleanup_ok=0
+        else
+            [[ "$(json_query "$status" pending_transaction 2>/dev/null)" == "null" ]] || cleanup_ok=0
+            [[ "$(json_query "$status" recovery_required 2>/dev/null)" == "false" ]] || cleanup_ok=0
+        fi
+        firewall_baseline_matches || cleanup_ok=0
+        if [[ "$cleanup_ok" -ne 1 ]]; then
+            printf 'ERROR: automatic cleanup did not restore a consistent initial state\n' >&2
+            manual_recovery
+        else
+            printf 'Failure cleanup restored a consistent initial firewall state\n' >&2
+        fi
+    fi
+    if [[ -n "$LOCAL_DIR" && -d "$LOCAL_DIR" ]]; then
+        rm -rf -- "$LOCAL_DIR"
+    fi
+    exit "$rc"
+}
+
+trap cleanup EXIT
+
+log "Checking control-host and disposable-VM preflight"
+remote true || fail "SSH preflight failed for ${VM_TARGET}"
+assert_equal "0" "$(remote id -u)" "remote UID"
+for cmd in secureprofilectl firewall-cmd systemctl restorecon; do
+    remote command -v "$cmd" >/dev/null 2>&1 || fail "Required remote command '$cmd' not found"
+done
+
+OS_RELEASE="$(remote cat /etc/os-release)"
+OS_ID="$(printf '%s\n' "$OS_RELEASE" | sed -n 's/^ID=//p' | head -n1 | tr -d '"')"
+OS_VERSION="$(printf '%s\n' "$OS_RELEASE" | sed -n 's/^VERSION_ID=//p' | head -n1 | tr -d '"')"
+[[ "$OS_ID" == "almalinux" || "$OS_ID" == "rhel" ]] || fail "F-04 requires AlmaLinux/RHEL 10, got ID '${OS_ID}'"
+[[ "$OS_VERSION" == "10" || "$OS_VERSION" == 10.* ]] || fail "F-04 requires AlmaLinux/RHEL 10, got VERSION_ID '${OS_VERSION}'"
+
+for unit in firewalld.service secure-profiled.service polkit.service sshd.service cockpit.socket; do
+    remote systemctl is-active --quiet "$unit" || fail "Required unit '${unit}' is not active"
+done
+
+FIREWALLD_POLKIT_RULES="$(remote grep -R -l 'org\.fedoraproject\.FirewallD1\.' /etc/polkit-1/rules.d /usr/share/polkit-1/rules.d 2>/dev/null || true)"
+[[ -z "$FIREWALLD_POLKIT_RULES" ]] || fail "Live test requires no firewalld Polkit override; found: ${FIREWALLD_POLKIT_RULES}"
+log "Restarting polkit to load rules without a firewalld override"
+remote systemctl restart polkit.service || fail "Could not restart polkit.service"
+remote systemctl is-active --quiet polkit.service || fail "polkit.service is not active after restart"
+
+STATUS="$(remote secureprofilectl status)"
+assert_equal "null" "$(json_query "$STATUS" pending_transaction)" "initial pending_transaction"
+assert_equal "false" "$(json_query "$STATUS" recovery_required)" "initial recovery_required"
+SIGNATURE_POLICY="$(json_query "$STATUS" signature_policy)"
+[[ "$SIGNATURE_POLICY" == "off" || "$SIGNATURE_POLICY" == "warn" ]] || fail "Generated unsigned profiles require signature_policy off or warn, got '${SIGNATURE_POLICY}'"
+ORIGINAL_ACTIVE="$(json_query "$STATUS" active_profile)"
+log "Original active profile: ${ORIGINAL_ACTIVE}"
+
+INITIAL_ZONE="$(remote firewall-cmd --get-default-zone)"
+PERMANENT_INITIAL_ZONE="$(permanent_default_zone)"
+validate_token "$INITIAL_ZONE" "initial zone"
+assert_equal "$INITIAL_ZONE" "$PERMANENT_INITIAL_ZONE" "initial runtime/permanent default zone"
+[[ "$TARGET_ZONE" != "$INITIAL_ZONE" ]] || fail "Target zone must differ from initial zone '${INITIAL_ZONE}'"
+AVAILABLE_ZONES="$(remote firewall-cmd --get-zones | normalize_list)"
+service_in_list "$AVAILABLE_ZONES" "$TARGET_ZONE" || fail "Target zone '${TARGET_ZONE}' does not exist"
+
+INITIAL_RUNTIME_SERVICES="$(runtime_services "$INITIAL_ZONE")"
+INITIAL_PERMANENT_SERVICES="$(permanent_services "$INITIAL_ZONE")"
+TARGET_RUNTIME_SERVICES="$(runtime_services "$TARGET_ZONE")"
+TARGET_PERMANENT_SERVICES="$(permanent_services "$TARGET_ZONE")"
+for list_name in INITIAL_RUNTIME_SERVICES INITIAL_PERMANENT_SERVICES TARGET_RUNTIME_SERVICES TARGET_PERMANENT_SERVICES; do
+    validate_list "${!list_name}" "firewalld service"
+done
+assert_equal "$INITIAL_RUNTIME_SERVICES" "$INITIAL_PERMANENT_SERVICES" "initial zone runtime/permanent services"
+assert_equal "$TARGET_RUNTIME_SERVICES" "$TARGET_PERMANENT_SERVICES" "target zone runtime/permanent services"
+for list_name in INITIAL_RUNTIME_SERVICES INITIAL_PERMANENT_SERVICES; do
+    service_in_list "${!list_name}" ssh || fail "Initial zone ${list_name} must contain ssh"
+    service_in_list "${!list_name}" cockpit || fail "Initial zone ${list_name} must contain cockpit"
+done
+BASELINE_READY=1
+
+for path in "$REMOTE_TARGET" "$REMOTE_RESTORE" "${REMOTE_TARGET}.sig" "${REMOTE_RESTORE}.sig"; do
+    if remote test -e "$path"; then
+        fail "Refusing to overwrite existing remote path '${path}'"
+    fi
+done
+remote test -d "$REMOTE_PROFILE_DIR" || fail "Remote profile directory '${REMOTE_PROFILE_DIR}' does not exist"
+check_connectivity || exit 1
+
+LOCAL_DIR="$(mktemp -d /tmp/secure-profiled-f04.XXXXXXXX)"
+cat > "${LOCAL_DIR}/${TARGET_PROFILE}.toml" <<EOF
+[meta]
+name = "${TARGET_PROFILE}"
+description = "Temporary F-04 live firewalld target"
+rollback_timeout = 60
+
+[network.firewall]
+required = true
+default_zone = "${TARGET_ZONE}"
+open_services = []
+preserve_ssh = true
+preserve_cockpit = true
+EOF
+cat > "${LOCAL_DIR}/${RESTORE_PROFILE}.toml" <<EOF
+[meta]
+name = "${RESTORE_PROFILE}"
+description = "Temporary F-04 live firewalld baseline restoration"
+rollback_timeout = 60
+
+[network.firewall]
+required = true
+default_zone = "${INITIAL_ZONE}"
+open_services = $(toml_array "$INITIAL_RUNTIME_SERVICES")
+preserve_ssh = false
+preserve_cockpit = false
+EOF
+chmod 0644 "${LOCAL_DIR}/${TARGET_PROFILE}.toml" "${LOCAL_DIR}/${RESTORE_PROFILE}.toml"
+
+log "Copying and linting generated standalone profiles"
+scp "${SSH_BASE_OPTS[@]}" "${LOCAL_DIR}/${TARGET_PROFILE}.toml" "${LOCAL_DIR}/${RESTORE_PROFILE}.toml" "${VM_TARGET}:${REMOTE_PROFILE_DIR}/"
+remote chmod 0644 "$REMOTE_TARGET" "$REMOTE_RESTORE"
+remote restorecon "$REMOTE_TARGET" "$REMOTE_RESTORE"
+remote secureprofilectl --offline lint "$TARGET_PROFILE"
+remote secureprofilectl --offline lint "$RESTORE_PROFILE"
+
+log "Scenario 1/4: apply, firewalld reload, explicit rollback"
+apply_profile "$TARGET_PROFILE" 60
+TX="$LAST_APPLY_TX"
+assert_apply_state "$TX"
+check_connectivity
+remote firewall-cmd --reload
+wait_for_firewalld
+assert_reloaded_state "$TX"
+check_connectivity
+rollback_profile "$TX"
+assert_firewall_baseline
+check_connectivity
+clear_completed_scenario
+
+log "Scenario 2/4: apply, firewalld reload, confirm, then restore"
+apply_profile "$TARGET_PROFILE" 60
+TX="$LAST_APPLY_TX"
+assert_apply_state "$TX"
+remote firewall-cmd --reload
+wait_for_firewalld
+assert_reloaded_state "$TX"
+check_connectivity
+confirm_profile "$TX" "$TARGET_PROFILE"
+assert_target_confirmed "$TX"
+check_connectivity
+restore_baseline
+
+log "Scenario 3/4: apply, firewalld restart, confirm, then restore"
+apply_profile "$TARGET_PROFILE" 60
+TX="$LAST_APPLY_TX"
+assert_apply_state "$TX"
+remote systemctl restart firewalld.service
+wait_for_firewalld
+assert_reloaded_state "$TX"
+check_connectivity
+confirm_profile "$TX" "$TARGET_PROFILE"
+assert_target_confirmed "$TX"
+check_connectivity
+restore_baseline
+
+log "Scenario 4/4: simulated controller outage before confirm; watchdog rollback"
+printf 'No confirm command will be sent. This simulates a controller outage; it does not shut down an SSH interface.\n'
+apply_profile "$TARGET_PROFILE" 8
+TX="$LAST_APPLY_TX"
+assert_apply_state "$TX"
+check_connectivity
+ROLLED_BACK=0
+for _ in {1..30}; do
+    STATUS="$(remote secureprofilectl status)"
+    if [[ "$(json_query "$STATUS" pending_transaction)" == "null" ]]; then
+        ROLLED_BACK=1
+        break
+    fi
+    sleep 1
+done
+[[ "$ROLLED_BACK" -eq 1 ]] || fail "Watchdog did not clear transaction '${TX}' within 30 seconds"
+assert_completed "$TX" rolled_back "$ACTIVE_BEFORE_APPLY"
+assert_firewall_baseline
+check_connectivity
+clear_completed_scenario
+
+assert_firewall_baseline
+STATUS="$(remote secureprofilectl status)"
+assert_equal "null" "$(json_query "$STATUS" pending_transaction)" "final pending_transaction"
+assert_equal "false" "$(json_query "$STATUS" recovery_required)" "final recovery_required"
+assert_equal "$RESTORE_PROFILE" "$(json_query "$STATUS" active_profile)" "final active profile"
+SUCCESS=1
+log "F-04 PASS: all four live firewalld scenarios passed; initial firewall state was restored"
+printf 'Generated restore profile remains active: %s\n' "$RESTORE_PROFILE"
+printf 'Generated profiles retained on the VM: %s %s\n' "$REMOTE_TARGET" "$REMOTE_RESTORE"
+printf 'Revert the disposable VM snapshot to restore the original active profile (%s) and all other state.\n' "$ORIGINAL_ACTIVE"
+printf 'Full log: %s\n' "$LOG_FILE"
+```
+
+---
+
+## `secure-profiled/scripts/vm-reboot-pending-apply.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+umask 0022
+
+OUT=""
+YES_DISPOSABLE_VM=0
+ACKNOWLEDGE_REBOOT=0
+REQUIRE_SELINUX_ENFORCING=0
+REBOOT_REQUESTED=0
+RUN_ID="${SECURE_PROFILED_TEST_RUN_ID:-$(date +%s%N)-$$-${RANDOM}}"
+ETC_ROOT="${SECURE_PROFILED_TEST_ETC_ROOT:-/etc}"
+STATE_DIR="${SECURE_PROFILED_TEST_STATE_DIR:-/var/lib/secure-profiled}"
+RUN_ROOT="${SECURE_PROFILED_TEST_RUN_ROOT:-/run}"
+BOOT_ID_FILE="${SECURE_PROFILED_TEST_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+KPTR_FILE="${SECURE_PROFILED_TEST_KPTR_FILE:-/proc/sys/kernel/kptr_restrict}"
+CLASS_NET="${SECURE_PROFILED_TEST_SYS_CLASS_NET:-/sys/class/net}"
+CONF_ROOT="${SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF:-/proc/sys/net/ipv4/conf}"
+PROFILE_NAME="reboot-pending-${RUN_ID}"
+PROFILE_PATH="${ETC_ROOT}/secure-profiled/profiles/${PROFILE_NAME}.toml"
+MANAGED_SYSCTL="${ETC_ROOT}/sysctl.d/80-secure-profiled-managed.conf"
+MANAGED_RESOLVED="${ETC_ROOT}/systemd/resolved.conf.d/80-secure-profiled-managed.conf"
+DIRTY_MARKER="${STATE_DIR}/resolved-dirty.flag"
+UNITS_DIRTY_MARKER="${STATE_DIR}/units-dirty.json"
+TX=""
+
+usage() {
+    cat << 'EOF'
+Usage: sudo ./scripts/vm-reboot-pending-apply.sh --dir /var/tmp/reboot-pending-RUN_ID --yes-disposable-vm --acknowledge-reboot [--require-selinux-enforcing]
+
+Prerequisites: disposable VM with a fresh snapshot, active and confirmed `base`
+profile with zero drift, active secure-profiled and systemd-resolved services,
+no pending transaction/recovery/reboot/dirty marker, signature policy off or
+warn, and kernel.kptr_restrict=1. Use --require-selinux-enforcing for the beta1
+SELinux evidence.
+
+The script creates a temporary child of base whose only change is the reversible
+kernel.kptr_restrict 1 -> 2, applies it with a 120-second watchdog, preserves the
+transaction evidence, and requests an immediate reboot. It never runs confirm.
+After logging back in, run:
+  sudo ./scripts/vm-reboot-pending-verify.sh --dir THE_SAME_DIR --yes-disposable-vm [--require-selinux-enforcing]
+
+The expected post-reboot result is one daemon-startup rollback, active profile
+base, no pending/recovery state, unchanged persistent baseline and transaction
+snapshot, no surviving watchdog, and zero audit drift. On any failure preserve
+all evidence and revert the VM snapshot. Revert the snapshot after success too.
+EOF
+}
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+record() {
+    printf '%s\n' "$1" | tee -a "${OUT}/exit-kody.txt"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dir)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--dir requires a path"
+            OUT="$2"
+            shift 2
+            ;;
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        --acknowledge-reboot)
+            ACKNOWLEDGE_REBOOT=1
+            shift
+            ;;
+        --require-selinux-enforcing)
+            REQUIRE_SELINUX_ENFORCING=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            fail "Unknown option '$1'"
+            ;;
+    esac
+done
+
+[[ "${YES_DISPOSABLE_VM}" -eq 1 ]] || fail "Refusing live changes and reboot without --yes-disposable-vm"
+[[ "${ACKNOWLEDGE_REBOOT}" -eq 1 ]] || fail "Refusing automatic reboot without --acknowledge-reboot"
+[[ "$(id -u)" -eq 0 ]] || fail "Run this test as root on the disposable VM"
+[[ -n "${OUT}" && "${OUT}" == /* && "${OUT}" != "/" ]] || fail "--dir requires an absolute path other than /"
+[[ "${RUN_ID}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || fail "Invalid test RUN_ID '${RUN_ID}'"
+[[ "${ETC_ROOT}" == /* && "${STATE_DIR}" == /* && "${RUN_ROOT}" == /* ]] || fail "Test roots must be absolute paths"
+[[ -r "${BOOT_ID_FILE}" && -r "${KPTR_FILE}" ]] || fail "Boot ID or kptr_restrict file is not readable"
+[[ -d "${ETC_ROOT}/secure-profiled/profiles" && -d "${CLASS_NET}" && -d "${CONF_ROOT}" ]] || fail "Profile or sysctl test directory is missing"
+[[ -r "${MANAGED_SYSCTL}" && -r "${MANAGED_RESOLVED}" ]] || fail "Confirmed base managed drop-ins are missing"
+[[ "$(< "${KPTR_FILE}")" == "1" ]] || fail "Preflight requires kernel.kptr_restrict=1"
+
+for cmd in secureprofilectl systemctl python3 id tee cp cmp grep sha256sum sort sync; do
+    command -v "${cmd}" >/dev/null 2>&1 || fail "Required command '${cmd}' is unavailable"
+done
+if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 ]]; then
+    for cmd in getenforce ausearch; do
+        command -v "${cmd}" >/dev/null 2>&1 || fail "Required command '${cmd}' is unavailable"
+    done
+fi
+[[ ! -e "${OUT}" ]] || fail "Evidence directory ${OUT} already exists"
+[[ ! -e "${PROFILE_PATH}" ]] || fail "Refusing to overwrite ${PROFILE_PATH}"
+[[ ! -e "${DIRTY_MARKER}" && ! -e "${UNITS_DIRTY_MARKER}" ]] || fail "Dirty markers already exist; start from a clean snapshot"
+
+mkdir -m 700 -- "${OUT}"
+exec > >(tee -a "${OUT}/console.log") 2>&1
+
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    printf 'APPLY_PHASE_EXIT=%d\n' "${rc}" | tee -a "${OUT}/exit-kody.txt"
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "ERROR: Preserve the evidence and revert the disposable VM snapshot; do not retry blindly" >&2
+    elif [[ "${REBOOT_REQUESTED}" -eq 1 ]]; then
+        echo "Reboot requested; after login run vm-reboot-pending-verify.sh with the same evidence directory"
+    fi
+    printf 'Evidence: %s\n' "${OUT}"
+    exit "${rc}"
+}
+trap cleanup EXIT
+
+capture_audit() {
+    local file="$1" mode="$2"
+    AUDIT_CLI_EXIT=0
+    secureprofilectl audit --json > "${file}" || AUDIT_CLI_EXIT=$?
+    if [[ "${AUDIT_CLI_EXIT}" -ne 0 && "${AUDIT_CLI_EXIT}" -ne 1 ]]; then
+        return "${AUDIT_CLI_EXIT}"
+    fi
+    python3 - "${file}" "${mode}" "${AUDIT_CLI_EXIT}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    items = json.load(stream)
+assert isinstance(items, list), items
+drifted = sorted(
+    f"{item.get('subsystem')}:{item.get('key')}"
+    for item in items
+    if item.get("status") == "Drift"
+)
+unexpected_unsupported = [
+    f"{item.get('subsystem')}:{item.get('key')}={item.get('actual')}"
+    for item in items
+    if item.get("status") == "Unsupported"
+    and not (
+        item.get("subsystem") == "sysctl"
+        and item.get("key") == "net.mptcp.enabled"
+        and item.get("actual") == "<not supported by kernel>"
+    )
+]
+mode = sys.argv[2]
+cli_exit = int(sys.argv[3])
+expected_exit = 1 if mode == "applied-kptr" else 0
+expected_drift = ["sysctl:kernel.kptr_restrict"] if mode == "applied-kptr" else []
+assert cli_exit == expected_exit, {"cli_exit": cli_exit, "drifted": drifted}
+assert drifted == expected_drift, {"drifted": drifted, "expected": expected_drift}
+assert not unexpected_unsupported, {"unsupported": unexpected_unsupported}
+print(f"AUDIT_{mode}: cli_exit={cli_exit} drifted={drifted}")
+PY
+}
+
+capture_scope() {
+    local scope="$1" out="$2" parameter file
+    for parameter in log_martians secure_redirects; do
+        file="${CONF_ROOT}/${scope}/${parameter}"
+        [[ -r "${file}" ]] || fail "Required sysctl ${file} is not readable"
+        printf 'net.ipv4.conf.%s.%s=%s\n' "${scope}" "${parameter}" "$(< "${file}")" >> "${out}"
+    done
+}
+
+capture_interfaces() {
+    local out="$1" scope path
+    : > "${out}"
+    for scope in all default; do
+        capture_scope "${scope}" "${out}"
+    done
+    for path in "${CLASS_NET}"/*; do
+        [[ -e "${path}" ]] || continue
+        capture_scope "${path##*/}" "${out}"
+    done
+    LC_ALL=C sort -o "${out}" "${out}"
+}
+
+assert_interfaces() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+
+
+def load(path):
+    with open(path, encoding="utf-8") as stream:
+        return dict(line.rstrip("\n").rsplit("=", 1) for line in stream)
+
+
+baseline = load(sys.argv[1])
+applied = load(sys.argv[2])
+errors = []
+non_lo_values = 0
+for key in sorted(set(baseline) | set(applied)):
+    scope, parameter = key.removeprefix("net.ipv4.conf.").rsplit(".", 1)
+    before = baseline.get(key)
+    after = applied.get(key)
+    if scope == "lo":
+        if after != before:
+            errors.append(f"{key}: loopback changed from {before} to {after}")
+        continue
+    if scope not in {"all", "default"}:
+        non_lo_values += 1
+    expected = "1" if parameter == "log_martians" else "0"
+    if after != expected:
+        errors.append(f"{key}: got {after}, expected {expected}")
+assert non_lo_values > 0, "No non-loopback interface values were captured"
+assert not errors, "\n".join(errors)
+print(f"INTERFACES_PASS: all/default and {non_lo_values} non-lo values are 1/0; lo is unchanged")
+PY
+}
+
+capture_persistent() {
+    python3 - "${ETC_ROOT}" "$1" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+manifest = {}
+for subtree in ("sysctl.d", "systemd"):
+    base = root / subtree
+    if not base.is_dir():
+        continue
+    for path in base.rglob("80-secure-profiled-managed.conf"):
+        if path.is_file():
+            relative = str(path.relative_to(root))
+            manifest[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+with open(sys.argv[2], "w", encoding="utf-8") as stream:
+    json.dump(manifest, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+print(f"PERSISTENT_MANAGED_FILES={len(manifest)}")
+PY
+}
+
+capture_firewall_manifest() {
+    if [[ -r "${STATE_DIR}/firewalld-owned.json" ]]; then
+        cp -- "${STATE_DIR}/firewalld-owned.json" "$1"
+    else
+        printf 'null\n' > "$1"
+    fi
+}
+
+capture_watchdogs() {
+    local file="$1" suffix kind unit path sub
+    : > "${file}"
+    for suffix in "" "-confirm"; do
+        for kind in timer service; do
+            unit="secure-profile-rollback-${TX}${suffix}.${kind}"
+            printf '=== %s ===\n' "${unit}" >> "${file}"
+            systemctl show "${unit}" --no-pager --property=LoadState --property=ActiveState --property=SubState >> "${file}"
+            for sub in systemd/system systemd/transient; do
+                path="${RUN_ROOT}/${sub}/${unit}"
+                if [[ -e "${path}" ]]; then
+                    printf 'file=%s\n' "${path}" >> "${file}"
+                    sha256sum "${path}" >> "${file}"
+                else
+                    printf 'file=absent:%s\n' "${path}" >> "${file}"
+                fi
+            done
+        done
+    done
+}
+
+assert_watchdog_active() {
+    local suffix unit found=0
+    for suffix in "" "-confirm"; do
+        unit="secure-profile-rollback-${TX}${suffix}.timer"
+        if systemctl is-active --quiet "${unit}"; then
+            found=1
+        fi
+    done
+    [[ "${found}" -eq 1 ]] || fail "No active rollback watchdog timer found for ${TX}"
+}
+
+capture_selinux() {
+    local file="$1" rc mode avc
+    rc=0
+    mode="$(getenforce 2>&1)" || rc=$?
+    printf 'getenforce=%s\ngetenforce_exit=%d\n' "${mode}" "${rc}" > "${file}"
+    [[ "${rc}" -eq 0 && "${mode}" == "Enforcing" ]] || fail "SELinux is not Enforcing"
+    rc=0
+    avc="$(ausearch -m AVC,USER_AVC -ts boot 2>&1)" || rc=$?
+    printf 'ausearch_exit=%d\n%s\n' "${rc}" "${avc}" >> "${file}"
+    if printf '%s\n' "${avc}" | grep -Eq 'type=(AVC|USER_AVC)|avc:.*denied'; then
+        fail "SELinux AVC denial found since boot"
+    fi
+    if [[ ("${rc}" -ne 0 && "${avc}" != *"<no matches>"*) || (-n "${avc}" && "${avc}" != *"<no matches>"*) ]]; then
+        fail "ausearch did not return a usable empty result"
+    fi
+}
+
+cp -- "${BOOT_ID_FILE}" "${OUT}/boot-id.txt"
+secureprofilectl status > "${OUT}/preflight-status.json"
+python3 - "${OUT}/preflight-status.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+assert status.get("active_profile") == "base", status
+assert status.get("profile_sha256"), status
+assert status.get("pending_transaction") is None, status
+assert status.get("recovery_required") is False, status
+assert status.get("recovery_reason") is None, status
+assert status.get("pending_reboot") is False, status
+assert not status.get("pending_reboot_reasons"), status
+assert status.get("signature_policy") != "enforce", status
+PY
+record PREFLIGHT_EXIT=0
+systemctl is-active --quiet secure-profiled.service systemd-resolved.service
+record SERVICES_PREFLIGHT_EXIT=0
+capture_audit "${OUT}/baseline-audit.json" baseline
+record BASELINE_AUDIT_EXIT=0
+record BASELINE_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
+capture_interfaces "${OUT}/baseline-interfaces.txt"
+assert_interfaces "${OUT}/baseline-interfaces.txt" "${OUT}/baseline-interfaces.txt"
+record BASELINE_INTERFACES_EXIT=0
+capture_persistent "${OUT}/baseline-persistent.json"
+capture_firewall_manifest "${OUT}/baseline-firewalld-owned.json"
+if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 ]]; then
+    capture_selinux "${OUT}/selinux-baseline.txt"
+    : > "${OUT}/selinux-required"
+    record SELINUX_BASELINE_EXIT=0
+fi
+secureprofilectl --offline lint base > "${OUT}/lint-base.log" 2>&1
+record LINT_BASE_EXIT=0
+
+set -o noclobber
+cat > "${PROFILE_PATH}" << EOF
+[meta]
+name = "${PROFILE_NAME}"
+description = "Disposable VM reboot with pending transaction test"
+inherits = "base"
+rollback_timeout = 120
+check_selinux_enforcing = false
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = 2
+EOF
+set +o noclobber
+cp -- "${PROFILE_PATH}" "${OUT}/temporary-profile.toml"
+printf '%s\n' "${PROFILE_NAME}" > "${OUT}/target-profile.txt"
+secureprofilectl --offline lint "${PROFILE_NAME}" > "${OUT}/lint-temporary-profile.log" 2>&1
+record LINT_TEMPORARY_PROFILE_EXIT=0
+
+APPLY_EXIT=0
+secureprofilectl apply "${PROFILE_NAME}" --timeout 120 || APPLY_EXIT=$?
+record APPLY_EXIT="${APPLY_EXIT}"
+[[ "${APPLY_EXIT}" -eq 0 ]] || exit "${APPLY_EXIT}"
+secureprofilectl status > "${OUT}/applied-status.json"
+TX="$(python3 - "${OUT}/preflight-status.json" "${OUT}/applied-status.json" "${PROFILE_NAME}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    baseline = json.load(stream)
+with open(sys.argv[2], encoding="utf-8") as stream:
+    status = json.load(stream)
+pending = status.get("pending_transaction")
+assert status.get("active_profile") == "base", status
+assert status.get("profile_sha256") == baseline.get("profile_sha256"), status
+assert status.get("recovery_required") is False, status
+assert status.get("pending_reboot") is False, status
+assert not status.get("pending_reboot_reasons"), status
+assert isinstance(pending, dict), status
+assert pending.get("target_profile") == sys.argv[3], status
+assert pending.get("phase") == "RuntimeApplied", status
+assert pending.get("timeout_secs") == 120, status
+print(pending["transaction_id"])
+PY
+)"
+[[ "${TX}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || fail "Invalid transaction ID '${TX}'"
+printf '%s\n' "${TX}" > "${OUT}/transaction-id.txt"
+record APPLIED_STATUS_EXIT=0
+[[ "$(< "${KPTR_FILE}")" == "2" ]] || fail "Temporary kptr_restrict change is not effective"
+printf 'APPLIED_KPTR_EXIT=0\n' | tee -a "${OUT}/exit-kody.txt"
+capture_audit "${OUT}/applied-audit.json" applied-kptr
+record APPLIED_AUDIT_EXIT=0
+record APPLIED_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
+capture_interfaces "${OUT}/applied-interfaces.txt"
+assert_interfaces "${OUT}/baseline-interfaces.txt" "${OUT}/applied-interfaces.txt"
+record APPLIED_INTERFACES_EXIT=0
+capture_persistent "${OUT}/applied-persistent.json"
+cmp -s "${OUT}/baseline-persistent.json" "${OUT}/applied-persistent.json" || fail "Runtime apply changed persistent managed drop-ins"
+record PERSISTENT_BASELINE_EXIT=0
+capture_watchdogs "${OUT}/watchdogs-before-reboot.txt"
+assert_watchdog_active
+record WATCHDOG_APPLIED_EXIT=0
+
+SNAP_DIR="${STATE_DIR}/snapshots/${TX}"
+[[ -d "${SNAP_DIR}" ]] || fail "Transaction snapshot is missing: ${SNAP_DIR}"
+cp -a -- "${SNAP_DIR}" "${OUT}/snapshot-before-reboot"
+cp -- "${STATE_DIR}/state.json" "${OUT}/state-before-reboot.json"
+secureprofilectl history --json > "${OUT}/history-before-reboot.json"
+python3 - "${OUT}/history-before-reboot.json" "${TX}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    entries = json.load(stream)
+selected = [entry for entry in entries if entry.get("transaction_id") == sys.argv[2]]
+apply_success = [entry for entry in selected if entry.get("action") == "apply" and entry.get("outcome") == "success"]
+assert len(apply_success) == 1, selected
+assert not [entry for entry in selected if entry.get("action") == "confirm"], selected
+assert not [entry for entry in selected if entry.get("action") == "rollback"], selected
+PY
+record SNAPSHOT_EVIDENCE_EXIT=0
+: > "${OUT}/reboot-requested.txt"
+record EVIDENCE_COMPLETE_EXIT=0
+sync
+record PRE_REBOOT_SYNC_EXIT=0
+sync
+REBOOT_REQUESTED=1
+echo "APPLY_PHASE_OK: evidence complete; requesting reboot; do not run confirm"
+REBOOT_EXIT=0
+systemctl reboot --no-block || REBOOT_EXIT=$?
+record REBOOT_COMMAND_EXIT="${REBOOT_EXIT}"
+[[ "${REBOOT_EXIT}" -eq 0 ]] || exit "${REBOOT_EXIT}"
+```
+
+---
+
+## `secure-profiled/scripts/vm-reboot-pending-verify.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+umask 0022
+
+OUT=""
+YES_DISPOSABLE_VM=0
+REQUIRE_SELINUX_ENFORCING=0
+ETC_ROOT="${SECURE_PROFILED_TEST_ETC_ROOT:-/etc}"
+STATE_DIR="${SECURE_PROFILED_TEST_STATE_DIR:-/var/lib/secure-profiled}"
+RUN_ROOT="${SECURE_PROFILED_TEST_RUN_ROOT:-/run}"
+BOOT_ID_FILE="${SECURE_PROFILED_TEST_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+UPTIME_FILE="${SECURE_PROFILED_TEST_UPTIME_FILE:-/proc/uptime}"
+KPTR_FILE="${SECURE_PROFILED_TEST_KPTR_FILE:-/proc/sys/kernel/kptr_restrict}"
+CLASS_NET="${SECURE_PROFILED_TEST_SYS_CLASS_NET:-/sys/class/net}"
+CONF_ROOT="${SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF:-/proc/sys/net/ipv4/conf}"
+OBSERVE_SECONDS="${SECURE_PROFILED_TEST_OBSERVE_SECONDS:-135}"
+TX=""
+PROFILE_NAME=""
+PROFILE_PATH=""
+
+usage() {
+    cat << 'EOF'
+Usage: sudo ./scripts/vm-reboot-pending-verify.sh --dir /var/tmp/reboot-pending-RUN_ID --yes-disposable-vm [--require-selinux-enforcing]
+
+Run after logging back into the disposable VM rebooted by
+vm-reboot-pending-apply.sh, using the same evidence directory and SELinux option.
+The script performs no apply, confirm, rollback, repair, or reboot. It requires a
+changed boot ID, exactly one daemon-startup rollback in persistent history,
+active profile base with its original hash, no pending/recovery/reboot state,
+unchanged managed persistent files and firewall ownership, exact retained
+transaction snapshot evidence, restored kptr_restrict=1, required per-interface
+sysctls, zero audit drift, and no active or file-backed watchdog before and after
+the observation window. The default window is 135 seconds since boot, longer than
+the 120-second test watchdog; set SECURE_PROFILED_TEST_OBSERVE_SECONDS only for
+hermetic tests. Completion markers are required from before the reboot, while the
+post-shutdown exit trap and reboot-command status are optional but must be zero
+when present. A changed boot ID is always required.
+
+On success the temporary child profile is removed, but the transaction snapshot
+is retained as evidence. Preserve the evidence directory and revert the VM
+snapshot. On failure preserve everything and revert rather than retrying blindly.
+EOF
+}
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+record() {
+    printf '%s\n' "$1" | tee -a "${OUT}/exit-kody.txt"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dir)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--dir requires a path"
+            OUT="$2"
+            shift 2
+            ;;
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        --require-selinux-enforcing)
+            REQUIRE_SELINUX_ENFORCING=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            fail "Unknown option '$1'"
+            ;;
+    esac
+done
+
+[[ "${YES_DISPOSABLE_VM}" -eq 1 ]] || fail "Refusing post-reboot verification without --yes-disposable-vm"
+[[ "$(id -u)" -eq 0 ]] || fail "Run this test as root on the disposable VM"
+[[ -n "${OUT}" && "${OUT}" == /* && "${OUT}" != "/" ]] || fail "--dir requires an absolute path other than /"
+[[ "${ETC_ROOT}" == /* && "${STATE_DIR}" == /* && "${RUN_ROOT}" == /* ]] || fail "Test roots must be absolute paths"
+[[ "${OBSERVE_SECONDS}" =~ ^[0-9]+$ ]] || fail "Observation window must be a non-negative integer"
+[[ -d "${OUT}" ]] || fail "Run vm-reboot-pending-apply.sh successfully first"
+[[ -r "${BOOT_ID_FILE}" && -r "${UPTIME_FILE}" && -r "${KPTR_FILE}" ]] || fail "Boot ID, uptime, or kptr_restrict file is not readable"
+[[ -d "${CLASS_NET}" && -d "${CONF_ROOT}" ]] || fail "Sysctl test directory is missing"
+
+for cmd in secureprofilectl systemctl python3 id tee cp cmp diff grep sha256sum sort sleep journalctl rm; do
+    command -v "${cmd}" >/dev/null 2>&1 || fail "Required command '${cmd}' is unavailable"
+done
+if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 ]]; then
+    for cmd in getenforce ausearch; do
+        command -v "${cmd}" >/dev/null 2>&1 || fail "Required command '${cmd}' is unavailable"
+    done
+fi
+
+for file in transaction-id.txt target-profile.txt boot-id.txt preflight-status.json applied-status.json baseline-interfaces.txt applied-interfaces.txt baseline-persistent.json baseline-firewalld-owned.json state-before-reboot.json history-before-reboot.json watchdogs-before-reboot.txt temporary-profile.toml reboot-requested.txt exit-kody.txt; do
+    [[ -r "${OUT}/${file}" ]] || fail "Missing readable evidence file ${OUT}/${file}"
+done
+[[ -d "${OUT}/snapshot-before-reboot" ]] || fail "Preserved transaction snapshot is missing"
+for code in EVIDENCE_COMPLETE_EXIT=0 PRE_REBOOT_SYNC_EXIT=0; do
+    grep -qx "${code}" "${OUT}/exit-kody.txt" || fail "Apply phase did not complete successfully: missing ${code}"
+done
+for optional_code in APPLY_PHASE_EXIT REBOOT_COMMAND_EXIT; do
+    if grep -q "^${optional_code}=" "${OUT}/exit-kody.txt"; then
+        grep -qx "${optional_code}=0" "${OUT}/exit-kody.txt" || fail "Apply phase recorded ${optional_code} failure"
+    fi
+done
+if [[ -e "${OUT}/selinux-required" && "${REQUIRE_SELINUX_ENFORCING}" -ne 1 ]]; then
+    fail "The apply phase required --require-selinux-enforcing"
+fi
+if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 && ! -e "${OUT}/selinux-required" ]]; then
+    fail "The apply phase did not capture the required SELinux baseline"
+fi
+[[ ! -e "${OUT}/final-status.json" ]] || fail "Verification evidence already exists in ${OUT}; choose a new test directory"
+
+TX="$(< "${OUT}/transaction-id.txt")"
+PROFILE_NAME="$(< "${OUT}/target-profile.txt")"
+[[ "${TX}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || fail "Invalid transaction ID '${TX}'"
+[[ "${PROFILE_NAME}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || fail "Invalid temporary profile name '${PROFILE_NAME}'"
+PROFILE_PATH="${ETC_ROOT}/secure-profiled/profiles/${PROFILE_NAME}.toml"
+[[ -r "${PROFILE_PATH}" ]] || fail "Temporary profile is missing: ${PROFILE_PATH}"
+SNAP_DIR="${STATE_DIR}/snapshots/${TX}"
+[[ -d "${SNAP_DIR}" ]] || fail "Transaction snapshot did not survive reboot: ${SNAP_DIR}"
+exec > >(tee -a "${OUT}/console.log") 2>&1
+
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    printf 'VERIFY_PHASE_EXIT=%d\n' "${rc}" | tee -a "${OUT}/exit-kody.txt"
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "ERROR: Preserve the logs and revert the VM snapshot; do not retry blindly" >&2
+    else
+        echo "PASS: revert the disposable VM snapshot now; retained files are evidence, not a whole-VM restore"
+    fi
+    printf 'Evidence: %s\n' "${OUT}"
+    exit "${rc}"
+}
+trap cleanup EXIT
+
+assert_status() {
+    python3 - "${OUT}/preflight-status.json" "$1" "${TX}" "${PROFILE_NAME}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    baseline = json.load(stream)
+with open(sys.argv[2], encoding="utf-8") as stream:
+    status = json.load(stream)
+last = status.get("last_transaction")
+assert status.get("active_profile") == "base", status
+assert status.get("profile_sha256") == baseline.get("profile_sha256"), status
+assert status.get("pending_transaction") is None, status
+assert status.get("recovery_required") is False, status
+assert status.get("recovery_reason") is None, status
+assert status.get("pending_reboot") is False, status
+assert not status.get("pending_reboot_reasons"), status
+assert isinstance(last, dict), status
+assert last.get("transaction_id") == sys.argv[3], status
+assert last.get("target_profile") == sys.argv[4], status
+assert last.get("outcome") == "rolled_back", status
+assert "daemon-startup" in last.get("reason", ""), status
+print("STATUS_PASS: startup rolled back without confirm and restored the confirmed base identity")
+PY
+}
+
+assert_history() {
+    python3 - "$1" "${TX}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    entries = json.load(stream)
+assert isinstance(entries, list), entries
+selected = [entry for entry in entries if entry.get("transaction_id") == sys.argv[2]]
+apply_success = [entry for entry in selected if entry.get("action") == "apply" and entry.get("outcome") == "success"]
+rollback_success = [entry for entry in selected if entry.get("action") == "rollback" and entry.get("outcome") == "success"]
+startup_rollback = [entry for entry in rollback_success if entry.get("source") == "daemon-startup"]
+assert len(apply_success) == 1, selected
+assert len(rollback_success) == 1, selected
+assert len(startup_rollback) == 1, selected
+assert not [entry for entry in selected if entry.get("action") == "confirm"], selected
+assert not [entry for entry in selected if entry.get("outcome") == "failed"], selected
+print("HISTORY_PASS: one apply success and exactly one daemon-startup rollback; no confirm")
+PY
+}
+
+capture_watchdogs() {
+    local file="$1" suffix kind unit path sub
+    : > "${file}"
+    for suffix in "" "-confirm"; do
+        for kind in timer service; do
+            unit="secure-profile-rollback-${TX}${suffix}.${kind}"
+            printf '=== %s ===\n' "${unit}" >> "${file}"
+            systemctl show "${unit}" --no-pager --property=LoadState --property=ActiveState --property=SubState >> "${file}"
+            for sub in systemd/system systemd/transient; do
+                path="${RUN_ROOT}/${sub}/${unit}"
+                if [[ -e "${path}" ]]; then
+                    printf 'file=%s\n' "${path}" >> "${file}"
+                    sha256sum "${path}" >> "${file}"
+                else
+                    printf 'file=absent:%s\n' "${path}" >> "${file}"
+                fi
+            done
+        done
+    done
+}
+
+assert_watchdogs_cleaned() {
+    local suffix kind unit path sub
+    for suffix in "" "-confirm"; do
+        for kind in timer service; do
+            unit="secure-profile-rollback-${TX}${suffix}.${kind}"
+            if systemctl is-active --quiet "${unit}"; then
+                fail "Watchdog unit ${unit} is active after reboot"
+            fi
+            for sub in systemd/system systemd/transient; do
+                path="${RUN_ROOT}/${sub}/${unit}"
+                [[ ! -e "${path}" ]] || fail "Watchdog unit file survives reboot: ${path}"
+            done
+        done
+    done
+}
+
+capture_scope() {
+    local scope="$1" out="$2" parameter file
+    for parameter in log_martians secure_redirects; do
+        file="${CONF_ROOT}/${scope}/${parameter}"
+        [[ -r "${file}" ]] || fail "Required sysctl ${file} is not readable"
+        printf 'net.ipv4.conf.%s.%s=%s\n' "${scope}" "${parameter}" "$(< "${file}")" >> "${out}"
+    done
+}
+
+capture_interfaces() {
+    local out="$1" scope path
+    : > "${out}"
+    for scope in all default; do
+        capture_scope "${scope}" "${out}"
+    done
+    for path in "${CLASS_NET}"/*; do
+        [[ -e "${path}" ]] || continue
+        capture_scope "${path##*/}" "${out}"
+    done
+    LC_ALL=C sort -o "${out}" "${out}"
+}
+
+assert_interfaces() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+
+
+def load(path):
+    with open(path, encoding="utf-8") as stream:
+        return dict(line.rstrip("\n").rsplit("=", 1) for line in stream)
+
+
+baseline = load(sys.argv[1])
+applied = load(sys.argv[2])
+errors = []
+non_lo_values = 0
+for key in sorted(set(baseline) | set(applied)):
+    scope, parameter = key.removeprefix("net.ipv4.conf.").rsplit(".", 1)
+    before = baseline.get(key)
+    after = applied.get(key)
+    if scope == "lo":
+        if after != before:
+            errors.append(f"{key}: loopback changed from {before} to {after}")
+        continue
+    if scope not in {"all", "default"}:
+        non_lo_values += 1
+    expected = "1" if parameter == "log_martians" else "0"
+    if after != expected:
+        errors.append(f"{key}: got {after}, expected {expected}")
+assert non_lo_values > 0, "No non-loopback interface values were captured"
+assert not errors, "\n".join(errors)
+print(f"INTERFACES_PASS: all/default and {non_lo_values} non-lo values are 1/0; lo is unchanged")
+PY
+}
+
+capture_persistent() {
+    python3 - "${ETC_ROOT}" "$1" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+manifest = {}
+for subtree in ("sysctl.d", "systemd"):
+    base = root / subtree
+    if not base.is_dir():
+        continue
+    for path in base.rglob("80-secure-profiled-managed.conf"):
+        if path.is_file():
+            relative = str(path.relative_to(root))
+            manifest[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+with open(sys.argv[2], "w", encoding="utf-8") as stream:
+    json.dump(manifest, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+print(f"PERSISTENT_MANAGED_FILES={len(manifest)}")
+PY
+}
+
+capture_firewall_manifest() {
+    if [[ -r "${STATE_DIR}/firewalld-owned.json" ]]; then
+        cp -- "${STATE_DIR}/firewalld-owned.json" "$1"
+    else
+        printf 'null\n' > "$1"
+    fi
+}
+
+assert_firewall_restored() {
+    python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+
+def load(path):
+    with open(path, encoding="utf-8") as stream:
+        value = json.load(stream)
+    if value is None:
+        value = {}
+    assert isinstance(value, dict), value
+    return value
+
+
+baseline = load(sys.argv[1])
+final = load(sys.argv[2])
+keys = ("managed_zone", "owned_runtime_services", "owned_permanent_services", "managed_services")
+defaults = {
+    "managed_zone": "",
+    "owned_runtime_services": [],
+    "owned_permanent_services": [],
+    "managed_services": [],
+}
+for key in keys:
+    assert final.get(key, defaults[key]) == baseline.get(key, defaults[key]), {key: {"baseline": baseline.get(key), "final": final.get(key)}}
+assert final.get("pending_runtime_add") is None, final
+assert final.get("pending_permanent_add") is None, final
+print("FIREWALL_MANIFEST_PASS: ownership restored and no write-ahead intent remains")
+PY
+}
+
+capture_audit() {
+    local file="$1"
+    AUDIT_CLI_EXIT=0
+    secureprofilectl audit --json > "${file}" || AUDIT_CLI_EXIT=$?
+    if [[ "${AUDIT_CLI_EXIT}" -ne 0 && "${AUDIT_CLI_EXIT}" -ne 1 ]]; then
+        return "${AUDIT_CLI_EXIT}"
+    fi
+    python3 - "${file}" "${AUDIT_CLI_EXIT}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    items = json.load(stream)
+assert isinstance(items, list), items
+drifted = sorted(
+    f"{item.get('subsystem')}:{item.get('key')}"
+    for item in items
+    if item.get("status") == "Drift"
+)
+unexpected_unsupported = [
+    f"{item.get('subsystem')}:{item.get('key')}={item.get('actual')}"
+    for item in items
+    if item.get("status") == "Unsupported"
+    and not (
+        item.get("subsystem") == "sysctl"
+        and item.get("key") == "net.mptcp.enabled"
+        and item.get("actual") == "<not supported by kernel>"
+    )
+]
+cli_exit = int(sys.argv[2])
+assert cli_exit == 0, {"cli_exit": cli_exit, "drifted": drifted}
+assert not drifted, {"drifted": drifted}
+assert not unexpected_unsupported, {"unsupported": unexpected_unsupported}
+print("AUDIT_PASS: zero drift")
+PY
+}
+
+capture_selinux() {
+    local file="$1" rc mode avc
+    rc=0
+    mode="$(getenforce 2>&1)" || rc=$?
+    printf 'getenforce=%s\ngetenforce_exit=%d\n' "${mode}" "${rc}" > "${file}"
+    [[ "${rc}" -eq 0 && "${mode}" == "Enforcing" ]] || fail "SELinux is not Enforcing"
+    rc=0
+    avc="$(ausearch -m AVC,USER_AVC -ts boot 2>&1)" || rc=$?
+    printf 'ausearch_exit=%d\n%s\n' "${rc}" "${avc}" >> "${file}"
+    if printf '%s\n' "${avc}" | grep -Eq 'type=(AVC|USER_AVC)|avc:.*denied'; then
+        fail "SELinux AVC denial found since boot"
+    fi
+    if [[ ("${rc}" -ne 0 && "${avc}" != *"<no matches>"*) || (-n "${avc}" && "${avc}" != *"<no matches>"*) ]]; then
+        fail "ausearch did not return a usable empty result"
+    fi
+}
+
+[[ "$(< "${BOOT_ID_FILE}")" != "$(< "${OUT}/boot-id.txt")" ]] || fail "Boot ID did not change; reboot evidence is invalid"
+record BOOT_ID_CHANGED_EXIT=0
+systemctl is-active --quiet secure-profiled.service systemd-resolved.service
+record SERVICES_AFTER_REBOOT_EXIT=0
+secureprofilectl status > "${OUT}/initial-status.json"
+assert_status "${OUT}/initial-status.json"
+record INITIAL_STATUS_EXIT=0
+secureprofilectl history --json > "${OUT}/initial-history.json"
+assert_history "${OUT}/initial-history.json"
+record INITIAL_HISTORY_EXIT=0
+capture_watchdogs "${OUT}/watchdogs-initial-after-reboot.txt"
+assert_watchdogs_cleaned
+record INITIAL_WATCHDOG_CLEANUP_EXIT=0
+
+REMAINING_SECONDS="$(python3 - "${UPTIME_FILE}" "${OBSERVE_SECONDS}" <<'PY'
+import math
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    uptime = float(stream.read().split()[0])
+print(max(0, math.ceil(int(sys.argv[2]) - uptime)))
+PY
+)"
+record WATCHDOG_OBSERVATION_SECONDS="${REMAINING_SECONDS}"
+sleep "${REMAINING_SECONDS}"
+record WATCHDOG_OBSERVATION_EXIT=0
+
+secureprofilectl status > "${OUT}/final-status.json"
+assert_status "${OUT}/final-status.json"
+cmp -s "${OUT}/initial-status.json" "${OUT}/final-status.json" || fail "Transaction status changed during the watchdog observation window"
+record FINAL_STATUS_EXIT=0
+secureprofilectl history --json > "${OUT}/final-history.json"
+assert_history "${OUT}/final-history.json"
+cmp -s "${OUT}/initial-history.json" "${OUT}/final-history.json" || fail "Audit history changed during the watchdog observation window; possible late watchdog rollback"
+record FINAL_HISTORY_EXIT=0
+capture_watchdogs "${OUT}/watchdogs-final-after-reboot.txt"
+assert_watchdogs_cleaned
+record FINAL_WATCHDOG_CLEANUP_EXIT=0
+
+[[ "$(< "${KPTR_FILE}")" == "1" ]] || fail "Startup rollback did not restore kernel.kptr_restrict=1"
+record KPTR_RESTORED_EXIT=0
+capture_interfaces "${OUT}/final-interfaces.txt"
+assert_interfaces "${OUT}/baseline-interfaces.txt" "${OUT}/final-interfaces.txt"
+record FINAL_INTERFACES_EXIT=0
+capture_persistent "${OUT}/final-persistent.json"
+cmp -s "${OUT}/baseline-persistent.json" "${OUT}/final-persistent.json" || fail "Persistent managed drop-ins differ from the confirmed base baseline"
+record FINAL_PERSISTENT_BASELINE_EXIT=0
+capture_firewall_manifest "${OUT}/final-firewalld-owned.json"
+assert_firewall_restored "${OUT}/baseline-firewalld-owned.json" "${OUT}/final-firewalld-owned.json"
+record FINAL_FIREWALL_MANIFEST_EXIT=0
+SNAPSHOT_DIFF_EXIT=0
+diff -r "${OUT}/snapshot-before-reboot" "${SNAP_DIR}" > "${OUT}/snapshot-after-reboot.diff" || SNAPSHOT_DIFF_EXIT=$?
+record SNAPSHOT_DIFF_EXIT="${SNAPSHOT_DIFF_EXIT}"
+[[ "${SNAPSHOT_DIFF_EXIT}" -eq 0 ]] || fail "Transaction snapshot evidence changed or disappeared during startup rollback"
+capture_audit "${OUT}/final-audit.json"
+record FINAL_AUDIT_EXIT=0
+record FINAL_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
+secureprofilectl --offline lint base > "${OUT}/final-lint-base.log" 2>&1
+record FINAL_LINT_BASE_EXIT=0
+if [[ "${REQUIRE_SELINUX_ENFORCING}" -eq 1 ]]; then
+    capture_selinux "${OUT}/selinux-final.txt"
+    record SELINUX_FINAL_EXIT=0
+fi
+JOURNAL_EXIT=0
+journalctl -b -u secure-profiled.service --no-pager > "${OUT}/journal-after-reboot.log" 2>&1 || JOURNAL_EXIT=$?
+record JOURNAL_CAPTURE_EXIT="${JOURNAL_EXIT}"
+[[ "${JOURNAL_EXIT}" -eq 0 ]] || exit "${JOURNAL_EXIT}"
+if grep -F 'Startup rollback failed' "${OUT}/journal-after-reboot.log" >/dev/null; then
+    fail "Daemon journal contains a startup rollback failure"
+fi
+record JOURNAL_STARTUP_ROLLBACK_EXIT=0
+rm -f -- "${PROFILE_PATH}"
+record TEMP_PROFILE_CLEANUP_EXIT=0
+
+echo "REBOOT_PENDING_E2E_PASS: reboot caused exactly one daemon-startup rollback, no silent confirm, no partial persistent state, and no surviving watchdog"
+```
+
+---
+
+## `secure-profiled/scripts/vm-recovery-required-test.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+umask 0022
+
+OUT=""
+YES_DISPOSABLE_VM=0
+ACKNOWLEDGE_RELOAD_FAULT=0
+SUCCESS=0
+PROFILE_CREATED=0
+FAULT_INSTALLED=0
+FAULT_DIR_CREATED=0
+RUN_ID="${SECURE_PROFILED_TEST_RUN_ID:-$(date +%s%N)-$$-${RANDOM}}"
+ETC_ROOT="${SECURE_PROFILED_TEST_ETC_ROOT:-/etc}"
+STATE_DIR="${SECURE_PROFILED_TEST_STATE_DIR:-/var/lib/secure-profiled}"
+RUN_ROOT="${SECURE_PROFILED_TEST_RUN_ROOT:-/run}"
+FALSE_BIN="${SECURE_PROFILED_TEST_FALSE_BIN:-/usr/bin/false}"
+BOOT_ID_FILE="${SECURE_PROFILED_TEST_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+PROFILE_NAME="recovery-required-resolved-${RUN_ID}"
+PROFILE_PATH="${ETC_ROOT}/secure-profiled/profiles/${PROFILE_NAME}.toml"
+FAULT_DIR="${ETC_ROOT}/systemd/system/systemd-resolved.service.d"
+FAULT_PATH="${FAULT_DIR}/99-secure-profiled-recovery-test.conf"
+MANAGED_RESOLVED="${ETC_ROOT}/systemd/resolved.conf.d/80-secure-profiled-managed.conf"
+PENDING_RESOLVED="${RUN_ROOT}/systemd/resolved.conf.d/85-secure-profiled-pending.conf"
+DIRTY_MARKER="${STATE_DIR}/resolved-dirty.flag"
+UNITS_DIRTY_MARKER="${STATE_DIR}/units-dirty.json"
+TX=""
+
+usage() {
+    cat << 'EOF'
+Usage: sudo ./scripts/vm-recovery-required-test.sh --dir /var/tmp/recovery-required-RUN_ID --yes-disposable-vm --acknowledge-resolved-reload-fault
+
+Prerequisites: disposable VM with a fresh snapshot, active and confirmed `base`
+profile with zero drift, active secure-profiled and systemd-resolved services,
+no pending transaction/recovery/reboot/dirty marker, and signature policy off
+or warn. If needed, establish that baseline before running this script:
+  sudo secureprofilectl apply base --timeout 1800
+  sudo secureprofilectl confirm --transaction TRANSACTION_ID
+
+The script applies a temporary child of base which changes only LLMNR, then
+installs a temporary systemd-resolved ExecReload=/usr/bin/false drop-in and
+requires an explicit rollback to fail. It verifies RecoveryRequired, proves
+that `secureprofilectl --offline repair --exit-recovery` refuses the existing
+resolved drift without changing state/snapshot/watchdogs, removes the fault,
+restores and audits the exact baseline, and only then requires exit-recovery
+to clear pending state and watchdogs.
+
+Both flags are mandatory. The second flag acknowledges the deliberate resolved
+reload fault. Cleanup never runs rollback or repair automatically. On failure,
+preserve all evidence and revert the VM snapshot. Revert the snapshot after
+success too; the transaction snapshot is retained as evidence and the test
+does not prove whole-VM restoration.
+EOF
+}
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+record() {
+    printf '%s\n' "$1" | tee -a "${OUT}/exit-kody.txt"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dir)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--dir requires a path"
+            OUT="$2"
+            shift 2
+            ;;
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        --acknowledge-resolved-reload-fault)
+            ACKNOWLEDGE_RELOAD_FAULT=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            fail "Unknown option '$1'"
+            ;;
+    esac
+done
+
+[[ "${YES_DISPOSABLE_VM}" -eq 1 ]] || fail "Refusing live recovery changes without --yes-disposable-vm"
+[[ "${ACKNOWLEDGE_RELOAD_FAULT}" -eq 1 ]] || fail "Refusing deliberate resolved reload fault without --acknowledge-resolved-reload-fault"
+[[ "$(id -u)" -eq 0 ]] || fail "Run this test as root on the disposable VM"
+[[ -n "${OUT}" && "${OUT}" == /* && "${OUT}" != "/" ]] || fail "--dir requires an absolute path other than /"
+[[ "${RUN_ID}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || fail "Invalid test RUN_ID '${RUN_ID}'"
+[[ "${ETC_ROOT}" == /* && "${STATE_DIR}" == /* && "${RUN_ROOT}" == /* ]] || fail "Test roots must be absolute paths"
+[[ "${FALSE_BIN}" == /* && -x "${FALSE_BIN}" ]] || fail "Fault binary ${FALSE_BIN} is not an executable absolute path"
+[[ -r "${BOOT_ID_FILE}" ]] || fail "Boot ID file ${BOOT_ID_FILE} is not readable"
+[[ -d "${ETC_ROOT}/secure-profiled/profiles" ]] || fail "Profile directory is missing"
+[[ -r "${MANAGED_RESOLVED}" ]] || fail "Active base managed resolved drop-in is missing: ${MANAGED_RESOLVED}"
+
+for cmd in secureprofilectl systemctl python3 id tee cp cmp diff grep sha256sum; do
+    command -v "${cmd}" >/dev/null 2>&1 || fail "Required command '${cmd}' is unavailable"
+done
+[[ ! -e "${OUT}" ]] || fail "Evidence directory ${OUT} already exists"
+[[ ! -e "${PROFILE_PATH}" ]] || fail "Refusing to overwrite ${PROFILE_PATH}"
+[[ ! -e "${FAULT_PATH}" ]] || fail "Refusing to overwrite existing fault drop-in ${FAULT_PATH}"
+[[ ! -e "${DIRTY_MARKER}" && ! -e "${UNITS_DIRTY_MARKER}" ]] || fail "Dirty markers already exist; start from a clean snapshot"
+
+mkdir -m 700 -- "${OUT}"
+exec > >(tee -a "${OUT}/console.log") 2>&1
+
+cleanup() {
+    local rc=$? fault_cleanup_rc=0
+    trap - EXIT
+    set +e
+    if [[ "${FAULT_INSTALLED}" -eq 1 && -f "${FAULT_PATH}" ]]; then
+        rm -f -- "${FAULT_PATH}"
+        systemctl daemon-reload >/dev/null 2>&1 || fault_cleanup_rc=$?
+        printf 'FAULT_CLEANUP_EXIT=%d\n' "${fault_cleanup_rc}" | tee -a "${OUT}/exit-kody.txt"
+    fi
+    if [[ "${FAULT_DIR_CREATED}" -eq 1 ]]; then
+        rmdir -- "${FAULT_DIR}" 2>/dev/null || true
+    fi
+    if [[ "${SUCCESS}" -eq 1 && "${PROFILE_CREATED}" -eq 1 ]]; then
+        rm -f -- "${PROFILE_PATH}"
+    fi
+    printf 'RECOVERY_PHASE_EXIT=%d\n' "${rc}" | tee -a "${OUT}/exit-kody.txt"
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "ERROR: Preserve the evidence and revert the disposable VM snapshot; do not retry blindly" >&2
+    else
+        echo "PASS: revert the disposable VM snapshot now; retained files are evidence, not a whole-VM restore"
+    fi
+    printf 'Evidence: %s\n' "${OUT}"
+    exit "${rc}"
+}
+trap cleanup EXIT
+
+capture_status() {
+    secureprofilectl status > "$1"
+}
+
+capture_audit() {
+    local file="$1" mode="$2"
+    AUDIT_CLI_EXIT=0
+    secureprofilectl audit --json > "${file}" || AUDIT_CLI_EXIT=$?
+    if [[ "${AUDIT_CLI_EXIT}" -ne 0 && "${AUDIT_CLI_EXIT}" -ne 1 ]]; then
+        return "${AUDIT_CLI_EXIT}"
+    fi
+    python3 - "${file}" "${mode}" "${AUDIT_CLI_EXIT}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    items = json.load(stream)
+assert isinstance(items, list), items
+drifted = sorted(
+    f"{item.get('subsystem')}:{item.get('key')}"
+    for item in items
+    if item.get("status") == "Drift"
+)
+unsupported = [
+    item for item in items
+    if item.get("status") == "Unsupported"
+]
+unexpected_unsupported = [
+    f"{item.get('subsystem')}:{item.get('key')}={item.get('actual')}"
+    for item in unsupported
+    if not (
+        item.get("subsystem") == "sysctl"
+        and item.get("key") == "net.mptcp.enabled"
+        and item.get("actual") == "<not supported by kernel>"
+    )
+]
+mode = sys.argv[2]
+cli_exit = int(sys.argv[3])
+if mode == "resolved-drift":
+    assert cli_exit == 1, {"cli_exit": cli_exit, "drifted": drifted}
+    assert drifted == ["resolved:LLMNR"], {
+        "drifted": drifted,
+        "unsupported": unexpected_unsupported,
+    }
+else:
+    assert cli_exit == 0, {"cli_exit": cli_exit, "drifted": drifted}
+    assert not drifted, {"drifted": drifted}
+    assert not unexpected_unsupported, {"unsupported": unexpected_unsupported}
+print(f"AUDIT_{mode}: cli_exit={cli_exit} drifted={drifted} allowed_unsupported={len(unsupported) - len(unexpected_unsupported)}")
+PY
+}
+
+capture_watchdogs() {
+    local file="$1" suffix kind unit path sub
+    : > "${file}"
+    for suffix in "" "-confirm"; do
+        for kind in timer service; do
+            unit="secure-profile-rollback-${TX}${suffix}.${kind}"
+            printf '=== %s ===\n' "${unit}" >> "${file}"
+            systemctl show "${unit}" --no-pager --property=LoadState --property=ActiveState --property=SubState >> "${file}"
+            for sub in systemd/system systemd/transient; do
+                path="${RUN_ROOT}/${sub}/${unit}"
+                if [[ -e "${path}" ]]; then
+                    printf 'file=%s\n' "${path}" >> "${file}"
+                    sha256sum "${path}" >> "${file}"
+                else
+                    printf 'file=absent:%s\n' "${path}" >> "${file}"
+                fi
+            done
+        done
+    done
+}
+
+assert_watchdog_active() {
+    local suffix unit found=0
+    for suffix in "" "-confirm"; do
+        unit="secure-profile-rollback-${TX}${suffix}.timer"
+        if systemctl is-active --quiet "${unit}"; then
+            found=1
+        fi
+    done
+    [[ "${found}" -eq 1 ]] || fail "No active rollback watchdog timer found for ${TX}"
+}
+
+assert_watchdogs_cleaned() {
+    local suffix kind unit path sub
+    for suffix in "" "-confirm"; do
+        for kind in timer service; do
+            unit="secure-profile-rollback-${TX}${suffix}.${kind}"
+            if systemctl is-active --quiet "${unit}"; then
+                fail "Watchdog unit ${unit} is still active after exit-recovery"
+            fi
+            for sub in systemd/system systemd/transient; do
+                path="${RUN_ROOT}/${sub}/${unit}"
+                [[ ! -e "${path}" ]] || fail "Watchdog unit file remains: ${path}"
+            done
+        done
+    done
+}
+
+cp -- "${BOOT_ID_FILE}" "${OUT}/boot-id.txt"
+capture_status "${OUT}/preflight-status.json"
+python3 - "${OUT}/preflight-status.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+assert status.get("active_profile") == "base", status
+assert status.get("pending_transaction") is None, status
+assert status.get("recovery_required") is False, status
+assert status.get("pending_reboot") is False, status
+assert status.get("signature_policy") != "enforce", status
+PY
+record PREFLIGHT_EXIT=0
+systemctl is-active --quiet secure-profiled.service systemd-resolved.service
+record SERVICES_PREFLIGHT_EXIT=0
+capture_audit "${OUT}/baseline-audit.json" baseline
+record BASELINE_AUDIT_EXIT=0
+record BASELINE_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
+cp -- "${MANAGED_RESOLVED}" "${OUT}/baseline-resolved.conf"
+VERIFY_BASE_PREFLIGHT_EXIT=0
+secureprofilectl --offline verify base 2>&1 | tee "${OUT}/verify-base-preflight.log" || VERIFY_BASE_PREFLIGHT_EXIT="${PIPESTATUS[0]}"
+record VERIFY_BASE_PREFLIGHT_EXIT="${VERIFY_BASE_PREFLIGHT_EXIT}"
+[[ "${VERIFY_BASE_PREFLIGHT_EXIT}" -eq 0 ]] || exit "${VERIFY_BASE_PREFLIGHT_EXIT}"
+
+set -o noclobber
+cat > "${PROFILE_PATH}" << EOF
+[meta]
+name = "${PROFILE_NAME}"
+description = "Disposable VM RecoveryRequired resolved rollback test"
+inherits = "base"
+rollback_timeout = 1800
+check_selinux_enforcing = false
+
+[network.resolved]
+llmnr = "yes"
+EOF
+set +o noclobber
+PROFILE_CREATED=1
+cp -- "${PROFILE_PATH}" "${OUT}/temporary-profile.toml"
+LINT_TEMPORARY_PROFILE_EXIT=0
+secureprofilectl --offline lint "${PROFILE_NAME}" 2>&1 | tee "${OUT}/lint-temporary-profile.log" || LINT_TEMPORARY_PROFILE_EXIT="${PIPESTATUS[0]}"
+record LINT_TEMPORARY_PROFILE_EXIT="${LINT_TEMPORARY_PROFILE_EXIT}"
+[[ "${LINT_TEMPORARY_PROFILE_EXIT}" -eq 0 ]] || exit "${LINT_TEMPORARY_PROFILE_EXIT}"
+
+APPLY_EXIT=0
+secureprofilectl apply "${PROFILE_NAME}" --timeout 1800 || APPLY_EXIT=$?
+record APPLY_EXIT="${APPLY_EXIT}"
+[[ "${APPLY_EXIT}" -eq 0 ]] || exit "${APPLY_EXIT}"
+capture_status "${OUT}/applied-status.json"
+TX="$(python3 - "${OUT}/applied-status.json" "${PROFILE_NAME}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+pending = status.get("pending_transaction")
+assert status.get("active_profile") == "base", status
+assert status.get("recovery_required") is False, status
+assert isinstance(pending, dict), status
+assert pending.get("target_profile") == sys.argv[2], status
+assert pending.get("phase") == "RuntimeApplied", status
+print(pending["transaction_id"])
+PY
+)"
+[[ "${TX}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || fail "Invalid transaction ID '${TX}'"
+printf '%s\n' "${TX}" > "${OUT}/transaction-id.txt"
+record APPLIED_STATUS_EXIT=0
+capture_audit "${OUT}/applied-audit.json" resolved-drift
+record APPLIED_AUDIT_EXIT=0
+record APPLIED_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
+assert_watchdog_active
+record WATCHDOG_APPLIED_EXIT=0
+
+SNAP_DIR="${STATE_DIR}/snapshots/${TX}"
+[[ -d "${SNAP_DIR}" ]] || fail "Transaction snapshot is missing: ${SNAP_DIR}"
+
+if [[ ! -d "${FAULT_DIR}" ]]; then
+    mkdir -p -- "${FAULT_DIR}"
+    FAULT_DIR_CREATED=1
+fi
+set -o noclobber
+cat > "${FAULT_PATH}" << EOF
+[Service]
+ExecReload=
+ExecReload=${FALSE_BIN}
+EOF
+set +o noclobber
+FAULT_INSTALLED=1
+cp -- "${FAULT_PATH}" "${OUT}/fault-drop-in.conf"
+systemctl daemon-reload
+record FAULT_DAEMON_RELOAD_EXIT=0
+systemctl show systemd-resolved.service --no-pager --property=ExecReload | tee "${OUT}/fault-exec-reload.txt"
+grep -F -- "${FALSE_BIN}" "${OUT}/fault-exec-reload.txt" >/dev/null || fail "The deliberate ExecReload fault is not effective"
+FAULT_RELOAD_EXIT=0
+systemctl reload systemd-resolved.service || FAULT_RELOAD_EXIT=$?
+record FAULT_RELOAD_EXIT="${FAULT_RELOAD_EXIT}"
+[[ "${FAULT_RELOAD_EXIT}" -ne 0 ]] || fail "Resolved reload unexpectedly succeeded with the fault installed"
+systemctl is-active --quiet systemd-resolved.service || fail "Resolved is not active after the deliberate reload failure"
+record FAULT_EFFECTIVE_EXIT=0
+
+ROLLBACK_EXIT=0
+secureprofilectl rollback --transaction "${TX}" || ROLLBACK_EXIT=$?
+record ROLLBACK_EXIT="${ROLLBACK_EXIT}"
+[[ "${ROLLBACK_EXIT}" -ne 0 ]] || fail "Rollback unexpectedly succeeded; RecoveryRequired was not exercised"
+capture_status "${OUT}/recovery-status.json"
+python3 - "${OUT}/recovery-status.json" "${TX}" "${PROFILE_NAME}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+pending = status.get("pending_transaction")
+last = status.get("last_transaction")
+assert status.get("active_profile") == "base", status
+assert status.get("recovery_required") is True, status
+assert "resolved" in status.get("recovery_reason", ""), status
+assert isinstance(pending, dict), status
+assert pending.get("transaction_id") == sys.argv[2], status
+assert pending.get("target_profile") == sys.argv[3], status
+assert pending.get("phase") == "RecoveryRequired", status
+assert isinstance(last, dict), status
+assert last.get("transaction_id") == sys.argv[2], status
+assert last.get("outcome") == "rollback_failed", status
+PY
+record RECOVERY_STATUS_EXIT=0
+capture_audit "${OUT}/recovery-audit.json" resolved-drift
+record RECOVERY_AUDIT_EXIT=0
+record RECOVERY_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
+[[ -f "${DIRTY_MARKER}" ]] || fail "Resolved dirty marker is missing after the failed rollback"
+[[ ! -e "${PENDING_RESOLVED}" ]] || fail "Pending resolved drop-in remains after rollback"
+cmp -s "${OUT}/baseline-resolved.conf" "${MANAGED_RESOLVED}" || fail "Persistent resolved baseline differs after failed rollback"
+record PERSISTENT_BASELINE_EXIT=0
+cp -a -- "${SNAP_DIR}" "${OUT}/snapshot-before-negative"
+cp -- "${STATE_DIR}/state.json" "${OUT}/state-before-negative.json"
+cp -- "${OUT}/recovery-status.json" "${OUT}/status-before-negative.json"
+capture_watchdogs "${OUT}/watchdogs-before-negative.txt"
+assert_watchdog_active
+record WATCHDOG_BEFORE_NEGATIVE_EXIT=0
+
+NEGATIVE_REPAIR_EXIT=0
+NEGATIVE_REPAIR_OUTPUT="$(secureprofilectl --offline repair --exit-recovery 2>&1)" || NEGATIVE_REPAIR_EXIT=$?
+printf '%s\n' "${NEGATIVE_REPAIR_OUTPUT}" | tee "${OUT}/negative-repair.log"
+record NEGATIVE_REPAIR_EXIT="${NEGATIVE_REPAIR_EXIT}"
+[[ "${NEGATIVE_REPAIR_EXIT}" -ne 0 ]] || fail "Negative exit-recovery unexpectedly succeeded despite resolved drift"
+grep -F 'live system still has' "${OUT}/negative-repair.log" >/dev/null || fail "Negative repair failed for an unexpected reason"
+grep -F 'resolved:LLMNR' "${OUT}/negative-repair.log" >/dev/null || fail "Negative repair did not identify the expected resolved drift"
+cmp -s "${OUT}/state-before-negative.json" "${STATE_DIR}/state.json" || fail "Negative repair changed state.json"
+capture_status "${OUT}/status-after-negative.json"
+cmp -s "${OUT}/status-before-negative.json" "${OUT}/status-after-negative.json" || fail "Negative repair changed secureprofilectl status"
+capture_watchdogs "${OUT}/watchdogs-after-negative.txt"
+cmp -s "${OUT}/watchdogs-before-negative.txt" "${OUT}/watchdogs-after-negative.txt" || fail "Negative repair changed watchdog state or unit files"
+diff -r "${OUT}/snapshot-before-negative" "${SNAP_DIR}" > "${OUT}/snapshot-negative.diff" || fail "Negative repair changed the transaction snapshot"
+record NEGATIVE_STATE_PRESERVED_EXIT=0
+
+rm -f -- "${FAULT_PATH}"
+FAULT_INSTALLED=0
+if [[ "${FAULT_DIR_CREATED}" -eq 1 ]]; then
+    rmdir -- "${FAULT_DIR}" 2>/dev/null || true
+    FAULT_DIR_CREATED=0
+fi
+systemctl daemon-reload
+record REPAIR_DAEMON_RELOAD_EXIT=0
+systemctl reload systemd-resolved.service
+record REPAIR_RESOLVED_RELOAD_EXIT=0
+cmp -s "${OUT}/baseline-resolved.conf" "${MANAGED_RESOLVED}" || fail "Persistent resolved baseline differs after manual repair"
+[[ ! -e "${PENDING_RESOLVED}" ]] || fail "Pending resolved drop-in returned during manual repair"
+capture_audit "${OUT}/repaired-audit.json" baseline
+record REPAIRED_AUDIT_EXIT=0
+record REPAIRED_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
+cp -- "${DIRTY_MARKER}" "${OUT}/resolved-dirty.flag"
+rm -f -- "${DIRTY_MARKER}"
+record DIRTY_MARKER_CLEANUP_EXIT=0
+VERIFY_BASE_REPAIRED_EXIT=0
+secureprofilectl --offline verify base 2>&1 | tee "${OUT}/verify-base-repaired.log" || VERIFY_BASE_REPAIRED_EXIT="${PIPESTATUS[0]}"
+record VERIFY_BASE_REPAIRED_EXIT="${VERIFY_BASE_REPAIRED_EXIT}"
+[[ "${VERIFY_BASE_REPAIRED_EXIT}" -eq 0 ]] || exit "${VERIFY_BASE_REPAIRED_EXIT}"
+
+EXIT_RECOVERY_EXIT=0
+EXIT_RECOVERY_OUTPUT="$(secureprofilectl --offline repair --exit-recovery 2>&1)" || EXIT_RECOVERY_EXIT=$?
+printf '%s\n' "${EXIT_RECOVERY_OUTPUT}" | tee "${OUT}/exit-recovery.log"
+record EXIT_RECOVERY_EXIT="${EXIT_RECOVERY_EXIT}"
+[[ "${EXIT_RECOVERY_EXIT}" -eq 0 ]] || exit "${EXIT_RECOVERY_EXIT}"
+capture_status "${OUT}/final-status.json"
+python3 - "${OUT}/final-status.json" "${TX}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    status = json.load(stream)
+last = status.get("last_transaction")
+assert status.get("active_profile") == "base", status
+assert status.get("pending_transaction") is None, status
+assert status.get("recovery_required") is False, status
+assert status.get("recovery_reason") is None, status
+assert status.get("pending_reboot") is False, status
+assert isinstance(last, dict), status
+assert last.get("transaction_id") == sys.argv[2], status
+assert last.get("outcome") == "rollback_failed", status
+PY
+record FINAL_STATUS_EXIT=0
+capture_audit "${OUT}/final-audit.json" baseline
+record FINAL_AUDIT_EXIT=0
+record FINAL_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
+capture_watchdogs "${OUT}/watchdogs-final.txt"
+assert_watchdogs_cleaned
+record WATCHDOG_CLEANUP_EXIT=0
+diff -r "${OUT}/snapshot-before-negative" "${SNAP_DIR}" > "${OUT}/snapshot-final.diff" || fail "Exit-recovery unexpectedly removed or changed the retained snapshot"
+record SNAPSHOT_RETAINED_EXIT=0
+[[ "$(< "${BOOT_ID_FILE}")" == "$(< "${OUT}/boot-id.txt")" ]] || fail "Boot ID changed during the test"
+[[ ! -e "${FAULT_PATH}" && ! -e "${DIRTY_MARKER}" && ! -e "${UNITS_DIRTY_MARKER}" && ! -e "${PENDING_RESOLVED}" ]] || fail "Temporary fault or runtime artifacts remain"
+record FINAL_ARTIFACT_CHECK_EXIT=0
+
+echo "RECOVERY_E2E_PASS: negative repair preserved RecoveryRequired; verified exit-recovery cleared pending state and watchdogs"
+SUCCESS=1
+```
+
+---
+
+## `secure-profiled/scripts/vm-systemd-least-privilege-test.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+umask 0022
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+LOG_FILE="${TMPDIR:-/tmp}/secure-profiled-systemd-$(date +%Y%m%d-%H%M%S).log"
+YES_DISPOSABLE_VM=0
+BASELINE_READY=0
+SUCCESS=0
+TX=""
+RUN_ID="$(date +%s%N)-$$-${RANDOM}"
+TEST_PROFILE="systemd-least-privilege-test-${RUN_ID}"
+RESTORE_PROFILE="systemd-least-privilege-restore-${RUN_ID}"
+FIXTURE_UNIT="secure-profiled-least-privilege-fixture-${RUN_ID}.service"
+PROFILE_PATH="/etc/secure-profiled/profiles/${TEST_PROFILE}.toml"
+RESTORE_PATH="/etc/secure-profiled/profiles/${RESTORE_PROFILE}.toml"
+FIXTURE_PATH="/etc/systemd/system/${FIXTURE_UNIT}"
+
+usage() {
+    cat << 'EOF'
+Usage: sudo ./scripts/vm-systemd-least-privilege-test.sh --yes-disposable-vm [--log PATH]
+
+Run directly on a disposable Debian 14, AlmaLinux/RHEL 10 or Fedora 45 VM after
+installing packages from the current branch with:
+  sudo ./scripts/vm-build-test.sh --install-package --yes-disposable-vm
+
+The test applies and confirms a generated profile, exercises a second apply and
+rollback, restores a generated baseline profile, restarts the daemon, and runs
+the audit service with facts export. Generated profiles require signature policy
+off or warn and facts export must be enabled. The generated restore profile is
+left active and retained at /etc/secure-profiled/profiles. Revert the VM snapshot
+to restore the original machine state.
+EOF
+}
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    return 1
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --yes-disposable-vm)
+            YES_DISPOSABLE_VM=1
+            shift
+            ;;
+        --log)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--log requires a non-empty path"
+            LOG_FILE="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            fail "Unknown option '$1'"
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+[[ "$YES_DISPOSABLE_VM" -eq 1 ]] || fail "Refusing live systemd changes without --yes-disposable-vm"
+[[ -r "$OS_RELEASE_FILE" ]] || fail "Cannot read OS release file '$OS_RELEASE_FILE'"
+OS_ID="$(sed -n 's/^ID=//p' "$OS_RELEASE_FILE" | head -n 1 | tr -d '"')"
+OS_VERSION_ID="$(sed -n 's/^VERSION_ID=//p' "$OS_RELEASE_FILE" | head -n 1 | tr -d '"')"
+OS_VERSION_CODENAME="$(sed -n 's/^VERSION_CODENAME=//p' "$OS_RELEASE_FILE" | head -n 1 | tr -d '"')"
+case "$OS_ID" in
+    debian)
+        [[ -z "$OS_VERSION_ID" || "$OS_VERSION_ID" == "14" ]] || fail "This script requires Debian 14"
+        [[ -z "$OS_VERSION_CODENAME" || "$OS_VERSION_CODENAME" == "forky" ]] || fail "This script requires Debian 14 (forky)"
+        [[ -n "$OS_VERSION_ID" || -n "$OS_VERSION_CODENAME" ]] || fail "Cannot identify Debian 14"
+        ;;
+    almalinux|rhel)
+        [[ "$OS_VERSION_ID" == 10* ]] || fail "This script requires AlmaLinux/RHEL 10"
+        ;;
+    fedora)
+        [[ "$OS_VERSION_ID" == "45" ]] || fail "This script requires Fedora 45"
+        ;;
+    *)
+        fail "Unsupported OS ID '$OS_ID'. Use a disposable Debian 14, AlmaLinux/RHEL 10 or Fedora 45 VM"
+        ;;
+esac
+[[ "${EUID}" -eq 0 ]] || fail "Run this test as root on the disposable VM"
+for cmd in systemctl secureprofilectl systemd-analyze python3 cmp; do
+    command -v "$cmd" >/dev/null 2>&1 || fail "Required command '$cmd' is unavailable"
+done
+
+: > "$LOG_FILE"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+json_query() {
+    local document="$1" path="$2"
+    printf '%s' "$document" | python3 -c '
+import json
+import sys
+value = json.load(sys.stdin)
+for component in sys.argv[1].split("."):
+    if not isinstance(value, dict):
+        value = None
+        break
+    value = value.get(component)
+if value is None:
+    print("null")
+elif value is True:
+    print("true")
+elif value is False:
+    print("false")
+elif isinstance(value, (dict, list)):
+    print(json.dumps(value, sort_keys=True, separators=(",", ":")))
+else:
+    print(value)
+' "$path"
+}
+
+run() {
+    printf '\n==> %s\n' "$*"
+    "$@"
+}
+
+status_json() {
+    secureprofilectl status
+}
+
+apply_profile() {
+    local profile="$1" output status
+    printf '\n==> Applying profile %s\n' "$profile"
+    if ! output="$(secureprofilectl apply "$profile" --timeout 45 2>&1)"; then
+        printf '%s\n' "$output"
+        fail "Apply of profile '$profile' failed"
+        return 1
+    fi
+    printf '%s\n' "$output"
+    status="$(status_json)"
+    TX="$(json_query "$status" pending_transaction.transaction_id)"
+    [[ -n "$TX" && "$TX" != "null" ]] || fail "No pending transaction after applying '$profile'"
+}
+
+confirm_profile() {
+    local expected_profile="$1" status
+    run secureprofilectl confirm --transaction "$TX"
+    status="$(status_json)"
+    [[ "$(json_query "$status" pending_transaction)" == "null" ]] || fail "Transaction $TX is still pending"
+    [[ "$(json_query "$status" active_profile)" == "$expected_profile" ]] || fail "Active profile is not '$expected_profile'"
+    [[ "$(json_query "$status" last_transaction.outcome)" == "confirmed" ]] || fail "Transaction $TX was not confirmed"
+}
+
+rollback_profile() {
+    local expected_profile="$1" status
+    run secureprofilectl rollback --transaction "$TX"
+    status="$(status_json)"
+    [[ "$(json_query "$status" pending_transaction)" == "null" ]] || fail "Transaction $TX is still pending"
+    [[ "$(json_query "$status" active_profile)" == "$expected_profile" ]] || fail "Rollback did not restore '$expected_profile'"
+    [[ "$(json_query "$status" last_transaction.outcome)" == "rolled_back" ]] || fail "Transaction $TX was not rolled back"
+}
+
+restore_baseline() {
+    apply_profile "$RESTORE_PROFILE"
+    confirm_profile "$RESTORE_PROFILE"
+}
+
+cleanup() {
+    local rc=$? status pending
+    trap - EXIT
+    set +e
+    if [[ "$SUCCESS" -eq 0 && "$BASELINE_READY" -eq 1 ]]; then
+        status="$(status_json 2>/dev/null)"
+        pending="$(json_query "$status" pending_transaction.transaction_id 2>/dev/null)"
+        if [[ -n "$pending" && "$pending" != "null" ]]; then
+            secureprofilectl rollback --transaction "$pending"
+        fi
+        if apply_profile "$RESTORE_PROFILE"; then
+            confirm_profile "$RESTORE_PROFILE" || printf 'ERROR: Failed to confirm the restore profile during cleanup\n' >&2
+        else
+            printf 'ERROR: Failed to reapply the restore profile during cleanup; revert the VM snapshot\n' >&2
+        fi
+    fi
+    rm -f "$PROFILE_PATH" "$FIXTURE_PATH"
+    if [[ "$BASELINE_READY" -eq 1 ]]; then
+        printf 'Retaining generated restore profile at %s; revert the VM snapshot to restore the original state\n' "$RESTORE_PATH"
+    else
+        rm -f "$RESTORE_PATH"
+    fi
+    systemctl daemon-reload
+    systemctl reset-failed "$FIXTURE_UNIT" 2>/dev/null || true
+    exit "$rc"
+}
+trap cleanup EXIT
+
+for unit in secure-profiled.service secure-profile-audit.service; do
+    installed="/usr/lib/systemd/system/${unit}"
+    [[ -r "$installed" ]] || fail "Installed unit '$installed' is missing; install packages from the current branch"
+    cmp -s "$REPO_DIR/systemd/$unit" "$installed" || fail "Installed unit '$unit' differs from the current branch; reinstall packages first"
+    run systemd-analyze verify "$installed"
+done
+installed_tmpfiles="/usr/lib/tmpfiles.d/secure-profiled.conf"
+[[ -r "$installed_tmpfiles" ]] || fail "Installed tmpfiles configuration is missing; install packages from the current branch"
+cmp -s "$REPO_DIR/systemd/secure-profiled-tmpfiles.conf" "$installed_tmpfiles" || fail "Installed tmpfiles configuration differs from the current branch; reinstall packages first"
+for path in /run/secure-profiled /run/sysctl.d /run/systemd/system /run/systemd/transient /run/systemd/resolved.conf.d; do
+    [[ -d "$path" ]] || fail "Runtime directory '$path' is missing; reinstall packages and run systemd-tmpfiles --create"
+done
+
+status="$(status_json)"
+[[ "$(json_query "$status" pending_transaction)" == "null" ]] || fail "A transaction is already pending"
+[[ "$(json_query "$status" recovery_required)" == "false" ]] || fail "The VM is in recovery-required state"
+[[ "$(json_query "$status" signature_policy)" != "enforce" ]] || fail "Generated unsigned profiles require signature policy off or warn"
+if ! facts_probe="$(secureprofilectl --offline export-facts --if-enabled --stdout 2>/dev/null)"; then
+    fail "Facts collection failed; fix the VM prerequisites before running this test"
+fi
+[[ -n "$facts_probe" ]] || fail "Facts export must be enabled for the audit-service test"
+printf '%s' "$facts_probe" | python3 -m json.tool >/dev/null || fail "Facts export returned invalid JSON"
+
+for path in "$PROFILE_PATH" "$RESTORE_PATH" "$FIXTURE_PATH"; do
+    [[ ! -e "$path" ]] || fail "Refusing to overwrite existing test path '$path'"
+done
+mkdir -p /etc/secure-profiled/profiles
+cat > "$FIXTURE_PATH" << EOF
+[Unit]
+Description=secure-profiled least-privilege test fixture
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+EOF
+cat > "$RESTORE_PATH" << EOF
+[meta]
+name = "${RESTORE_PROFILE}"
+description = "Disposable VM systemd least-privilege baseline"
+rollback_timeout = 45
+check_selinux_enforcing = false
+
+[network.resolved]
+dnssec = "allow-downgrade"
+dns_over_tls = "opportunistic"
+llmnr = "no"
+multicast_dns = "no"
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = 1
+"kernel.dmesg_restrict" = 1
+EOF
+cat > "$PROFILE_PATH" << EOF
+[meta]
+name = "${TEST_PROFILE}"
+description = "Disposable VM systemd least-privilege verification"
+rollback_timeout = 45
+check_selinux_enforcing = false
+
+[network.resolved]
+dnssec = "allow-downgrade"
+dns_over_tls = "opportunistic"
+llmnr = "no"
+multicast_dns = "no"
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = 1
+"kernel.dmesg_restrict" = 1
+
+[services.hardening]
+targets = ["${FIXTURE_UNIT}"]
+
+[services.hardening.directives]
+ProtectSystem = "strict"
+ProtectHome = "yes"
+PrivateTmp = true
+EOF
+systemctl daemon-reload
+run secureprofilectl --offline lint "$RESTORE_PROFILE"
+run secureprofilectl --offline lint "$TEST_PROFILE"
+
+BASELINE_READY=1
+apply_profile "$RESTORE_PROFILE"
+confirm_profile "$RESTORE_PROFILE"
+
+apply_profile "$TEST_PROFILE"
+confirm_profile "$TEST_PROFILE"
+run secureprofilectl audit --quiet
+
+apply_profile "$RESTORE_PROFILE"
+rollback_profile "$TEST_PROFILE"
+restore_baseline
+
+run systemctl restart secure-profiled.service
+run systemctl is-active --quiet secure-profiled.service
+run rm -f /run/secure-profiled/facts.json
+run systemctl start secure-profile-audit.service
+[[ "$(systemctl show secure-profile-audit.service -p Result --value)" == "success" ]] || fail "Audit service failed"
+[[ -r /run/secure-profiled/facts.json ]] || fail "Facts export did not create /run/secure-profiled/facts.json"
+run python3 -m json.tool /run/secure-profiled/facts.json >/dev/null
+run systemctl show secure-profiled.service -p ReadWritePaths -p CapabilityBoundingSet -p RemoveIPC
+run systemctl show secure-profile-audit.service -p CapabilityBoundingSet -p RemoveIPC
+
+SUCCESS=1
+printf '\nSYSTEMD LEAST-PRIVILEGE PASS: apply/confirm, rollback, daemon, audit, and facts export passed; generated restore profile is active and retained\n'
+```
+
+---
+
 ## `secure-profiled/src/audit_log.rs`
 
 ```rust
@@ -8490,12 +13219,17 @@ use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const MAX_AUDIT_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const MAX_AUDIT_LOG_BACKUPS: usize = 5;
+const NSS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const NSS_TASK_TIMEOUT: Duration = Duration::from_secs(3);
+const GETENT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditActor {
@@ -8521,9 +13255,27 @@ impl AuditActor {
         }
     }
 
+    pub async fn from_uid_async(uid: u32, source: &str) -> Self {
+        Self {
+            uid,
+            user: resolve_uid_username_async(uid).await,
+            source: source.to_string(),
+        }
+    }
+
     pub fn current_process(source: &str) -> Self {
         let uid = current_process_uid().unwrap_or(0);
         let user = resolve_uid_username(uid);
+        Self::current_process_with_username(uid, user, source)
+    }
+
+    pub async fn current_process_async(source: &str) -> Self {
+        let uid = current_process_uid().unwrap_or(0);
+        let user = resolve_uid_username_async(uid).await;
+        Self::current_process_with_username(uid, user, source)
+    }
+
+    fn current_process_with_username(uid: u32, user: String, source: &str) -> Self {
         let effective_source = if uid == 0 {
             if let Ok(sudo_uid_str) = std::env::var("SUDO_UID") {
                 if let Ok(sudo_uid) = sudo_uid_str.trim().parse::<u32>() {
@@ -8766,6 +13518,32 @@ pub fn parse_since_duration(spec: &str) -> Result<u64> {
 }
 
 pub fn resolve_uid_username(uid: u32) -> String {
+    resolve_uid_username_blocking(uid, NSS_LOOKUP_TIMEOUT)
+}
+
+pub async fn resolve_uid_username_async(uid: u32) -> String {
+    if uid == 0 {
+        return "root".to_string();
+    }
+    run_blocking_nss_task(NSS_TASK_TIMEOUT, move || {
+        resolve_uid_username_blocking(uid, NSS_LOOKUP_TIMEOUT)
+    })
+    .await
+    .unwrap_or_else(|| fallback_uid_username(uid))
+}
+
+async fn run_blocking_nss_task(
+    timeout: Duration,
+    task: impl FnOnce() -> String + Send + 'static,
+) -> Option<String> {
+    let task = tokio::task::spawn_blocking(task);
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(username)) => Some(username),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+fn resolve_uid_username_blocking(uid: u32, timeout: Duration) -> String {
     if uid == 0 {
         return "root".to_string();
     }
@@ -8781,20 +13559,56 @@ pub fn resolve_uid_username(uid: u32) -> String {
             }
         }
     }
-    if let Ok(out) = std::process::Command::new("getent")
+    if let Ok(binary) = crate::system_command::binary("getent") {
+        if let Some(username) = getent_passwd_username(&binary, uid, timeout) {
+            return username;
+        }
+    }
+    fallback_uid_username(uid)
+}
+
+fn getent_passwd_username(binary: &Path, uid: u32, timeout: Duration) -> Option<String> {
+    let mut child = Command::new(binary)
         .args(["passwd", &uid.to_string()])
-        .output()
-    {
-        if out.status.success() {
-            let line = String::from_utf8_lossy(&out.stdout);
-            if let Some(name) = line.split(':').next() {
-                let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
                 }
+                let mut stdout = child.stdout.take()?;
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).ok()?;
+                let line = String::from_utf8_lossy(&bytes);
+                let username = line.split(':').next()?.trim();
+                if username.is_empty() {
+                    return None;
+                }
+                return Some(username.to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _kill_result = child.kill();
+                    let _wait_result = child.wait();
+                    return None;
+                }
+                std::thread::sleep(GETENT_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _kill_result = child.kill();
+                let _wait_result = child.wait();
+                return None;
             }
         }
     }
+}
+
+fn fallback_uid_username(uid: u32) -> String {
     if let Ok(env_user) = std::env::var("SUDO_USER").or_else(|_| std::env::var("USER")) {
         if !env_user.trim().is_empty() && current_process_uid() == Some(uid) {
             return env_user;
@@ -8843,6 +13657,57 @@ pub fn format_epoch_iso8601(epoch_secs: u64) -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         year, m, d, hour, min, sec
     )
+}
+
+#[cfg(test)]
+mod nss_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{}", body)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn getent_reads_username_from_absolute_binary() {
+        let temp = TempDir::new().unwrap();
+        let script = write_script(
+            temp.path(),
+            "getent-success",
+            "printf 'nss-user:x:123:123::/home/nss:/bin/sh\\n'\n",
+        );
+
+        let username = getent_passwd_username(&script, 123, Duration::from_secs(1)).unwrap();
+        assert_eq!(username, "nss-user");
+    }
+
+    #[test]
+    fn getent_timeout_kills_process_and_returns_none() {
+        let temp = TempDir::new().unwrap();
+        let script = write_script(temp.path(), "getent-timeout", "exec /usr/bin/sleep 5\n");
+        let started = Instant::now();
+
+        assert!(getent_passwd_username(&script, 123, Duration::from_millis(50)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "getent was not killed at its deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_nss_task_timeout_discards_late_result() {
+        let result = run_blocking_nss_task(Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(100));
+            "late".to_string()
+        })
+        .await;
+
+        assert!(result.is_none());
+    }
 }
 ```
 
@@ -8954,7 +13819,7 @@ pub struct SystemCapabilities {
 
 impl SystemCapabilities {
     pub async fn probe(cfg: &AppConfig) -> Self {
-        Self::probe_with_ops(cfg, &LiveSystemOps).await
+        Self::probe_with_ops(cfg, &LiveSystemOps::default()).await
     }
 
     pub async fn probe_with_ops(cfg: &AppConfig, ops: &dyn SystemOps) -> Self {
@@ -9383,6 +14248,10 @@ use crate::facts::{default_facts_path, export_host_facts_file, remove_stale_fact
 use crate::polkit::{check_bus_caller_authorized, resolve_bus_caller_actor};
 use crate::posture::evaluate_posture_report;
 use crate::profile::{Profile, ProfileLoader};
+use crate::profile_review::{
+    one_way_sysctl_selections_for_profile, one_way_sysctl_targets_for_profile,
+    review_custom_profile as review_profile_toml,
+};
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
     canonical_toml_within, detached_sig_target, generate_keypair_with_root, sig_path_for,
@@ -9392,7 +14261,8 @@ use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
 use crate::AppConfig;
 use anyhow::Result;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
@@ -9414,6 +14284,62 @@ pub const POLKIT_ACTION_MANAGE_KEYS: &str = "io.github.namar66.SecureProfile1.ma
 const MANUAL_DRIFT_CHECK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const MANUAL_REPAIR_SCAN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const READ_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn check_key_parent_confined(
+    path: &Path,
+    expected_dir: &Path,
+    label: &str,
+    allow_missing_dir: bool,
+) -> Result<(), fdo::Error> {
+    check_key_parent_confined_with(path, expected_dir, label, allow_missing_dir, &|path| {
+        std::fs::canonicalize(path)
+    })
+}
+
+fn check_key_parent_confined_with(
+    path: &Path,
+    expected_dir: &Path,
+    label: &str,
+    allow_missing_dir: bool,
+    canonicalize: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<(), fdo::Error> {
+    if path
+        .as_os_str()
+        .as_bytes()
+        .split(|byte| *byte == b'/')
+        .any(|component| component == b"." || component == b"..")
+    {
+        return Err(fdo::Error::AccessDenied(format!(
+            "{} path over D-Bus must not contain '.' or '..' components",
+            label
+        )));
+    }
+    let Some(parent) = path.parent() else {
+        return Err(fdo::Error::AccessDenied(format!(
+            "{} path over D-Bus must reside inside {}",
+            label,
+            expected_dir.display()
+        )));
+    };
+    if parent != expected_dir {
+        return Err(fdo::Error::AccessDenied(format!(
+            "{} path over D-Bus must reside inside {}",
+            label,
+            expected_dir.display()
+        )));
+    }
+
+    match canonicalize(parent) {
+        Ok(_) => Ok(()),
+        Err(error) if allow_missing_dir && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(fdo::Error::AccessDenied(format!(
+            "{} path over D-Bus must reside inside {} and resolve without errors: {}",
+            label,
+            expected_dir.display(),
+            error
+        ))),
+    }
+}
 
 pub struct SecureProfileService {
     conn: Arc<std::sync::OnceLock<Connection>>,
@@ -9511,7 +14437,7 @@ impl SecureProfileService {
         if let Some(conn) = self.conn.get() {
             Ok(resolve_bus_caller_actor(conn, hdr.sender().map(|s| s.as_str()), "dbus").await)
         } else if self.session_bus {
-            Ok(AuditActor::current_process("session-bus"))
+            Ok(AuditActor::current_process_async("session-bus").await)
         } else {
             Err(fdo::Error::Failed(
                 "D-Bus connection not yet initialized".to_string(),
@@ -9982,39 +14908,18 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
         let default_priv_dir = self.cfg.etc_root.join("secure-profiled");
-        let check_parent_confined = |p: &std::path::Path,
-                                     expected_dir: &std::path::Path,
-                                     label: &str|
-         -> Result<(), fdo::Error> {
-            let lexical_ok = p.parent() == Some(expected_dir);
-            let canon_ok = match (
-                p.parent().and_then(|d| std::fs::canonicalize(d).ok()),
-                std::fs::canonicalize(expected_dir).ok(),
-            ) {
-                (Some(a), Some(b)) => a == b,
-                _ => lexical_ok,
-            };
-            if !lexical_ok || !canon_ok {
-                return Err(fdo::Error::AccessDenied(format!(
-                    "{} path over D-Bus must reside inside {}",
-                    label,
-                    expected_dir.display()
-                )));
-            }
-            Ok(())
-        };
         let priv_p = if private_key_path.is_empty() {
             default_priv_dir.join("signing.key")
         } else {
             let p = PathBuf::from(private_key_path);
-            check_parent_confined(&p, default_priv_dir.as_path(), "Private key")?;
+            check_key_parent_confined(&p, default_priv_dir.as_path(), "Private key", true)?;
             p
         };
         let pub_p = if public_key_path.is_empty() {
             self.cfg.trusted_keys_dir.join("local-admin.pub")
         } else {
             let p = PathBuf::from(public_key_path);
-            check_parent_confined(&p, self.cfg.trusted_keys_dir.as_path(), "Public key")?;
+            check_key_parent_confined(&p, self.cfg.trusted_keys_dir.as_path(), "Public key", true)?;
             p
         };
         self.ensure_dry_run_output_allowed("Private key", &priv_p)?;
@@ -10069,20 +14974,7 @@ impl SecureProfileService {
             default_priv_dir.join("signing.key")
         } else {
             let p = PathBuf::from(private_key_path);
-            let lexical_ok = p.parent() == Some(default_priv_dir.as_path());
-            let canon_ok = match (
-                p.parent().and_then(|d| std::fs::canonicalize(d).ok()),
-                std::fs::canonicalize(&default_priv_dir).ok(),
-            ) {
-                (Some(a), Some(b)) => a == b,
-                _ => lexical_ok,
-            };
-            if !lexical_ok || !canon_ok {
-                return Err(fdo::Error::AccessDenied(format!(
-                    "Private key path over D-Bus must reside inside {}",
-                    default_priv_dir.display()
-                )));
-            }
+            check_key_parent_confined(&p, default_priv_dir.as_path(), "Private key", false)?;
             p
         };
         let actor = self.caller_actor(&hdr).await?;
@@ -10099,7 +14991,7 @@ impl SecureProfileService {
             )
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             if !self.cfg.dry_run_mode {
-                LiveSystemOps.restorecon(&sig_path).await;
+                LiveSystemOps::default().restorecon(&sig_path).await;
             }
             self.tx_manager.read().await.audit_logger().append(
                 &actor,
@@ -10162,12 +15054,78 @@ impl SecureProfileService {
         serde_json::to_string_pretty(&report).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
+    pub async fn review_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_APPLY, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let (profile, _, _) = self
+            .loader
+            .load_resolved(&profile_name)
+            .map_err(|e| fdo::Error::InvalidArgs(format!("Failed to load profile: {e}")))?;
+        let selections = one_way_sysctl_targets_for_profile(&profile);
+        serde_json::to_string_pretty(&selections).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    pub async fn review_custom_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        toml_content: String,
+    ) -> fdo::Result<String> {
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_WIZARD, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        let selections = review_profile_toml(&self.loader, &profile_name, &toml_content)
+            .map_err(|e| fdo::Error::InvalidArgs(format!("{e:#}")))?;
+        serde_json::to_string_pretty(&selections).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
     pub async fn save_custom_profile(
         &self,
         #[zbus(header)] hdr: Header<'_>,
         profile_name: String,
         toml_content: String,
         sign_after_save: bool,
+    ) -> fdo::Result<String> {
+        self.save_custom_profile_impl(hdr, profile_name, toml_content, sign_after_save, false)
+            .await
+    }
+
+    pub async fn save_custom_profile_with_one_way_acknowledgment(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        toml_content: String,
+        sign_after_save: bool,
+        one_way_acknowledged: bool,
+    ) -> fdo::Result<String> {
+        self.save_custom_profile_impl(
+            hdr,
+            profile_name,
+            toml_content,
+            sign_after_save,
+            one_way_acknowledged,
+        )
+        .await
+    }
+
+    async fn save_custom_profile_impl(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        toml_content: String,
+        sign_after_save: bool,
+        one_way_acknowledged: bool,
     ) -> fdo::Result<String> {
         self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
@@ -10202,6 +15160,17 @@ impl SecureProfileService {
             .map_err(|e| {
                 fdo::Error::InvalidArgs(format!("Candidate profile failed validation: {}", e))
             })?;
+        let one_way_selections = one_way_sysctl_selections_for_profile(&parsed);
+        if !one_way_selections.is_empty() && !one_way_acknowledged {
+            let values = one_way_selections
+                .iter()
+                .map(|selection| format!("{}={}", selection.key, selection.value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(fdo::Error::InvalidArgs(format!(
+                "Profile contains one-way sysctl values ({values}); explicit one-way acknowledgment is required"
+            )));
+        }
 
         // A profile in /etc shadows a vendor profile of the same name. Refuse that so a
         // `sign`-authorized caller cannot silently replace a curated baseline.
@@ -10284,7 +15253,7 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
 
             if !self.cfg.dry_run_mode {
-                LiveSystemOps.restorecon(&target_path).await;
+                LiveSystemOps::default().restorecon(&target_path).await;
             }
 
             if sign_after_save {
@@ -10345,7 +15314,7 @@ impl SecureProfileService {
                     }
                 };
                 if !self.cfg.dry_run_mode {
-                    LiveSystemOps.restorecon(&sig_path).await;
+                    LiveSystemOps::default().restorecon(&sig_path).await;
                 }
                 signed_note = format!(" (signed -> {})", sig_path.display());
             } else {
@@ -10385,6 +15354,28 @@ impl SecureProfileService {
         profile_name: String,
         timeout_secs: u64,
     ) -> fdo::Result<String> {
+        self.apply_profile_impl(hdr, profile_name, timeout_secs, false)
+            .await
+    }
+
+    pub async fn apply_profile_with_one_way_acknowledgment(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        timeout_secs: u64,
+        one_way_acknowledged: bool,
+    ) -> fdo::Result<String> {
+        self.apply_profile_impl(hdr, profile_name, timeout_secs, one_way_acknowledged)
+            .await
+    }
+
+    async fn apply_profile_impl(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        timeout_secs: u64,
+        one_way_acknowledged: bool,
+    ) -> fdo::Result<String> {
         self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
@@ -10406,6 +15397,17 @@ impl SecureProfileService {
                 .loader
                 .load_resolved(&profile_name)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            let one_way_selections = one_way_sysctl_targets_for_profile(&profile);
+            if !one_way_selections.is_empty() && !one_way_acknowledged {
+                let values = one_way_selections
+                    .iter()
+                    .map(|selection| format!("{}={}", selection.key, selection.value))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(fdo::Error::InvalidArgs(format!(
+                    "Profile contains one-way sysctl values ({values}); explicit one-way acknowledgment is required"
+                )));
+            }
             let mgr = self.tx_manager.read().await;
             mgr.begin_apply_with_actor(&profile, &canonical_toml, sha256, timeout_opt, &actor)
                 .await
@@ -10491,6 +15493,73 @@ impl SecureProfileService {
         Ok(tx_id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn key_parent_validation_allows_existing_matching_directory() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("signing.key");
+        check_key_parent_confined(&path, temp.path(), "Private key", false).unwrap();
+    }
+
+    #[test]
+    fn key_parent_validation_rejects_parent_components() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("child").join("..").join("signing.key");
+        let error =
+            check_key_parent_confined(&path, temp.path(), "Private key", false).unwrap_err();
+        assert!(error.to_string().contains("must not contain '.' or '..'"));
+    }
+
+    #[test]
+    fn key_parent_validation_fails_closed_on_canonicalize_errors() {
+        let expected = Path::new("/managed");
+        let path = expected.join("signing.key");
+        let canonicalize = |_: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated denial",
+            ))
+        };
+
+        for allow_missing_dir in [false, true] {
+            let error = check_key_parent_confined_with(
+                &path,
+                expected,
+                "Private key",
+                allow_missing_dir,
+                &canonicalize,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("resolve without errors"));
+            assert!(error.to_string().contains("simulated denial"));
+        }
+    }
+
+    #[test]
+    fn key_parent_validation_allows_missing_dirs_only_for_initial_keygen() {
+        let expected = Path::new("/managed");
+        let path = expected.join("signing.key");
+        let not_found = |_: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "simulated missing directory",
+            ))
+        };
+        assert!(
+            check_key_parent_confined_with(&path, expected, "Private key", true, &not_found,)
+                .is_ok()
+        );
+        assert!(
+            check_key_parent_confined_with(&path, expected, "Private key", false, &not_found,)
+                .is_err()
+        );
+    }
+}
 ```
 
 ---
@@ -10503,7 +15572,8 @@ use rustix::fs as rx;
 use rustix::process::{geteuid, Gid, Uid};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -10531,15 +15601,53 @@ pub fn default_dry_run_root() -> PathBuf {
 fn default_dry_run_root_from(runtime_dir: Option<&OsStr>, uid: Uid) -> PathBuf {
     if let Some(runtime_dir) = runtime_dir {
         let runtime_dir = PathBuf::from(runtime_dir);
-        if valid_absolute_path(&runtime_dir) {
+        if is_private_runtime_dir(&runtime_dir, uid) {
             return runtime_dir.join("secure-profiled");
         }
     }
     PathBuf::from("/tmp").join(format!("secure-profiled-{}", uid.as_raw()))
 }
 
+fn is_private_runtime_dir(runtime_dir: &Path, uid: Uid) -> bool {
+    if !valid_absolute_path(runtime_dir) || validate_no_symlink_ancestors(runtime_dir).is_err() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(runtime_dir) else {
+        return false;
+    };
+    meta.file_type().is_dir()
+        && meta.uid() == uid.as_raw()
+        && meta.permissions().mode() & 0o7777 == 0o700
+}
+
 fn resolve_flags() -> rx::ResolveFlags {
     rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS
+}
+
+fn openat2<Fd: AsFd, P: rustix::path::Arg>(
+    dirfd: Fd,
+    path: P,
+    oflags: rx::OFlags,
+    mode: rx::Mode,
+    resolve: rx::ResolveFlags,
+) -> Result<OwnedFd> {
+    rx::openat2(dirfd, path, oflags, mode, resolve).map_err(openat2_error)
+}
+
+fn openat2_error(error: rustix::io::Errno) -> anyhow::Error {
+    if error == rustix::io::Errno::NOSYS {
+        anyhow::anyhow!(
+            "openat2() returned ENOSYS; descriptor-relative dry-run operations require Linux 5.6 or newer and refuse weaker path resolution"
+        )
+    } else {
+        error.into()
+    }
+}
+
+fn is_not_found_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rustix::io::Errno>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn valid_absolute_path(path: &Path) -> bool {
@@ -10670,7 +15778,7 @@ fn open_absolute_dir(path: &Path) -> Result<File> {
     let mut current = File::from(rx::openat(rx::CWD, "/", DIR_FLAGS, rx::Mode::empty())?);
     let relative = path.strip_prefix("/")?;
     for component in path_components(relative)? {
-        let fd = rx::openat2(
+        let fd = openat2(
             &current,
             component,
             DIR_FLAGS,
@@ -10702,7 +15810,7 @@ impl DryRunRoot {
                     .with_context(|| format!("Failed creating dry-run root '{}'", path.display()))
             }
         };
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent_file,
             &name,
             DIR_FLAGS,
@@ -10728,7 +15836,7 @@ impl DryRunRoot {
         let (parent, name) = root_parent(path)?;
         validate_parent(&parent, uid, runtime_dir)?;
         let parent_file = open_absolute_dir(&parent)?;
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent_file,
             &name,
             DIR_FLAGS,
@@ -10842,7 +15950,7 @@ impl DryRunRoot {
             .try_clone()
             .context("Failed cloning dry-run root descriptor")?;
         for component in components {
-            let opened = rx::openat2(
+            let opened = openat2(
                 &current,
                 component,
                 DIR_FLAGS,
@@ -10851,7 +15959,7 @@ impl DryRunRoot {
             );
             let fd = match opened {
                 Ok(fd) => fd,
-                Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if create && is_not_found_error(&error) => {
                     rx::mkdirat(&current, component, rx::Mode::from_raw_mode(0o755)).with_context(
                         || {
                             format!(
@@ -10860,7 +15968,7 @@ impl DryRunRoot {
                             )
                         },
                     )?;
-                    rx::openat2(
+                    openat2(
                         &current,
                         component,
                         DIR_FLAGS,
@@ -10868,7 +15976,7 @@ impl DryRunRoot {
                         resolve_flags(),
                     )?
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             };
             let next = File::from(fd);
             validate_nested_dir(&next, &self.path.join(component), self.uid)?;
@@ -10887,7 +15995,7 @@ impl DryRunRoot {
         self.validate_path(path)?;
         let (parent_components, name) = self.target_parts(path)?;
         let parent = self.open_dir(&parent_components, create_parent)?;
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent,
             &name,
             flags,
@@ -10965,17 +16073,29 @@ impl DryRunRoot {
     }
 
     pub fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<()> {
-        let mut file = self.open_file(
+        let mode = match self.open_file(
             path,
-            rx::OFlags::WRONLY | rx::OFlags::CREATE | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
-            mode,
-            true,
-        )?;
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        Ok(())
+            rx::OFlags::WRONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
+            0,
+            false,
+        ) {
+            Ok(file) => file.metadata()?.permissions().mode() & 0o777,
+            Err(error) => {
+                let not_found = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                        || cause
+                            .downcast_ref::<rustix::io::Errno>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                });
+                if !not_found {
+                    return Err(error);
+                }
+                mode
+            }
+        };
+        self.atomic_write(path, content, Some(mode), None)
     }
 
     pub fn read_file(&self, path: &Path) -> Result<(Vec<u8>, u32)> {
@@ -11007,7 +16127,7 @@ impl DryRunRoot {
         temp_name.push(&name);
         temp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
         let initial_mode = mode.unwrap_or(0o644);
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent,
             &temp_name,
             rx::OFlags::WRONLY
@@ -11085,7 +16205,7 @@ impl DryRunRoot {
         self.validate_path(path)?;
         let (parent_components, name) = self.target_parts(path)?;
         let parent = self.open_dir(&parent_components, false)?;
-        let fd = rx::openat2(
+        let fd = openat2(
             &parent,
             &name,
             DIR_FLAGS,
@@ -11107,22 +16227,37 @@ fn remove_dir_contents(directory: &File) -> Result<()> {
         if name == OsStr::new(".") || name == OsStr::new("..") {
             continue;
         }
-        if entry.file_type().is_dir() {
-            let fd = rx::openat2(
-                directory,
-                name,
-                DIR_FLAGS,
-                rx::Mode::empty(),
-                resolve_flags(),
-            )?;
-            let child = File::from(fd);
-            remove_dir_contents(&child)?;
-            drop(child);
-            rx::unlinkat(directory, name, rx::AtFlags::REMOVEDIR)?;
-        } else {
-            rx::unlinkat(directory, name, rx::AtFlags::empty())?;
+        remove_dir_entry(directory, name, entry.file_type())?;
+    }
+    Ok(())
+}
+
+fn remove_dir_entry(directory: &File, name: &OsStr, file_type: rx::FileType) -> Result<()> {
+    if file_type.is_dir() {
+        remove_directory_entry(directory, name)
+    } else {
+        match rx::unlinkat(directory, name, rx::AtFlags::empty()) {
+            Ok(()) => Ok(()),
+            Err(error) if error == rustix::io::Errno::ISDIR => {
+                remove_directory_entry(directory, name)
+            }
+            Err(error) => Err(error.into()),
         }
     }
+}
+
+fn remove_directory_entry(directory: &File, name: &OsStr) -> Result<()> {
+    let fd = openat2(
+        directory,
+        name,
+        DIR_FLAGS,
+        rx::Mode::empty(),
+        resolve_flags(),
+    )?;
+    let child = File::from(fd);
+    remove_dir_contents(&child)?;
+    drop(child);
+    rx::unlinkat(directory, name, rx::AtFlags::REMOVEDIR)?;
     Ok(())
 }
 
@@ -11281,10 +16416,7 @@ pub fn open_lock_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Resul
 }
 
 pub fn create_lock_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Result<File> {
-    match root {
-        Some(root) => DryRunRoot::open(root)?.open_lock(path, mode),
-        None => File::create(path).map_err(Into::into),
-    }
+    open_lock_with_root(root, path, mode)
 }
 
 pub fn open_append_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Result<File> {
@@ -11299,12 +16431,27 @@ pub fn open_append_with_root(root: Option<&Path>, path: &Path, mode: u32) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs2::FileExt;
     use tempfile::TempDir;
 
     fn private_temp() -> TempDir {
         let temp = TempDir::new().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         temp
+    }
+
+    #[test]
+    fn openat2_nosys_explains_minimum_kernel_and_preserves_other_errors() {
+        let error = openat2_error(rustix::io::Errno::NOSYS);
+        assert!(error.to_string().contains("Linux 5.6 or newer"));
+        assert!(error.to_string().contains("refuse weaker path resolution"));
+
+        let error = openat2_error(rustix::io::Errno::NOENT);
+        assert!(is_not_found_error(&error));
+        assert_eq!(
+            error.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::NOENT)
+        );
     }
 
     #[test]
@@ -11392,6 +16539,103 @@ mod tests {
     }
 
     #[test]
+    fn remove_dir_entry_unknown_type_recurses_after_eisdir() {
+        let temp = private_temp();
+        let directory = File::open(temp.path()).unwrap();
+        let child = temp.path().join("child/grandchild");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("payload"), b"data").unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, b"data").unwrap();
+
+        remove_dir_entry(&directory, OsStr::new("file"), rx::FileType::Unknown).unwrap();
+        assert!(!file.exists());
+        remove_dir_entry(&directory, OsStr::new("child"), rx::FileType::Unknown).unwrap();
+        assert!(!temp.path().join("child").exists());
+    }
+
+    #[test]
+    fn remove_dir_entry_unknown_type_unlinks_symlink_without_following() {
+        let temp = private_temp();
+        let outside = private_temp();
+        let payload = outside.path().join("payload");
+        fs::write(&payload, b"unchanged").unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let directory = File::open(temp.path()).unwrap();
+
+        remove_dir_entry(&directory, OsStr::new("link"), rx::FileType::Unknown).unwrap();
+
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read(&payload).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn create_lock_preserves_existing_file_and_applies_mode_to_new_file() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let existing = temp.path().join("existing.lock");
+            fs::write(&existing, b"pending").unwrap();
+            fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+
+            drop(create_lock_with_root(root, &existing, 0o644).unwrap());
+
+            assert_eq!(fs::read(&existing).unwrap(), b"pending");
+            assert_eq!(
+                fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+
+            let created = temp.path().join("created.lock");
+            drop(create_lock_with_root(root, &created, 0o600).unwrap());
+            assert_eq!(
+                fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn create_and_open_lock_exclude_concurrently() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let path = temp.path().join("state.lock");
+            let first = create_lock_with_root(root, &path, 0o600).unwrap();
+            let second = open_lock_with_root(root, &path, 0o600).unwrap();
+
+            first.lock_exclusive().unwrap();
+            assert!(second.try_lock_exclusive().is_err());
+            drop(first);
+            second.lock_exclusive().unwrap();
+        }
+    }
+
+    #[test]
+    fn write_file_atomically_replaces_existing_file() {
+        let temp = private_temp();
+        let root = DryRunRoot::create(temp.path()).unwrap();
+        let target = temp.path().join("nested/value.txt");
+        let linked = temp.path().join("linked.txt");
+        root.write_file(&target, b"old", 0o600).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::hard_link(&target, &linked).unwrap();
+
+        root.write_file(&target, b"new", 0o644).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(&linked).unwrap(), b"old");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
     fn rename_between_roots_uses_descriptors() {
         let source_temp = private_temp();
         let target_temp = private_temp();
@@ -11427,6 +16671,11 @@ mod tests {
         let root = DryRunRoot::create(&root_path).unwrap();
         root.create_dir_all(&root_path.join("dir")).unwrap();
         fs::create_dir(outside.path().join("dir")).unwrap();
+        fs::set_permissions(
+            outside.path().join("dir"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         fs::rename(&root_path, &moved_path).unwrap();
         std::os::unix::fs::symlink(outside.path(), &root_path).unwrap();
 
@@ -11471,11 +16720,12 @@ mod tests {
     }
 
     #[test]
-    fn default_root_uses_runtime_dir_or_uid_fallback() {
+    fn default_root_uses_private_runtime_dir_or_uid_fallback() {
         let uid = geteuid();
+        let runtime = private_temp();
         assert_eq!(
-            default_dry_run_root_from(Some(OsStr::new("/run/user/1000")), uid),
-            PathBuf::from("/run/user/1000/secure-profiled")
+            default_dry_run_root_from(Some(runtime.path().as_os_str()), uid),
+            runtime.path().join("secure-profiled")
         );
         assert_eq!(
             default_dry_run_root_from(None, uid),
@@ -11484,6 +16734,66 @@ mod tests {
         assert_eq!(
             default_dry_run_root_from(Some(OsStr::new("relative")), uid),
             PathBuf::from(format!("/tmp/secure-profiled-{}", uid.as_raw()))
+        );
+    }
+
+    #[test]
+    fn default_root_falls_back_for_permissive_missing_or_non_directory_runtime() {
+        let uid = geteuid();
+        let fallback = PathBuf::from(format!("/tmp/secure-profiled-{}", uid.as_raw()));
+        let permissive = private_temp();
+        fs::set_permissions(permissive.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            default_dry_run_root_from(Some(permissive.path().as_os_str()), uid),
+            fallback
+        );
+
+        let parent = private_temp();
+        let missing = parent.path().join("missing");
+        assert_eq!(
+            default_dry_run_root_from(Some(missing.as_os_str()), uid),
+            fallback
+        );
+        let regular_file = parent.path().join("regular-file");
+        fs::write(&regular_file, b"not a directory").unwrap();
+        assert_eq!(
+            default_dry_run_root_from(Some(regular_file.as_os_str()), uid),
+            fallback
+        );
+    }
+
+    #[test]
+    fn default_root_falls_back_for_symlinked_runtime_dir_or_ancestor() {
+        let uid = geteuid();
+        let fallback = PathBuf::from(format!("/tmp/secure-profiled-{}", uid.as_raw()));
+        let parent = private_temp();
+        let target = private_temp();
+        let runtime_link = parent.path().join("runtime-link");
+        std::os::unix::fs::symlink(target.path(), &runtime_link).unwrap();
+        assert_eq!(
+            default_dry_run_root_from(Some(runtime_link.as_os_str()), uid),
+            fallback
+        );
+
+        let ancestor_link = parent.path().join("ancestor-link");
+        std::os::unix::fs::symlink(target.path(), &ancestor_link).unwrap();
+        let nested_runtime = ancestor_link.join("runtime");
+        fs::create_dir(&nested_runtime).unwrap();
+        fs::set_permissions(&nested_runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            default_dry_run_root_from(Some(nested_runtime.as_os_str()), uid),
+            fallback
+        );
+    }
+
+    #[test]
+    fn default_root_falls_back_for_foreign_runtime_uid() {
+        let uid = geteuid();
+        let other_uid = Uid::from_raw(uid.as_raw() + 1);
+        let runtime = private_temp();
+        assert_eq!(
+            default_dry_run_root_from(Some(runtime.path().as_os_str()), other_uid),
+            PathBuf::from(format!("/tmp/secure-profiled-{}", other_uid.as_raw()))
         );
     }
 }
@@ -11833,10 +17143,12 @@ pub mod polkit;
 pub mod ports;
 pub mod posture;
 pub mod profile;
+pub mod profile_review;
 pub mod repair;
 pub mod signing;
 pub mod sys_ops;
 pub mod sysctl_catalog;
+mod system_command;
 pub mod transaction;
 pub mod validation;
 
@@ -12069,7 +17381,7 @@ pub fn build_loader(cfg: &AppConfig) -> ProfileLoader {
 }
 
 pub fn build_tx_manager(cfg: &AppConfig) -> TransactionManager {
-    build_tx_manager_with_ops(cfg, Arc::new(LiveSystemOps))
+    build_tx_manager_with_ops(cfg, Arc::new(LiveSystemOps::default()))
 }
 
 pub fn build_tx_manager_with_ops(cfg: &AppConfig, ops: Arc<dyn SystemOps>) -> TransactionManager {
@@ -13154,47 +18466,49 @@ pub fn import_oscap_arf_str(
         }
     }
 
+    let parent_prof = opts
+        .inherits
+        .as_deref()
+        .map(|parent_name| {
+            build_loader(cfg)
+                .load_resolved(parent_name)
+                .map(|(parent, _, _)| parent)
+                .with_context(|| {
+                    format!(
+                        "Failed to load parent profile '{}' for OpenSCAP import",
+                        parent_name
+                    )
+                })
+        })
+        .transpose()?;
+
     if opts.deduplicate_inherited {
-        if let Some(ref parent_name) = opts.inherits {
-            match build_loader(cfg).load_resolved(parent_name) {
-                Ok((parent, _, _)) => {
-                    profile
-                        .kernel
-                        .sysctl
-                        .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
-                    if profile.network.firewall.default_zone == parent.network.firewall.default_zone
-                    {
-                        profile
-                            .network
-                            .firewall
-                            .open_services
-                            .retain(|s| !parent.network.firewall.open_services.contains(s));
-                        if profile.network.firewall.open_services.is_empty() {
-                            profile.network.firewall.default_zone = None;
-                        }
-                    }
-                    if profile.network.resolved.dnssec == parent.network.resolved.dnssec {
-                        profile.network.resolved.dnssec = None;
-                    }
-                    if profile.network.resolved.dns_over_tls == parent.network.resolved.dns_over_tls
-                    {
-                        profile.network.resolved.dns_over_tls = None;
-                    }
-                    if profile.network.resolved.llmnr == parent.network.resolved.llmnr {
-                        profile.network.resolved.llmnr = None;
-                    }
-                    if profile.network.resolved.multicast_dns
-                        == parent.network.resolved.multicast_dns
-                    {
-                        profile.network.resolved.multicast_dns = None;
-                    }
+        if let Some(ref parent) = parent_prof {
+            profile
+                .kernel
+                .sysctl
+                .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
+            if profile.network.firewall.default_zone == parent.network.firewall.default_zone {
+                profile
+                    .network
+                    .firewall
+                    .open_services
+                    .retain(|s| !parent.network.firewall.open_services.contains(s));
+                if profile.network.firewall.open_services.is_empty() {
+                    profile.network.firewall.default_zone = None;
                 }
-                Err(e) => {
-                    warnings.push(format!(
-                        "Could not load parent profile '{}' for deduplication: {}",
-                        parent_name, e
-                    ));
-                }
+            }
+            if profile.network.resolved.dnssec == parent.network.resolved.dnssec {
+                profile.network.resolved.dnssec = None;
+            }
+            if profile.network.resolved.dns_over_tls == parent.network.resolved.dns_over_tls {
+                profile.network.resolved.dns_over_tls = None;
+            }
+            if profile.network.resolved.llmnr == parent.network.resolved.llmnr {
+                profile.network.resolved.llmnr = None;
+            }
+            if profile.network.resolved.multicast_dns == parent.network.resolved.multicast_dns {
+                profile.network.resolved.multicast_dns = None;
             }
         }
     }
@@ -13215,6 +18529,14 @@ pub fn import_oscap_arf_str(
 
     validate_profile(&profile)?;
     let rendered_profile_toml = toml::to_string_pretty(&profile)?;
+    build_loader(cfg)
+        .validate_candidate_profile(&opts.profile_name, &rendered_profile_toml)
+        .with_context(|| {
+            format!(
+                "OpenSCAP candidate profile '{}' failed validation",
+                opts.profile_name
+            )
+        })?;
 
     Ok(OscapImportReport {
         source_file: source_label.to_string(),
@@ -13257,6 +18579,14 @@ trait PolkitAuthority {
     ) -> zbus::Result<(bool, bool, HashMap<String, String>)>;
 }
 
+fn log_authorization_error<E: std::fmt::Display>(action_id: &str, bus_name: &str, error: E) -> E {
+    warn!(
+        "Polkit denied action '{}' for caller '{}': {}",
+        action_id, bus_name, error
+    );
+    error
+}
+
 /// Fail-closed Polkit authorization check for D-Bus callers.
 pub async fn check_bus_caller_authorized(
     conn: &Connection,
@@ -13265,10 +18595,18 @@ pub async fn check_bus_caller_authorized(
     allow_user_interaction: bool,
 ) -> Result<()> {
     let Some(bus_name) = sender else {
-        bail!("D-Bus message missing sender bus name; denying authorization (fail-closed)");
+        return Err(log_authorization_error(
+            action_id,
+            "<missing>",
+            anyhow::anyhow!(
+                "D-Bus message missing sender bus name; denying authorization (fail-closed)"
+            ),
+        ));
     };
 
-    let proxy = PolkitAuthorityProxy::new(conn).await?;
+    let proxy = PolkitAuthorityProxy::new(conn)
+        .await
+        .map_err(|error| log_authorization_error(action_id, bus_name, error))?;
     let mut subject_details = HashMap::new();
     subject_details.insert("name", Variant::from(bus_name));
 
@@ -13281,7 +18619,8 @@ pub async fn check_bus_caller_authorized(
             flags,
             "",
         )
-        .await?;
+        .await
+        .map_err(|error| log_authorization_error(action_id, bus_name, error))?;
 
     if is_authorized {
         Ok(())
@@ -13318,13 +18657,71 @@ pub async fn resolve_bus_caller_actor(
     };
     if let Ok(proxy) = DBusCallerInfoProxy::new(conn).await {
         if let Ok(uid) = proxy.get_connection_unix_user(bus_name).await {
-            return crate::audit_log::AuditActor::from_uid(uid, source);
+            return crate::audit_log::AuditActor::from_uid_async(uid, source).await;
         }
     }
     crate::audit_log::AuditActor {
         uid: u32::MAX,
         user: "unknown".to_string(),
         source: source.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for SharedWriter {
+        type Writer = SharedWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn authorization_api_errors_are_logged_with_context() {
+        let writer = SharedWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "error,secure_profiled::polkit=warn",
+            ))
+            .with_writer(writer.clone())
+            .finish();
+        let error = tracing::subscriber::with_default(subscriber, || {
+            log_authorization_error(
+                "io.github.namar66.SecureProfile1.apply",
+                ":1.42",
+                anyhow::anyhow!("authentication agent unavailable"),
+            )
+        });
+
+        assert_eq!(error.to_string(), "authentication agent unavailable");
+        let logs = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains(
+                "Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42': authentication agent unavailable"
+            ),
+            "unexpected logs: {logs}"
+        );
     }
 }
 ```
@@ -13928,7 +19325,7 @@ fn is_expected_by_profile(profile: &Profile, subsystem: &str, key: &str, actual:
             .kernel
             .sysctl
             .get(key)
-            .map(|rule: &SysctlRule| rule.is_compliant(actual))
+            .map(|rule: &SysctlRule| rule.is_compliant_for_key(key, actual))
             .unwrap_or(false),
         "resolved" => {
             let expected = match key {
@@ -14469,6 +19866,20 @@ impl SysctlRule {
             other => actual == other.target_string(),
         }
     }
+
+    pub fn is_compliant_for_key(&self, key: &str, actual: &str) -> bool {
+        if !self.is_compliant(actual) {
+            return false;
+        }
+        if matches!(self, SysctlRule::Min { .. } | SysctlRule::Max { .. }) {
+            if let Some(choices) = crate::validation::finite_numeric_choices(key) {
+                return actual
+                    .parse::<i64>()
+                    .is_ok_and(|value| choices.contains(&value));
+            }
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -14962,6 +20373,202 @@ pub fn resolve_installed_units(
 
 ---
 
+## `secure-profiled/src/profile_review.rs`
+
+```rust
+use crate::profile::{Profile, ProfileLoader, SysctlRule};
+use crate::sysctl_catalog::{sysctl_catalog, SysctlChoice};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneWaySysctlSelection {
+    pub key: String,
+    pub value: String,
+    pub label: String,
+}
+
+fn rule_allows_choice(rule: &SysctlRule, choice: &SysctlChoice) -> bool {
+    match rule {
+        SysctlRule::ExactInt(value) => choice.value == value.to_string(),
+        SysctlRule::ExactBool(value) => choice.value == if *value { "1" } else { "0" },
+        SysctlRule::ExactStr(value) => choice.value == *value,
+        SysctlRule::Min { min } => choice.value.parse::<i64>().is_ok_and(|value| value >= *min),
+        SysctlRule::Max { max } => choice.value.parse::<i64>().is_ok_and(|value| value <= *max),
+        SysctlRule::OneOf { one_of } => {
+            one_of.iter().any(|value| choice.value == value.to_string())
+        }
+    }
+}
+
+pub fn one_way_sysctl_selections_for_profile(profile: &Profile) -> Vec<OneWaySysctlSelection> {
+    let catalog = sysctl_catalog();
+    let mut selections = Vec::new();
+    for (key, rule) in &profile.kernel.sysctl {
+        let Some(entry) = catalog.iter().find(|entry| entry.key == *key) else {
+            continue;
+        };
+        for choice in entry
+            .choices
+            .iter()
+            .filter(|choice| choice.irreversible && rule_allows_choice(rule, choice))
+        {
+            selections.push(OneWaySysctlSelection {
+                key: key.clone(),
+                value: choice.value.clone(),
+                label: choice.label.clone(),
+            });
+        }
+    }
+    selections
+}
+
+pub fn one_way_sysctl_targets_for_profile(profile: &Profile) -> Vec<OneWaySysctlSelection> {
+    let catalog = sysctl_catalog();
+    let mut selections = Vec::new();
+    for (key, rule) in &profile.kernel.sysctl {
+        let Some(entry) = catalog.iter().find(|entry| entry.key == *key) else {
+            continue;
+        };
+        let target = rule.target_string();
+        if let Some(choice) = entry
+            .choices
+            .iter()
+            .find(|choice| choice.irreversible && choice.value == target)
+        {
+            selections.push(OneWaySysctlSelection {
+                key: key.clone(),
+                value: choice.value.clone(),
+                label: choice.label.clone(),
+            });
+        }
+    }
+    selections
+}
+
+pub fn one_way_sysctl_selections(raw_toml: &str) -> Result<Vec<OneWaySysctlSelection>> {
+    let profile: Profile = toml::from_str(raw_toml)
+        .map_err(|error| anyhow::anyhow!("Invalid profile TOML: {error}"))?;
+    Ok(one_way_sysctl_selections_for_profile(&profile))
+}
+
+pub fn review_custom_profile(
+    loader: &ProfileLoader,
+    profile_name: &str,
+    raw_toml: &str,
+) -> Result<Vec<OneWaySysctlSelection>> {
+    if raw_toml.len() > 256 * 1024 {
+        bail!("Profile TOML exceeds maximum allowed size (256 KiB)");
+    }
+    ProfileLoader::validate_profile_name(profile_name)?;
+    let profile: Profile = toml::from_str(raw_toml)
+        .map_err(|error| anyhow::anyhow!("Invalid profile TOML: {error}"))?;
+    if profile.meta.name != profile_name {
+        bail!(
+            "Profile meta.name '{}' must match target profile name '{}'",
+            profile.meta.name,
+            profile_name
+        );
+    }
+    loader
+        .validate_candidate_profile(profile_name, raw_toml)
+        .context("Candidate profile failed validation")?;
+    Ok(one_way_sysctl_selections_for_profile(&profile))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        one_way_sysctl_selections, one_way_sysctl_selections_for_profile,
+        one_way_sysctl_targets_for_profile,
+    };
+    use crate::profile::Profile;
+
+    #[test]
+    fn actual_toml_values_use_choice_irreversible_metadata() {
+        let locked = one_way_sysctl_selections(
+            r#"
+[meta]
+name = "manual"
+
+[kernel.sysctl]
+"kernel.yama.ptrace_scope" = 3
+"kernel.unprivileged_bpf_disabled" = 1
+"kernel.kexec_load_disabled" = 1
+"#,
+        )
+        .unwrap();
+        assert_eq!(locked.len(), 3);
+        assert!(
+            locked
+                .iter()
+                .any(|selection| selection.key == "kernel.yama.ptrace_scope"
+                    && selection.value == "3")
+        );
+        assert!(locked.iter().any(
+            |selection| selection.key == "kernel.unprivileged_bpf_disabled"
+                && selection.value == "1"
+        ));
+        assert!(locked.iter().any(
+            |selection| selection.key == "kernel.kexec_load_disabled" && selection.value == "1"
+        ));
+
+        let reversible = one_way_sysctl_selections(
+            r#"
+[meta]
+name = "manual"
+
+[kernel.sysctl]
+"kernel.yama.ptrace_scope" = 2
+"kernel.unprivileged_bpf_disabled" = 2
+"kernel.kexec_load_disabled" = 0
+"unknown.key" = 1
+"#,
+        )
+        .unwrap();
+        assert!(reversible.is_empty());
+    }
+
+    #[test]
+    fn ranges_are_reported_when_they_allow_a_one_way_choice() {
+        let profile: Profile = toml::from_str(
+            r#"
+[meta]
+name = "manual"
+
+[kernel.sysctl]
+"kernel.yama.ptrace_scope" = { min = 3 }
+"kernel.unprivileged_bpf_disabled" = { one_of = [2, 1] }
+"#,
+        )
+        .unwrap();
+        let selections = one_way_sysctl_selections_for_profile(&profile);
+        assert_eq!(selections.len(), 2);
+        assert!(
+            selections
+                .iter()
+                .any(|selection| selection.key == "kernel.yama.ptrace_scope"
+                    && selection.value == "3")
+        );
+        assert!(selections.iter().any(|selection| selection.key
+            == "kernel.unprivileged_bpf_disabled"
+            && selection.value == "1"));
+
+        let targets = one_way_sysctl_targets_for_profile(&profile);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].key, "kernel.yama.ptrace_scope");
+        assert_eq!(targets[0].value, "3");
+    }
+
+    #[test]
+    fn invalid_toml_is_an_error() {
+        assert!(one_way_sysctl_selections("not valid TOML").is_err());
+    }
+}
+```
+
+---
+
 ## `secure-profiled/src/repair.rs`
 
 ```rust
@@ -14973,7 +20580,7 @@ use crate::backends::{
 };
 use crate::profile::{Profile, ProfileLoader};
 use crate::signing::SignaturePolicy;
-use crate::transaction::{ActiveState, TransactionManager};
+use crate::transaction::{ActiveState, TransactionManager, TransactionPhase};
 use crate::{build_loader, AppConfig};
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
@@ -15409,7 +21016,7 @@ pub async fn run_repair(
     };
 
     let loader = build_loader(cfg);
-    let actor = AuditActor::current_process("offline-cli");
+    let actor = AuditActor::current_process_async("offline-cli").await;
     let mut actions_taken = Vec::new();
 
     // Load current state (if readable) and inspect live rollback watchdog units before any mutation
@@ -15418,11 +21025,27 @@ pub async fn run_repair(
     if opts.has_mutations() {
         if let Ok(ref st) = initial_state_res {
             if let Some(ref pending) = st.pending_transaction {
-                bail!(
-                    "Refusing mutating repair while transaction '{}' (target '{}') is active; run 'secureprofilectl confirm' or 'secureprofilectl rollback' first",
-                    pending.transaction_id,
-                    pending.target_profile
-                );
+                let recovery_exit_only = opts.exit_recovery
+                    && !opts.fix_safe
+                    && !opts.rebuild_state
+                    && !opts.rebuild_firewalld_manifest
+                    && !opts.force
+                    && st.recovery_required
+                    && pending.phase == TransactionPhase::RecoveryRequired;
+                if !recovery_exit_only {
+                    if pending.phase == TransactionPhase::RecoveryRequired {
+                        bail!(
+                            "Refusing mutating repair while transaction '{}' (target '{}') is RecoveryRequired; run 'secureprofilectl rollback' first, or use only '--exit-recovery'",
+                            pending.transaction_id,
+                            pending.target_profile
+                        );
+                    }
+                    bail!(
+                        "Refusing mutating repair while transaction '{}' (target '{}') is active; run 'secureprofilectl confirm' or 'secureprofilectl rollback' first",
+                        pending.transaction_id,
+                        pending.target_profile
+                    );
+                }
             }
         } else if !all_watchdogs.is_empty() {
             bail!(
@@ -15827,7 +21450,7 @@ pub async fn run_repair(
         ));
     }
 
-    // 4. `--exit-recovery`: clear recovery_required ONLY when profile, signatures, and live audit pass
+    // 4. `--exit-recovery`: clear recovery state ONLY when profile, signatures, and live audit pass
     if opts.exit_recovery {
         let mut state = tx_mgr
             .load_state()
@@ -15835,7 +21458,23 @@ pub async fn run_repair(
         if !state.recovery_required {
             actions_taken.push("recovery_required was already false".to_string());
         } else {
+            let pending_tx_id = state
+                .pending_transaction
+                .as_ref()
+                .map(|pending| pending.transaction_id.clone());
+            if state
+                .pending_transaction
+                .as_ref()
+                .is_some_and(|pending| pending.phase != TransactionPhase::RecoveryRequired)
+            {
+                bail!("Refusing to exit recovery with a transaction that is not RecoveryRequired");
+            }
             let Some(active_name) = state.active_profile.clone() else {
+                if let Some(tx_id) = pending_tx_id.as_deref() {
+                    bail!(
+                        "Cannot exit recovery for transaction '{tx_id}' because no previously active profile exists; run 'secureprofilectl rollback --transaction {tx_id}' and resolve any rollback errors manually"
+                    );
+                }
                 bail!("Cannot exit recovery: no active profile configured");
             };
             let (profile, _, _) = loader.load_resolved(&active_name).with_context(|| {
@@ -15864,6 +21503,15 @@ pub async fn run_repair(
                 )
             };
 
+            if let Some(tx_id) = pending_tx_id.as_deref() {
+                tx_mgr
+                    .cleanup_recovery_watchdog(tx_id)
+                    .await
+                    .with_context(|| {
+                        format!("Cannot exit recovery: watchdog cleanup failed for '{tx_id}'")
+                    })?;
+            }
+            state.pending_transaction = None;
             state.recovery_required = false;
             state.recovery_reason = None;
             atomic_write_synced_and_root(
@@ -15871,20 +21519,24 @@ pub async fn run_repair(
                 &serde_json::to_string_pretty(&state)?,
                 paths.dry_run_root_opt(),
             )?;
+            let pending_note = pending_tx_id
+                .as_deref()
+                .map(|tx_id| format!(" and pending transaction '{tx_id}'"))
+                .unwrap_or_default();
             tx_mgr.audit_logger().append(
                 &actor,
                 "repair_exit_recovery",
                 &active_name,
-                None,
+                pending_tx_id.as_deref(),
                 "success",
                 Some(format!(
-                    "Cleared recovery_required after passing profile signature and live audit checks{}",
-                    unsupported_note
+                    "Cleared recovery_required{} after passing profile signature and live audit checks{}",
+                    pending_note, unsupported_note
                 )),
             );
             actions_taken.push(format!(
-                "Cleared recovery_required for verified profile '{}'{}",
-                active_name, unsupported_note
+                "Cleared recovery_required{} for verified profile '{}'{}",
+                pending_note, active_name, unsupported_note
             ));
         }
     }
@@ -16172,10 +21824,11 @@ async fn scan_repair_state(
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand_core::OsRng;
+use rustix::fs as rx;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tracing::warn;
@@ -16270,6 +21923,22 @@ pub fn generate_keypair_with_root(
     pub_out: &Path,
     dry_run_root: Option<&Path>,
 ) -> Result<String> {
+    generate_keypair_with_root_using(
+        priv_out,
+        pub_out,
+        dry_run_root,
+        &crate::dry_run::create_new_with_root,
+    )
+}
+
+type CreateKeyFile<'a> = dyn Fn(Option<&Path>, &Path, u32) -> Result<fs::File> + 'a;
+
+fn generate_keypair_with_root_using(
+    priv_out: &Path,
+    pub_out: &Path,
+    dry_run_root: Option<&Path>,
+    create_new: &CreateKeyFile<'_>,
+) -> Result<String> {
     for path in [priv_out, pub_out] {
         if fs::symlink_metadata(path).is_ok() {
             bail!(
@@ -16295,38 +21964,112 @@ pub fn generate_keypair_with_root(
         encode_hex(verifying_key.as_bytes())
     );
 
-    let mut priv_file = crate::dry_run::create_new_with_root(dry_run_root, priv_out, 0o600)
-        .with_context(|| format!("Failed creating private key {}", priv_out.display()))?;
-    priv_file
-        .write_all(format!("{}\n", priv_hex).as_bytes())
-        .and_then(|()| priv_file.sync_all())
-        .with_context(|| format!("Failed writing private key to {}", priv_out.display()))?;
+    let mut priv_created = false;
+    let mut pub_created = false;
+    let result = (|| -> Result<String> {
+        let mut priv_file = create_new(dry_run_root, priv_out, 0o600)
+            .with_context(|| format!("Failed creating private key {}", priv_out.display()))?;
+        priv_created = true;
+        priv_file
+            .write_all(format!("{}\n", priv_hex).as_bytes())
+            .and_then(|()| priv_file.sync_all())
+            .with_context(|| format!("Failed writing private key to {}", priv_out.display()))?;
 
-    let pub_result =
-        crate::dry_run::create_new_with_root(dry_run_root, pub_out, 0o644).and_then(|mut f| {
-            f.write_all(pub_content.as_bytes())
-                .and_then(|()| f.sync_all())
-                .map_err(Into::into)
-        });
-    if let Err(e) = pub_result {
-        crate::dry_run::remove_file_with_root(dry_run_root, priv_out).ok();
-        return Err(e)
-            .with_context(|| format!("Failed writing public key to {}", pub_out.display()));
+        let mut pub_file = create_new(dry_run_root, pub_out, 0o644)
+            .with_context(|| format!("Failed writing public key to {}", pub_out.display()))?;
+        pub_created = true;
+        pub_file
+            .write_all(pub_content.as_bytes())
+            .and_then(|()| pub_file.sync_all())
+            .with_context(|| format!("Failed writing public key to {}", pub_out.display()))?;
+        Ok(fp)
+    })();
+
+    if result.is_err() {
+        for (created, path) in [(priv_created, priv_out), (pub_created, pub_out)] {
+            if !created {
+                continue;
+            }
+            if let Err(error) = crate::dry_run::remove_file_with_root(dry_run_root, path) {
+                warn!(
+                    "Failed cleaning up incomplete key {}: {}",
+                    path.display(),
+                    error
+                );
+            }
+        }
     }
+    result
+}
 
-    Ok(fp)
+const MAX_PRIVATE_KEY_BYTES: u64 = 4 * 1024;
+const MAX_TRUSTED_KEY_BYTES: u64 = 4 * 1024;
+const MAX_SIG_BYTES: u64 = 64 * 1024;
+
+fn open_regular_nofollow(path: &Path, kind: &str) -> Result<(fs::File, fs::Metadata)> {
+    let fd = rx::openat(
+        rx::CWD,
+        path,
+        rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW | rx::OFlags::NONBLOCK,
+        rx::Mode::empty(),
+    )
+    .with_context(|| format!("Failed opening {} {}", kind, path.display()))?;
+    let file = fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed inspecting open {} {}", kind, path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "Refusing to load {} {} (not a regular file)",
+            kind,
+            path.display()
+        );
+    }
+    Ok((file, meta))
+}
+
+fn read_bounded_string(file: fs::File, max_bytes: u64, path: &Path, kind: &str) -> Result<String> {
+    let mut buf = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut buf)
+        .with_context(|| format!("Failed reading {} {}", kind, path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        bail!(
+            "{} {} exceeds maximum allowed size ({} bytes)",
+            kind,
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(buf)
+}
+
+fn trusted_owner_uid(file_uid: u32, process_uid: u32) -> bool {
+    file_uid == 0 || file_uid == process_uid
+}
+
+fn trusted_owner(meta: &fs::Metadata) -> bool {
+    trusted_owner_uid(meta.uid(), rustix::process::geteuid().as_raw())
 }
 
 pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
-    let sym_meta = fs::symlink_metadata(priv_path)
-        .with_context(|| format!("Failed inspecting signing key {}", priv_path.display()))?;
-    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+    let (file, meta) = open_regular_nofollow(priv_path, "signing key")?;
+    load_signing_key_from_descriptor(priv_path, file, meta)
+}
+
+fn load_signing_key_from_descriptor(
+    priv_path: &Path,
+    file: fs::File,
+    meta: fs::Metadata,
+) -> Result<SigningKey> {
+    if !trusted_owner(&meta) {
         bail!(
-            "Refusing to load signing key {} (symlink or not a regular file)",
-            priv_path.display()
+            "Refusing to load signing key {} owned by uid {} (must be root or the process user)",
+            priv_path.display(),
+            meta.uid()
         );
     }
-    let mode = sym_meta.permissions().mode();
+    let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
         bail!(
             "Signing key {} has permissions {:04o}; it must not be accessible by group or others (chmod 600)",
@@ -16334,31 +22077,14 @@ pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
             mode & 0o7777
         );
     }
-    const MAX_PRIVATE_KEY_BYTES: u64 = 4 * 1024;
-    if sym_meta.len() > MAX_PRIVATE_KEY_BYTES {
+    if meta.len() > MAX_PRIVATE_KEY_BYTES {
         bail!(
             "Signing key {} exceeds maximum allowed size ({} bytes)",
             priv_path.display(),
             MAX_PRIVATE_KEY_BYTES
         );
     }
-    let raw = {
-        use std::io::Read;
-        let f = fs::File::open(priv_path)
-            .with_context(|| format!("Failed opening signing key {}", priv_path.display()))?;
-        let mut buf = String::new();
-        f.take(MAX_PRIVATE_KEY_BYTES + 1)
-            .read_to_string(&mut buf)
-            .with_context(|| format!("Failed reading signing key {}", priv_path.display()))?;
-        if buf.len() as u64 > MAX_PRIVATE_KEY_BYTES {
-            bail!(
-                "Signing key {} exceeds maximum allowed size ({} bytes)",
-                priv_path.display(),
-                MAX_PRIVATE_KEY_BYTES
-            );
-        }
-        buf
-    };
+    let raw = read_bounded_string(file, MAX_PRIVATE_KEY_BYTES, priv_path, "Signing key")?;
     let hex_str = raw
         .lines()
         .map(str::trim)
@@ -16369,16 +22095,6 @@ pub fn load_signing_key(priv_path: &Path) -> Result<SigningKey> {
         anyhow::anyhow!("Ed25519 private key must be exactly 32 bytes (64 hex chars)")
     })?;
     Ok(SigningKey::from_bytes(&arr))
-}
-
-/// Maximum size accepted for a trusted public key file (an Ed25519 key is ~64 hex chars).
-const MAX_TRUSTED_KEY_BYTES: u64 = 4 * 1024;
-
-/// A trust anchor may only be controlled by root or by the user the process itself runs as.
-/// Mode bits alone are not enough: the owner of a 0644 file can still rewrite it.
-fn trusted_owner(meta: &fs::Metadata) -> bool {
-    let uid = meta.uid();
-    uid == 0 || fs::metadata("/proc/self").map(|m| m.uid()).ok() == Some(uid)
 }
 
 pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
@@ -16417,16 +22133,13 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
             .collect();
         entries.sort();
         for path in entries {
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
+            let (file, meta) = match open_regular_nofollow(&path, "trusted public key") {
+                Ok(opened) => opened,
+                Err(e) => {
+                    warn!("Skipping unreadable public key {}: {}", path.display(), e);
+                    continue;
+                }
             };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                warn!(
-                    "Skipping trusted public key {} (symlink or not a regular file)",
-                    path.display()
-                );
-                continue;
-            }
             if !trusted_owner(&meta) {
                 warn!(
                     "Skipping trusted public key {} owned by uid {} (must be root or the daemon user)",
@@ -16451,13 +22164,15 @@ pub fn load_trusted_keys(dirs: &[PathBuf]) -> Result<Vec<TrustedKey>> {
                 );
                 continue;
             }
-            let raw = match fs::read_to_string(&path) {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!("Skipping unreadable public key {}: {}", path.display(), e);
-                    continue;
-                }
-            };
+            let raw =
+                match read_bounded_string(file, MAX_TRUSTED_KEY_BYTES, &path, "Trusted public key")
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!("Skipping unreadable public key {}: {}", path.display(), e);
+                        continue;
+                    }
+                };
             let Some(hex_str) = raw
                 .lines()
                 .map(str::trim)
@@ -16636,15 +22351,7 @@ pub fn verify_payload_signature_with_dirs(
     if !sig_file.exists() {
         bail!("Missing detached signature file {}", sig_file.display());
     }
-    const MAX_SIG_BYTES: u64 = 64 * 1024;
-    let sig_meta = fs::symlink_metadata(&sig_file)
-        .with_context(|| format!("Failed inspecting signature {}", sig_file.display()))?;
-    if sig_meta.file_type().is_symlink() || !sig_meta.file_type().is_file() {
-        bail!(
-            "Refusing to load detached signature {} (symlink or not a regular file)",
-            sig_file.display()
-        );
-    }
+    let (file, sig_meta) = open_regular_nofollow(&sig_file, "detached signature")?;
     if sig_meta.len() > MAX_SIG_BYTES {
         bail!(
             "Detached signature {} exceeds maximum allowed size ({} bytes)",
@@ -16652,22 +22359,7 @@ pub fn verify_payload_signature_with_dirs(
             MAX_SIG_BYTES
         );
     }
-    let raw_sig = {
-        use std::io::Read;
-        let f = fs::File::open(&sig_file)
-            .with_context(|| format!("Failed opening signature {}", sig_file.display()))?;
-        let mut buf = String::new();
-        f.take(MAX_SIG_BYTES + 1)
-            .read_to_string(&mut buf)
-            .with_context(|| format!("Failed reading signature {}", sig_file.display()))?;
-        if buf.len() as u64 > MAX_SIG_BYTES {
-            bail!(
-                "Detached signature {} exceeds maximum allowed size",
-                sig_file.display()
-            );
-        }
-        buf
-    };
+    let raw_sig = read_bounded_string(file, MAX_SIG_BYTES, &sig_file, "Detached signature")?;
     let detached: DetachedSignature = serde_json::from_str(&raw_sig)
         .with_context(|| format!("Malformed JSON in signature {}", sig_file.display()))?;
 
@@ -16869,6 +22561,154 @@ pub fn canonical_toml_within(
         anyhow::bail!("Profile path over D-Bus must reside inside managed profile directories");
     }
     Ok(real)
+}
+
+#[cfg(test)]
+mod keygen_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn private_temp() -> TempDir {
+        let temp = TempDir::new().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        temp
+    }
+
+    fn create_read_only(root: Option<&Path>, path: &Path, mode: u32) -> Result<fs::File> {
+        let file = crate::dry_run::create_new_with_root(root, path, mode)?;
+        drop(file);
+        Ok(fs::File::open(path)?)
+    }
+
+    #[test]
+    fn private_write_failure_removes_incomplete_private_key() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let priv_out = temp.path().join("private.key");
+            let pub_out = temp.path().join("public.pub");
+
+            let result =
+                generate_keypair_with_root_using(&priv_out, &pub_out, root, &create_read_only);
+
+            assert!(result.is_err());
+            assert!(!priv_out.exists());
+            assert!(!pub_out.exists());
+        }
+    }
+
+    #[test]
+    fn public_write_failure_removes_both_incomplete_keys() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let priv_out = temp.path().join("private.key");
+            let pub_out = temp.path().join("public.pub");
+
+            let result =
+                generate_keypair_with_root_using(&priv_out, &pub_out, root, &|root, path, mode| {
+                    if path == pub_out.as_path() {
+                        create_read_only(root, path, mode)
+                    } else {
+                        crate::dry_run::create_new_with_root(root, path, mode)
+                    }
+                });
+
+            assert!(result.is_err());
+            assert!(!priv_out.exists());
+            assert!(!pub_out.exists());
+        }
+    }
+
+    #[test]
+    fn public_create_race_preserves_the_other_public_key() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = if dry_run { Some(temp.path()) } else { None };
+            let priv_out = temp.path().join("private.key");
+            let pub_out = temp.path().join("public.pub");
+
+            let result =
+                generate_keypair_with_root_using(&priv_out, &pub_out, root, &|root, path, mode| {
+                    if path == pub_out.as_path() {
+                        fs::write(path, b"other public key").unwrap();
+                        bail!("simulated public key creation race");
+                    }
+                    crate::dry_run::create_new_with_root(root, path, mode)
+                });
+
+            assert!(result.is_err());
+            assert!(!priv_out.exists());
+            assert_eq!(fs::read(&pub_out).unwrap(), b"other public key");
+        }
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tempfile::TempDir;
+
+    #[test]
+    fn trusted_owner_uid_accepts_root_or_process_user_only() {
+        assert!(trusted_owner_uid(0, 1000));
+        assert!(trusted_owner_uid(1000, 1000));
+        assert!(!trusted_owner_uid(1001, 1000));
+    }
+
+    #[test]
+    fn open_regular_nofollow_rejects_symlink_and_directory() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("key");
+        fs::write(&target, b"key").unwrap();
+        let (file, _) = open_regular_nofollow(&target, "test key").unwrap();
+        assert!(rustix::io::fcntl_getfd(&file)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC));
+        let link = temp.path().join("link");
+        symlink(&target, &link).unwrap();
+
+        assert!(open_regular_nofollow(&link, "test key").is_err());
+        assert!(open_regular_nofollow(temp.path(), "test key").is_err());
+    }
+
+    #[test]
+    fn signing_key_reads_metadata_and_content_from_open_descriptor() {
+        let temp = TempDir::new().unwrap();
+        let key = temp.path().join("private.key");
+        let public = temp.path().join("public.pub");
+        let fingerprint = generate_keypair(&key, &public).unwrap();
+        let (file, meta) = open_regular_nofollow(&key, "signing key").unwrap();
+        let moved = temp.path().join("moved.key");
+
+        fs::rename(&key, &moved).unwrap();
+        fs::write(&key, b"attacker controlled").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let loaded = load_signing_key_from_descriptor(&key, file, meta).unwrap();
+        assert_eq!(key_fingerprint(&loaded.verifying_key()), fingerprint);
+    }
+
+    #[test]
+    fn detached_signature_rejects_symlink() {
+        let temp = TempDir::new().unwrap();
+        let key = temp.path().join("private.key");
+        let public = temp.path().join("public.pub");
+        generate_keypair(&key, &public).unwrap();
+        let profile = temp.path().join("profile.toml");
+        let payload = b"[meta]\nname = \"profile\"\n";
+        fs::write(&profile, payload).unwrap();
+        let signature = sign_profile_file(&profile, &key).unwrap();
+        let trusted = load_trusted_keys(&[temp.path().to_path_buf()]).unwrap();
+        assert!(verify_payload_signature(&profile, payload, &trusted).is_ok());
+
+        let moved = temp.path().join("moved.sig");
+        fs::rename(&signature, &moved).unwrap();
+        symlink(&moved, &signature).unwrap();
+
+        assert!(verify_payload_signature(&profile, payload, &trusted).is_err());
+    }
 }
 ```
 
@@ -17389,6 +23229,81 @@ pub fn sysctl_catalog_filtered(category: Option<SysctlCategory>) -> Vec<SysctlCa
 
 ---
 
+## `secure-profiled/src/system_command.rs`
+
+```rust
+use anyhow::{bail, Result};
+use std::path::{Path, PathBuf};
+
+pub(crate) fn binary(name: &str) -> Result<PathBuf> {
+    binary_with(name, |path| path.is_file())
+}
+
+fn binary_with(name: &str, exists: impl Fn(&Path) -> bool) -> Result<PathBuf> {
+    let candidates: &[&str] = match name {
+        "getent" => &["/usr/bin/getent", "/bin/getent"],
+        "systemctl" => &["/usr/bin/systemctl", "/bin/systemctl"],
+        "restorecon" => &[
+            "/usr/sbin/restorecon",
+            "/sbin/restorecon",
+            "/usr/bin/restorecon",
+            "/bin/restorecon",
+        ],
+        "systemd-analyze" => &["/usr/bin/systemd-analyze", "/bin/systemd-analyze"],
+        "sh" => &["/usr/bin/sh", "/bin/sh"],
+        "firewall-cmd" => &["/usr/bin/firewall-cmd", "/bin/firewall-cmd"],
+        _ => bail!("No absolute binary mapping exists for '{}'", name),
+    };
+    for candidate in candidates {
+        let path = PathBuf::from(candidate);
+        if exists(&path) {
+            return Ok(path);
+        }
+    }
+    bail!(
+        "System binary '{}' was not found at absolute paths: {}",
+        name,
+        candidates.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_binaries_use_absolute_paths() {
+        for name in [
+            "getent",
+            "systemctl",
+            "restorecon",
+            "systemd-analyze",
+            "sh",
+            "firewall-cmd",
+        ] {
+            let path = binary_with(name, |_| true).unwrap();
+            assert!(path.is_absolute(), "{} resolved to {:?}", name, path);
+        }
+    }
+
+    #[test]
+    fn selection_has_no_path_fallback_and_reports_missing_binaries() {
+        let path = binary_with("systemctl", |candidate| {
+            candidate == Path::new("/bin/systemctl")
+        })
+        .unwrap();
+        assert_eq!(path, PathBuf::from("/bin/systemctl"));
+
+        let error = binary_with("getent", |_| false).unwrap_err().to_string();
+        assert!(error.contains("/usr/bin/getent"));
+        assert!(error.contains("/bin/getent"));
+        assert!(binary_with("unknown", |_| true).is_err());
+    }
+}
+```
+
+---
+
 ## `secure-profiled/src/transaction.rs`
 
 ```rust
@@ -17810,6 +23725,50 @@ impl TransactionManager {
             .await;
     }
 
+    pub async fn cleanup_recovery_watchdog(&self, tx_id: &str) -> Result<()> {
+        if self.paths.dry_run_mode {
+            return Ok(());
+        }
+        let (timer, service) = Self::watchdog_unit_names(tx_id, "");
+        let (confirm_timer, confirm_service) =
+            Self::watchdog_unit_names(tx_id, WATCHDOG_CONFIRM_SUFFIX);
+        for unit in [timer, confirm_timer, service, confirm_service] {
+            let props = self
+                .paths
+                .ops
+                .query_unit_properties(&unit, &["LoadState"])
+                .await
+                .with_context(|| format!("Failed querying recovery watchdog unit '{unit}'"))?;
+            if props.get("LoadState").map(String::as_str) != Some("not-found") {
+                self.paths
+                    .ops
+                    .run_systemctl(&["stop", &unit])
+                    .await
+                    .with_context(|| format!("Failed stopping recovery watchdog unit '{unit}'"))?;
+            }
+            for sub in ["systemd/system", "systemd/transient"] {
+                let path = self.paths.run_root.join(sub).join(&unit);
+                if path.exists() {
+                    match crate::dry_run::remove_file_with_root(
+                        self.paths.dry_run_root_opt(),
+                        &path,
+                    ) {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == ErrorKind::NotFound) => {}
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("Failed removing recovery watchdog unit {}", path.display())
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn audit_logger(&self) -> AuditLogger {
         AuditLogger::with_dry_run_root(
             self.state_dir.clone(),
@@ -17899,7 +23858,7 @@ impl TransactionManager {
         sha256: String,
         timeout_override: Option<u64>,
     ) -> Result<PendingTransaction> {
-        let actor = AuditActor::current_process("local");
+        let actor = AuditActor::current_process_async("local").await;
         self.begin_apply_with_actor(profile, canonical_toml, sha256, timeout_override, &actor)
             .await
     }
@@ -18169,7 +24128,7 @@ impl TransactionManager {
     }
 
     pub async fn confirm(&self, expected_tx_id: Option<&str>) -> Result<String> {
-        let actor = AuditActor::current_process("local");
+        let actor = AuditActor::current_process_async("local").await;
         self.confirm_with_actor(expected_tx_id, &actor).await
     }
 
@@ -18341,7 +24300,7 @@ impl TransactionManager {
     }
 
     pub async fn rollback(&self, expected_tx_id: Option<&str>) -> Result<String> {
-        let actor = AuditActor::current_process("local");
+        let actor = AuditActor::current_process_async("local").await;
         self.rollback_with_actor(expected_tx_id, &actor).await
     }
 
@@ -18641,6 +24600,8 @@ mod watchdog_name_tests {
 ```rust
 use crate::profile::{Profile, ProfileLoader, SysctlRule};
 use anyhow::{bail, Result};
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 const ALLOWED_SYSCTL_PREFIXES: &[&str] = &[
     "kernel.yama.",
@@ -19201,6 +25162,62 @@ fn rule_allows_numeric_value(rule: &SysctlRule, value: i64) -> bool {
     }
 }
 
+pub(crate) fn finite_numeric_choices(key: &str) -> Option<&'static [i64]> {
+    match key {
+        "kernel.kptr_restrict" => Some(&[1, 2]),
+        "kernel.dmesg_restrict" => Some(&[1]),
+        "kernel.randomize_va_space" => Some(&[1, 2]),
+        "kernel.yama.ptrace_scope" => Some(&[1, 2, 3]),
+        "kernel.perf_event_paranoid" => Some(&[2, 3]),
+        "kernel.unprivileged_bpf_disabled" => Some(&[1, 2]),
+        "kernel.kexec_load_disabled" => Some(&[0, 1]),
+        "kernel.modules_disabled" => Some(&[0, 1]),
+        "kernel.sysrq" => Some(&[0, 176]),
+        "fs.suid_dumpable" => Some(&[0, 1]),
+        "fs.protected_symlinks" => Some(&[1]),
+        "fs.protected_hardlinks" => Some(&[1]),
+        "fs.protected_fifos" => Some(&[1, 2]),
+        "fs.protected_regular" => Some(&[1, 2]),
+        "net.ipv4.tcp_syncookies" => Some(&[1]),
+        "net.ipv4.tcp_rfc1337" => Some(&[1]),
+        "net.ipv4.icmp_echo_ignore_broadcasts" => Some(&[1]),
+        "net.core.bpf_jit_harden" => Some(&[1, 2]),
+        "vm.unprivileged_userfaultfd" => Some(&[0, 1]),
+        _ => None,
+    }
+}
+
+const LEGACY_WARNING_CACHE_CAPACITY: usize = 128;
+
+#[derive(Default)]
+struct LegacyWarningCache {
+    entries: VecDeque<String>,
+}
+
+impl LegacyWarningCache {
+    fn should_log(&mut self, key: &str) -> bool {
+        if self.entries.iter().any(|entry| entry.as_str() == key) {
+            return false;
+        }
+        if self.entries.len() >= LEGACY_WARNING_CACHE_CAPACITY {
+            self.entries
+                .pop_front()
+                .expect("legacy warning cache is not empty");
+        }
+        self.entries.push_back(key.to_string());
+        true
+    }
+}
+
+static LEGACY_WARNING_CACHE: OnceLock<Mutex<LegacyWarningCache>> = OnceLock::new();
+
+fn should_log_legacy_warning_with(cache: &Mutex<LegacyWarningCache>, key: &str) -> bool {
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .should_log(key)
+}
+
 fn validate_sysctl_rule(
     profile_name: &str,
     key: &str,
@@ -19268,29 +25285,7 @@ fn validate_sysctl_rule(
     {
         bail!("Sysctl key 'kernel.perf_event_paranoid' must not allow values below '2'");
     }
-    let catalog_allowed: Option<&[i64]> = match key {
-        "kernel.kptr_restrict" => Some(&[1, 2]),
-        "kernel.dmesg_restrict" => Some(&[1]),
-        "kernel.randomize_va_space" => Some(&[1, 2]),
-        "kernel.yama.ptrace_scope" => Some(&[1, 2, 3]),
-        "kernel.perf_event_paranoid" => Some(&[2, 3]),
-        "kernel.unprivileged_bpf_disabled" => Some(&[1, 2]),
-        "kernel.kexec_load_disabled" => Some(&[0, 1]),
-        "kernel.modules_disabled" => Some(&[0, 1]),
-        "kernel.sysrq" => Some(&[0, 176]),
-        "fs.suid_dumpable" => Some(&[0, 1]),
-        "fs.protected_symlinks" => Some(&[1]),
-        "fs.protected_hardlinks" => Some(&[1]),
-        "fs.protected_fifos" => Some(&[1, 2]),
-        "fs.protected_regular" => Some(&[1, 2]),
-        "net.ipv4.tcp_syncookies" => Some(&[1]),
-        "net.ipv4.tcp_rfc1337" => Some(&[1]),
-        "net.ipv4.icmp_echo_ignore_broadcasts" => Some(&[1]),
-        "net.core.bpf_jit_harden" => Some(&[1, 2]),
-        "vm.unprivileged_userfaultfd" => Some(&[0, 1]),
-        _ => None,
-    };
-    if let Some(allowed_vals) = catalog_allowed {
+    if let Some(allowed_vals) = finite_numeric_choices(key) {
         let disallowed = match rule {
             SysctlRule::ExactInt(v) => {
                 if allowed_vals.contains(v) {
@@ -19331,12 +25326,18 @@ fn validate_sysctl_rule(
                         None
                     };
                 if legacy_target.is_some() {
-                    tracing::warn!(
-                        "Loading legacy sysctl range rule for profile '{}': '{}' = {}; strict save/import validation will reject it",
-                        profile_name,
-                        key,
-                        rule.display_expected()
-                    );
+                    let warning_key =
+                        format!("{}\0{}\0{}", profile_name, key, rule.display_expected());
+                    let cache = LEGACY_WARNING_CACHE
+                        .get_or_init(|| Mutex::new(LegacyWarningCache::default()));
+                    if should_log_legacy_warning_with(cache, &warning_key) {
+                        tracing::warn!(
+                            "Loading legacy sysctl range rule for profile '{}': '{}' = {}; strict save/import validation will reject it",
+                            profile_name,
+                            key,
+                            rule.display_expected()
+                        );
+                    }
                     None
                 } else {
                     bail!(
@@ -19483,6 +25484,43 @@ mod dns_address_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod legacy_warning_cache_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn cache_deduplicates_and_evicts_oldest_entry() {
+        let mut cache = LegacyWarningCache::default();
+        for index in 0..LEGACY_WARNING_CACHE_CAPACITY {
+            assert!(cache.should_log(&format!("key-{index}")));
+        }
+        assert_eq!(cache.entries.len(), LEGACY_WARNING_CACHE_CAPACITY);
+        assert!(!cache.should_log("key-0"));
+
+        assert!(cache.should_log("overflow"));
+        assert_eq!(cache.entries.len(), LEGACY_WARNING_CACHE_CAPACITY);
+        assert!(cache.should_log("key-0"));
+        assert!(!cache.should_log("overflow"));
+    }
+
+    #[test]
+    fn poisoned_mutex_is_recovered() {
+        let cache = Arc::new(Mutex::new(LegacyWarningCache::default()));
+        let poisoned = Arc::clone(&cache);
+        let result = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison legacy warning cache");
+        })
+        .join();
+
+        assert!(result.is_err());
+        assert!(cache.lock().is_err());
+        assert!(should_log_legacy_warning_with(&cache, "key"));
+        assert!(!should_log_legacy_warning_with(&cache, "key"));
+    }
+}
 ```
 
 ---
@@ -19494,8 +25532,8 @@ mod probe;
 mod wizard;
 
 pub use wizard::{
-    build_wizard_profile, detect_installed_wizard_units, suggest_profile, ProfileSuggestionReport,
-    WizardBuildReport, WizardSpec,
+    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile, suggest_profile,
+    ProfileSuggestionReport, WizardBuildReport, WizardSpec,
 };
 
 use probe::{apply_and_test_probe_set, cleanup_probe_dropin, PROBE_DROPIN_NAME};
@@ -20346,7 +26384,7 @@ pub(crate) async fn cleanup_probe_dropin(paths: &SystemPaths, unit: &str) -> Res
 ```rust
 use super::ProbeOutcome;
 use super::{analyze_unit, AdvisorRole, AdvisorStrictness, UnitAdviceReport, UnitProbeOptions};
-use crate::backends::SystemPaths;
+use crate::backends::{relabel_if_selinux, SystemPaths};
 use crate::capabilities::SystemCapabilities;
 use crate::posture::evaluate_posture_report;
 use crate::profile::{
@@ -20355,9 +26393,10 @@ use crate::profile::{
 };
 use crate::validation::validate_profile;
 use crate::{build_loader, AppConfig};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileSuggestionReport {
@@ -20393,6 +26432,18 @@ pub async fn suggest_profile(
     role: AdvisorRole,
     inherits: &str,
 ) -> Result<ProfileSuggestionReport> {
+    suggest_profile_with_parent(cfg, paths, profile_name, role, inherits)
+        .await
+        .map(|(report, _)| report)
+}
+
+async fn suggest_profile_with_parent(
+    cfg: &AppConfig,
+    paths: &SystemPaths,
+    profile_name: &str,
+    role: AdvisorRole,
+    inherits: &str,
+) -> Result<(ProfileSuggestionReport, Option<Profile>)> {
     let caps = SystemCapabilities::probe_with_ops(cfg, paths.ops.as_ref()).await;
     let posture = evaluate_posture_report(paths, None).await?;
 
@@ -20534,10 +26585,12 @@ pub async fn suggest_profile(
         base_score_str, posture.summary.vulnerable
     ));
 
-    let parent_prof = build_loader(cfg)
-        .load_resolved(inherits)
-        .ok()
-        .map(|(p, _, _)| p);
+    let parent_prof = Some(
+        build_loader(cfg)
+            .load_resolved(inherits)
+            .map(|(p, _, _)| p)
+            .with_context(|| format!("Failed to load parent profile '{}' for wizard", inherits))?,
+    );
 
     if let Some(ref parent) = parent_prof {
         sysctl.retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
@@ -20634,14 +26687,17 @@ pub async fn suggest_profile(
     validate_profile(&profile)?;
     let rendered_profile_toml = toml::to_string_pretty(&profile)?;
 
-    Ok(ProfileSuggestionReport {
-        name: profile_name.to_string(),
-        role,
-        inherits: inherits.to_string(),
-        warnings,
-        notes,
-        rendered_profile_toml,
-    })
+    Ok((
+        ProfileSuggestionReport {
+            name: profile_name.to_string(),
+            role,
+            inherits: inherits.to_string(),
+            warnings,
+            notes,
+            rendered_profile_toml,
+        },
+        parent_prof,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -20710,14 +26766,30 @@ pub fn detect_installed_wizard_units(etc_root: &std::path::Path) -> Vec<String> 
         .collect()
 }
 
+pub async fn sign_wizard_profile(
+    paths: &SystemPaths,
+    target_path: &Path,
+    priv_key_path: &Path,
+    target_sig: &Path,
+) -> Result<PathBuf> {
+    let signature = crate::signing::sign_profile_to_sig_path_with_root(
+        target_path,
+        priv_key_path,
+        target_sig,
+        paths.dry_run_root_opt(),
+    )?;
+    relabel_if_selinux(paths, &signature).await;
+    Ok(signature)
+}
+
 pub async fn build_wizard_profile(
     cfg: &AppConfig,
     paths: &SystemPaths,
     spec: &WizardSpec,
 ) -> Result<WizardBuildReport> {
     crate::profile::ProfileLoader::validate_profile_name(&spec.name)?;
-    let base_suggestion =
-        suggest_profile(cfg, paths, &spec.name, spec.role, &spec.inherits).await?;
+    let (base_suggestion, parent_prof) =
+        suggest_profile_with_parent(cfg, paths, &spec.name, spec.role, &spec.inherits).await?;
     let mut profile: Profile = toml::from_str(&base_suggestion.rendered_profile_toml)?;
 
     let mut warnings = base_suggestion.warnings;
@@ -20729,11 +26801,6 @@ pub async fn build_wizard_profile(
             profile.meta.description = trimmed.to_string();
         }
     }
-
-    let parent_prof = build_loader(cfg)
-        .load_resolved(&spec.inherits)
-        .ok()
-        .map(|(p, _, _)| p);
 
     if let Some(zone) = &spec.firewall_zone {
         let z = zone.trim();
@@ -20843,7 +26910,7 @@ pub async fn build_wizard_profile(
                 parent_rule,
                 SysctlRule::OneOf { .. } | SysctlRule::Min { .. } | SysctlRule::Max { .. }
             ) {
-                if !parent_rule.is_compliant(&v.to_string()) {
+                if !parent_rule.is_compliant_for_key(k, &v.to_string()) {
                     bail!(
                         "Sysctl override '{}'={} is outside inherited rule '{}' from profile '{}'; choose a compliant value or edit the parent profile explicitly",
                         k,
@@ -21014,7 +27081,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::time::Duration;
 use tracing::{info, warn};
+
+const FIREWALLD_DBUS_READY_ATTEMPTS: usize = 300;
+const FIREWALLD_DBUS_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 struct FirewallManifest {
@@ -21141,6 +27212,29 @@ impl FirewalldBackend {
         paths.ops.is_unit_active("firewalld.service").await
     }
 
+    async fn default_zone_for_rollback(paths: &SystemPaths) -> Result<String> {
+        for attempt in 1..=FIREWALLD_DBUS_READY_ATTEMPTS {
+            match paths.ops.firewalld_default_zone().await {
+                Ok(zone) => return Ok(zone),
+                Err(error)
+                    if attempt < FIREWALLD_DBUS_READY_ATTEMPTS
+                        && error
+                            .to_string()
+                            .contains("org.freedesktop.DBus.Error.ServiceUnknown") =>
+                {
+                    if attempt == 1 {
+                        warn!(
+                            "firewalld D-Bus name is not ready during rollback; retrying for up to 30 seconds"
+                        );
+                    }
+                    tokio::time::sleep(FIREWALLD_DBUS_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("firewalld D-Bus retry loop always returns")
+    }
+
     /// Detects active remote management channels (SSH, Cockpit) that must remain reachable
     /// according to `preserve_ssh` / `preserve_cockpit` so switching to a restrictive zone
     /// (such as `drop` or `block`) never severs the administrator's session.
@@ -21219,6 +27313,23 @@ impl FirewalldBackend {
             }
         }
         (services, protected)
+    }
+
+    async fn verify_health_checks(profile: &Profile, paths: &SystemPaths) -> Result<()> {
+        if profile.checks.verify_default_route {
+            let has_route = paths.ops.has_default_route().await.with_context(|| {
+                "Health check failed while inspecting default route after firewalld confirm"
+            })?;
+            if !has_route {
+                bail!("Health check failed: no default route after firewalld zone switch");
+            }
+        }
+        if let Some(host) = &profile.checks.verify_dns_host {
+            paths.ops.resolve_dns_host(host).await.with_context(|| {
+                format!("Health check failed resolving DNS host '{host}' after firewalld confirm")
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -21675,11 +27786,9 @@ impl SubsystemBackend for FirewalldBackend {
         }
 
         let prev_manifest = Self::load_manifest(paths)?;
-        let prev_managed_zone = prev_manifest.managed_zone.clone();
-        let prev_owned_runtime = prev_manifest.owned_runtime_services.clone();
 
-        // Enable required + anti-lockout management services in the target zone BEFORE switching
-        // default_zone and fail fast on error so a failure never strands a remote administrator.
+        // Prepare required + anti-lockout services before confirm switches both runtime and
+        // permanent default_zone; apply itself must not mutate the permanent default zone.
         let _ = timeout_secs;
         let existing = paths
             .ops
@@ -21737,30 +27846,16 @@ impl SubsystemBackend for FirewalldBackend {
             )?;
         }
 
-        let current_zone = paths
-            .ops
-            .firewalld_default_zone()
-            .await
-            .with_context(|| "Failed reading current default firewalld zone")?;
-        if current_zone != *zone {
-            paths
-                .ops
-                .firewalld_set_default_zone(zone)
-                .await
-                .with_context(|| format!("Failed setting default firewalld zone to '{}'", zone))?;
-        }
-
-        // Verify all required & anti-lockout services remain active after zone switch
-        // (guards against firewalld restarts on transient `INVALID_ZONE` reloads).
-        let post_zone_svcs = paths
+        // Verify all required & anti-lockout services remain active before confirm.
+        let verified_svcs = paths
             .ops
             .firewalld_runtime_services(zone)
             .await
             .with_context(|| format!("Failed verifying runtime services for zone '{}'", zone))?;
         for svc in &effective_svcs {
-            if !post_zone_svcs.contains(svc) {
-                // Record write-ahead intent and ownership if we had to re-create the service after
-                // a zone switch/reload so rollback and future profile switches stay accurate.
+            if !verified_svcs.contains(svc) {
+                // Record write-ahead intent and ownership if we had to re-create the service so
+                // rollback and future profile switches stay accurate.
                 Self::save_manifest(
                     paths,
                     &FirewallManifest {
@@ -21778,7 +27873,7 @@ impl SubsystemBackend for FirewalldBackend {
                     .await
                     .with_context(|| {
                         format!(
-                            "Failed re-enabling firewalld service '{}' in zone '{}' after zone switch",
+                            "Failed re-enabling firewalld service '{}' in zone '{}' during apply",
                             svc, zone
                         )
                     })?;
@@ -21802,37 +27897,6 @@ impl SubsystemBackend for FirewalldBackend {
             }
         }
 
-        // Clean up stale runtime services from the previous managed zone only AFTER the
-        // target zone has its required + anti-lockout services active and is default_zone.
-        if !prev_managed_zone.is_empty() && !prev_owned_runtime.is_empty() {
-            let old_rt = paths
-                .ops
-                .firewalld_runtime_services(&prev_managed_zone)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed reading runtime services for previous managed zone '{}'",
-                        prev_managed_zone
-                    )
-                })?;
-            for old_svc in &prev_owned_runtime {
-                if (prev_managed_zone != *zone || !effective_svcs.contains(old_svc))
-                    && old_rt.contains(old_svc)
-                {
-                    paths
-                        .ops
-                        .firewalld_remove_runtime_service(&prev_managed_zone, old_svc)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed removing stale runtime firewalld service '{}' from zone '{}'",
-                                old_svc, prev_managed_zone
-                            )
-                        })?;
-                }
-            }
-        }
-
         Self::save_manifest(
             paths,
             &FirewallManifest {
@@ -21845,7 +27909,7 @@ impl SubsystemBackend for FirewalldBackend {
             },
         )?;
 
-        info!("Applied runtime firewalld zone '{}'", zone);
+        info!("Prepared runtime firewalld services for zone '{}'; default zone switch deferred to confirm", zone);
         Ok(BackendOutcome::default())
     }
 
@@ -21942,67 +28006,13 @@ impl SubsystemBackend for FirewalldBackend {
         };
 
         let snap_file = snap_dir.join("firewalld.json");
-        if snap_file.exists() {
-            let snap: FirewallSnapshot = serde_json::from_str(&fs::read_to_string(&snap_file)?)?;
-            let prev_zone = &snap.previous_manifest.managed_zone;
-            if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty()
-            {
-                if prev_zone == zone {
-                    for old_svc in &snap.previous_manifest.owned_permanent_services {
-                        if !to_persist.contains(old_svc) && perm_services.contains(old_svc) {
-                            paths
-                                .ops
-                                .firewalld_remove_permanent_service(zone, old_svc)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed removing stale service '{}' from permanent zone '{}'",
-                                        old_svc, zone
-                                    )
-                                })?;
-                        }
-                    }
-                } else {
-                    let prev_perm_services = paths
-                        .ops
-                        .firewalld_permanent_services(prev_zone)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed reading permanent services for previous zone '{}'",
-                                prev_zone
-                            )
-                        })?;
-                    for old_svc in &snap.previous_manifest.owned_permanent_services {
-                        if prev_perm_services.contains(old_svc) {
-                            paths
-                                .ops
-                                .firewalld_remove_permanent_service(prev_zone, old_svc)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed removing stale service '{}' from previous permanent zone '{}'",
-                                        old_svc, prev_zone
-                                    )
-                                })?;
-                        }
-                    }
-                }
-            }
-        }
-
-        let current_zone = paths
-            .ops
-            .firewalld_default_zone()
-            .await
-            .with_context(|| "Failed reading current default firewalld zone")?;
-        if current_zone != *zone {
-            paths
-                .ops
-                .firewalld_set_default_zone(zone)
-                .await
-                .with_context(|| format!("Failed persisting default firewalld zone '{}'", zone))?;
-        }
+        let snap = if snap_file.exists() {
+            Some(serde_json::from_str::<FirewallSnapshot>(
+                &fs::read_to_string(&snap_file)?,
+            )?)
+        } else {
+            None
+        };
 
         let mut updated_manifest = manifest;
         updated_manifest
@@ -22051,6 +28061,120 @@ impl SubsystemBackend for FirewalldBackend {
                 Self::save_manifest(paths, &updated_manifest)?;
             }
         }
+
+        let current_zone = paths
+            .ops
+            .firewalld_default_zone()
+            .await
+            .with_context(|| "Failed reading current default firewalld zone")?;
+        if current_zone != *zone {
+            paths
+                .ops
+                .firewalld_set_default_zone(zone)
+                .await
+                .with_context(|| format!("Failed persisting default firewalld zone '{}'", zone))?;
+        }
+
+        let post_switch_runtime = paths
+            .ops
+            .firewalld_runtime_services(zone)
+            .await
+            .with_context(|| format!("Failed verifying runtime services for zone '{}'", zone))?;
+        for svc in &to_persist {
+            if !post_switch_runtime.contains(svc) {
+                updated_manifest.pending_runtime_add = Some(svc.clone());
+                Self::save_manifest(paths, &updated_manifest)?;
+                paths
+                    .ops
+                    .firewalld_add_runtime_service(zone, svc, 0)
+                    .await
+                    .with_context(|| {
+                        format!("Failed re-enabling runtime service '{}' in '{}'", svc, zone)
+                    })?;
+                updated_manifest.pending_runtime_add = None;
+                if !updated_manifest.owned_runtime_services.contains(svc) {
+                    updated_manifest.owned_runtime_services.push(svc.clone());
+                }
+                Self::save_manifest(paths, &updated_manifest)?;
+            }
+        }
+
+        if let Some(ref snap) = snap {
+            let prev_zone = &snap.previous_manifest.managed_zone;
+            if !prev_zone.is_empty() && !snap.previous_manifest.owned_runtime_services.is_empty() {
+                let prev_rt_services = paths
+                    .ops
+                    .firewalld_runtime_services(prev_zone)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed reading runtime services for previous zone '{}'",
+                            prev_zone
+                        )
+                    })?;
+                for old_svc in &snap.previous_manifest.owned_runtime_services {
+                    if (prev_zone != zone || !to_persist.contains(old_svc))
+                        && prev_rt_services.contains(old_svc)
+                    {
+                        paths
+                            .ops
+                            .firewalld_remove_runtime_service(prev_zone, old_svc)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed removing stale runtime service '{}' from previous zone '{}'",
+                                    old_svc, prev_zone
+                                )
+                            })?;
+                    }
+                }
+            }
+            if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty()
+            {
+                if prev_zone == zone {
+                    for old_svc in &snap.previous_manifest.owned_permanent_services {
+                        if !to_persist.contains(old_svc) && perm_services.contains(old_svc) {
+                            paths
+                                .ops
+                                .firewalld_remove_permanent_service(zone, old_svc)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "Failed removing stale service '{}' from permanent zone '{}'",
+                                        old_svc, zone
+                                    )
+                                })?;
+                        }
+                    }
+                } else {
+                    let prev_perm_services = paths
+                        .ops
+                        .firewalld_permanent_services(prev_zone)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed reading permanent services for previous zone '{}'",
+                                prev_zone
+                            )
+                        })?;
+                    for old_svc in &snap.previous_manifest.owned_permanent_services {
+                        if prev_perm_services.contains(old_svc) {
+                            paths
+                                .ops
+                                .firewalld_remove_permanent_service(prev_zone, old_svc)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "Failed removing stale service '{}' from previous permanent zone '{}'",
+                                        old_svc, prev_zone
+                                    )
+                                })?;
+                        }
+                    }
+                }
+            }
+        }
+        Self::verify_health_checks(profile, paths).await?;
         Self::save_manifest(paths, &updated_manifest)?;
         Ok(BackendOutcome::default())
     }
@@ -22071,7 +28195,7 @@ impl SubsystemBackend for FirewalldBackend {
         // 1. Restore the previous default zone FIRST so removing temporary services from a
         //    restrictive zone (e.g. `drop`) can never sever active SSH/Cockpit access mid-rollback.
         let mut zone_restored = false;
-        match paths.ops.firewalld_default_zone().await {
+        match Self::default_zone_for_rollback(paths).await {
             Ok(current_zone) => {
                 if current_zone == snap.previous_zone {
                     zone_restored = true;
@@ -22415,7 +28539,7 @@ impl SystemPaths {
             etc_root,
             dry_run_root,
             dry_run_mode,
-            ops: Arc::new(LiveSystemOps),
+            ops: Arc::new(LiveSystemOps::default()),
         }
     }
 
@@ -23379,8 +29503,9 @@ use super::{
 };
 use crate::profile::{Profile, SysctlRule};
 use crate::validation::is_irreversible_sysctl;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23395,6 +29520,22 @@ const MANAGED_FILE: &str = "80-secure-profiled-managed.conf";
 const PENDING_FILE: &str = "85-secure-profiled-pending.conf";
 const MANAGED_REL: &str = "sysctl.d/80-secure-profiled-managed.conf";
 const PENDING_REL: &str = "sysctl.d/85-secure-profiled-pending.conf";
+const INTERFACE_SNAPSHOT_FILE: &str = "sysctl-interfaces-live.json";
+const INTERFACE_PARAMETERS: &[&str] = &["log_martians", "secure_redirects"];
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InterfaceLiveValue {
+    interface: String,
+    parameter: String,
+    value: String,
+}
+
+struct InterfaceSysctl<'a> {
+    key: String,
+    interface: String,
+    parameter: &'static str,
+    rule: &'a SysctlRule,
+}
 
 /// The setting a `sysctl.d` file applied after our managed drop-in would impose on reboot.
 struct Shadow {
@@ -23403,6 +29544,61 @@ struct Shadow {
 }
 
 impl SysctlBackend {
+    fn interface_sysctls<'a>(
+        profile: &'a Profile,
+        paths: &SystemPaths,
+    ) -> Result<Vec<InterfaceSysctl<'a>>> {
+        if paths.dry_run_mode
+            || !INTERFACE_PARAMETERS.iter().any(|parameter| {
+                profile
+                    .kernel
+                    .sysctl
+                    .contains_key(&format!("net.ipv4.conf.all.{parameter}"))
+            })
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut interfaces = paths.ops.network_interfaces()?;
+        interfaces.retain(|interface| interface != "lo");
+        interfaces.sort();
+        interfaces.dedup();
+
+        let mut entries = Vec::new();
+        for &parameter in INTERFACE_PARAMETERS {
+            let Some(rule) = profile
+                .kernel
+                .sysctl
+                .get(&format!("net.ipv4.conf.all.{parameter}"))
+            else {
+                continue;
+            };
+            for interface in &interfaces {
+                entries.push(InterfaceSysctl {
+                    key: format!("net.ipv4.conf.{interface}.{parameter}"),
+                    interface: interface.clone(),
+                    parameter,
+                    rule,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    fn write_live_interface_key(
+        paths: &SystemPaths,
+        interface: &str,
+        parameter: &str,
+        value: &str,
+    ) -> Result<()> {
+        if paths.dry_run_mode {
+            return Ok(());
+        }
+        paths
+            .ops
+            .write_ipv4_interface_sysctl(interface, parameter, value)
+    }
+
     /// Renders only kernel-supported keys and preserves already-compliant host values for
     /// directional (`min` / `max`) and `OneOf` rules so reboot persistence never downgrades
     /// stronger distro defaults or fails on disabled subsystems (such as `ipv6.disable=1`).
@@ -23427,9 +29623,14 @@ impl SysctlBackend {
             };
             let target = rule.target_string();
             let effective_val = match rule {
-                SysctlRule::Min { .. } | SysctlRule::Max { .. } if rule.is_compliant(&live) => live,
+                SysctlRule::Min { .. } | SysctlRule::Max { .. }
+                    if rule.is_compliant_for_key(key, &live) =>
+                {
+                    live
+                }
                 SysctlRule::OneOf { .. }
-                    if rule.is_compliant(&live) && !is_irreversible_sysctl(key, &target, &live) =>
+                    if rule.is_compliant_for_key(key, &live)
+                        && !is_irreversible_sysctl(key, &target, &live) =>
                 {
                     live
                 }
@@ -23470,7 +29671,7 @@ impl SysctlBackend {
                         problems.push(format!("{} is missing", key));
                     }
                 }
-                Some(v) if !rule.is_compliant(v) => {
+                Some(v) if !rule.is_compliant_for_key(key, v) => {
                     problems.push(format!("{} = {} does not satisfy the profile", key, v))
                 }
                 Some(_) => {}
@@ -23562,7 +29763,7 @@ impl SysctlBackend {
 
     /// A later-applied file only matters when the value it imposes breaks the rule.
     fn conflicting_shadow(paths: &SystemPaths, key: &str, rule: &SysctlRule) -> Option<Shadow> {
-        Self::find_shadowing(paths, key).filter(|s| !rule.is_compliant(&s.value))
+        Self::find_shadowing(paths, key).filter(|s| !rule.is_compliant_for_key(key, &s.value))
     }
 }
 
@@ -23581,7 +29782,7 @@ impl SubsystemBackend for SysctlBackend {
                 .unwrap_or_else(|| "<unsupported>".to_string());
             let shadowed = Self::conflicting_shadow(paths, key, rule)
                 .map(|s| format!("{} (sets {})", s.file, s.value));
-            let satisfied = current != "<unsupported>" && rule.is_compliant(&current);
+            let satisfied = current != "<unsupported>" && rule.is_compliant_for_key(key, &current);
 
             if !satisfied || shadowed.is_some() {
                 items.push(DiffItem {
@@ -23638,7 +29839,7 @@ impl SubsystemBackend for SysctlBackend {
             let shadowed = Self::conflicting_shadow(paths, key, rule);
             match paths.ops.read_proc_sys(key) {
                 Some(actual) => {
-                    let val_ok = rule.is_compliant(&actual);
+                    let val_ok = rule.is_compliant_for_key(key, &actual);
                     let compliant = val_ok && shadowed.is_none();
                     let status = if compliant {
                         AuditStatus::Pass
@@ -23702,6 +29903,27 @@ impl SubsystemBackend for SysctlBackend {
             serde_json::to_string_pretty(&live_values)?,
         )?;
 
+        let mut interface_values = Vec::new();
+        for entry in Self::interface_sysctls(profile, paths)? {
+            if let Some(value) = paths
+                .ops
+                .read_ipv4_interface_sysctl(&entry.interface, entry.parameter)
+            {
+                interface_values.push(InterfaceLiveValue {
+                    interface: entry.interface,
+                    parameter: entry.parameter.to_string(),
+                    value,
+                });
+            }
+        }
+        if !interface_values.is_empty() {
+            crate::dry_run::write_with_root(
+                paths.dry_run_root_opt(),
+                snap_dir.join(INTERFACE_SNAPSHOT_FILE),
+                serde_json::to_string_pretty(&interface_values)?,
+            )?;
+        }
+
         let etc_file = paths.etc_root.join(MANAGED_REL);
         if etc_file.exists() {
             crate::dry_run::copy_with_root(
@@ -23739,7 +29961,7 @@ impl SubsystemBackend for SysctlBackend {
                 warn!("Sysctl key '{}' is unsupported on this kernel", key);
                 continue;
             };
-            if rule.is_compliant(&live) {
+            if rule.is_compliant_for_key(key, &live) {
                 continue;
             }
             // Kernel already holds a one-way lock (e.g. live='1', target='0'): cannot lower at
@@ -23758,6 +29980,25 @@ impl SubsystemBackend for SysctlBackend {
                 continue;
             }
             Self::write_live_key(paths, key, &target)?;
+        }
+
+        for entry in Self::interface_sysctls(profile, paths)? {
+            let Some(live) = paths
+                .ops
+                .read_ipv4_interface_sysctl(&entry.interface, entry.parameter)
+            else {
+                warn!("Sysctl key '{}' is unsupported on this kernel", entry.key);
+                continue;
+            };
+            if entry.rule.is_compliant_for_key(&entry.key, &live) {
+                continue;
+            }
+            Self::write_live_interface_key(
+                paths,
+                &entry.interface,
+                entry.parameter,
+                &entry.rule.target_string(),
+            )?;
         }
 
         for (key, live, target) in deferred_irreversible {
@@ -23834,6 +30075,38 @@ impl SubsystemBackend for SysctlBackend {
                 Self::write_live_key(paths, &k, &v)?;
             }
         }
+
+        let interface_bak = snap_dir.join(INTERFACE_SNAPSHOT_FILE);
+        if interface_bak.exists() {
+            let content = fs::read_to_string(&interface_bak)?;
+            let values: Vec<InterfaceLiveValue> = serde_json::from_str(&content)?;
+            for item in values {
+                if !INTERFACE_PARAMETERS.contains(&item.parameter.as_str()) {
+                    bail!(
+                        "Unsupported per-interface sysctl parameter '{}' in snapshot",
+                        item.parameter
+                    );
+                }
+                if let Some(current) = paths
+                    .ops
+                    .read_ipv4_interface_sysctl(&item.interface, &item.parameter)
+                {
+                    if current == item.value {
+                        continue;
+                    }
+                }
+                debug!(
+                    "Restoring live sysctl net.ipv4.conf.{}.{} = {}",
+                    item.interface, item.parameter, item.value
+                );
+                Self::write_live_interface_key(
+                    paths,
+                    &item.interface,
+                    &item.parameter,
+                    &item.value,
+                )?;
+            }
+        }
         Ok(outcome)
     }
 }
@@ -23867,6 +30140,8 @@ const PENDING_NAME: &str = "85-secure-profiled-pending.conf";
 struct UnitsSnapshot {
     previous_units: Vec<String>,
     new_units: Vec<String>,
+    #[serde(default)]
+    previously_active_units: Vec<String>,
 }
 
 struct ResolvedUnitTargets {
@@ -24019,15 +30294,23 @@ impl SystemdUnitsBackend {
         paths.ops.run_systemctl(&["daemon-reload"]).await
     }
 
-    async fn daemon_reload_and_restart(paths: &SystemPaths, units: &[String]) -> Result<()> {
+    async fn daemon_reload_and_restart(
+        paths: &SystemPaths,
+        units: &[String],
+        revive_units: &BTreeSet<String>,
+    ) -> Result<()> {
         if units.is_empty() {
             return Ok(());
         }
         Self::daemon_reload(paths).await?;
-        Self::restart_units(paths, units).await
+        Self::restart_units(paths, units, revive_units).await
     }
 
-    async fn restart_units(paths: &SystemPaths, units: &[String]) -> Result<()> {
+    async fn restart_units(
+        paths: &SystemPaths,
+        units: &[String],
+        revive_units: &BTreeSet<String>,
+    ) -> Result<()> {
         if paths.dry_run_mode {
             return Ok(());
         }
@@ -24050,11 +30333,16 @@ impl SystemdUnitsBackend {
                     .ops
                     .run_systemctl(&["reset-failed", "--quiet", unit])
                     .await
-                    .ok();
+                    .with_context(|| format!("Failed resetting failed state for {unit}"))?;
             }
-            // Use `try-restart` (not `try-reload-or-restart`): sandboxing directives only take
-            // effect across a fresh `exec()`, whereas `reload` merely sends SIGHUP.
-            paths.ops.run_systemctl(&["try-restart", unit]).await?;
+            // Fresh `exec()` is required for sandboxing directives; rollback also revives units
+            // that were active before the transaction, while `try-restart` preserves inactive ones.
+            let verb = if revive_units.contains(unit) {
+                "restart"
+            } else {
+                "try-restart"
+            };
+            paths.ops.run_systemctl(&[verb, unit]).await?;
         }
         Ok(())
     }
@@ -24274,6 +30562,19 @@ impl SubsystemBackend for SystemdUnitsBackend {
             .keys()
             .cloned()
             .collect();
+        let mut previously_active_units = Vec::new();
+        if !paths.dry_run_mode {
+            let candidates: BTreeSet<String> = previous_units
+                .iter()
+                .chain(new_units.iter())
+                .cloned()
+                .collect();
+            for unit in candidates {
+                if paths.ops.is_unit_active(&unit).await {
+                    previously_active_units.push(unit);
+                }
+            }
+        }
 
         let bak_dir = snap_dir.join("units-etc");
         crate::dry_run::create_dir_all_with_root(paths.dry_run_root_opt(), &bak_dir)?;
@@ -24293,6 +30594,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
         let snap = UnitsSnapshot {
             previous_units,
             new_units,
+            previously_active_units,
         };
         atomic_write_synced_and_root(
             &snap_dir.join("units-manifest.json"),
@@ -24332,7 +30634,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 affected.push(unit);
             }
         }
-        Self::daemon_reload_and_restart(paths, &affected).await?;
+        Self::daemon_reload_and_restart(paths, &affected, &BTreeSet::new()).await?;
         Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
     }
@@ -24398,7 +30700,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
         if !targets.is_empty() || !affected.is_empty() {
             Self::daemon_reload(paths).await?;
         }
-        Self::restart_units(paths, &affected).await?;
+        Self::restart_units(paths, &affected, &BTreeSet::new()).await?;
         Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
     }
@@ -24457,7 +30759,9 @@ impl SubsystemBackend for SystemdUnitsBackend {
         let affected: Vec<String> = units_to_reload.into_iter().collect();
         if !affected.is_empty() {
             Self::record_dirty_units(paths, &affected)?;
-            Self::daemon_reload_and_restart(paths, &affected).await?;
+            let revive_units: BTreeSet<String> =
+                snap.previously_active_units.iter().cloned().collect();
+            Self::daemon_reload_and_restart(paths, &affected, &revive_units).await?;
         }
         Self::clear_dirty_units(paths);
         Ok(BackendOutcome::default())
@@ -24623,6 +30927,7 @@ impl TrayVisualState {
 
 struct TrayItemService {
     state: Arc<RwLock<TrayVisualState>>,
+    menu_revision: Arc<AtomicU32>,
     sys_conn: Connection,
     session_conn: Connection,
 }
@@ -24694,7 +30999,13 @@ impl TrayItemService {
     }
 
     async fn secondary_activate(&self, _x: i32, _y: i32) {
-        run_manual_drift_check_notification(&self.sys_conn, &self.session_conn, &self.state).await;
+        run_manual_drift_check_notification(
+            &self.sys_conn,
+            &self.session_conn,
+            &self.state,
+            &self.menu_revision,
+        )
+        .await;
     }
 
     async fn context_menu(&self, _x: i32, _y: i32) {
@@ -24805,6 +31116,7 @@ impl TrayMenuService {
                     &self.sys_conn,
                     &self.session_conn,
                     &self.state,
+                    &self.revision,
                 )
                 .await;
             }
@@ -24906,6 +31218,7 @@ async fn run_manual_drift_check_notification(
     sys_conn: &Connection,
     session_conn: &Connection,
     state: &Arc<RwLock<TrayVisualState>>,
+    menu_revision: &AtomicU32,
 ) {
     let proxy = match SecureProfileEventsProxy::new(sys_conn).await {
         Ok(p) => p,
@@ -24922,6 +31235,12 @@ async fn run_manual_drift_check_notification(
     };
     match proxy.trigger_drift_check().await {
         Ok(drifted) => {
+            {
+                let mut st = state.write().await;
+                st.drifted_count = drifted;
+                st.recompute();
+            }
+            sync_initial_status(&proxy, state, session_conn, menu_revision, false).await;
             let st = state.read().await.clone();
             let msg = if drifted > 0 {
                 format!(
@@ -25063,6 +31382,7 @@ async fn main() -> Result<()> {
     if !args.no_tray {
         let sni = TrayItemService {
             state: tray_state.clone(),
+            menu_revision: menu_revision.clone(),
             sys_conn: sys_conn.clone(),
             session_conn: session_conn.clone(),
         };
@@ -25664,6 +31984,7 @@ use secure_profiled::facts::{
 #[cfg(feature = "oscap")]
 use secure_profiled::oscap::{import_oscap_arf_file, OscapImportOptions};
 use secure_profiled::posture::{evaluate_posture_report, PostureStatus};
+use secure_profiled::profile_review::{one_way_sysctl_targets_for_profile, OneWaySysctlSelection};
 use secure_profiled::repair::{
     partition_unverified_audit_items, run_repair, RepairOptions, RepairReport,
 };
@@ -25674,6 +31995,7 @@ use secure_profiled::{
     default_facts_mode_str, default_signature_policy, parse_facts_mode, validate_facts_group_name,
     AppConfig,
 };
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use zbus::{proxy, Connection};
 
@@ -25694,6 +32016,12 @@ trait SecureProfileManager {
     fn repair_scan(&self) -> zbus::Result<String>;
     fn audit(&self) -> zbus::Result<String>;
     fn apply_profile(&self, profile_name: &str, timeout_secs: u64) -> zbus::Result<String>;
+    fn apply_profile_with_one_way_acknowledgment(
+        &self,
+        profile_name: &str,
+        timeout_secs: u64,
+        one_way_acknowledged: bool,
+    ) -> zbus::Result<String>;
     fn confirm(&self, expected_tx_id: &str) -> zbus::Result<String>;
     fn rollback(&self, expected_tx_id: &str) -> zbus::Result<String>;
     fn generate_keypair(
@@ -25703,11 +32031,21 @@ trait SecureProfileManager {
     ) -> zbus::Result<String>;
     fn sign_profile(&self, profile_or_path: &str, private_key_path: &str) -> zbus::Result<String>;
     fn suggest_wizard_profile(&self, spec_json: &str) -> zbus::Result<String>;
+    fn review_profile(&self, profile_name: &str) -> zbus::Result<String>;
+    fn review_custom_profile(&self, profile_name: &str, toml_content: &str)
+        -> zbus::Result<String>;
     fn save_custom_profile(
         &self,
         profile_name: &str,
         toml_content: &str,
         sign_after_save: bool,
+    ) -> zbus::Result<String>;
+    fn save_custom_profile_with_one_way_acknowledgment(
+        &self,
+        profile_name: &str,
+        toml_content: &str,
+        sign_after_save: bool,
+        one_way_acknowledged: bool,
     ) -> zbus::Result<String>;
 }
 
@@ -25839,7 +32177,7 @@ enum Commands {
         /// Reconstruct firewalld-owned.json manifest from active profile and live firewalld zone
         #[arg(long)]
         rebuild_firewalld_manifest: bool,
-        /// Clear recovery_required flag after verifying profile signatures and live audit compliance
+        /// Clear recovery state after verified audit and watchdog cleanup; RecoveryRequired pending transactions require this as the sole mutating repair option
         #[arg(long)]
         exit_recovery: bool,
         /// Allow --rebuild-state to overwrite an already valid state.json
@@ -25915,6 +32253,9 @@ enum Commands {
         /// Idempotent orchestrator mode: skip if already active with 0 drift, otherwise apply, run health checks, and confirm immediately; reboot-pending system-bus changes remain pending with the watchdog armed
         #[arg(long)]
         auto_confirm: bool,
+        /// Acknowledge one-way sysctl values after reviewing their reboot impact
+        #[arg(long)]
+        acknowledge_one_way: bool,
     },
     /// Confirm the currently pending profile transaction
     Confirm {
@@ -26055,6 +32396,9 @@ enum Commands {
         /// Sign the created profile with /etc/secure-profiled/signing.key after saving
         #[arg(long)]
         sign: bool,
+        /// Acknowledge one-way sysctl values after reviewing their reboot impact
+        #[arg(long)]
+        acknowledge_one_way: bool,
         /// Custom output file path (defaults to /etc/secure-profiled/profiles/<name>.toml)
         #[arg(long)]
         out: Option<PathBuf>,
@@ -26332,6 +32676,7 @@ async fn main() -> Result<()> {
         probe_units,
         test_cmd,
         sign,
+        acknowledge_one_way,
         out,
         non_interactive,
         json,
@@ -26354,6 +32699,7 @@ async fn main() -> Result<()> {
                 probe_units: *probe_units,
                 test_cmd: test_cmd.clone(),
                 sign: *sign,
+                acknowledge_one_way: *acknowledge_one_way,
                 out: out.clone(),
                 non_interactive: *non_interactive,
                 json: *json,
@@ -26568,6 +32914,7 @@ async fn main() -> Result<()> {
             profile,
             timeout,
             auto_confirm,
+            acknowledge_one_way,
         } => {
             let status_raw = proxy.get_status().await?;
             let daemon_state: ActiveState = serde_json::from_str(&status_raw)?;
@@ -26611,7 +32958,16 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            let tx_id = proxy.apply_profile(&profile, timeout.unwrap_or(0)).await?;
+            let review_raw = proxy.review_profile(&profile).await?;
+            let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&review_raw)?;
+            let one_way_acknowledged = confirm_one_way_apply(&selections, acknowledge_one_way)?;
+            let tx_id = if one_way_acknowledged {
+                proxy
+                    .apply_profile_with_one_way_acknowledgment(&profile, timeout.unwrap_or(0), true)
+                    .await?
+            } else {
+                proxy.apply_profile(&profile, timeout.unwrap_or(0)).await?
+            };
             if auto_confirm {
                 let post_state = match proxy.get_status().await {
                     Ok(raw) => match serde_json::from_str::<ActiveState>(&raw) {
@@ -26862,24 +33218,16 @@ async fn run_doctor(cfg: &AppConfig, offline: bool, as_json: bool) -> Result<()>
     Ok(())
 }
 
-async fn query_daemon_active_profile(
-    session_bus: bool,
-) -> std::result::Result<Option<String>, String> {
+async fn query_daemon_active_profile(session_bus: bool) -> Result<Option<String>> {
     let conn = if session_bus {
         Connection::session().await
     } else {
         Connection::system().await
-    }
-    .map_err(|e| e.to_string())?;
+    }?;
 
-    let proxy = SecureProfileManagerProxy::new(&conn)
-        .await
-        .map_err(|e| e.to_string())?;
-    let raw = proxy
-        .get_status_interactive()
-        .await
-        .map_err(|e| e.to_string())?;
-    let state: ActiveState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let proxy = SecureProfileManagerProxy::new(&conn).await?;
+    let raw = proxy.get_status_interactive().await?;
+    let state: ActiveState = serde_json::from_str(&raw)?;
     Ok(state.active_profile)
 }
 
@@ -26896,6 +33244,7 @@ async fn run_posture(
     } else {
         match query_daemon_active_profile(cfg.dry_run_mode).await {
             Ok(name) => name,
+            Err(err) if !is_anyhow_dbus_unreachable_error(&err) => return Err(err),
             Err(err) => {
                 let mgr = build_tx_manager(cfg);
                 match mgr.load_state() {
@@ -26985,6 +33334,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             profile,
             timeout,
             auto_confirm,
+            acknowledge_one_way,
         } => {
             let (prof, canonical, sha256) = loader.load_resolved(&profile)?;
             if auto_confirm {
@@ -27030,7 +33380,9 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
                     }
                 }
             }
-            let actor = AuditActor::current_process("offline-cli");
+            let selections = one_way_sysctl_targets_for_profile(&prof);
+            confirm_one_way_apply(&selections, acknowledge_one_way)?;
+            let actor = AuditActor::current_process_async("offline-cli").await;
             let pending = mgr
                 .begin_apply_with_actor(&prof, &canonical, sha256, timeout, &actor)
                 .await?;
@@ -27104,7 +33456,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             } else {
                 Some(transaction.as_str())
             };
-            let actor = AuditActor::current_process("offline-cli");
+            let actor = AuditActor::current_process_async("offline-cli").await;
             let active = mgr.confirm_with_actor(expected, &actor).await?;
             let facts_out = default_facts_path(&cfg.run_root);
             if cfg.facts_export {
@@ -27131,7 +33483,7 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
             } else {
                 "offline-cli"
             };
-            let actor = AuditActor::current_process(source);
+            let actor = AuditActor::current_process_async(source).await;
             let tx_id = mgr.rollback_with_actor(expected, &actor).await?;
             let facts_out = default_facts_path(&cfg.run_root);
             if cfg.facts_export {
@@ -27170,6 +33522,36 @@ async fn run_offline(cmd: Commands, cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+fn confirm_one_way_apply(
+    selections: &[OneWaySysctlSelection],
+    acknowledge_one_way: bool,
+) -> Result<bool> {
+    if selections.is_empty() {
+        return Ok(false);
+    }
+    for selection in selections {
+        eprintln!(
+            "WARNING: one-way sysctl {}={} — {}; lowering this value requires a reboot",
+            selection.key, selection.value, selection.label
+        );
+    }
+    if acknowledge_one_way {
+        return Ok(true);
+    }
+    if std::io::stdin().is_terminal() {
+        if wizard_cli::prompt_yes_no(
+            "The profile contains one-way sysctl values. Apply it anyway?",
+            false,
+        )? {
+            return Ok(true);
+        }
+        bail!("Apply cancelled because one-way sysctl values were not acknowledged");
+    }
+    bail!(
+        "The profile contains one-way sysctl values; review them and rerun with --acknowledge-one-way"
+    )
+}
+
 fn online_pending_reboot_auto_confirm_error(
     reasons: &str,
     tx_id: &str,
@@ -27191,14 +33573,96 @@ fn online_pending_reboot_auto_confirm_error(
 }
 
 pub(crate) fn is_dbus_unreachable_error(err: &zbus::Error) -> bool {
-    if matches!(err, zbus::Error::InputOutput(_)) {
-        return true;
+    match err {
+        zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _) => true,
+        zbus::Error::FDO(source) => matches!(
+            source.as_ref(),
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::NoServer(_)
+                | zbus::fdo::Error::NoNetwork(_)
+                | zbus::fdo::Error::Disconnected(_)
+        ),
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                | "org.freedesktop.DBus.Error.NoServer"
+                | "org.freedesktop.DBus.Error.NoNetwork"
+                | "org.freedesktop.DBus.Error.Disconnected"
+        ),
+        _ => false,
     }
-    let msg = err.to_string();
-    msg.contains("ServiceUnknown")
-        || msg.contains("NameHasNoOwner")
-        || msg.contains("NoServer")
-        || msg.contains("Connection refused")
+}
+
+fn is_anyhow_dbus_unreachable_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<zbus::Error>()
+        .is_some_and(is_dbus_unreachable_error)
+}
+
+#[cfg(test)]
+mod wizard_args_tests {
+    use super::{confirm_one_way_apply, Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn one_way_acknowledgment_is_a_wizard_subcommand_flag() {
+        let cli = Cli::try_parse_from([
+            "secureprofilectl",
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Wizard {
+                acknowledge_one_way,
+                ..
+            } => assert!(acknowledge_one_way),
+            _ => panic!("expected wizard command"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["secureprofilectl", "--acknowledge-one-way", "wizard"]).is_err()
+        );
+    }
+
+    #[test]
+    fn one_way_acknowledgment_is_an_apply_subcommand_flag() {
+        let cli = Cli::try_parse_from([
+            "secureprofilectl",
+            "apply",
+            "server-hardened",
+            "--acknowledge-one-way",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Apply {
+                acknowledge_one_way,
+                ..
+            } => assert!(acknowledge_one_way),
+            _ => panic!("expected apply command"),
+        }
+
+        assert!(Cli::try_parse_from([
+            "secureprofilectl",
+            "--acknowledge-one-way",
+            "apply",
+            "base"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn reviewed_one_way_values_accept_an_explicit_acknowledgment() {
+        let selections = vec![secure_profiled::profile_review::OneWaySysctlSelection {
+            key: "kernel.kexec_load_disabled".to_string(),
+            value: "1".to_string(),
+            label: "Disabled until reboot".to_string(),
+        }];
+        assert!(confirm_one_way_apply(&selections, true).unwrap());
+        assert!(!confirm_one_way_apply(&[], false).unwrap());
+    }
 }
 
 #[cfg(test)]
@@ -27238,6 +33702,64 @@ mod auto_confirm_tests {
         assert!(message.contains(&format!("secureprofilectl rollback --transaction {tx_id}")));
     }
 }
+
+#[cfg(test)]
+mod posture_error_tests {
+    use super::is_anyhow_dbus_unreachable_error;
+    use std::sync::Arc;
+
+    #[test]
+    fn io_error_is_unreachable_and_preserves_its_type() {
+        let err = anyhow::Error::new(zbus::Error::InputOutput(Arc::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ))));
+
+        assert!(is_anyhow_dbus_unreachable_error(&err));
+        assert!(err.downcast_ref::<zbus::Error>().is_some());
+    }
+
+    #[test]
+    fn service_unknown_is_unreachable() {
+        let err = anyhow::Error::new(zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+            "io.github.namar66.SecureProfile1".to_string(),
+        )));
+
+        assert!(is_anyhow_dbus_unreachable_error(&err));
+    }
+
+    #[test]
+    fn disconnected_is_unreachable() {
+        let err = anyhow::Error::new(zbus::Error::from(zbus::fdo::Error::Disconnected(
+            "bus disconnected".to_string(),
+        )));
+
+        assert!(is_anyhow_dbus_unreachable_error(&err));
+    }
+
+    #[test]
+    fn access_denied_is_not_unreachable_and_preserves_its_type() {
+        let err = anyhow::Error::new(zbus::Error::from(zbus::fdo::Error::AccessDenied(
+            "Connection refused by polkit".to_string(),
+        )));
+
+        assert!(!is_anyhow_dbus_unreachable_error(&err));
+        assert!(matches!(
+            err.downcast_ref::<zbus::Error>(),
+            Some(zbus::Error::FDO(source))
+                if matches!(source.as_ref(), zbus::fdo::Error::AccessDenied(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_status_json_is_not_unreachable_and_preserves_its_type() {
+        let json_err = serde_json::from_str::<serde_json::Value>("not JSON").unwrap_err();
+        let err = anyhow::Error::new(json_err);
+
+        assert!(!is_anyhow_dbus_unreachable_error(&err));
+        assert!(err.downcast_ref::<serde_json::Error>().is_some());
+    }
+}
 ```
 
 ---
@@ -27274,7 +33796,7 @@ pub(crate) async fn run_keygen(
             cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
         )
         .append(
-            &AuditActor::current_process("offline-cli"),
+            &AuditActor::current_process_async("offline-cli").await,
             "keygen",
             "<keys>",
             None,
@@ -27334,7 +33856,7 @@ pub(crate) async fn run_sign(
             cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
         )
         .append(
-            &AuditActor::current_process("offline-cli"),
+            &AuditActor::current_process_async("offline-cli").await,
             "sign",
             profile,
             None,
@@ -27826,6 +34348,32 @@ impl Drop for SupportBundleStage {
     }
 }
 
+fn dbus_result_or_warning<T, E: std::fmt::Display>(
+    result: std::result::Result<T, E>,
+    warnings: &mut Vec<String>,
+    operation: &str,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            warnings.push(format!("D-Bus {} failed: {}", operation, error));
+            None
+        }
+    }
+}
+
+fn support_bundle_completion_message(out_path: &Path, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        format!("Created support bundle: {}", out_path.display())
+    } else {
+        format!(
+            "Created incomplete support bundle: {} ({} warning(s)); see warnings.txt in archive",
+            out_path.display(),
+            warnings.len()
+        )
+    }
+}
+
 pub(crate) async fn run_support_bundle(
     cfg: &AppConfig,
     offline: bool,
@@ -27946,38 +34494,46 @@ pub(crate) async fn run_support_bundle(
         };
         if let Some(c) = conn {
             if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
-                if let Ok(raw_hist) = proxy.get_history(30 * 86_400).await {
+                if let Some(raw_hist) = dbus_result_or_warning(
+                    proxy.get_history(30 * 86_400).await,
+                    &mut bundle_warnings,
+                    "GetHistory",
+                ) {
                     let text = if raw_hist.ends_with('\n') {
                         raw_hist
                     } else {
                         format!("{}\n", raw_hist)
                     };
-                    if write_private_file(
+                    match write_private_file(
                         &bundle_dir.join("history-30d.json"),
                         text.as_bytes(),
                         RedactMode::Json,
                         stage_root.as_deref(),
-                    )
-                    .is_ok()
-                    {
-                        dbus_history_saved = true;
+                    ) {
+                        Ok(()) => dbus_history_saved = true,
+                        Err(e) => {
+                            bundle_warnings.push(format!("Failed writing D-Bus history: {}", e));
+                        }
                     }
                 }
-                if let Ok(raw_audit) = proxy.audit().await {
+                if let Some(raw_audit) =
+                    dbus_result_or_warning(proxy.audit().await, &mut bundle_warnings, "Audit")
+                {
                     let text = if raw_audit.ends_with('\n') {
                         raw_audit
                     } else {
                         format!("{}\n", raw_audit)
                     };
-                    if write_private_file(
+                    match write_private_file(
                         &bundle_dir.join("audit.json"),
                         text.as_bytes(),
                         RedactMode::Json,
                         stage_root.as_deref(),
-                    )
-                    .is_ok()
-                    {
-                        dbus_audit_saved = true;
+                    ) {
+                        Ok(()) => dbus_audit_saved = true,
+                        Err(e) => {
+                            bundle_warnings.push(format!("Failed writing D-Bus audit: {}", e));
+                        }
                     }
                 }
                 match proxy.get_status_interactive().await {
@@ -28148,7 +34704,10 @@ pub(crate) async fn run_support_bundle(
 
     pack_support_bundle_archive_with_root(stage_parent, &out_path, cfg.dry_run_root_opt())?;
 
-    println!("Created support bundle: {}", out_path.display());
+    println!(
+        "{}",
+        support_bundle_completion_message(&out_path, &bundle_warnings)
+    );
     if redact {
         eprintln!(
             "Note: --redact applies best-effort masking; review the archive before sharing externally."
@@ -28304,6 +34863,33 @@ fn pack_support_bundle_archive_with_root(
 mod support_bundle_tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn support_bundle_dbus_errors_are_recorded() {
+        let mut warnings = Vec::new();
+        let value = dbus_result_or_warning(Ok::<u32, &str>(7), &mut warnings, "GetHistory");
+        assert_eq!(value, Some(7));
+        assert!(warnings.is_empty());
+
+        let value = dbus_result_or_warning(Err::<u32, _>("denied"), &mut warnings, "Audit");
+        assert_eq!(value, None);
+        assert_eq!(warnings, ["D-Bus Audit failed: denied"]);
+    }
+
+    #[test]
+    fn support_bundle_completion_message_reports_incomplete_archive() {
+        let out = Path::new("/tmp/support.tar.gz");
+        assert_eq!(
+            support_bundle_completion_message(out, &[]),
+            "Created support bundle: /tmp/support.tar.gz"
+        );
+
+        let warnings = vec!["first".to_string(), "second".to_string()];
+        let message = support_bundle_completion_message(out, &warnings);
+        assert!(message.contains("Created incomplete support bundle"));
+        assert!(message.contains("2 warning(s)"));
+        assert!(message.contains("warnings.txt"));
+    }
 
     #[test]
     fn support_bundle_redact_masks_boot_identifiers() {
@@ -28542,14 +35128,15 @@ use zbus::Connection;
 
 use crate::SecureProfileManagerProxy;
 use secure_profiled::advisor::{
-    build_wizard_profile, detect_installed_wizard_units, suggest_profile, AdvisorRole,
-    AdvisorStrictness, WizardSpec,
+    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile, suggest_profile,
+    AdvisorRole, AdvisorStrictness, WizardSpec,
 };
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
-use secure_profiled::signing::{detached_sig_target, sign_profile_to_sig_path_with_root};
-use secure_profiled::{build_loader, AppConfig};
+use secure_profiled::profile_review::one_way_sysctl_selections;
+use secure_profiled::signing::detached_sig_target;
+use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
 use super::is_dbus_unreachable_error;
 
@@ -28608,6 +35195,7 @@ pub(crate) struct WizardCliArgs {
     pub(crate) probe_units: bool,
     pub(crate) test_cmd: Option<String>,
     pub(crate) sign: bool,
+    pub(crate) acknowledge_one_way: bool,
     pub(crate) out: Option<PathBuf>,
     pub(crate) non_interactive: bool,
     pub(crate) json: bool,
@@ -28631,7 +35219,7 @@ fn prompt_line(prompt: &str, default_val: &str) -> Result<String> {
     }
 }
 
-fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+pub(crate) fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     let hint = if default_yes { "Y/n" } else { "y/N" };
     let ans = prompt_line(&format!("{} ({})", prompt, hint), "")?;
     if ans.is_empty() {
@@ -29006,11 +35594,39 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         true
     } else if interactive && key_accessible {
         prompt_yes_no(
-            "11. Sign generated profile with /etc/secure-profiled/signing.key?",
+            "12. Sign generated profile with /etc/secure-profiled/signing.key?",
             true,
         )?
     } else {
         false
+    };
+
+    let one_way_selections = one_way_sysctl_selections(&report.rendered_profile_toml)?;
+    let one_way_acknowledged = if one_way_selections.is_empty() {
+        false
+    } else {
+        for selection in &one_way_selections {
+            eprintln!(
+                "WARNING: one-way sysctl {}={} — {}; lowering this value requires a reboot",
+                selection.key, selection.value, selection.label
+            );
+        }
+        if args.acknowledge_one_way {
+            true
+        } else if interactive {
+            let acknowledged = prompt_yes_no(
+                "The generated profile contains one-way sysctl values. Save it anyway?",
+                false,
+            )?;
+            if !acknowledged {
+                bail!("Saving cancelled because one-way sysctl values were not acknowledged");
+            }
+            true
+        } else {
+            bail!(
+                "The generated profile contains one-way sysctl values; review them and rerun with --acknowledge-one-way"
+            );
+        }
     };
 
     let target_path = args
@@ -29037,10 +35653,25 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         };
         if let Ok(c) = conn {
             if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
-                match proxy
-                    .save_custom_profile(&profile_name, &report.rendered_profile_toml, should_sign)
-                    .await
-                {
+                let save_result = if one_way_acknowledged {
+                    proxy
+                        .save_custom_profile_with_one_way_acknowledgment(
+                            &profile_name,
+                            &report.rendered_profile_toml,
+                            should_sign,
+                            true,
+                        )
+                        .await
+                } else {
+                    proxy
+                        .save_custom_profile(
+                            &profile_name,
+                            &report.rendered_profile_toml,
+                            should_sign,
+                        )
+                        .await
+                };
+                match save_result {
                     Ok(saved) => {
                         if !args.json {
                             eprintln!("Saved profile via daemon to {}", saved);
@@ -29077,8 +35708,34 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         if report.rendered_profile_toml.len() > 256 * 1024 {
             bail!("Generated profile TOML exceeds maximum allowed size (256 KiB)");
         }
+        build_loader(cfg)
+            .validate_candidate_profile(&profile_name, &report.rendered_profile_toml)
+            .with_context(|| {
+                format!(
+                    "Candidate profile '{}' failed validation before direct write",
+                    profile_name
+                )
+            })?;
         let writing_into_etc_profiles =
             target_path.parent() == Some(cfg.etc_profiles_dir.as_path());
+        if writing_into_etc_profiles {
+            let state = build_tx_manager(cfg).load_state().with_context(|| {
+                "Refusing to save profile because transaction state cannot be verified"
+            })?;
+            let mut protected = Vec::new();
+            if let Some(active) = state.active_profile.as_deref() {
+                protected.extend(loader.inheritance_chain(active));
+            }
+            if let Some(pending) = state.pending_transaction.as_ref() {
+                protected.extend(loader.inheritance_chain(&pending.target_profile));
+            }
+            if protected.iter().any(|name| name == &profile_name) {
+                bail!(
+                    "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
+                    profile_name
+                );
+            }
+        }
         if writing_into_etc_profiles
             && cfg
                 .profiles_dir
@@ -29123,12 +35780,9 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         if should_sign {
             let target_sig =
                 detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
-            let sig_p = match sign_profile_to_sig_path_with_root(
-                &target_path,
-                &priv_key_path,
-                &target_sig,
-                cfg.dry_run_root_opt(),
-            ) {
+            let sig_p = match sign_wizard_profile(&paths, &target_path, &priv_key_path, &target_sig)
+                .await
+            {
                 Ok(p) => p,
                 Err(e) => {
                     let revert_err = match previous_content {
@@ -29180,7 +35834,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
         )
         .append(
-            &AuditActor::current_process("offline-cli"),
+            &AuditActor::current_process_async("offline-cli").await,
             "wizard_save",
             &profile_name,
             None,
@@ -29518,6 +36172,7 @@ use proc_net::{
     ssh_server_listen_ports, tcp_tables_unreadable, unknown_owner_listen_ports, ProcTcpTable,
 };
 
+use crate::system_command;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -29622,6 +36277,20 @@ pub trait SystemOps: Send + Sync {
     // Kernel /proc/sys
     fn read_proc_sys(&self, key: &str) -> Option<String>;
     fn write_proc_sys(&self, key: &str, value: &str) -> Result<()>;
+    fn network_interfaces(&self) -> Result<Vec<String>>;
+
+    fn read_ipv4_interface_sysctl(&self, interface: &str, parameter: &str) -> Option<String> {
+        self.read_proc_sys(&format!("net.ipv4.conf.{interface}.{parameter}"))
+    }
+
+    fn write_ipv4_interface_sysctl(
+        &self,
+        interface: &str,
+        parameter: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.write_proc_sys(&format!("net.ipv4.conf.{interface}.{parameter}"), value)
+    }
 
     /// Vendor `sysctl.d` directories (lowest precedence, after `/etc` and `/run`).
     /// Part of the host abstraction so audits are hermetic under test doubles.
@@ -29718,45 +36387,121 @@ pub trait SystemOps: Send + Sync {
 }
 
 /// Production implementation talking to `/proc/sys`, `systemctl`, `restorecon`, and system D-Bus.
-pub struct LiveSystemOps;
+#[derive(Default)]
+pub struct LiveSystemOps {
+    systemctl_binary: Option<PathBuf>,
+}
+
+impl LiveSystemOps {
+    pub fn with_systemctl_binary(binary: PathBuf) -> Self {
+        Self {
+            systemctl_binary: Some(binary),
+        }
+    }
+
+    fn systemctl(&self) -> Result<PathBuf> {
+        match &self.systemctl_binary {
+            Some(binary) if binary.is_absolute() && binary.is_file() => Ok(binary.clone()),
+            Some(binary) => bail!(
+                "Configured systemctl binary '{}' must be an absolute file",
+                binary.display()
+            ),
+            None => system_command::binary("systemctl"),
+        }
+    }
+}
+
+fn read_sysctl_path(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn write_sysctl_path(path: &Path, key: &str, value: &str) -> Result<()> {
+    if !path.exists() {
+        bail!("Sysctl key '{}' does not exist at {}", key, path.display());
+    }
+    fs::write(path, format!("{}\n", value))
+        .with_context(|| format!("Failed writing {}={} to {}", key, value, path.display()))?;
+    let normalized_target = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let verify = read_sysctl_path(path).unwrap_or_default();
+    if verify != normalized_target {
+        bail!(
+            "Verification failed for sysctl '{}': wrote '{}', read back '{}'",
+            key,
+            normalized_target,
+            verify
+        );
+    }
+    Ok(())
+}
+
+fn ipv4_interface_sysctl_path(interface: &str, parameter: &str) -> Result<PathBuf> {
+    if interface.is_empty() || matches!(interface, "." | "..") || interface.contains(['/', '\0']) {
+        bail!("Unsafe network interface name '{}'", interface);
+    }
+    if parameter.is_empty() || matches!(parameter, "." | "..") || parameter.contains(['/', '\0']) {
+        bail!("Unsafe IPv4 interface sysctl parameter '{}'", parameter);
+    }
+    Ok(Path::new("/proc/sys/net/ipv4/conf")
+        .join(interface)
+        .join(parameter))
+}
 
 #[async_trait]
 impl SystemOps for LiveSystemOps {
     fn read_proc_sys(&self, key: &str) -> Option<String> {
-        let proc_path = Path::new("/proc/sys").join(key.replace('.', "/"));
-        fs::read_to_string(proc_path)
-            .ok()
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        read_sysctl_path(&Path::new("/proc/sys").join(key.replace('.', "/")))
     }
 
     fn write_proc_sys(&self, key: &str, value: &str) -> Result<()> {
-        let proc_path = Path::new("/proc/sys").join(key.replace('.', "/"));
-        if !proc_path.exists() {
-            bail!("Sysctl key '{}' does not exist in /proc/sys", key);
+        write_sysctl_path(
+            &Path::new("/proc/sys").join(key.replace('.', "/")),
+            key,
+            value,
+        )
+    }
+
+    fn network_interfaces(&self) -> Result<Vec<String>> {
+        let entries = fs::read_dir("/sys/class/net")
+            .with_context(|| "Failed reading /sys/class/net for per-interface sysctls")?;
+        let mut interfaces = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| "Failed reading a /sys/class/net entry")?;
+            let name = entry.file_name();
+            let interface = name.into_string().map_err(|name| {
+                anyhow::anyhow!("Network interface name is not valid UTF-8: {:?}", name)
+            })?;
+            interfaces.push(interface);
         }
-        fs::write(&proc_path, format!("{}\n", value)).with_context(|| {
-            format!(
-                "Failed writing {}={} to {}",
-                key,
-                value,
-                proc_path.display()
-            )
-        })?;
-        let normalized_target = value.split_whitespace().collect::<Vec<_>>().join(" ");
-        let verify = self.read_proc_sys(key).unwrap_or_default();
-        if verify != normalized_target {
-            bail!(
-                "Verification failed for sysctl '{}': wrote '{}', read back '{}'",
-                key,
-                normalized_target,
-                verify
-            );
-        }
-        Ok(())
+        interfaces.sort();
+        interfaces.dedup();
+        Ok(interfaces)
+    }
+
+    fn read_ipv4_interface_sysctl(&self, interface: &str, parameter: &str) -> Option<String> {
+        read_sysctl_path(&ipv4_interface_sysctl_path(interface, parameter).ok()?)
+    }
+
+    fn write_ipv4_interface_sysctl(
+        &self,
+        interface: &str,
+        parameter: &str,
+        value: &str,
+    ) -> Result<()> {
+        let key = format!("net.ipv4.conf.{interface}.{parameter}");
+        write_sysctl_path(
+            &ipv4_interface_sysctl_path(interface, parameter)?,
+            &key,
+            value,
+        )
     }
 
     async fn is_unit_active(&self, unit: &str) -> bool {
-        let Ok(mut child) = Command::new("systemctl")
+        let Ok(binary) = self.systemctl() else {
+            return false;
+        };
+        let Ok(mut child) = Command::new(binary)
             .args(["is-active", "--quiet", unit])
             .kill_on_drop(true)
             .spawn()
@@ -29771,8 +36516,9 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn run_systemctl(&self, args: &[&str]) -> Result<()> {
+        let binary = self.systemctl()?;
         let label = args.join(" ");
-        let mut child = Command::new("systemctl")
+        let mut child = Command::new(binary)
             .args(args)
             .kill_on_drop(true)
             .spawn()
@@ -29798,9 +36544,16 @@ impl SystemOps for LiveSystemOps {
         if !Path::new("/sys/fs/selinux/enforce").exists() {
             return;
         }
+        let binary = match system_command::binary("restorecon") {
+            Ok(binary) => binary,
+            Err(e) => {
+                warn!("Failed locating restorecon: {}", e);
+                return;
+            }
+        };
         match tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("restorecon")
+            Command::new(binary)
                 .arg("-F")
                 .arg("--")
                 .arg(path)
@@ -29831,9 +36584,10 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn analyze_unit_security_json(&self, unit: &str) -> Result<String> {
+        let binary = system_command::binary("systemd-analyze")?;
         let output = tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("systemd-analyze")
+            Command::new(binary)
                 .args(["security", "--json=short", unit])
                 .kill_on_drop(true)
                 .output(),
@@ -29854,9 +36608,10 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn analyze_unit_security_score(&self, unit: &str) -> Result<Option<f64>> {
+        let binary = system_command::binary("systemd-analyze")?;
         let output = tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("systemd-analyze")
+            Command::new(binary)
                 .args(["security", unit])
                 .kill_on_drop(true)
                 .output(),
@@ -29887,7 +36642,8 @@ impl SystemOps for LiveSystemOps {
         unit: &str,
         props: &[&str],
     ) -> Result<HashMap<String, String>> {
-        let mut cmd = Command::new("systemctl");
+        let binary = self.systemctl()?;
+        let mut cmd = Command::new(binary);
         cmd.arg("show");
         for p in props {
             cmd.arg("-p").arg(p);
@@ -29916,9 +36672,10 @@ impl SystemOps for LiveSystemOps {
     }
 
     async fn run_probe_command(&self, cmd: &str) -> Result<()> {
+        let binary = system_command::binary("sh")?;
         let output = tokio::time::timeout(
             Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-            Command::new("sh")
+            Command::new(binary)
                 .args(["-c", cmd])
                 .kill_on_drop(true)
                 .output(),
@@ -30221,9 +36978,10 @@ impl SystemOps for LiveSystemOps {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
             if proxy.set_default_zone(zone).await.is_err() {
+                let binary = system_command::binary("firewall-cmd")?;
                 let status = tokio::time::timeout(
                     Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-                    Command::new("firewall-cmd")
+                    Command::new(binary)
                         .arg(format!("--set-default-zone={}", zone))
                         .kill_on_drop(true)
                         .status(),
@@ -30342,6 +37100,27 @@ mod ipv6_mapped_loopback_tests {
         let ext: Ipv6Addr = "::ffff:192.0.2.10".parse().unwrap();
         let (_, is_lo_ext) = decode_proc_net_addr(&encode_proc_v6(ext), true);
         assert!(!is_lo_ext);
+    }
+}
+
+#[cfg(test)]
+mod ipv4_interface_sysctl_path_tests {
+    use super::ipv4_interface_sysctl_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn interface_dots_are_preserved_as_path_components() {
+        assert_eq!(
+            ipv4_interface_sysctl_path("eth0.100", "log_martians").unwrap(),
+            PathBuf::from("/proc/sys/net/ipv4/conf/eth0.100/log_martians")
+        );
+    }
+
+    #[test]
+    fn traversal_components_are_rejected() {
+        assert!(ipv4_interface_sysctl_path("../eth0", "log_martians").is_err());
+        assert!(ipv4_interface_sysctl_path("eth0", "../log_martians").is_err());
+        assert!(ipv4_interface_sysctl_path("eth0/other", "log_martians").is_err());
     }
 }
 ```
@@ -30676,7 +37455,8 @@ mod ssh_process_tests {
 
 #[cfg(test)]
 mod tcp_table_tests {
-    use super::tcp_listen_entries;
+    use super::{read_proc_tcp_table, tcp_listen_entries, ProcTcpTable};
+    use std::fs;
 
     const SAMPLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 23456 1 0000000000000000 100 0 0 10 0\n   2: 0A00A8C0:C350 0100A8C0:0016 01 00000000:00000000 00:00000000 00000000  1000        0 34567 1 0000000000000000 20 4 30 10 -1\n   3: 00000000:0000 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 45678 1 0000000000000000 100 0 0 10 0\n";
 
@@ -30695,6 +37475,36 @@ mod tcp_table_tests {
     fn established_outbound_rows_are_not_listeners() {
         let entries = tcp_listen_entries(SAMPLE, false);
         assert!(entries.iter().all(|e| e.port != 0xC350));
+    }
+
+    #[test]
+    fn reads_present_table_content() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("tcp");
+        fs::write(&path, SAMPLE).unwrap();
+        let ProcTcpTable::Present(content) = read_proc_tcp_table(path.to_str().unwrap()) else {
+            panic!("expected a present TCP table");
+        };
+        assert_eq!(content, SAMPLE);
+    }
+
+    #[test]
+    fn classifies_a_missing_table_as_absent() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("missing-tcp");
+        assert!(matches!(
+            read_proc_tcp_table(path.to_str().unwrap()),
+            ProcTcpTable::Absent
+        ));
+    }
+
+    #[test]
+    fn classifies_a_read_error_as_unreadable() {
+        let temp = tempfile::TempDir::new().unwrap();
+        assert!(matches!(
+            read_proc_tcp_table(temp.path().to_str().unwrap()),
+            ProcTcpTable::Unreadable
+        ));
     }
 }
 ```
@@ -30731,6 +37541,8 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETGID CAP_SYS_PTRACE
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 ```
@@ -30782,6 +37594,10 @@ d /etc/systemd/system - - - -
 d /etc/secure-profiled/profiles/overrides.d 0755 root root -
 d /etc/secure-profiled/trusted-keys.d 0755 root root -
 d /run/secure-profiled 0755 root root -
+d /run/sysctl.d 0755 root root -
+d /run/systemd/system 0755 root root -
+d /run/systemd/transient 0755 root root -
+d /run/systemd/resolved.conf.d 0755 root root -
 ```
 
 ---
@@ -30799,6 +37615,7 @@ Wants=dbus.service
 Type=dbus
 BusName=io.github.namar66.SecureProfile1
 ExecStart=/usr/libexec/secure-profiled
+Environment=RUST_LOG=error,secure_profiled::polkit=warn
 Restart=on-failure
 RestartSec=5s
 StateDirectory=secure-profiled
@@ -30839,7 +37656,7 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP
 
 # Writable state, runtime, and managed configuration paths (/proc/sys remains writable under
 # ProtectSystem=strict when ProtectKernelTunables=false).
-ReadWritePaths=/var/lib/secure-profiled /run -/etc/secure-profiled -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system
+ReadWritePaths=/var/lib/secure-profiled /run/secure-profiled /run/sysctl.d /run/systemd/system /run/systemd/transient /run/systemd/resolved.conf.d -/etc/secure-profiled -/etc/sysctl.d -/etc/systemd/resolved.conf.d -/etc/systemd/system
 
 # AF_UNIX covers D-Bus/Polkit/firewalld/systemd-resolved; AF_INET/AF_INET6 retain fallback
 # DNS health checks when systemd-resolved is inactive.
@@ -30926,6 +37743,9 @@ impl SystemOps for MockSystemOps {
             .proc_sys
             .insert(key.to_string(), value.to_string());
         Ok(())
+    }
+    fn network_interfaces(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
     }
     fn selinux_enforce(&self) -> Result<Option<String>> {
         Ok(Some("1".to_string()))
@@ -31034,11 +37854,38 @@ fn test_cfg(root: &Path) -> AppConfig {
         enable_watchdog: false,
         ..AppConfig::default()
     };
-    fs::create_dir_all(&cfg.etc_profiles_dir).unwrap();
-    fs::create_dir_all(&cfg.state_dir).unwrap();
-    fs::create_dir_all(&cfg.run_root).unwrap();
-    fs::create_dir_all(&cfg.etc_root).unwrap();
+    for dir in [
+        &cfg.etc_profiles_dir,
+        &cfg.state_dir,
+        &cfg.run_root,
+        &cfg.etc_root,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        fs::set_permissions(
+            dir,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+    }
     cfg
+}
+
+#[cfg(feature = "oscap")]
+fn oscap_parent_test_xml() -> &'static str {
+    r#"<arf:asset-report-collection xmlns:arf="http://scap.nist.gov/schema/asset-reporting-format/1.1"
+        xmlns:xccdf="http://checklists.nist.gov/xccdf/1.2">
+      <arf:reports>
+        <arf:report id="report-1">
+          <arf:content>
+            <xccdf:TestResult id="run-1">
+              <xccdf:rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_kptr_restrict">
+                <xccdf:result>fail</xccdf:result>
+              </xccdf:rule-result>
+            </xccdf:TestResult>
+          </arf:content>
+        </arf:report>
+      </arf:reports>
+    </arf:asset-report-collection>"#
 }
 
 #[test]
@@ -31143,6 +37990,66 @@ fn oscap_parser_handles_cdata_numeric_entities_multiple_results_and_sysctl_suffi
 
     let unclosed = r#"<rule-result idref="r1"><result>fail</result>"#;
     assert!(parse_oscap_xml_results(unclosed).is_err());
+}
+
+#[cfg(feature = "oscap")]
+#[test]
+fn oscap_import_rejects_missing_parent_with_and_without_dedup() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+
+    for deduplicate_inherited in [false, true] {
+        let err = import_oscap_arf_str(
+            &cfg,
+            "missing-parent.xml",
+            oscap_parent_test_xml(),
+            &OscapImportOptions {
+                profile_name: "oscap-missing-parent".to_string(),
+                inherits: Some("missing-parent".to_string()),
+                include_passed: false,
+                deduplicate_inherited,
+                test_result_id: None,
+            },
+        )
+        .expect_err("missing OpenSCAP parent must be fatal");
+        let message = format!("{err:#}");
+        assert!(message.contains("missing-parent"), "{message}");
+    }
+}
+
+#[cfg(feature = "oscap")]
+#[test]
+fn oscap_import_validates_the_merged_legacy_parent() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+    fs::write(
+        cfg.etc_profiles_dir.join("legacy-parent.toml"),
+        r#"[meta]
+name = "legacy-parent"
+
+[kernel.sysctl]
+"kernel.randomize_va_space" = { min = 1 }
+"#,
+    )
+    .unwrap();
+
+    for deduplicate_inherited in [false, true] {
+        let err = import_oscap_arf_str(
+            &cfg,
+            "legacy-parent.xml",
+            oscap_parent_test_xml(),
+            &OscapImportOptions {
+                profile_name: "oscap-legacy-child".to_string(),
+                inherits: Some("legacy-parent".to_string()),
+                include_passed: false,
+                deduplicate_inherited,
+                test_result_id: None,
+            },
+        )
+        .expect_err("legacy parent must not bypass strict merged validation");
+        let message = format!("{err:#}");
+        assert!(message.contains("Range rules are not allowed"), "{message}");
+    }
 }
 
 #[tokio::test]
@@ -31801,10 +38708,12 @@ use secure_profiled::backends::firewalld::FirewalldBackend;
 use secure_profiled::backends::resolved::ResolvedBackend;
 use secure_profiled::backends::{SubsystemBackend, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
+use secure_profiled::sys_ops::LiveSystemOps;
 use secure_profiled::{build_loader, AppConfig};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 fn setup_env(dry_run: bool) -> (TempDir, AppConfig) {
@@ -31859,21 +38768,20 @@ async fn required_network_services_fail_fast_when_inactive() {
     let fake_systemctl = bin.path().join("systemctl");
     fs::write(&fake_systemctl, "#!/bin/sh\nexit 3\n").unwrap();
     fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{}", bin.path().display(), orig_path));
 
     let loader = build_loader(&cfg);
     let (server, _, _) = loader.load_resolved("server-hardened").unwrap();
     assert!(server.network.firewall.required);
     assert!(server.network.resolved.required);
 
-    let paths = SystemPaths::live(
+    let mut paths = SystemPaths::live(
         cfg.state_dir.clone(),
         cfg.run_root.clone(),
         cfg.etc_root.clone(),
         cfg.dry_run_root.clone(),
         false,
     );
+    paths.ops = Arc::new(LiveSystemOps::with_systemctl_binary(fake_systemctl.clone()));
 
     let fw = FirewalldBackend;
     assert!(
@@ -31892,8 +38800,6 @@ async fn required_network_services_fail_fast_when_inactive() {
     assert!(!gaming.network.resolved.required);
     assert!(fw.apply_runtime(&gaming, &paths, 30).await.is_ok());
     assert!(res.apply_runtime(&gaming, &paths, 30).await.is_ok());
-
-    std::env::set_var("PATH", orig_path);
 }
 ```
 
@@ -32178,6 +39084,35 @@ fn clients_separate_background_polling_from_explicit_reads() {
     assert!(!notifier.contains("get_status_interactive"));
 }
 
+#[test]
+fn manual_drift_check_refreshes_status_before_notification() {
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/bin/secure_profile_notifier.rs"
+    ))
+    .unwrap();
+    let start = source
+        .find("async fn run_manual_drift_check_notification(")
+        .unwrap();
+    let end = source[start..]
+        .find("\nasync fn emit_tray_refresh")
+        .unwrap()
+        + start;
+    let manual = compact(&source[start..end]);
+    let trigger = manual.find("proxy.trigger_drift_check().await").unwrap();
+    let branch = &manual[trigger..];
+    let drift_update = branch.find("st.drifted_count=drifted;").unwrap();
+    let refresh = branch
+        .find("sync_initial_status(&proxy,state,session_conn,menu_revision,false).await")
+        .unwrap();
+    let read = branch.find("state.read().await").unwrap();
+    let notify = branch.find("send_desktop_notification(").unwrap();
+
+    assert!(drift_update < refresh);
+    assert!(refresh < read);
+    assert!(read < notify);
+}
+
 #[tokio::test]
 async fn read_variants_fail_closed_and_share_session_bus_results() {
     let message = zbus::message::Message::method_call(OBJECT_PATH, "GetStatus")
@@ -32240,6 +39175,255 @@ async fn read_variants_fail_closed_and_share_session_bus_results() {
         session.get_posture(hdr.clone()).await.unwrap(),
         session.get_posture_quiet(hdr.clone()).await.unwrap()
     );
+}
+```
+
+---
+
+## `secure-profiled/tests/dbus_policy_semantics.rs`
+
+```rust
+use anyhow::{bail, Context, Result};
+use std::fs;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+use tempfile::TempDir;
+use zbus::proxy::CacheProperties;
+use zbus::{connection, fdo, interface, Connection, OwnedVariant, Proxy};
+
+const SERVICE: &str = "io.github.namar66.SecureProfile1";
+const MANAGER: &str = "io.github.namar66.SecureProfile1.Manager";
+const SERVICE_PATH: &str = "/io/github/namar66/SecureProfile1";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const OTHER_SERVICE: &str = "org.example.OtherService";
+const OTHER_PATH: &str = "/org/example/OtherService";
+const OTHER_INTERFACE: &str = "org.example.OtherService";
+const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
+
+struct OtherService;
+
+#[interface(name = "org.example.OtherService")]
+impl OtherService {
+    async fn ping(&self) -> String {
+        "pong".to_string()
+    }
+}
+
+struct ManagerFixture;
+
+#[interface(name = "io.github.namar66.SecureProfile1.Manager")]
+impl ManagerFixture {
+    async fn get_status(&self) -> String {
+        "fixture".to_string()
+    }
+
+    #[zbus(property)]
+    async fn active_profile(&self) -> String {
+        "fixture".to_string()
+    }
+}
+
+struct DaemonGuard {
+    child: Child,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+struct Scenario {
+    other_pong: String,
+    manager: std::result::Result<String, zbus::Error>,
+    properties: std::result::Result<OwnedVariant, zbus::Error>,
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn write_daemon_config(root: &Path, include_project_policy: bool) -> Result<String> {
+    let socket = root.join("bus.sock");
+    let policy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("dbus")
+        .join("io.github.namar66.SecureProfile1.conf");
+    let include = if include_project_policy {
+        format!(
+            "  <include ignore_missing=\"no\">{}</include>\n",
+            xml_escape(&policy.display().to_string())
+        )
+    } else {
+        String::new()
+    };
+    let config = format!(
+        r#"<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path={}</listen>
+  <policy context="default">
+    <deny own="*"/>
+    <deny send_type="method_call"/>
+    <allow send_type="signal"/>
+    <allow send_requested_reply="true" send_type="method_return"/>
+    <allow send_requested_reply="true" send_type="error"/>
+    <allow receive_type="method_call"/>
+    <allow receive_type="method_return"/>
+    <allow receive_type="error"/>
+    <allow receive_type="signal"/>
+    <allow own="{}"/>
+    <allow own="{}"/>
+    <allow send_destination="{}"/>
+    <deny send_destination="{}" send_interface="{}"/>
+    <allow send_destination="{}" send_interface="{}"/>
+    <allow send_destination="org.freedesktop.DBus"/>
+  </policy>
+{}</busconfig>
+"#,
+        xml_escape(&socket.display().to_string()),
+        OTHER_SERVICE,
+        SERVICE,
+        OTHER_SERVICE,
+        SERVICE,
+        MANAGER,
+        SERVICE,
+        PROPERTIES,
+        include,
+    );
+    fs::write(root.join("bus.conf"), config)?;
+    Ok(format!("unix:path={}", socket.display()))
+}
+
+async fn connect_client(address: &str, child: &mut Child) -> Result<Connection> {
+    let mut last_error = None;
+    for _ in 0..100 {
+        if let Some(status) = child.try_wait()? {
+            bail!("dbus-daemon exited before accepting connections: {status}");
+        }
+        match connection::Builder::address(address).build().await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => last_error = Some(error),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    match last_error {
+        Some(error) => Err(error).context("timed out connecting to private dbus-daemon"),
+        None => bail!("timed out connecting to private dbus-daemon"),
+    }
+}
+
+async fn run_scenario(include_project_policy: bool) -> Result<Scenario> {
+    let temp = TempDir::new()?;
+    let address = write_daemon_config(temp.path(), include_project_policy)?;
+    let config_path = temp.path().join("bus.conf");
+    let mut daemon = DaemonGuard {
+        child: Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config_path.display()))
+            .arg("--nofork")
+            .arg("--nosyslog")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("failed to start dbus-daemon; install the D-Bus daemon package")?,
+    };
+    let client = connect_client(&address, &mut daemon.child).await?;
+    let service = connection::Builder::address(address.as_str())
+        .serve_at(OTHER_PATH, OtherService)
+        .serve_at(SERVICE_PATH, ManagerFixture)
+        .build()
+        .await?;
+    service.request_name(OTHER_SERVICE).await?;
+    service.request_name(SERVICE).await?;
+
+    let other: Proxy<'_> = zbus::proxy::Builder::new(&client)
+        .destination(OTHER_SERVICE)
+        .path(OTHER_PATH)
+        .interface(OTHER_INTERFACE)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let other_pong = other.call("Ping", &()).await?;
+
+    let manager: Proxy<'_> = zbus::proxy::Builder::new(&client)
+        .destination(SERVICE)
+        .path(SERVICE_PATH)
+        .interface(MANAGER)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let manager_result = manager.call("GetStatus", &()).await;
+
+    let properties: Proxy<'_> = zbus::proxy::Builder::new(&client)
+        .destination(SERVICE)
+        .path(SERVICE_PATH)
+        .interface(PROPERTIES)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let properties_result = properties.call("Get", &(MANAGER, "ActiveProfile")).await;
+
+    Ok(Scenario {
+        other_pong,
+        manager: manager_result,
+        properties: properties_result,
+    })
+}
+
+fn error_name(error: &zbus::Error) -> String {
+    match error {
+        zbus::Error::FDO(error) => match error.as_ref() {
+            fdo::Error::AccessDenied(_) => ACCESS_DENIED.into(),
+            other => format!("{other:?}"),
+        },
+        other => format!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn system_policy_preserves_other_service_and_enforces_project_rules() -> Result<()> {
+    let control = run_scenario(false).await?;
+    assert_eq!(control.other_pong, "pong");
+    let control_manager = control.manager.unwrap_err();
+    assert_eq!(
+        error_name(&control_manager),
+        ACCESS_DENIED,
+        "negative control unexpectedly allowed Manager: {control_manager:?}"
+    );
+    assert!(
+        control.properties.is_ok(),
+        "negative control unexpectedly blocked Properties: {:?}",
+        control.properties
+    );
+
+    let enforced = run_scenario(true).await?;
+    assert_eq!(enforced.other_pong, "pong");
+    assert_eq!(enforced.manager.unwrap(), "fixture");
+    if rustix::process::geteuid().is_root() {
+        assert!(
+            enforced.properties.is_ok(),
+            "project policy did not preserve root Properties access: {:?}",
+            enforced.properties
+        );
+    } else {
+        let properties_error = enforced.properties.unwrap_err();
+        assert_eq!(
+            error_name(&properties_error),
+            ACCESS_DENIED,
+            "project policy did not deny Properties: {properties_error:?}"
+        );
+    }
+
+    Ok(())
 }
 ```
 
@@ -32366,6 +39550,59 @@ rollback_timeout = 30
         managed.contains("kernel.kptr_restrict = 2\n"),
         "compliant live value was not preserved for reboot:\n{managed}"
     );
+}
+
+#[tokio::test]
+async fn legacy_range_audit_enforces_finite_key_domain() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let name = "legacy-finite-domain";
+    let raw = r#"
+[meta]
+name = "legacy-finite-domain"
+
+[kernel.sysctl]
+"kernel.randomize_va_space" = { min = 1 }
+"kernel.kexec_load_disabled" = { max = 1 }
+"#;
+    fs::write(cfg.etc_profiles_dir.join(format!("{name}.toml")), raw).unwrap();
+    let (profile, _, _) = build_loader(&cfg).load_resolved(name).unwrap();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+
+    {
+        let mut state = host.inner.lock().unwrap();
+        state
+            .proc_sys
+            .insert("kernel.randomize_va_space".to_string(), "3".to_string());
+        state
+            .proc_sys
+            .insert("kernel.kexec_load_disabled".to_string(), "-1".to_string());
+    }
+    let audit = mgr.audit(&profile).await.unwrap();
+    for key in ["kernel.randomize_va_space", "kernel.kexec_load_disabled"] {
+        let item = audit
+            .iter()
+            .find(|item| item.subsystem == "sysctl" && item.key == key)
+            .unwrap();
+        assert_eq!(item.status, AuditStatus::Drift, "{key}");
+    }
+
+    {
+        let mut state = host.inner.lock().unwrap();
+        state
+            .proc_sys
+            .insert("kernel.randomize_va_space".to_string(), "2".to_string());
+        state
+            .proc_sys
+            .insert("kernel.kexec_load_disabled".to_string(), "0".to_string());
+    }
+    let audit = mgr.audit(&profile).await.unwrap();
+    for key in ["kernel.randomize_va_space", "kernel.kexec_load_disabled"] {
+        let item = audit
+            .iter()
+            .find(|item| item.subsystem == "sysctl" && item.key == key)
+            .unwrap();
+        assert_eq!(item.status, AuditStatus::Pass, "{key}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -33172,6 +40409,256 @@ async fn repair_diagnoses_and_safely_recovers_orphans_state_manifest_and_recover
     assert_eq!(cli_json["state"], serde_json::json!("ok"));
     assert_eq!(cli_json["repairable"], serde_json::json!(false));
 }
+
+mod recovery_required_tests {
+    use super::*;
+    use crate::fake_host_common::FakeHost;
+    use secure_profiled::repair::{run_repair, RepairOptions};
+    use secure_profiled::transaction::{TransactionManager, TransactionPhase};
+    use secure_profiled::AppConfig;
+
+    struct RecoveryFixture {
+        _tmp: TempDir,
+        cfg: AppConfig,
+        host: FakeHost,
+        paths: SystemPaths,
+        mgr: TransactionManager,
+        pending_id: String,
+    }
+
+    async fn fixture(confirmed_profile: bool) -> RecoveryFixture {
+        let (tmp, cfg, host) = setup_host_env();
+        let (profile, canonical, sha) = build_loader(&cfg).load_resolved("laptop-mobile").unwrap();
+        {
+            let mut state = host.inner.lock().unwrap();
+            for key in profile.kernel.sysctl.keys() {
+                state
+                    .proc_sys
+                    .entry(key.clone())
+                    .or_insert_with(|| "0".to_string());
+            }
+        }
+        let paths = SystemPaths {
+            state_dir: cfg.state_dir.clone(),
+            run_root: cfg.run_root.clone(),
+            etc_root: cfg.etc_root.clone(),
+            dry_run_root: cfg.dry_run_root.clone(),
+            dry_run_mode: false,
+            ops: Arc::new(host.clone()),
+        };
+        let mgr = build_tx_manager_with_ops(&cfg, paths.ops.clone());
+        let pending = if confirmed_profile {
+            let first = mgr
+                .begin_apply(&profile, &canonical, sha.clone(), Some(30))
+                .await
+                .unwrap();
+            mgr.confirm(Some(&first.transaction_id)).await.unwrap();
+            mgr.begin_apply(&profile, &canonical, sha, Some(30))
+                .await
+                .unwrap()
+        } else {
+            mgr.begin_apply(&profile, &canonical, sha, Some(30))
+                .await
+                .unwrap()
+        };
+        let pending_id = pending.transaction_id.clone();
+        let mut state = mgr.load_state().unwrap();
+        state.pending_transaction.as_mut().unwrap().phase = TransactionPhase::RecoveryRequired;
+        state.recovery_required = true;
+        state.recovery_reason = Some("Simulated failed rollback".to_string());
+        fs::write(
+            cfg.state_dir.join("state.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let watchdog_dir = cfg.run_root.join("systemd/transient");
+        fs::create_dir_all(&watchdog_dir).unwrap();
+        for suffix in ["", "-confirm"] {
+            for extension in ["timer", "service"] {
+                let unit = format!(
+                    "secure-profile-rollback-{}{}.{}",
+                    pending_id, suffix, extension
+                );
+                fs::write(watchdog_dir.join(unit), "[Unit]\n").unwrap();
+            }
+        }
+
+        RecoveryFixture {
+            _tmp: tmp,
+            cfg,
+            host,
+            paths,
+            mgr,
+            pending_id,
+        }
+    }
+
+    fn exit_options() -> RepairOptions {
+        RepairOptions {
+            exit_recovery: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_recovery_clears_verified_pending_transaction_and_watchdog() {
+        let fixture = fixture(true).await;
+        let combined = run_repair(
+            &fixture.cfg,
+            &fixture.mgr,
+            &fixture.paths,
+            &RepairOptions {
+                fix_safe: true,
+                ..exit_options()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{combined:#}").contains("Refusing mutating repair"));
+        assert!(fixture
+            .mgr
+            .load_state()
+            .unwrap()
+            .pending_transaction
+            .is_some());
+
+        let report = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap();
+        assert_eq!(report.recovery_required, Some(false));
+        assert_eq!(report.pending_transaction_id, None);
+        assert!(report.orphaned_watchdogs.is_empty());
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.pending_transaction.is_none());
+        assert!(!state.recovery_required);
+        assert!(state.recovery_reason.is_none());
+        assert_eq!(state.active_profile.as_deref(), Some("laptop-mobile"));
+
+        let host = fixture.host.inner.lock().unwrap();
+        let stop_calls = host
+            .systemctl_calls
+            .iter()
+            .filter(|args| {
+                args.first().map(String::as_str) == Some("stop")
+                    && args
+                        .get(1)
+                        .is_some_and(|unit| unit.contains(&fixture.pending_id))
+            })
+            .count();
+        assert_eq!(stop_calls, 4);
+    }
+
+    #[tokio::test]
+    async fn exit_recovery_without_active_profile_preserves_explicit_rollback() {
+        let fixture = fixture(false).await;
+        let err = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("no previously active profile exists"));
+        assert!(message.contains("secureprofilectl rollback --transaction"));
+        assert!(message.contains(&fixture.pending_id));
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.recovery_required);
+        assert_eq!(
+            state
+                .pending_transaction
+                .as_ref()
+                .map(|pending| pending.transaction_id.as_str()),
+            Some(fixture.pending_id.as_str())
+        );
+        assert!(!fixture
+            .host
+            .inner
+            .lock()
+            .unwrap()
+            .systemctl_calls
+            .iter()
+            .any(|args| args.first().map(String::as_str) == Some("stop")));
+
+        fixture
+            .mgr
+            .rollback(Some(&fixture.pending_id))
+            .await
+            .unwrap();
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.pending_transaction.is_none());
+        assert!(!state.recovery_required);
+    }
+
+    #[tokio::test]
+    async fn drift_preserves_pending_recovery_and_watchdog() {
+        let fixture = fixture(true).await;
+        fixture
+            .host
+            .inner
+            .lock()
+            .unwrap()
+            .proc_sys
+            .insert("kernel.kptr_restrict".to_string(), "0".to_string());
+        let err = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("live system still has"));
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.recovery_required);
+        assert!(state.pending_transaction.is_some());
+        assert!(fixture
+            .cfg
+            .run_root
+            .join("systemd/transient")
+            .join(format!(
+                "secure-profile-rollback-{}.timer",
+                fixture.pending_id
+            ))
+            .exists());
+        assert!(!fixture
+            .host
+            .inner
+            .lock()
+            .unwrap()
+            .systemctl_calls
+            .iter()
+            .any(|args| {
+                args.first().map(String::as_str) == Some("stop")
+                    && args
+                        .get(1)
+                        .is_some_and(|unit| unit.contains(&fixture.pending_id))
+            }));
+    }
+
+    #[tokio::test]
+    async fn watchdog_cleanup_failure_preserves_recovery_state() {
+        let fixture = fixture(true).await;
+        fixture.host.inner.lock().unwrap().fail_systemctl_subcommand = Some("stop".to_string());
+        let err = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("watchdog cleanup failed"));
+        assert!(message.contains("Failed stopping recovery watchdog unit"));
+        let state = fixture.mgr.load_state().unwrap();
+        assert!(state.recovery_required);
+        assert!(state.pending_transaction.is_some());
+        assert!(fixture
+            .cfg
+            .run_root
+            .join("systemd/transient")
+            .join(format!(
+                "secure-profile-rollback-{}.timer",
+                fixture.pending_id
+            ))
+            .exists());
+
+        fixture.host.inner.lock().unwrap().fail_systemctl_subcommand = None;
+        let report = run_repair(&fixture.cfg, &fixture.mgr, &fixture.paths, &exit_options())
+            .await
+            .unwrap();
+        assert_eq!(report.recovery_required, Some(false));
+        assert_eq!(report.pending_transaction_id, None);
+    }
+}
 ```
 
 ---
@@ -33185,9 +40672,14 @@ use fake_host_common::{setup_host_env, FakeHost};
 use secure_profiled::backends::AuditStatus;
 use secure_profiled::{build_loader, build_tx_manager_with_ops};
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
+
+fn reload_firewalld(host: &FakeHost) {
+    let mut state = host.inner.lock().unwrap();
+    state.fw_default_zone = state.fw_permanent_default_zone.clone();
+    state.fw_runtime_zones = state.fw_permanent_zones.clone();
+}
 
 #[tokio::test]
 async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh() {
@@ -33204,6 +40696,7 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
     mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
 
     assert_eq!(host.inner.lock().unwrap().fw_default_zone, "home");
+    assert_eq!(host.inner.lock().unwrap().fw_permanent_default_zone, "home");
     assert!(host.inner.lock().unwrap().fw_permanent_zones["home"].contains("steam-streaming"));
 
     // 2. Switch to server-hardened (zone = drop, open_services = ["ssh"]) and confirm:
@@ -33215,11 +40708,20 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
         .begin_apply(&server, &s_toml, s_sha, Some(60))
         .await
         .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "home");
+        assert_eq!(st.fw_permanent_default_zone, "home");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(!st.fw_events.iter().any(|e| e == "set_default_zone:drop"));
+        assert!(st.fw_permanent_zones["home"].contains("steam-streaming"));
+    }
     mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
 
     {
         let st = host.inner.lock().unwrap();
         assert_eq!(st.fw_default_zone, "drop");
+        assert_eq!(st.fw_permanent_default_zone, "drop");
         assert!(st.fw_permanent_zones["drop"].contains("ssh"));
         assert!(
             !st.fw_permanent_zones["home"].contains("steam-streaming"),
@@ -33240,6 +40742,18 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
             "ssh must be enabled in 'drop' before switching default_zone (events: {:?})",
             st.fw_events
         );
+        let permanent_add_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e == "add_perm:drop:ssh")
+            .expect("ssh persisted in drop");
+        let stale_remove_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e == "remove_perm:home:steam-streaming")
+            .expect("stale permanent service removed");
+        assert!(permanent_add_idx < switch_idx);
+        assert!(switch_idx < stale_remove_idx);
     }
 
     // 3. Failure safety: if adding a required service fails when switching back, default_zone
@@ -33255,6 +40769,7 @@ async fn firewalld_zone_switch_cleans_previous_permanent_zone_and_protects_ssh()
         "drop",
         "failed add_service must abort before switching default_zone"
     );
+    assert_eq!(host.inner.lock().unwrap().fw_permanent_default_zone, "drop");
 }
 
 #[tokio::test]
@@ -33267,6 +40782,16 @@ async fn anti_lockout_preserves_active_ssh_and_cockpit_across_zone_switches() {
         st.has_remote_ssh_session = true;
         st.listening_ports.insert(22);
         st.listening_ports.insert(9090);
+        for service in ["ssh", "cockpit"] {
+            st.fw_runtime_zones
+                .get_mut("FedoraWorkstation")
+                .unwrap()
+                .insert(service.to_string());
+            st.fw_permanent_zones
+                .get_mut("FedoraWorkstation")
+                .unwrap()
+                .insert(service.to_string());
+        }
     }
 
     // Profile switches to strict `drop` zone without listing `ssh` or `cockpit` in `open_services`.
@@ -33300,32 +40825,30 @@ open_services = []
         .unwrap();
     {
         let st = host.inner.lock().unwrap();
-        assert_eq!(st.fw_default_zone, "drop");
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
         assert!(st.fw_runtime_zones["drop"].contains("ssh"));
         assert!(st.fw_runtime_zones["drop"].contains("cockpit"));
-        let switch_idx = st
-            .fw_events
-            .iter()
-            .position(|e| e == "set_default_zone:drop")
-            .unwrap();
-        let ssh_idx = st
-            .fw_events
-            .iter()
-            .position(|e| e.starts_with("add_runtime:drop:ssh:"))
-            .unwrap();
-        let cockpit_idx = st
-            .fw_events
-            .iter()
-            .position(|e| e.starts_with("add_runtime:drop:cockpit:"))
-            .unwrap();
-        assert!(ssh_idx < switch_idx && cockpit_idx < switch_idx);
+        assert!(!st.fw_permanent_zones["drop"].contains("ssh"));
+        assert!(!st.fw_permanent_zones["drop"].contains("cockpit"));
+        assert!(!st.fw_events.iter().any(|e| e == "set_default_zone:drop"));
+        for service in ["ssh", "cockpit"] {
+            assert!(st.fw_runtime_zones["FedoraWorkstation"].contains(service));
+            assert!(st.fw_permanent_zones["FedoraWorkstation"].contains(service));
+        }
     }
+    reload_firewalld(&host);
     mgr.rollback(Some(&tx_rb.transaction_id)).await.unwrap();
     {
         let st = host.inner.lock().unwrap();
         assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
         assert!(!st.fw_runtime_zones["drop"].contains("ssh"));
         assert!(!st.fw_runtime_zones["drop"].contains("cockpit"));
+        assert!(!st
+            .fw_events
+            .iter()
+            .any(|e| e == "set_default_zone:FedoraWorkstation"));
     }
 
     // 2. Apply and confirm -> both `ssh` and `cockpit` must be persisted permanently in `drop`
@@ -33333,11 +40856,49 @@ open_services = []
         .begin_apply(&prof, &toml_str, sha, Some(30))
         .await
         .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(st.fw_runtime_zones["drop"].contains("cockpit"));
+    }
+    reload_firewalld(&host);
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(!st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(!st.fw_runtime_zones["drop"].contains("cockpit"));
+    }
     mgr.confirm(Some(&tx_ok.transaction_id)).await.unwrap();
     {
         let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "drop");
+        assert_eq!(st.fw_permanent_default_zone, "drop");
+        assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+        assert!(st.fw_runtime_zones["drop"].contains("cockpit"));
         assert!(st.fw_permanent_zones["drop"].contains("ssh"));
         assert!(st.fw_permanent_zones["drop"].contains("cockpit"));
+        let switch_idx = st
+            .fw_events
+            .iter()
+            .position(|e| e == "set_default_zone:drop")
+            .unwrap();
+        for service in ["ssh", "cockpit"] {
+            let runtime_add_idx = st
+                .fw_events
+                .iter()
+                .rposition(|e| e.starts_with(&format!("add_runtime:drop:{service}:")))
+                .unwrap();
+            let permanent_add_idx = st
+                .fw_events
+                .iter()
+                .position(|e| e == &format!("add_perm:drop:{service}"))
+                .unwrap();
+            assert!(runtime_add_idx < switch_idx);
+            assert!(permanent_add_idx < switch_idx);
+            assert!(st.fw_runtime_zones["FedoraWorkstation"].contains(service));
+            assert!(st.fw_permanent_zones["FedoraWorkstation"].contains(service));
+        }
     }
     let audit = mgr.audit(&prof).await.unwrap();
     assert_eq!(
@@ -33449,6 +41010,47 @@ async fn failed_confirm_does_not_leave_ssh_disabled_in_the_zone() {
     );
 }
 
+#[tokio::test]
+async fn failed_post_switch_health_check_rolls_back_runtime_and_permanent_zone() {
+    let (_tmp, cfg, host) = setup_host_env();
+    host.inner.lock().unwrap().has_remote_ssh_session = true;
+    fs::write(
+        cfg.etc_profiles_dir.join("health-zone.toml"),
+        r#"
+[meta]
+name = "health-zone"
+inherits = "server-hardened"
+
+[checks]
+verify_default_route = true
+"#,
+    )
+    .unwrap();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (profile, toml, sha) = build_loader(&cfg).load_resolved("health-zone").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(60))
+        .await
+        .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+    }
+
+    host.inner.lock().unwrap().has_default_route = false;
+    let err = mgr.confirm(Some(&tx.transaction_id)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no default route"));
+    let state = mgr.load_state().unwrap();
+    assert!(state.pending_transaction.is_none());
+    assert!(!state.recovery_required);
+    let st = host.inner.lock().unwrap();
+    assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+    assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+    assert!(!st.fw_runtime_zones["drop"].contains("ssh"));
+    assert!(!st.fw_permanent_zones["drop"].contains("ssh"));
+}
+
 // ---------------------------------------------------------------------------------------------
 // firewalld permanent ownership & rollback on failed confirm
 // ---------------------------------------------------------------------------------------------
@@ -33514,7 +41116,6 @@ async fn rollback_reverts_permanent_firewalld_services() {
 #[tokio::test]
 async fn failed_firewalld_permanent_rollback_enters_recovery_required() {
     use secure_profiled::transaction::TransactionOutcome;
-    use std::os::unix::fs::PermissionsExt;
 
     let (_tmp, cfg, host) = setup_host_env();
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
@@ -33531,22 +41132,17 @@ async fn failed_firewalld_permanent_rollback_enters_recovery_required() {
     let (desk, t2, s2) = loader.load_resolved("desktop-gaming").unwrap();
     let tx2 = mgr.begin_apply(&desk, &t2, s2, Some(30)).await.unwrap();
 
-    struct PermGuard(PathBuf);
-    impl Drop for PermGuard {
-        fn drop(&mut self) {
-            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).ok();
-        }
-    }
-    let sysctl_dir = cfg.etc_root.join("sysctl.d");
-    fs::set_permissions(&sysctl_dir, fs::Permissions::from_mode(0o555)).unwrap();
-    let _perm_guard = PermGuard(sysctl_dir.clone());
+    let sysctl_target = cfg
+        .etc_root
+        .join("sysctl.d/80-secure-profiled-managed.conf");
+    fs::remove_file(&sysctl_target).unwrap();
+    fs::create_dir(&sysctl_target).unwrap();
     {
         let mut st = host.inner.lock().unwrap();
         st.fail_fw_remove_permanent = Some("steam-streaming".to_string());
     }
 
     let confirm_res = mgr.confirm(Some(&tx2.transaction_id)).await;
-    drop(_perm_guard);
 
     assert!(
         confirm_res.is_err(),
@@ -33591,7 +41187,7 @@ async fn corrupted_firewalld_manifest_fails_closed() {
 }
 
 #[tokio::test]
-async fn firewalld_rollback_restores_default_zone_before_removing_services() {
+async fn firewalld_rollback_after_zone_switch_restores_default_zone_before_removing_services() {
     let (_tmp, cfg, host) = setup_host_env();
     let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
     let loader = build_loader(&cfg);
@@ -33604,6 +41200,13 @@ async fn firewalld_rollback_restores_default_zone_before_removing_services() {
 
     let (srv, t1, s1) = loader.load_resolved("server-hardened").unwrap();
     let tx1 = mgr.begin_apply(&srv, &t1, s1, Some(60)).await.unwrap();
+    {
+        let mut st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+        st.fw_default_zone = "drop".to_string();
+        st.fw_permanent_default_zone = "drop".to_string();
+    }
 
     // Clear recorded events before rollback so we inspect exact rollback ordering
     host.inner.lock().unwrap().fw_events.clear();
@@ -33621,6 +41224,9 @@ async fn firewalld_rollback_restores_default_zone_before_removing_services() {
             events
         );
     }
+    let st = host.inner.lock().unwrap();
+    assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+    assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
 }
 
 #[tokio::test]
@@ -33640,7 +41246,10 @@ async fn firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails() {
     // Inject failure when restoring the initial default zone during rollback
     {
         let mut st = host.inner.lock().unwrap();
-        assert_eq!(st.fw_default_zone, "drop");
+        assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+        assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+        st.fw_default_zone = "drop".to_string();
+        st.fw_permanent_default_zone = "drop".to_string();
         assert!(st.fw_runtime_zones["drop"].contains("ssh"));
         st.fail_fw_set_default_zone = Some("FedoraWorkstation".to_string());
     }
@@ -33653,6 +41262,7 @@ async fn firewalld_rollback_preserves_ssh_if_restoring_default_zone_fails() {
 
     let st = host.inner.lock().unwrap();
     assert_eq!(st.fw_default_zone, "drop");
+    assert_eq!(st.fw_permanent_default_zone, "drop");
     assert!(
         st.fw_runtime_zones["drop"].contains("ssh"),
         "ssh must remain allowed in active 'drop' zone when restoring previous zone fails"
@@ -33749,6 +41359,231 @@ open_services = ["mdns"]
         assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("ssh"));
         assert!(!st.fw_runtime_zones["FedoraWorkstation"].contains("cockpit"));
     }
+}
+
+fn inject_default_zone_errors(host: &FakeHost, remaining: usize, message: &str) {
+    let mut st = host.inner.lock().unwrap();
+    st.fw_default_zone_error_remaining = remaining;
+    st.fw_default_zone_error_message = message.to_string();
+    st.fw_default_zone_calls = 0;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_retries_firewalld_service_unknown_until_dbus_is_ready() {
+    use secure_profiled::audit_log::AuditActor;
+    use secure_profiled::transaction::TransactionOutcome;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+    let (profile, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+    inject_default_zone_errors(
+        &host,
+        2,
+        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+    );
+
+    mgr.rollback_with_actor(
+        Some(&tx.transaction_id),
+        &AuditActor::system("daemon-startup"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(host.inner.lock().unwrap().fw_default_zone_calls, 4);
+    let state = mgr.load_state().unwrap();
+    assert!(!state.recovery_required);
+    assert!(state.pending_transaction.is_none());
+    let last = state.last_transaction.unwrap();
+    assert_eq!(last.outcome, TransactionOutcome::RolledBack);
+    assert!(last.reason.unwrap().contains("daemon-startup"));
+    let history = mgr.read_audit_history(None).unwrap();
+    let rollbacks: Vec<_> = history
+        .iter()
+        .filter(|entry| {
+            entry.transaction_id.as_deref() == Some(tx.transaction_id.as_str())
+                && entry.action == "rollback"
+        })
+        .collect();
+    assert_eq!(rollbacks.len(), 1);
+    assert_eq!(rollbacks[0].outcome, "success");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_service_unknown_retry_is_bounded_and_fail_closed() {
+    use secure_profiled::audit_log::AuditActor;
+    use secure_profiled::transaction::{TransactionOutcome, TransactionPhase};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+    let (profile, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+    inject_default_zone_errors(
+        &host,
+        usize::MAX,
+        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+    );
+
+    let error = mgr
+        .rollback_with_actor(
+            Some(&tx.transaction_id),
+            &AuditActor::system("daemon-startup"),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("ServiceUnknown"));
+    assert_eq!(host.inner.lock().unwrap().fw_default_zone_calls, 300);
+    let state = mgr.load_state().unwrap();
+    assert!(state.recovery_required);
+    assert_eq!(
+        state.pending_transaction.unwrap().phase,
+        TransactionPhase::RecoveryRequired
+    );
+    assert_eq!(
+        state.last_transaction.unwrap().outcome,
+        TransactionOutcome::RollbackFailed
+    );
+    let history = mgr.read_audit_history(None).unwrap();
+    let rollbacks: Vec<_> = history
+        .iter()
+        .filter(|entry| {
+            entry.transaction_id.as_deref() == Some(tx.transaction_id.as_str())
+                && entry.action == "rollback"
+        })
+        .collect();
+    assert_eq!(rollbacks.len(), 1);
+    assert_eq!(rollbacks[0].outcome, "failed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_does_not_retry_other_firewalld_errors() {
+    use secure_profiled::audit_log::AuditActor;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+    let (profile, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+    inject_default_zone_errors(&host, 1, "org.freedesktop.DBus.Error.AuthFailed: denied");
+
+    let error = mgr
+        .rollback_with_actor(
+            Some(&tx.transaction_id),
+            &AuditActor::system("daemon-startup"),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("AuthFailed"));
+    assert_eq!(host.inner.lock().unwrap().fw_default_zone_calls, 1);
+    assert!(mgr.load_state().unwrap().recovery_required);
+}
+```
+
+---
+
+## `secure-profiled/tests/legacy_warning_logging.rs`
+
+```rust
+use secure_profiled::{build_loader, AppConfig};
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+use tracing_subscriber::fmt::MakeWriter;
+
+#[derive(Clone, Default)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for SharedWriter {
+    type Writer = SharedWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn env() -> (TempDir, AppConfig) {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(
+        root,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let cfg = AppConfig {
+        profiles_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles"),
+        etc_profiles_dir: root.join("etc-profiles"),
+        signatures_dir: root.join("signatures"),
+        trusted_keys_dir: root.join("trusted-keys.d"),
+        vendor_trusted_keys_dir: root.join("vendor-trusted-keys.d"),
+        signature_policy: secure_profiled::signing::SignaturePolicy::Off,
+        facts_export: true,
+        facts_mode: 0o640,
+        facts_group: None,
+        state_dir: root.join("state"),
+        run_root: root.join("run"),
+        etc_root: root.join("etc"),
+        dry_run_root: root.to_path_buf(),
+        dry_run_mode: true,
+        enable_watchdog: false,
+    };
+    fs::create_dir_all(&cfg.etc_profiles_dir).unwrap();
+    (tmp, cfg)
+}
+
+#[test]
+fn legacy_warning_is_logged_once_per_identical_load() {
+    let (_tmp, cfg) = env();
+    let name = format!("legacy-log-{}", uuid::Uuid::new_v4().simple());
+    let raw = format!(
+        "[meta]\nname = \"{}\"\n[kernel.sysctl]\n\"kernel.randomize_va_space\" = {{ min = 1 }}\n",
+        name
+    );
+    fs::write(cfg.etc_profiles_dir.join(format!("{}.toml", name)), raw).unwrap();
+    let loader = build_loader(&cfg);
+    let writer = SharedWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(writer.clone())
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, || {
+        loader.load_resolved(&name).unwrap();
+        loader.load_resolved(&name).unwrap();
+    });
+
+    let logs = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logs.matches("Loading legacy sysctl range rule").count(),
+        1,
+        "unexpected logs: {logs}"
+    );
 }
 ```
 
@@ -35006,6 +42841,16 @@ fn legacy_range_rules_load_but_strict_candidate_validation_rejects_them() {
             "kernel.kexec_load_disabled",
             "{ max = 1 }",
         ),
+        (
+            "legacy-kexec-min-zero",
+            "kernel.kexec_load_disabled",
+            "{ min = 0 }",
+        ),
+        (
+            "legacy-kexec-max-zero",
+            "kernel.kexec_load_disabled",
+            "{ max = 0 }",
+        ),
     ] {
         let raw = format!(
             "[meta]\nname = \"{}\"\n[kernel.sysctl]\n\"{}\" = {}\n",
@@ -35031,6 +42876,37 @@ fn legacy_range_rules_load_but_strict_candidate_validation_rejects_them() {
 }
 
 #[test]
+fn legacy_range_compliance_uses_finite_key_domain() {
+    let aslr = SysctlRule::Min { min: 1 };
+    for allowed in ["1", "2"] {
+        assert!(aslr.is_compliant_for_key("kernel.randomize_va_space", allowed));
+    }
+    for outside in ["-1", "0", "3", "4"] {
+        assert!(!aslr.is_compliant_for_key("kernel.randomize_va_space", outside));
+    }
+
+    let kexec_max = SysctlRule::Max { max: 1 };
+    for allowed in ["0", "1"] {
+        assert!(kexec_max.is_compliant_for_key("kernel.kexec_load_disabled", allowed));
+    }
+    for outside in ["-1", "2"] {
+        assert!(!kexec_max.is_compliant_for_key("kernel.kexec_load_disabled", outside));
+    }
+
+    let kexec_min = SysctlRule::Min { min: 0 };
+    for allowed in ["0", "1"] {
+        assert!(kexec_min.is_compliant_for_key("kernel.kexec_load_disabled", allowed));
+    }
+    for outside in ["-1", "2"] {
+        assert!(!kexec_min.is_compliant_for_key("kernel.kexec_load_disabled", outside));
+    }
+
+    let mmap_min = SysctlRule::Min { min: 65536 };
+    assert!(mmap_min.is_compliant_for_key("vm.mmap_min_addr", "65537"));
+    assert!(!mmap_min.is_compliant_for_key("vm.mmap_min_addr", "65535"));
+}
+
+#[test]
 fn legacy_range_compatibility_preserves_sysctl_safety_floor() {
     let (_tmp, cfg) = env();
     for (name, key, rule) in [
@@ -35043,6 +42919,31 @@ fn legacy_range_compatibility_preserves_sysctl_safety_floor() {
             "legacy-aslr-zero",
             "kernel.randomize_va_space",
             "{ max = 2 }",
+        ),
+        (
+            "legacy-kexec-negative-min",
+            "kernel.kexec_load_disabled",
+            "{ min = -1 }",
+        ),
+        (
+            "legacy-kexec-negative-max",
+            "kernel.kexec_load_disabled",
+            "{ max = -1 }",
+        ),
+        (
+            "legacy-kexec-above-catalog-min",
+            "kernel.kexec_load_disabled",
+            "{ min = 2 }",
+        ),
+        (
+            "legacy-kexec-above-catalog-max",
+            "kernel.kexec_load_disabled",
+            "{ max = 2 }",
+        ),
+        (
+            "legacy-kptr-above-catalog",
+            "kernel.kptr_restrict",
+            "{ min = 3 }",
         ),
         ("legacy-bpf-zero", "net.core.bpf_jit_harden", "{ max = 2 }"),
         (
@@ -35830,6 +43731,132 @@ fn well_known_name_is_requested_after_connection_is_published() {
 
 ---
 
+## `secure-profiled/tests/sysctl_interface.rs`
+
+```rust
+mod fake_host_common;
+
+use fake_host_common::setup_host_env;
+use secure_profiled::{build_loader, build_tx_manager_with_ops};
+use std::sync::Arc;
+
+#[tokio::test]
+async fn non_loopback_interface_sysctls_are_applied_and_restored() {
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut state = host.inner.lock().unwrap();
+        state.network_interfaces = vec![
+            "lo".to_string(),
+            "enp2s0".to_string(),
+            "eth0.100".to_string(),
+        ];
+        for key in [
+            "net.ipv4.conf.all.log_martians",
+            "net.ipv4.conf.default.log_martians",
+        ] {
+            state.proc_sys.insert(key.to_string(), "0".to_string());
+        }
+        for interface in ["lo", "enp2s0", "eth0.100"] {
+            state.proc_sys.insert(
+                format!("net.ipv4.conf.{interface}.log_martians"),
+                "0".to_string(),
+            );
+            state.proc_sys.insert(
+                format!("net.ipv4.conf.{interface}.secure_redirects"),
+                "1".to_string(),
+            );
+            state.proc_sys.insert(
+                format!("net.ipv4.conf.{interface}.rp_filter"),
+                "2".to_string(),
+            );
+        }
+    }
+
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (profile, toml, sha) = loader.load_resolved("base").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+
+    let snapshot = cfg
+        .state_dir
+        .join("snapshots")
+        .join(&tx.transaction_id)
+        .join("sysctl-interfaces-live.json");
+    let snapshot_values: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&snapshot).unwrap()).unwrap();
+    let entries = snapshot_values.as_array().unwrap();
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().all(|entry| entry["interface"] != "lo"));
+    assert!(entries.iter().any(|entry| entry["interface"] == "eth0.100"));
+
+    {
+        let state = host.inner.lock().unwrap();
+        for interface in ["enp2s0", "eth0.100"] {
+            assert_eq!(
+                state
+                    .proc_sys
+                    .get(&format!("net.ipv4.conf.{interface}.log_martians"))
+                    .map(String::as_str),
+                Some("1")
+            );
+            assert_eq!(
+                state
+                    .proc_sys
+                    .get(&format!("net.ipv4.conf.{interface}.secure_redirects"))
+                    .map(String::as_str),
+                Some("0")
+            );
+            assert_eq!(
+                state
+                    .proc_sys
+                    .get(&format!("net.ipv4.conf.{interface}.rp_filter"))
+                    .map(String::as_str),
+                Some("2")
+            );
+        }
+        assert_eq!(
+            state
+                .proc_sys
+                .get("net.ipv4.conf.lo.log_martians")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            state
+                .proc_sys
+                .get("net.ipv4.conf.lo.secure_redirects")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    mgr.rollback(Some(&tx.transaction_id)).await.unwrap();
+
+    let state = host.inner.lock().unwrap();
+    for interface in ["enp2s0", "eth0.100"] {
+        assert_eq!(
+            state
+                .proc_sys
+                .get(&format!("net.ipv4.conf.{interface}.log_martians"))
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            state
+                .proc_sys
+                .get(&format!("net.ipv4.conf.{interface}.secure_redirects"))
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+}
+```
+
+---
+
 ## `secure-profiled/tests/test_bundle.py`
 
 ````python
@@ -35892,6 +43919,7 @@ if __name__ == "__main__":
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
 const oneWay = require(path.join(root, "cockpit", "secure-profiled.js"));
@@ -35928,18 +43956,283 @@ assert.equal(oneWay.irreversibleSysctlSelections(catalog, { [bpf]: 1 }).length, 
 assert.deepEqual(oneWay.irreversibleSysctlSelections(catalog, { "unknown.key": 1 }), []);
 assert.deepEqual(oneWay.irreversibleSysctlSelections(null, { [ptrace]: 3 }), []);
 
+assert.equal(oneWay.parseApplyTimeout("5"), 5);
+assert.equal(oneWay.parseApplyTimeout("30"), 30);
+assert.equal(oneWay.parseApplyTimeout(" 3600 "), 3600);
+for (const value of ["", " ", "0", "4", "3601", "5.0", "5.5", "30junk", "1e2", "+30", "-5", null, undefined]) {
+  assert.equal(oneWay.parseApplyTimeout(value), null, String(value));
+}
+
 const source = fs.readFileSync(path.join(root, "cockpit", "secure-profiled.js"), "utf8");
 const saveBody = source.split('document.getElementById("btn-wiz-save")')[1];
 assert.ok(saveBody.includes("confirmOneWayOverrides"));
 assert.ok(saveBody.includes("rep.warnings.concat(rep.notes)"));
 assert.ok(saveBody.indexOf("confirmOneWayOverrides") < saveBody.indexOf("SaveCustomProfile"));
+assert.ok(saveBody.includes("ReviewCustomProfile"));
+assert.ok(saveBody.indexOf("ReviewCustomProfile") < saveBody.indexOf("confirmOneWayOverrides(selections)"));
+assert.ok(saveBody.includes("SaveCustomProfileWithOneWayAcknowledgment"));
+assert.ok(saveBody.includes("wizardPreviewDirty && !wizardTomlDirty"));
+assert.ok(source.includes("tomlOutput.addEventListener(\"input\""));
+assert.ok(source.includes("wizardTomlDirty = true"));
 assert.ok(source.includes("window.confirm("));
 assert.ok(source.includes("updateOneWayWarning();"));
+
+const applyBody = source.split('document.getElementById("btn-apply")')[1].split('document.getElementById("btn-confirm")')[0];
+assert.ok(applyBody.includes("parseApplyTimeout"));
+assert.ok(applyBody.indexOf("parseApplyTimeout") < applyBody.indexOf("ensureManagerReady"));
+assert.ok(applyBody.indexOf("parseApplyTimeout") < applyBody.indexOf("ApplyProfile"));
+assert.ok(applyBody.includes("ReviewProfile"));
+assert.ok(applyBody.indexOf("ReviewProfile") < applyBody.indexOf("ApplyProfile"));
+assert.ok(applyBody.includes("confirmOneWayOverrides(selections, \"Apply\")"));
+assert.ok(applyBody.includes("ApplyProfileWithOneWayAcknowledgment(target, timeout, true)"));
+assert.ok(applyBody.includes("selections.length > 0"));
+assert.ok(applyBody.includes("Timeout must be a whole number between 5 and 3600 seconds."));
+assert.ok(!applyBody.includes("parseInt("));
 
 const html = fs.readFileSync(path.join(root, "cockpit", "index.html"), "utf8");
 assert.ok(html.includes('id="wiz-one-way-warning"'));
 
-console.log("Cockpit frontend tests passed");
+async function testManualTomlOneWaySave() {
+  const elements = new Map();
+  function element(id) {
+    if (!elements.has(id)) {
+      const listeners = {};
+      elements.set(id, {
+        id,
+        value: "",
+        checked: false,
+        disabled: false,
+        textContent: "",
+        innerHTML: "",
+        listeners,
+        classList: { add() {}, remove() {}, toggle() {} },
+        addEventListener(type, callback) {
+          (listeners[type] ||= []).push(callback);
+        },
+        append() {},
+        appendChild() {},
+      });
+    }
+    return elements.get(id);
+  }
+
+  const manualToml = '[meta]\nname = "manual"\n\n[kernel.sysctl]\n"kernel.yama.ptrace_scope" = 3\n';
+  const selections = [{ key: ptrace, value: "3", label: "No attach" }];
+  const calls = [];
+  const confirmations = [];
+  const manager = {
+    async wait() {},
+    addEventListener() {},
+    ListProfiles() {},
+    async ReviewCustomProfile(name, toml) {
+      calls.push(["ReviewCustomProfile", name, toml]);
+      return JSON.stringify(selections);
+    },
+    async ReviewProfile(name) {
+      calls.push(["ReviewProfile", name]);
+      return JSON.stringify(selections);
+    },
+    async ApplyProfileWithOneWayAcknowledgment(name, timeout, acknowledged) {
+      calls.push(["ApplyProfileWithOneWayAcknowledgment", name, timeout, acknowledged]);
+      return "tx-manual";
+    },
+    async ApplyProfile() {
+      throw new Error("unacknowledged ApplyProfile must not be called");
+    },
+    async SaveCustomProfileWithOneWayAcknowledgment(name, toml, sign, acknowledged) {
+      calls.push(["SaveCustomProfileWithOneWayAcknowledgment", name, toml, sign, acknowledged]);
+      return "/etc/secure-profiled/profiles/manual.toml";
+    },
+    async SaveCustomProfile() {
+      throw new Error("unacknowledged SaveCustomProfile must not be called");
+    },
+    async SuggestWizardProfile() {
+      throw new Error("manual TOML must not be regenerated");
+    },
+  };
+  const context = {
+    console,
+    document: {
+      getElementById: element,
+      createElement: () => element(`created-${elements.size}`),
+    },
+    window: {
+      confirm(message) {
+        confirmations.push(message);
+        return true;
+      },
+    },
+    cockpit: {
+      permission: () => ({ allowed: null }),
+      dbus: () => ({ proxy: () => manager, close() {} }),
+    },
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(source, context, { filename: "cockpit/secure-profiled.js" });
+
+  element("wiz-name").value = "manual";
+  element("wiz-toml-output").value = manualToml;
+  element("wiz-toml-output").listeners.input[0]();
+  await element("btn-wiz-save").listeners.click[0]();
+
+  assert.deepEqual(calls, [
+    ["ReviewCustomProfile", "manual", manualToml],
+    ["SaveCustomProfileWithOneWayAcknowledgment", "manual", manualToml, false, true],
+  ]);
+  assert.equal(confirmations.length, 1);
+  assert.match(confirmations[0], /kernel\.yama\.ptrace_scope=3/);
+  assert.match(confirmations[0], /Save this profile anyway\?/);
+  assert.equal(element("wiz-toml-output").value, manualToml);
+
+  calls.length = 0;
+  confirmations.length = 0;
+  element("profile-select").value = "manual";
+  element("timeout-input").value = "30";
+  await element("btn-apply").listeners.click[0]();
+
+  assert.deepEqual(calls, [
+    ["ReviewProfile", "manual"],
+    ["ApplyProfileWithOneWayAcknowledgment", "manual", 30, true],
+  ]);
+  assert.equal(confirmations.length, 1);
+  assert.match(confirmations[0], /kernel\.yama\.ptrace_scope=3/);
+  assert.match(confirmations[0], /Apply this profile anyway\?/);
+}
+
+testManualTomlOneWaySave().then(() => {
+  console.log("Cockpit frontend tests passed");
+}).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+```
+
+---
+
+## `secure-profiled/tests/test_dbus_policy.py`
+
+```python
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+POLICY_PATH = ROOT / "dbus" / "io.github.namar66.SecureProfile1.conf"
+POLKIT_RULES_PATH = ROOT / "polkit" / "50-secure-profiled.rules"
+SERVICE = "io.github.namar66.SecureProfile1"
+MANAGER = "io.github.namar66.SecureProfile1.Manager"
+INTROSPECTABLE = "org.freedesktop.DBus.Introspectable"
+PEER = "org.freedesktop.DBus.Peer"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+OTHER_SERVICE = "org.example.OtherService"
+
+
+def send_rules(policy):
+    return [
+        element
+        for element in policy.iter()
+        if element.tag in {"allow", "deny"}
+        and any(name.startswith("send_") for name in element.attrib)
+    ]
+
+
+def matches(rule, destination, interface):
+    expected_destination = rule.get("send_destination")
+    expected_interface = rule.get("send_interface")
+    return (expected_destination is None or expected_destination == destination) and (
+        expected_interface is None or expected_interface == interface
+    )
+
+
+def decision(policy, destination, interface):
+    result = "deny"
+    for rule in send_rules(policy):
+        if matches(rule, destination, interface):
+            result = rule.tag
+    return result
+
+
+class DBusPolicyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tree = ET.parse(POLICY_PATH)
+        cls.root_policy = cls.tree.getroot().find("./policy[@user='root']")
+        cls.default_policy = cls.tree.getroot().find("./policy[@context='default']")
+        assert cls.root_policy is not None
+        assert cls.default_policy is not None
+
+    def test_every_send_rule_is_scoped_to_secure_profiled(self):
+        for policy in (self.root_policy, self.default_policy):
+            for rule in send_rules(policy):
+                with self.subTest(rule=ET.tostring(rule, encoding="unicode")):
+                    self.assertEqual(rule.get("send_destination"), SERVICE)
+                    self.assertLessEqual(
+                        set(rule.attrib), {"send_destination", "send_interface"}
+                    )
+                    self.assertFalse(matches(rule, OTHER_SERVICE, MANAGER))
+
+    def test_default_allow_list_is_explicit(self):
+        allowed = [rule for rule in send_rules(self.default_policy) if rule.tag == "allow"]
+        self.assertEqual(
+            {rule.get("send_interface") for rule in allowed},
+            {MANAGER, INTROSPECTABLE, PEER},
+        )
+        for rule in allowed:
+            self.assertEqual(rule.get("send_destination"), SERVICE)
+
+    def test_default_decisions_for_secure_profiled(self):
+        for interface in (MANAGER, INTROSPECTABLE, PEER):
+            with self.subTest(interface=interface):
+                self.assertEqual(decision(self.default_policy, SERVICE, interface), "allow")
+        self.assertEqual(decision(self.default_policy, SERVICE, PROPERTIES), "deny")
+        self.assertEqual(decision(self.default_policy, SERVICE, "org.example.Unknown"), "deny")
+
+    def test_project_rules_do_not_match_other_service(self):
+        for policy in (self.root_policy, self.default_policy):
+            for interface in (MANAGER, INTROSPECTABLE, PEER, PROPERTIES):
+                for rule in send_rules(policy):
+                    with self.subTest(interface=interface, rule=rule.attrib):
+                        self.assertFalse(matches(rule, OTHER_SERVICE, interface))
+
+    def test_properties_remain_root_only_for_secure_profiled(self):
+        self.assertEqual(decision(self.root_policy, SERVICE, PROPERTIES), "allow")
+        self.assertFalse(
+            any(
+                matches(rule, OTHER_SERVICE, PROPERTIES)
+                for rule in send_rules(self.root_policy)
+            )
+        )
+        self.assertEqual(decision(self.default_policy, SERVICE, PROPERTIES), "deny")
+
+
+class PolkitRulesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rules = POLKIT_RULES_PATH.read_text()
+
+    def test_firewalld_uses_native_root_authorization(self):
+        self.assertNotIn("org.fedoraproject.FirewallD1.", self.rules)
+        self.assertNotIn('subject.user === "root"', self.rules)
+
+    def test_admin_read_and_audit_rule_is_preserved(self):
+        self.assertEqual(self.rules.count("polkit.addRule("), 1)
+        for expected in (
+            "io.github.namar66.SecureProfile1.read",
+            "io.github.namar66.SecureProfile1.audit",
+            "subject.local && subject.active",
+            'subject.isInGroup("wheel")',
+            'subject.isInGroup("sudo")',
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self.rules)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
 ```
 
 ---
@@ -35950,6 +44243,8 @@ console.log("Cockpit frontend tests passed");
 import importlib.machinery
 import importlib.util
 import json
+import sys
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -35960,6 +44255,7 @@ spec = importlib.util.spec_from_loader("secure_profiled_kde", loader)
 kde_mod = importlib.util.module_from_spec(spec)
 loader.exec_module(kde_mod)
 helpers_mod = importlib.import_module("helpers")
+builder_mod = importlib.import_module("builder_tab")
 
 
 class TestKdeFrontend(unittest.TestCase):
@@ -36069,6 +44365,45 @@ class TestKdeFrontend(unittest.TestCase):
         self.assertIn('default_zone = "drop"', t_fw)
         self.assertIn('"firewalld.default_zone" = "Strict public Wi-Fi isolation"', t_fw)
 
+    def test_toml_escaping_roundtrips_emoji_and_control_characters(self) -> None:
+        value = "Emoji 😀\x00\x07\x7f"
+        rendered = kde_mod.build_derived_profile_toml(
+            name="unicode-custom",
+            inherits="base",
+            subsystem="sysctl",
+            key="kernel.kptr_restrict",
+            value="2",
+            rationale=value,
+        )
+
+        self.assertIn("😀", rendered)
+        self.assertIn("\\u007F", rendered)
+        self.assertNotIn("\\ud83d\\ude00", rendered)
+        parsed = tomllib.loads(rendered)
+        self.assertEqual(parsed["rationale"]["kernel.kptr_restrict"], value)
+
+    def test_toml_escape_rejects_unpaired_surrogate(self) -> None:
+        with self.assertRaises(UnicodeEncodeError):
+            helpers_mod._toml_escape(chr(0xD800))
+
+    def test_resolved_choices_match_validation(self) -> None:
+        self.assertEqual(
+            kde_mod.resolved_value_choices("DNSSEC"),
+            ["yes", "no", "allow-downgrade"],
+        )
+        self.assertEqual(
+            kde_mod.resolved_value_choices("DNSOverTLS"),
+            ["yes", "no", "opportunistic"],
+        )
+        self.assertEqual(
+            kde_mod.resolved_value_choices("LLMNR"),
+            ["no", "resolve", "yes"],
+        )
+        self.assertEqual(
+            kde_mod.resolved_value_choices("MulticastDNS"),
+            ["no", "resolve", "yes"],
+        )
+
     def test_one_way_warnings_use_selected_choice_irreversible_metadata(self) -> None:
         catalog = [
             {
@@ -36112,6 +44447,42 @@ class TestKdeFrontend(unittest.TestCase):
             [],
         )
 
+    def test_sysctl_selection_rejects_typo_and_empty_input(self) -> None:
+        key = "kernel.yama.ptrace_scope"
+        selected = {key: 2}
+        invalid_keys = set()
+
+        self.assertFalse(
+            builder_mod.update_sysctl_selection(selected, invalid_keys, key, "typo")
+        )
+        self.assertEqual(selected, {})
+        self.assertEqual(invalid_keys, {key})
+
+        self.assertFalse(
+            builder_mod.update_sysctl_selection(selected, invalid_keys, key, "")
+        )
+        self.assertEqual(selected, {})
+        self.assertEqual(invalid_keys, {key})
+
+    def test_sysctl_selection_recovers_after_valid_correction(self) -> None:
+        key = "kernel.yama.ptrace_scope"
+        selected = {}
+        invalid_keys = {key}
+
+        self.assertTrue(
+            builder_mod.update_sysctl_selection(selected, invalid_keys, key, "3")
+        )
+        self.assertEqual(selected, {key: 3})
+        self.assertEqual(invalid_keys, set())
+
+    def test_builder_save_blocks_invalid_sysctl_before_preview_or_dbus(self) -> None:
+        source = (Path(__file__).resolve().parent.parent / "kde" / "builder_tab.py").read_text()
+        save_body = source.split("def on_builder_save", 1)[1].split("return ProfileBuilderMixin", 1)[0]
+        guard = save_body.index("self.bld_invalid_sysctl_keys")
+        self.assertIn("Invalid Sysctl Value", save_body)
+        self.assertLess(guard, save_body.index("self.on_builder_preview()"))
+        self.assertLess(guard, save_body.index('"SaveCustomProfile"'))
+
     def test_builder_save_confirms_one_way_before_dbus_save(self) -> None:
         source = (Path(__file__).resolve().parent.parent / "kde" / "builder_tab.py").read_text()
         save_body = source.split("def on_builder_save", 1)[1].split("return ProfileBuilderMixin", 1)[0]
@@ -36120,6 +44491,85 @@ class TestKdeFrontend(unittest.TestCase):
             save_body.index("_confirm_builder_one_way"),
             save_body.index('"SaveCustomProfile"'),
         )
+
+    def test_builder_manual_toml_is_reviewed_and_saved_with_acknowledgment(self) -> None:
+        qt_gui = MagicMock()
+        qt_widgets = MagicMock()
+        with patch.dict(
+            sys.modules,
+            {
+                "PyQt6": MagicMock(),
+                "PyQt6.QtGui": qt_gui,
+                "PyQt6.QtWidgets": qt_widgets,
+            },
+        ):
+            mixin = builder_mod.create_profile_builder_mixin()
+        manual_toml = (
+            '[meta]\nname = "manual"\n\n[kernel.sysctl]\n'
+            '"kernel.yama.ptrace_scope" = 3\n'
+        )
+        selections = [{
+            "key": "kernel.yama.ptrace_scope",
+            "value": "3",
+            "label": "No attach",
+        }]
+        fake = MagicMock()
+        fake.bld_name_edit.text.return_value.strip.return_value = "manual"
+        fake.bld_invalid_sysctl_keys = set()
+        fake.bld_toml_edit.toPlainText.return_value = manual_toml
+        fake.bld_preview_dirty = True
+        fake.bld_toml_dirty = True
+        fake.bld_sign_chk.isChecked.return_value = False
+        fake._confirm_builder_one_way.return_value = True
+
+        def fake_bus_call(method, *args, **kwargs):
+            if method == "ReviewCustomProfile":
+                self.assertEqual(args, ("ss", "manual", manual_toml))
+                return json.dumps(selections)
+            if method == "SaveCustomProfileWithOneWayAcknowledgment":
+                self.assertEqual(args[0], "ssbb")
+                self.assertEqual(args[1], "manual")
+                self.assertEqual(args[2], manual_toml)
+                self.assertEqual(args[4], "true")
+                return "/tmp/manual.toml"
+            raise AssertionError(f"unexpected D-Bus method: {method}")
+
+        with (
+            patch.object(builder_mod, "bus_call", side_effect=fake_bus_call) as bus_mock,
+            patch.object(qt_widgets.QMessageBox, "question", return_value=qt_widgets.QMessageBox.StandardButton.No),
+        ):
+            mixin.on_builder_save(fake)
+
+        self.assertEqual(
+            [call.args[0] for call in bus_mock.call_args_list],
+            ["ReviewCustomProfile", "SaveCustomProfileWithOneWayAcknowledgment"],
+        )
+        fake.update_builder_one_way_warnings.assert_called_once_with(selections)
+        fake._confirm_builder_one_way.assert_called_once_with(selections)
+        self.assertFalse(fake.bld_toml_dirty)
+        self.assertFalse(fake.bld_preview_dirty)
+
+    def test_manual_toml_edit_marks_dirty_and_apply_reviews_profile(self) -> None:
+        builder_source = (Path(__file__).resolve().parent.parent / "kde" / "builder_tab.py").read_text()
+        self.assertIn("self.bld_toml_edit.textChanged.connect(self._mark_toml_dirty)", builder_source)
+        self.assertIn("self.bld_preview_dirty and not self.bld_toml_dirty", builder_source)
+        save_body = builder_source.split("def on_builder_save", 1)[1].split("return ProfileBuilderMixin", 1)[0]
+        self.assertLess(save_body.index("ReviewCustomProfile"), save_body.index("_confirm_builder_one_way(selections)"))
+        self.assertIn("SaveCustomProfileWithOneWayAcknowledgment", save_body)
+        self.assertLess(save_body.index("ReviewProfile"), save_body.index("ApplyProfileWithOneWayAcknowledgment"))
+        self.assertIn('"stb"', save_body)
+
+        kde_source = (Path(__file__).resolve().parent.parent / "kde" / "secure-profiled-kde").read_text()
+        apply_body = kde_source.split("def on_apply", 1)[1].split("def on_confirm", 1)[0]
+        self.assertLess(apply_body.index("ReviewProfile"), apply_body.index("ApplyProfile"))
+        self.assertIn("_confirm_builder_one_way(selections, action=\"Apply\")", apply_body)
+        self.assertIn("ApplyProfileWithOneWayAcknowledgment", apply_body)
+        self.assertIn('"stb"', apply_body)
+
+        dialog_body = kde_source.split("def open_edit_dialog", 1)[1].split("def render_repair_text", 1)[0]
+        self.assertLess(dialog_body.index("ReviewProfile"), dialog_body.index("ApplyProfileWithOneWayAcknowledgment"))
+        self.assertIn("_confirm_builder_one_way(selections, action=\"Apply\")", dialog_body)
+        self.assertIn('"stb"', dialog_body)
 
     def test_posture_editor_uses_catalog_instead_of_static_one_way_keys(self) -> None:
         source = (Path(__file__).resolve().parent.parent / "kde" / "secure-profiled-kde").read_text()
@@ -36167,6 +44617,7 @@ if __name__ == "__main__":
 ## `secure-profiled/tests/test_live_matrix_cups.py`
 
 ```python
+import json
 import os
 import subprocess
 import tempfile
@@ -36185,84 +44636,143 @@ class LiveMatrixCupsTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.state = self.root / "state"
-        self.state.mkdir()
+        self.state_file = self.root / "state.json"
         self.call_log = self.root / "calls.log"
         self.call_log.touch()
-        self.apply_count = self.root / "apply-count"
-        self.write_executable("secureprofilectl", r'''#!/usr/bin/env bash
-set -u
-printf 'ctl %s\n' "$*" >> "${CALL_LOG}"
-cmd="${1:-}"
-case "${cmd}" in
-    status)
-        printf '%s\n' '{"active_profile":"base","pending_reboot":false,"pending_reboot_reasons":[]}'
-        ;;
-    list)
-        printf '%s\n' base desktop-gaming
-        ;;
-    audit)
-        printf '%s\n' 'Audit OK'
-        ;;
-    posture)
-        printf '%s\n' 'Score: 100'
-        ;;
-    apply)
-        if [[ "${2:-}" == "base" ]]; then
-            count=0
-            if [[ -f "${APPLY_COUNT_FILE}" ]]; then
-                count="$(cat "${APPLY_COUNT_FILE}")"
-            fi
-            count=$((count + 1))
-            printf '%s\n' "${count}" > "${APPLY_COUNT_FILE}"
-            if [[ "${FAIL_RESTORE:-0}" -eq 1 && "${count}" -ge 2 ]]; then
-                exit 1
-            fi
-        fi
-        if [[ "${FAIL_DESKTOP:-0}" -eq 1 && "${2:-}" == "desktop-gaming" ]]; then
-            exit 1
-        fi
-        ;;
-esac
-exit 0
+        self.write_executable("secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+state_path = Path(os.environ["STATE_FILE"])
+call_log = Path(os.environ["CALL_LOG"])
+with call_log.open("a") as stream:
+    stream.write("ctl " + " ".join(args) + "\n")
+state = json.loads(state_path.read_text())
+original_args = args[:]
+offline = False
+if args and args[0] == "--offline":
+    offline = True
+    args = args[1:]
+cmd = args[0] if args else ""
+
+def save():
+    state_path.write_text(json.dumps(state))
+
+if cmd == "status":
+    if os.environ.get("FAIL_STATUS") == "1":
+        print("simulated status failure", file=sys.stderr)
+        raise SystemExit(1)
+    if os.environ.get("INVALID_STATUS") == "1":
+        print("not-json")
+        raise SystemExit(0)
+    print(json.dumps({
+        "active_profile": state["active_profile"],
+        "pending_transaction": state["pending_transaction"],
+        "pending_reboot": False,
+        "pending_reboot_reasons": [],
+        "recovery_required": False,
+    }))
+elif cmd == "list":
+    print("base")
+    print("desktop-gaming")
+elif cmd == "lint":
+    if not offline:
+        print("online lint is forbidden", file=sys.stderr)
+        raise SystemExit(9)
+    profile = args[1]
+    if os.environ.get("FAIL_LINT_PROFILE") == profile:
+        print("simulated lint failure", file=sys.stderr)
+        raise SystemExit(1)
+elif cmd == "apply":
+    profile = args[1]
+    count = state["apply_counts"].get(profile, 0) + 1
+    state["apply_counts"][profile] = count
+    state["tx_counter"] += 1
+    tx = f"tx-{state['tx_counter']}"
+    state["pending_transaction"] = {"transaction_id": tx}
+    state["target_profile"] = profile
+    save()
+    failed = os.environ.get("FAIL_DESKTOP") == "1" and profile == "desktop-gaming"
+    failed = failed or (os.environ.get("FAIL_RESTORE") == "1" and profile == "base" and count == 2)
+    if failed:
+        print("simulated apply failure", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"applied {profile} as {tx}")
+elif cmd == "confirm":
+    if state["pending_transaction"] is None:
+        raise SystemExit(1)
+    state["active_profile"] = state["target_profile"]
+    state["pending_transaction"] = None
+    state["target_profile"] = None
+    save()
+    print("confirmed")
+elif cmd == "rollback":
+    state["pending_transaction"] = None
+    state["target_profile"] = None
+    save()
+    print("rolled back")
+elif cmd == "doctor":
+    print("doctor OK")
+elif cmd == "diff":
+    print("diff OK")
+elif cmd == "audit":
+    print("Audit OK")
+elif cmd == "posture":
+    print("Score: 100")
+else:
+    print("unexpected arguments: " + " ".join(original_args), file=sys.stderr)
+    raise SystemExit(2)
 ''')
         self.write_executable("systemctl", r'''#!/usr/bin/env bash
 set -u
 printf 'sys %s\n' "$*" >> "${CALL_LOG}"
 cmd="${1:-}"
-if [[ "${cmd}" == "cat" ]]; then
-    if [[ "${CUPS_PRESENT:-1}" -eq 0 ]]; then
-        exit 1
-    fi
-    exit 0
-fi
-if [[ "${cmd}" == "is-active" ]]; then
-    if [[ -f "${STATE_DIR}/${2}.active" ]]; then
-        printf '%s\n' active
-    else
+case "${cmd}" in
+    cat)
+        [[ "${CUPS_PRESENT:-1}" -eq 1 ]]
+        ;;
+    is-active)
+        if [[ -f "${STATE_DIR}/${2}.active" ]]; then
+            printf '%s\n' active
+            exit 0
+        fi
         printf '%s\n' inactive
-    fi
-    exit 0
-fi
-if [[ "${cmd}" == "stop" ]]; then
-    shift
-    for unit in "$@"; do
-        rm -f "${STATE_DIR}/${unit}.active"
-    done
-    exit 0
-fi
-if [[ "${cmd}" == "start" ]]; then
-    shift
-    for unit in "$@"; do
-        : > "${STATE_DIR}/${unit}.active"
-    done
-    exit 0
-fi
-exit 0
+        exit 3
+        ;;
+    stop)
+        shift
+        for unit in "$@"; do
+            rm -f "${STATE_DIR}/${unit}.active"
+        done
+        ;;
+    start)
+        shift
+        for unit in "$@"; do
+            if [[ "${FAIL_START_ONCE:-}" == "$unit" && ! -f "${STATE_DIR}/${unit}.start-failed" ]]; then
+                : > "${STATE_DIR}/${unit}.start-failed"
+                exit 1
+            fi
+            : > "${STATE_DIR}/${unit}.active"
+        done
+        ;;
+    reset-failed)
+        ;;
+    *)
+        exit 2
+        ;;
+esac
+''')
+        self.write_executable("sleep", r'''#!/usr/bin/env bash
+printf 'sleep %s\n' "$*" >> "${CALL_LOG}"
 ''')
         self.write_executable("dmesg", "#!/usr/bin/env bash\nexit 1\n")
         self.write_executable("journalctl", "#!/usr/bin/env bash\nexit 0\n")
-        self.write_executable("sleep", "#!/usr/bin/env bash\nprintf 'sleep %s\\n' \"$*\" >> \"${CALL_LOG}\"\n")
+        self.write_executable("getenforce", r'''#!/usr/bin/env bash
+printf '%s\n' "${FAKE_SELINUX_MODE:-Enforcing}"
+''')
 
     def tearDown(self):
         self.temp.cleanup()
@@ -36272,20 +44782,55 @@ exit 0
         path.write_text(textwrap.dedent(content))
         path.chmod(0o755)
 
-    def run_matrix(self, fail_restore=False, fail_desktop=False, cups_present=True):
+    def run_matrix(
+        self,
+        fail_restore=False,
+        fail_desktop=False,
+        fail_lint_profile="",
+        cups_present=True,
+        initial_active="base",
+        restore="base",
+        guards=True,
+        extra_args=(),
+        selinux_mode="Enforcing",
+        fail_start_once="",
+        fail_status=False,
+        invalid_status=False,
+    ):
+        self.state_file.write_text(json.dumps({
+            "active_profile": initial_active,
+            "pending_transaction": None,
+            "target_profile": None,
+            "tx_counter": 0,
+            "apply_counts": {},
+        }))
+        state_dir = self.root / "units"
+        state_dir.mkdir(exist_ok=True)
         env = os.environ.copy()
         env.update({
             "PATH": str(self.bin) + os.pathsep + env["PATH"],
             "CALL_LOG": str(self.call_log),
-            "STATE_DIR": str(self.state),
-            "APPLY_COUNT_FILE": str(self.apply_count),
+            "STATE_FILE": str(self.state_file),
+            "STATE_DIR": str(state_dir),
             "CUPS_QUIET_SECONDS": "0",
             "FAIL_RESTORE": "1" if fail_restore else "0",
             "FAIL_DESKTOP": "1" if fail_desktop else "0",
+            "FAIL_LINT_PROFILE": fail_lint_profile,
             "CUPS_PRESENT": "1" if cups_present else "0",
+            "FAKE_SELINUX_MODE": selinux_mode,
+            "FAIL_START_ONCE": fail_start_once,
+            "FAIL_STATUS": "1" if fail_status else "0",
+            "INVALID_STATUS": "1" if invalid_status else "0",
         })
+        args = ["bash", str(SCRIPT)]
+        if guards:
+            args += ["--yes-disposable-vm", "--acknowledge-one-way"]
+        args += ["--log", str(self.root / "matrix.log")]
+        if restore is not None:
+            args += ["--restore", restore]
+        args += list(extra_args)
         return subprocess.run(
-            ["bash", str(SCRIPT), "--yes", "--log", str(self.root / "matrix.log"), "--restore", "base"],
+            args,
             cwd=self.root,
             env=env,
             capture_output=True,
@@ -36297,9 +44842,17 @@ exit 0
     def calls(self):
         return self.call_log.read_text().splitlines()
 
-    def test_active_units_are_quiesced_reset_and_restored(self):
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def activate_cups(self):
+        state_dir = self.root / "units"
+        state_dir.mkdir(exist_ok=True)
         for unit in ("cups.socket", "cups.path"):
-            (self.state / f"{unit}.active").touch()
+            (state_dir / f"{unit}.active").touch()
+
+    def test_active_units_are_quiesced_reset_and_restored(self):
+        self.activate_cups()
         result = self.run_matrix()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.calls()
@@ -36308,13 +44861,14 @@ exit 0
         self.assertEqual(calls.count("sys start cups.socket"), 3)
         self.assertEqual(calls.count("sys start cups.path"), 3)
         self.assertEqual(calls.count("sleep 0"), 3)
-        first_apply = calls.index("ctl apply base --timeout 60")
+        first_apply = next(i for i, call in enumerate(calls) if call.startswith("ctl apply "))
+        first_confirm = next(i for i, call in enumerate(calls) if call.startswith("ctl confirm"))
         self.assertLess(calls.index("sys stop cups.socket cups.path"), first_apply)
-        self.assertLess(calls.index("sys reset-failed cups.socket cups.path cups.service"), first_apply)
-        first_confirm = calls.index("ctl confirm")
         self.assertGreater(calls.index("sys start cups.socket"), first_confirm)
-        self.assertTrue((self.state / "cups.socket.active").exists())
-        self.assertTrue((self.state / "cups.path.active").exists())
+        self.assertTrue(all(call.startswith("ctl --offline lint ") for call in calls if " lint " in call))
+        self.assertTrue(all("--acknowledge-one-way" in call for call in calls if call.startswith("ctl apply ")))
+        self.assertEqual(self.state()["active_profile"], "base")
+        self.assertIsNone(self.state()["pending_transaction"])
 
     def test_inactive_units_are_not_started(self):
         result = self.run_matrix()
@@ -36324,20 +44878,20 @@ exit 0
         self.assertFalse(any(call.startswith("sys start ") for call in calls))
         self.assertEqual(calls.count("sys reset-failed cups.socket cups.path cups.service"), 3)
         self.assertEqual(calls.count("sleep 0"), 3)
-        self.assertFalse((self.state / "cups.socket.active").exists())
-        self.assertFalse((self.state / "cups.path.active").exists())
 
-    def test_apply_failure_restores_units_before_next_profile(self):
-        for unit in ("cups.socket", "cups.path"):
-            (self.state / f"{unit}.active").touch()
+    def test_apply_failure_returns_nonzero_rolls_back_and_restores(self):
+        self.activate_cups()
         result = self.run_matrix(fail_desktop=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("APPLY_FAILED", result.stdout + result.stderr)
         calls = self.calls()
-        failed_apply = calls.index("ctl apply desktop-gaming --timeout 60")
-        self.assertGreater(calls.index("sys start cups.socket", failed_apply), failed_apply)
-        self.assertGreater(calls.index("sys start cups.path", failed_apply), failed_apply)
-        self.assertTrue((self.state / "cups.socket.active").exists())
-        self.assertTrue((self.state / "cups.path.active").exists())
+        self.assertTrue(any(call.startswith("ctl rollback ") for call in calls))
+        applies = [call.split()[2] for call in calls if call.startswith("ctl apply ")]
+        self.assertEqual(applies, ["base", "desktop-gaming", "base"])
+        self.assertEqual(self.state()["active_profile"], "base")
+        self.assertIsNone(self.state()["pending_transaction"])
+        self.assertTrue((self.root / "units" / "cups.socket.active").exists())
+        self.assertTrue((self.root / "units" / "cups.path.active").exists())
 
     def test_hosts_without_cups_skip_the_quiet_window(self):
         result = self.run_matrix(cups_present=False)
@@ -36348,17 +44902,2748 @@ exit 0
         self.assertFalse(any(call.startswith("sys reset-failed ") for call in calls))
         self.assertFalse(any(call.startswith("sleep ") for call in calls))
 
-    def test_exit_trap_restores_units_after_restore_failure(self):
-        for unit in ("cups.socket", "cups.path"):
-            (self.state / f"{unit}.active").touch()
+    def test_restore_failure_returns_nonzero_and_cleanup_retries(self):
+        self.activate_cups()
         result = self.run_matrix(fail_restore=True)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.calls()
-        failed_apply = len(calls) - 1 - calls[::-1].index("ctl apply base --timeout 60")
-        self.assertGreater(calls.index("sys start cups.socket", failed_apply), failed_apply)
-        self.assertGreater(calls.index("sys start cups.path", failed_apply), failed_apply)
-        self.assertTrue((self.state / "cups.socket.active").exists())
-        self.assertTrue((self.state / "cups.path.active").exists())
+        self.assertTrue(any(call.startswith("ctl rollback ") for call in calls))
+        applies = [call.split()[2] for call in calls if call.startswith("ctl apply ")]
+        self.assertEqual(applies, ["base", "desktop-gaming", "base", "base"])
+        self.assertEqual(self.state()["active_profile"], "base")
+        self.assertIsNone(self.state()["pending_transaction"])
+        self.assertTrue((self.root / "units" / "cups.socket.active").exists())
+        self.assertTrue((self.root / "units" / "cups.path.active").exists())
+
+    def test_lint_failure_returns_nonzero_after_restore(self):
+        result = self.run_matrix(fail_lint_profile="desktop-gaming")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("failed=1", result.stdout + result.stderr)
+        self.assertEqual(self.state()["active_profile"], "base")
+        self.assertIsNone(self.state()["pending_transaction"])
+
+    def test_disposable_and_one_way_guards_are_mandatory(self):
+        for args in ((), ("--yes-disposable-vm",), ("--acknowledge-one-way",)):
+            with self.subTest(args=args):
+                self.call_log.write_text("")
+                result = self.run_matrix(guards=False, extra_args=args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.calls(), [])
+
+    def test_missing_active_and_restore_profile_fails_before_apply(self):
+        result = self.run_matrix(initial_active=None, restore=None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--restore", result.stdout + result.stderr)
+        self.assertFalse(any(call.startswith("ctl apply ") for call in self.calls()))
+        log = (self.root / "matrix.log").read_text()
+        self.assertIn("No active profile is available for restoration", log)
+        self.assertIn('"active_profile": null', log)
+
+    def test_initial_status_failure_is_written_to_log(self):
+        result = self.run_matrix(fail_status=True)
+        self.assertNotEqual(result.returncode, 0)
+        log = (self.root / "matrix.log").read_text()
+        self.assertIn("simulated status failure", log)
+        self.assertIn("Cannot read initial secureprofilectl status", log)
+        self.assertFalse(any(call.startswith("ctl apply ") for call in self.calls()))
+
+    def test_invalid_initial_status_json_is_written_to_log(self):
+        result = self.run_matrix(invalid_status=True)
+        self.assertNotEqual(result.returncode, 0)
+        log = (self.root / "matrix.log").read_text()
+        self.assertIn("not-json", log)
+        self.assertIn("Cannot parse initial secureprofilectl status JSON", log)
+        self.assertNotIn("A transaction is already pending", log)
+        self.assertFalse(any(call.startswith("ctl apply ") for call in self.calls()))
+
+    def test_selinux_permissive_returns_nonzero_and_restores(self):
+        result = self.run_matrix(
+            extra_args=("--require-selinux-enforcing",),
+            selinux_mode="Permissive",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CHECK_FAILED", result.stdout + result.stderr)
+        self.assertEqual(self.state()["active_profile"], "base")
+        self.assertIsNone(self.state()["pending_transaction"])
+
+    def test_cups_start_failure_is_retried_by_exit_trap(self):
+        self.activate_cups()
+        result = self.run_matrix(fail_start_once="cups.socket")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls()
+        self.assertGreaterEqual(calls.count("sys start cups.socket"), 2)
+        self.assertIn("CUPS_RESTORE_FAILED", result.stdout + result.stderr)
+        self.assertTrue((self.root / "units" / "cups.socket.active").exists())
+        self.assertTrue((self.root / "units" / "cups.path.active").exists())
+        self.assertEqual(self.state()["active_profile"], "base")
+        self.assertIsNone(self.state()["pending_transaction"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+```
+
+---
+
+## `secure-profiled/tests/test_live_scripts.py`
+
+```python
+import json
+import os
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def write_executable(path, content):
+    path.write_text(textwrap.dedent(content))
+    path.chmod(0o755)
+
+
+def output(result):
+    return result.stdout + result.stderr
+
+
+class LiveBootVerifyTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env bash
+printf 'ctl %s\n' "$*" >> "${CALL_LOG}"
+case " $* " in
+    *" status "*)
+        if [[ "${FAKE_ACTIVE_PROFILE}" == "null" ]]; then
+            active=null
+        else
+            active="\"${FAKE_ACTIVE_PROFILE}\""
+        fi
+        printf '{"active_profile":%s,"pending_reboot":false,"recovery_required":false}\n' "${active}"
+        ;;
+    *" posture "*)
+        printf '%s\n' 'Score: 100'
+        ;;
+esac
+exit 0
+''')
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env bash
+printf 'sys %s\n' "$*" >> "${CALL_LOG}"
+printf '%s\n' "${FAKE_UNIT_STATE}"
+[[ "${FAKE_UNIT_STATE}" == "active" ]]
+''')
+        write_executable(self.bin / "getenforce", r'''#!/usr/bin/env bash
+printf 'getenforce\n' >> "${CALL_LOG}"
+printf '%s\n' "${FAKE_BOOT_SELINUX}"
+''')
+        write_executable(self.bin / "ausearch", r'''#!/usr/bin/env bash
+printf 'ausearch %s\n' "$*" >> "${CALL_LOG}"
+printf '%s\n' "${FAKE_AVC_OUTPUT}"
+exit "${FAKE_AVC_RC}"
+''')
+        write_executable(self.bin / "dmesg", "#!/usr/bin/env bash\nexit 1\n")
+        write_executable(self.bin / "journalctl", "#!/usr/bin/env bash\nexit 0\n")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_verify(self, active="base", unit_state="active", extra_args=(), selinux="Enforcing", avc="<no matches>", avc_rc=0):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_ACTIVE_PROFILE": active,
+            "FAKE_UNIT_STATE": unit_state,
+            "FAKE_BOOT_SELINUX": selinux,
+            "FAKE_AVC_OUTPUT": avc,
+            "FAKE_AVC_RC": str(avc_rc),
+        })
+        return subprocess.run(
+            ["bash", str(ROOT / "scripts" / "live-boot-verify.sh"), "--log", str(self.root / "boot.log"), *extra_args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_success_uses_offline_lint(self):
+        result = self.run_verify()
+        self.assertEqual(result.returncode, 0, output(result))
+        calls = self.call_log.read_text()
+        self.assertIn("ctl --offline lint base", calls)
+        self.assertNotIn("ctl lint base", calls)
+
+    def test_inactive_units_return_nonzero(self):
+        result = self.run_verify(unit_state="inactive")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed: 1", output(result))
+
+    def test_missing_active_profile_returns_nonzero(self):
+        result = self.run_verify(active="null")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No active profile", output(result))
+
+    def test_selinux_enforcing_without_avc_passes(self):
+        result = self.run_verify(extra_args=("--require-selinux-enforcing",))
+        self.assertEqual(result.returncode, 0, output(result))
+        calls = self.call_log.read_text()
+        self.assertIn("getenforce", calls)
+        self.assertIn("ausearch -m AVC,USER_AVC -ts boot", calls)
+
+    def test_selinux_permissive_returns_nonzero(self):
+        result = self.run_verify(extra_args=("--require-selinux-enforcing",), selinux="Permissive")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SELinux is not Enforcing", output(result))
+
+    def test_avc_denial_returns_nonzero(self):
+        result = self.run_verify(
+            extra_args=("--require-selinux-enforcing",),
+            avc="type=AVC msg=audit(1): avc: denied { read } for pid=1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AVC denial found", output(result))
+
+    def test_ausearch_error_does_not_pass_as_empty_result(self):
+        result = self.run_verify(
+            extra_args=("--require-selinux-enforcing",),
+            avc="permission denied",
+            avc_rc=1,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("usable empty result", output(result))
+
+
+class PodmanSmokeTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        write_executable(self.bin / "useradd", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "su", r'''#!/usr/bin/env bash
+printf 'su %s\n' "$*" >> "${CALL_LOG}"
+printf '%s\n' "${FAKE_POLKIT_OUTPUT}"
+exit "${FAKE_POLKIT_RC}"
+''')
+        write_executable(self.bin / "journalctl", r'''#!/usr/bin/env bash
+printf 'journalctl %s\n' "$*" >> "${CALL_LOG}"
+if [[ " $* " == *" --show-cursor "* ]]; then
+    printf '%s\n' "${FAKE_CURSOR_OUTPUT}"
+    exit "${FAKE_CURSOR_RC:-0}"
+fi
+if [[ " $* " == *" --after-cursor "* ]]; then
+    count=0
+    if [[ -f "${FAKE_JOURNAL_COUNT}" ]]; then
+        count="$(cat "${FAKE_JOURNAL_COUNT}")"
+    fi
+    count=$((count + 1))
+    printf '%s\n' "${count}" > "${FAKE_JOURNAL_COUNT}"
+    if [[ "${count}" -ge 2 && -n "${FAKE_JOURNAL_OUTPUT_SECOND:-}" ]]; then
+        printf '%s\n' "${FAKE_JOURNAL_OUTPUT_SECOND}"
+    else
+        printf '%s\n' "${FAKE_JOURNAL_OUTPUT}"
+    fi
+    exit "${FAKE_JOURNAL_RC:-0}"
+fi
+exit 2
+''')
+        write_executable(self.bin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def polkit_block(self):
+        content = (ROOT / "scripts" / "e2e-podman-smoke.sh").read_text()
+        marker = 'echo "==> [6/6]'
+        start = content.index(marker)
+        heredoc_marker = content.index("<< 'EOF'", start)
+        heredoc = content.index("\n", heredoc_marker) + 1
+        end = content.index("\nEOF", heredoc)
+        return content[heredoc:end]
+
+    def run_polkit_block(
+        self,
+        rc,
+        stdout,
+        journal="Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42' (challenge=false)",
+        journal_second="",
+        cursor="-- cursor: fake-cursor",
+        journal_rc=0,
+    ):
+        count_file = self.root / "journal-count"
+        if count_file.exists():
+            count_file.unlink()
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_POLKIT_RC": str(rc),
+            "FAKE_POLKIT_OUTPUT": stdout,
+            "FAKE_JOURNAL_OUTPUT": journal,
+            "FAKE_JOURNAL_OUTPUT_SECOND": journal_second,
+            "FAKE_JOURNAL_COUNT": str(count_file),
+            "FAKE_JOURNAL_RC": str(journal_rc),
+            "FAKE_CURSOR_OUTPUT": cursor,
+        })
+        return subprocess.run(
+            ["bash", "-euo", "pipefail"],
+            input=self.polkit_block(),
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_expected_apply_access_denied_passes_with_new_journal_proof(self):
+        result = self.run_polkit_block(1, "Call failed: Access denied")
+        self.assertEqual(result.returncode, 0, output(result))
+        calls = self.call_log.read_text()
+        self.assertIn("ApplyProfile st e2e-smoke 15", calls)
+        self.assertIn("--after-cursor fake-cursor", calls)
+        self.assertNotIn("secureprofilectl apply", calls)
+        self.assertIn("daemon logged the Polkit apply-action denial", output(result))
+
+    def test_polkit_api_error_journal_proof_passes(self):
+        result = self.run_polkit_block(
+            1,
+            "Call failed: Access denied",
+            journal="Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42': authentication agent unavailable",
+        )
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertIn("daemon logged the Polkit apply-action denial", output(result))
+
+    def test_unrelated_failure_does_not_pass_as_polkit_denial(self):
+        result = self.run_polkit_block(1, "Failed to connect to bus: No such file or directory")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("without an access-denied result", output(result))
+
+    def test_unexpected_apply_success_fails(self):
+        result = self.run_polkit_block(0, "apply unexpectedly allowed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpectedly allowed", output(result))
+
+    def test_read_denial_does_not_prove_apply_denial(self):
+        result = self.run_polkit_block(
+            1,
+            "Call failed: Access denied",
+            journal="Polkit denied action 'io.github.namar66.SecureProfile1.read' for caller ':1.42' (challenge=false)",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not log a new Polkit denial for the apply action", output(result))
+
+    def test_dbus_policy_denial_without_apply_journal_entry_fails(self):
+        result = self.run_polkit_block(1, "Call failed: Access denied", journal="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not log a new Polkit denial for the apply action", output(result))
+
+    def test_journal_denial_is_retried(self):
+        result = self.run_polkit_block(
+            1,
+            "Call failed: Access denied",
+            journal="no new entries",
+            journal_second="Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42' (challenge=false)",
+        )
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertEqual((self.root / "journal-count").read_text().strip(), "2")
+
+    def test_missing_journal_cursor_fails_before_apply_call(self):
+        result = self.run_polkit_block(1, "Call failed: Access denied", cursor="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot capture secure-profiled journal cursor", output(result))
+        self.assertNotIn("su ", self.call_log.read_text())
+
+    def test_readiness_timeout_returns_nonzero_before_build(self):
+        write_executable(self.bin / "podman", r'''#!/usr/bin/env bash
+printf 'podman %s\n' "$*" >> "${CALL_LOG}"
+if [[ " $* " == *" busctl list "* ]]; then
+    exit 1
+fi
+if [[ "${1:-}" == "build" ]]; then
+    cat >/dev/null
+fi
+exit 0
+''')
+        write_executable(self.bin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+        })
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "e2e-podman-smoke.sh")],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not become ready after 30 attempts", output(result))
+        calls = self.call_log.read_text().splitlines()
+        self.assertEqual(sum("busctl list" in call for call in calls), 30)
+        self.assertFalse(any("podman exec -i" in call for call in calls))
+        self.assertTrue(any("podman rm -f" in call for call in calls))
+
+    def test_image_and_service_failures_are_not_ignored(self):
+        content = (ROOT / "scripts" / "e2e-podman-smoke.sh").read_text()
+        self.assertIn("registry.fedoraproject.org/fedora:45", content)
+        self.assertNotIn("fedora:latest", content)
+        self.assertIn("systemctl reload dbus\nsystemctl restart polkit", content)
+        self.assertNotIn("systemctl restart polkit || true", content)
+        self.assertIn("secureprofilectl --offline lint e2e-smoke", content)
+        self.assertIn("--after-cursor", content)
+        self.assertIn("Polkit denied action 'io.github.namar66.SecureProfile1.apply'", content)
+
+    def run_full_with_fake_podman(self, phase6_rc, diagnostic_rc=0):
+        write_executable(self.bin / "podman", r'''#!/usr/bin/env bash
+printf 'podman %s\n' "$*" >> "${CALL_LOG}"
+if [[ "${1:-}" == "build" ]]; then
+    cat >/dev/null
+    exit 0
+fi
+if [[ "${1:-}" == "exec" && " $* " != *" -i "* && " $* " != *" busctl list "* ]]; then
+    exit "${FAKE_DIAGNOSTIC_RC}"
+fi
+if [[ "${1:-}" == "exec" && " $* " == *" -i "* ]]; then
+    input="$(cat)"
+    if [[ "${input}" == *"useradd -m e2e-unpriv"* ]]; then
+        printf 'Call failed: Access denied\n'
+        exit "${FAKE_PHASE6_RC}"
+    fi
+fi
+exit 0
+''')
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_PHASE6_RC": str(phase6_rc),
+            "FAKE_DIAGNOSTIC_RC": str(diagnostic_rc),
+        })
+        return subprocess.run(
+            ["bash", str(ROOT / "scripts" / "e2e-podman-smoke.sh")],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_phase6_failure_collects_diagnostics_and_preserves_container(self):
+        result = self.run_full_with_fake_podman(42, diagnostic_rc=1)
+        self.assertEqual(result.returncode, 42, output(result))
+        output_text = output(result)
+        self.assertIn("Phase 6 failed with exit 42", output_text)
+        self.assertIn("Collecting phase 6 diagnostics", output_text)
+        self.assertIn("retained for diagnostics", output_text)
+        for expected in (
+            "secure-profiled journal",
+            "D-Bus journal",
+            "Polkit journal",
+            "D-Bus policy (/etc)",
+            "Polkit action policy",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, output_text)
+        calls = self.call_log.read_text()
+        self.assertIn("journalctl -u secure-profiled.service -n 200", calls)
+        self.assertIn("journalctl -u dbus.service -u dbus-broker.service", calls)
+        self.assertIn("journalctl -u polkit.service", calls)
+        self.assertIn("cat /etc/dbus-1/system.d/io.github.namar66.SecureProfile1.conf", calls)
+        self.assertNotIn("podman rm -f", calls)
+
+    def test_phase6_success_uses_normal_cleanup(self):
+        result = self.run_full_with_fake_podman(0)
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertIn("==> SUCCESS: All secure-profiled E2E Podman/systemd checks passed!", output(result))
+        self.assertNotIn("Collecting phase 6 diagnostics", output(result))
+        self.assertIn("podman rm -f", self.call_log.read_text())
+
+
+class ResolvedRollbackScriptTest(unittest.TestCase):
+    def cleanup_functions(self):
+        content = (ROOT / "scripts" / "e2e-resolved-rollback.sh").read_text()
+        json_start = content.index("json_query() {")
+        json_end = content.index("\n}\n\nwhile", json_start) + 2
+        cleanup_start = content.index("cleanup() {")
+        cleanup_end = content.index('\n}\n\necho "==> [1/5]', cleanup_start) + 2
+        return content[json_start:json_end] + "\n" + content[cleanup_start:cleanup_end]
+
+    def run_cleanup(self, pending, active, invalid_json=False):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            call_log = root / "calls.log"
+            state_file = root / "state.json"
+            state_file.write_text(json.dumps({"pending": pending, "active": active, "target": None}))
+            write_executable(bin_dir / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["CALL_LOG"]).open("a") as stream:
+    stream.write("ctl " + " ".join(args) + "\n")
+state_path = Path(os.environ["STATE_FILE"])
+state = json.loads(state_path.read_text())
+cmd = args[0] if args else ""
+if cmd == "status":
+    if os.environ.get("FAKE_INVALID_JSON") == "1":
+        print("not-json")
+    else:
+        print(json.dumps({"pending_transaction": state["pending"], "active_profile": state["active"]}))
+elif cmd == "rollback":
+    state["pending"] = None
+    state["target"] = None
+    state_path.write_text(json.dumps(state))
+elif cmd == "apply":
+    state["pending"] = {"transaction_id": "tx-restore"}
+    state["target"] = args[1]
+    state_path.write_text(json.dumps(state))
+elif cmd == "confirm":
+    state["active"] = state["target"]
+    state["pending"] = None
+    state["target"] = None
+    state_path.write_text(json.dumps(state))
+''')
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                "CALL_LOG": str(call_log),
+                "STATE_FILE": str(state_file),
+                "FAKE_INVALID_JSON": "1" if invalid_json else "0",
+            })
+            harness = self.cleanup_functions() + r'''
+INITIAL_ACTIVE="base"
+APPLY_ATTEMPTED=1
+SUCCESS=0
+KEEP_PROFILE=0
+PROFILE_CREATED=0
+PROFILE_PATH="/nonexistent"
+set +e
+false
+cleanup
+'''
+            result = subprocess.run(
+                ["bash", "-u"],
+                input=harness,
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            calls = call_log.read_text() if call_log.exists() else ""
+            state = json.loads(state_file.read_text())
+            return result, calls, state
+
+    def test_cleanup_rolls_back_pending_transaction(self):
+        result, calls, state = self.run_cleanup({"transaction_id": "tx-1"}, "base")
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("ctl rollback --transaction tx-1", calls)
+        self.assertNotIn("ctl apply", calls)
+        self.assertIsNone(state["pending"])
+
+    def test_cleanup_restores_changed_active_profile(self):
+        result, calls, state = self.run_cleanup(None, "other")
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("ctl apply base --timeout 20", calls)
+        self.assertIn("ctl confirm", calls)
+        self.assertEqual(state["active"], "base")
+        self.assertIsNone(state["pending"])
+
+    def test_cleanup_rejects_invalid_status_json(self):
+        result, calls, state = self.run_cleanup({"transaction_id": "tx-1"}, "base", invalid_json=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot parse", output(result))
+        self.assertNotIn("ctl rollback", calls)
+        self.assertNotIn("ctl apply", calls)
+
+    def test_disposable_guard_runs_before_any_live_command(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            call_log = root / "calls.log"
+            for name in ("secureprofilectl", "systemctl", "resolvectl"):
+                write_executable(bin_dir / name, r'''#!/usr/bin/env bash
+printf '%s\n' "$0 $*" >> "${CALL_LOG}"
+exit 99
+''')
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                "CALL_LOG": str(call_log),
+            })
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts" / "e2e-resolved-rollback.sh")],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--yes-disposable-vm", output(result))
+            self.assertFalse(call_log.exists())
+
+    def test_unique_profile_noclobber_offline_lint_and_baseline_are_present(self):
+        content = (ROOT / "scripts" / "e2e-resolved-rollback.sh").read_text()
+        for expected in (
+            'RUN_ID="$(date +%s%N)-$$-${RANDOM}"',
+            'PROFILE_NAME="e2e-resolved-rollback-${RUN_ID}"',
+            "set -o noclobber",
+            "PROFILE_CREATED=1",
+            "secureprofilectl --offline lint",
+            'PREV_RESOLVED_STATUS="$(resolvectl status)"',
+            'POST_RESOLVED_STATUS="$(resolvectl status)"',
+            "secureprofilectl rollback --transaction",
+            'secureprofilectl apply "${INITIAL_ACTIVE}" --timeout 20',
+            "trap cleanup EXIT",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, content)
+        self.assertNotIn('PROFILE_NAME="e2e-resolved-rollback-tmp"', content)
+        self.assertNotIn("secureprofilectl lint", content)
+
+
+class SysctlRollbackScriptsTest(unittest.TestCase):
+    TX = "11111111-1111-1111-1111-111111111111"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        self.state_file = self.root / "state.json"
+        self.state_file.write_text(json.dumps({
+            "active_profile": None,
+            "pending_transaction": None,
+            "recovery_required": False,
+            "pending_reboot": False,
+            "last_transaction": None,
+            "baseline_scopes": {},
+        }))
+        self.sys_class_net = self.root / "sys-class-net"
+        self.proc_conf = self.root / "proc-conf"
+        self.snapshots = self.root / "snapshots"
+        self.boot_id = self.root / "boot-id"
+        self.boot_id.write_text("boot-1\n")
+        self.sys_class_net.mkdir()
+        self.snapshots.mkdir()
+        for scope in ("all", "default", "lo", "enp2s0", "enp2s0.100"):
+            interface_conf = self.proc_conf / scope
+            interface_conf.mkdir(parents=True)
+            (interface_conf / "log_martians").write_text("0\n")
+            (interface_conf / "secure_redirects").write_text("1\n")
+        for interface in ("lo", "enp2s0", "enp2s0.100"):
+            (self.sys_class_net / interface).mkdir()
+        write_executable(self.bin / "id", "#!/usr/bin/env bash\nprintf '0\\n'\n")
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env bash
+printf 'sys %s\n' "$*" >> "${CALL_LOG}"
+exit "${FAKE_DAEMON_RC:-0}"
+''')
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["CALL_LOG"]).open("a") as stream:
+    stream.write("ctl " + " ".join(args) + "\n")
+state_path = Path(os.environ["STATE_FILE"])
+state = json.loads(state_path.read_text())
+proc_conf = Path(os.environ["FAKE_PROC_CONF"])
+class_net = Path(os.environ["FAKE_SYS_CLASS_NET"])
+snapshots = Path(os.environ["FAKE_SNAPSHOTS_DIR"])
+tx = os.environ["FAKE_TX"]
+cmd = args[0] if args else ""
+
+
+def read_value(scope, parameter):
+    return (proc_conf / scope / parameter).read_text().strip()
+
+
+def write_value(scope, parameter, value):
+    (proc_conf / scope / parameter).write_text(value + "\n")
+
+
+def save_state():
+    state_path.write_text(json.dumps(state))
+
+
+if cmd == "status":
+    print(json.dumps({key: state.get(key) for key in (
+        "active_profile",
+        "pending_transaction",
+        "recovery_required",
+        "pending_reboot",
+        "last_transaction",
+    )}))
+elif cmd == "apply":
+    interfaces = sorted(path.name for path in class_net.iterdir())
+    non_lo = [interface for interface in interfaces if interface != "lo"]
+    baseline_scopes = {
+        scope: {
+            parameter: read_value(scope, parameter)
+            for parameter in ("log_martians", "secure_redirects")
+        }
+        for scope in ("all", "default")
+    }
+    entries = []
+    for interface in non_lo:
+        for parameter in ("log_martians", "secure_redirects"):
+            entries.append({
+                "interface": interface,
+                "parameter": parameter,
+                "value": read_value(interface, parameter),
+            })
+    snapshot_dir = snapshots / tx
+    snapshot_dir.mkdir(parents=True)
+    (snapshot_dir / "sysctl-interfaces-live.json").write_text(json.dumps(entries))
+    state["baseline_scopes"] = baseline_scopes
+    state["active_profile"] = None
+    state["pending_transaction"] = {"transaction_id": tx}
+    state["recovery_required"] = False
+    state["pending_reboot"] = False
+    save_state()
+    for scope in ("all", "default", *non_lo):
+        write_value(scope, "log_martians", os.environ.get("FAKE_APPLY_LOG_MARTIANS", "1"))
+        write_value(scope, "secure_redirects", os.environ.get("FAKE_APPLY_SECURE_REDIRECTS", "0"))
+    if os.environ.get("FAKE_CHANGE_LO") == "1":
+        write_value("lo", "log_martians", "1")
+    raise SystemExit(int(os.environ.get("FAKE_APPLY_RC", "0")))
+elif cmd == "rollback":
+    requested = args[args.index("--transaction") + 1]
+    pending = state.get("pending_transaction")
+    if not isinstance(pending, dict) or pending.get("transaction_id") != requested:
+        raise SystemExit(2)
+    rollback_rc = int(os.environ.get("FAKE_ROLLBACK_RC", "0"))
+    if rollback_rc:
+        raise SystemExit(rollback_rc)
+    for scope, values in state["baseline_scopes"].items():
+        for parameter, value in values.items():
+            write_value(scope, parameter, value)
+    entries = json.loads((snapshots / requested / "sysctl-interfaces-live.json").read_text())
+    for entry in entries:
+        write_value(entry["interface"], entry["parameter"], entry["value"])
+    if os.environ.get("FAKE_BREAK_RESTORE") == "1":
+        write_value("enp2s0", "log_martians", "1")
+    state["active_profile"] = None
+    state["pending_transaction"] = None
+    state["recovery_required"] = False
+    state["pending_reboot"] = False
+    state["last_transaction"] = {
+        "transaction_id": requested,
+        "outcome": "rolled_back",
+    }
+    save_state()
+''')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_script(self, name, out, disposable=True, **fake_env):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "STATE_FILE": str(self.state_file),
+            "FAKE_PROC_CONF": str(self.proc_conf),
+            "FAKE_SYS_CLASS_NET": str(self.sys_class_net),
+            "FAKE_SNAPSHOTS_DIR": str(self.snapshots),
+            "FAKE_TX": self.TX,
+            "SECURE_PROFILED_TEST_SYS_CLASS_NET": str(self.sys_class_net),
+            "SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF": str(self.proc_conf),
+            "SECURE_PROFILED_TEST_SNAPSHOTS_DIR": str(self.snapshots),
+            "SECURE_PROFILED_TEST_BOOT_ID_FILE": str(self.boot_id),
+        })
+        env.update({key: str(value) for key, value in fake_env.items()})
+        args = ["bash", str(ROOT / "scripts" / name), "--dir", str(out)]
+        if disposable:
+            args.append("--yes-disposable-vm")
+        return subprocess.run(
+            args,
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def run_apply(self, out, **fake_env):
+        return self.run_script("e2e-sysctl-rollback-apply.sh", out, **fake_env)
+
+    def run_verify(self, out, **fake_env):
+        return self.run_script("e2e-sysctl-rollback-verify.sh", out, **fake_env)
+
+    def test_two_phase_explicit_rollback_restores_exact_baseline(self):
+        out = self.root / "evidence"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        self.assertIn("APPLY_PHASE_OK", output(applied))
+        self.assertIn("enp2s0.100", (out / "applied-interfaces.txt").read_text())
+        snapshot = json.loads((out / "sysctl-interfaces-live.json").read_text())
+        self.assertEqual(len(snapshot), 4)
+        self.assertTrue(all(entry["interface"] != "lo" for entry in snapshot))
+        verified = self.run_verify(out)
+        self.assertEqual(verified.returncode, 0, output(verified))
+        self.assertIn("PASS: explicit rollback restored every captured value", output(verified))
+        self.assertEqual((out / "interface-restore.diff").read_text(), "")
+        status = json.loads((out / "after-rollback-status.json").read_text())
+        self.assertIsNone(status["pending_transaction"])
+        self.assertFalse(status["recovery_required"])
+        self.assertEqual(status["last_transaction"]["transaction_id"], self.TX)
+        self.assertEqual(status["last_transaction"]["outcome"], "rolled_back")
+        exit_codes = (out / "exit-kody.txt").read_text()
+        self.assertIn("APPLY_PHASE_EXIT=0\n", exit_codes)
+        self.assertIn("ROLLBACK_EXIT=0\n", exit_codes)
+        self.assertIn("INTERFACE_DIFF_EXIT=0\n", exit_codes)
+        self.assertIn("ROLLBACK_PHASE_EXIT=0\n", exit_codes)
+        calls = self.call_log.read_text()
+        self.assertIn(f"ctl apply base --timeout 1800", calls)
+        self.assertIn(f"ctl rollback --transaction {self.TX}", calls)
+        self.assertNotIn("ctl confirm", calls)
+
+    def test_disposable_guard_precedes_live_commands(self):
+        for name in ("e2e-sysctl-rollback-apply.sh", "e2e-sysctl-rollback-verify.sh"):
+            with self.subTest(name=name):
+                out = self.root / name
+                result = self.run_script(name, out, disposable=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--yes-disposable-vm", output(result))
+                self.assertFalse(out.exists())
+                self.assertEqual(self.call_log.read_text(), "")
+
+    def test_existing_output_directory_is_not_overwritten(self):
+        out = self.root / "existing"
+        out.mkdir()
+        sentinel = out / "sentinel"
+        sentinel.write_text("preserve")
+        result = self.run_apply(out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("choose a new evidence directory", output(result))
+        self.assertEqual(sentinel.read_text(), "preserve")
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_apply_failure_cleanup_preserves_exit_code_and_rolls_back(self):
+        out = self.root / "apply-failure"
+        result = self.run_apply(out, FAKE_APPLY_RC=42)
+        self.assertEqual(result.returncode, 42, output(result))
+        self.assertIn("CLEANUP_ROLLBACK_EXIT=0", (out / "exit-kody.txt").read_text())
+        self.assertIn("APPLY_PHASE_EXIT=42", (out / "exit-kody.txt").read_text())
+        self.assertIn(f"ctl rollback --transaction {self.TX}", self.call_log.read_text())
+        self.assertIsNone(json.loads(self.state_file.read_text())["pending_transaction"])
+
+    def test_apply_mismatch_triggers_cleanup_rollback(self):
+        out = self.root / "apply-mismatch"
+        result = self.run_apply(out, FAKE_APPLY_SECURE_REDIRECTS=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("expected 0", output(result))
+        self.assertIn(f"ctl rollback --transaction {self.TX}", self.call_log.read_text())
+        self.assertEqual((self.proc_conf / "enp2s0" / "secure_redirects").read_text(), "1\n")
+        self.assertEqual((self.proc_conf / "all" / "secure_redirects").read_text(), "1\n")
+
+    def test_verify_refuses_a_different_boot_before_rollback(self):
+        out = self.root / "rebooted"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        self.boot_id.write_text("boot-2\n")
+        calls_before = self.call_log.read_text()
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Boot ID changed", output(result))
+        self.assertNotIn("ctl rollback", self.call_log.read_text()[len(calls_before):])
+
+    def test_verify_rejects_incomplete_restoration(self):
+        out = self.root / "bad-restore"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out, FAKE_BREAK_RESTORE=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("INTERFACE_DIFF_EXIT=1", (out / "exit-kody.txt").read_text())
+        self.assertIn("log_martians", (out / "interface-restore.diff").read_text())
+        self.assertIn("ROLLBACK_PHASE_EXIT=1", (out / "exit-kody.txt").read_text())
+
+    def test_apply_rejects_loopback_change(self):
+        out = self.root / "loopback-change"
+        result = self.run_apply(out, FAKE_CHANGE_LO=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("loopback changed", output(result))
+        self.assertIn(f"ctl rollback --transaction {self.TX}", self.call_log.read_text())
+
+    def test_verify_rejects_inactive_daemon_after_rollback(self):
+        out = self.root / "inactive-daemon"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out, FAKE_DAEMON_RC=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        exit_codes = (out / "exit-kody.txt").read_text()
+        self.assertIn("STATUS_EXIT=0\n", exit_codes)
+        self.assertNotIn("DAEMON_STATUS_EXIT=0\n", exit_codes)
+        self.assertIn("ROLLBACK_PHASE_EXIT=1\n", exit_codes)
+        self.assertEqual((out / "interface-restore.diff").read_text(), "")
+
+    def test_verify_preserves_rollback_command_exit_code(self):
+        out = self.root / "rollback-failure"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out, FAKE_ROLLBACK_RC=43)
+        self.assertEqual(result.returncode, 43, output(result))
+        self.assertIn("ROLLBACK_EXIT=43", (out / "exit-kody.txt").read_text())
+        self.assertIn("ROLLBACK_PHASE_EXIT=43", (out / "exit-kody.txt").read_text())
+        self.assertIsNotNone(json.loads(self.state_file.read_text())["pending_transaction"])
+
+
+class RecoveryRequiredScriptTest(unittest.TestCase):
+    TX = "22222222-2222-2222-2222-222222222222"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        self.etc = self.root / "etc"
+        self.state_dir = self.root / "state"
+        self.run_root = self.root / "run"
+        self.profile_dir = self.etc / "secure-profiled" / "profiles"
+        self.profile_dir.mkdir(parents=True)
+        self.state_dir.mkdir()
+        self.run_root.mkdir()
+        self.managed_resolved = self.etc / "systemd" / "resolved.conf.d" / "80-secure-profiled-managed.conf"
+        self.managed_resolved.parent.mkdir(parents=True)
+        self.managed_resolved.write_text("# Managed by secure-profiled (profile: base)\n[Resolve]\nLLMNR=no\n")
+        self.pending_resolved = self.run_root / "systemd" / "resolved.conf.d" / "85-secure-profiled-pending.conf"
+        self.fault_path = self.etc / "systemd" / "system" / "systemd-resolved.service.d" / "99-secure-profiled-recovery-test.conf"
+        self.dirty_marker = self.state_dir / "resolved-dirty.flag"
+        self.boot_id = self.root / "boot-id"
+        self.boot_id.write_text("boot-recovery-1\n")
+        self.false_bin = self.root / "false"
+        write_executable(self.false_bin, "#!/usr/bin/env bash\nexit 1\n")
+        self.state_file = self.state_dir / "state.json"
+        self.state_file.write_text(json.dumps({
+            "active_profile": "base",
+            "pending_transaction": None,
+            "recovery_required": False,
+            "recovery_reason": None,
+            "pending_reboot": False,
+            "pending_reboot_reasons": [],
+            "last_transaction": None,
+            "signature_policy": "warn",
+            "live_llmnr": "no",
+            "watchdog_active": None,
+        }))
+        (self.state_dir / "snapshots").mkdir()
+        (self.run_root / "systemd" / "transient").mkdir(parents=True)
+        (self.run_root / "systemd" / "system").mkdir(parents=True)
+        write_executable(self.bin / "id", "#!/usr/bin/env bash\nprintf '0\\n'\n")
+        (self.bin / "fake_common.py").write_text(textwrap.dedent(r'''
+            import json
+            import os
+            from pathlib import Path
+
+            ETC_ROOT = Path(os.environ["FAKE_ETC_ROOT"])
+            STATE_DIR = Path(os.environ["FAKE_STATE_DIR"])
+            RUN_ROOT = Path(os.environ["FAKE_RUN_ROOT"])
+            FALSE_BIN = os.environ["FAKE_FALSE_BIN"]
+            TX = os.environ["FAKE_TX"]
+            STATE_FILE = STATE_DIR / "state.json"
+            MANAGED_RESOLVED = ETC_ROOT / "systemd" / "resolved.conf.d" / "80-secure-profiled-managed.conf"
+            PENDING_RESOLVED = RUN_ROOT / "systemd" / "resolved.conf.d" / "85-secure-profiled-pending.conf"
+            FAULT_PATH = ETC_ROOT / "systemd" / "system" / "systemd-resolved.service.d" / "99-secure-profiled-recovery-test.conf"
+            DIRTY_MARKER = STATE_DIR / "resolved-dirty.flag"
+
+
+            def load():
+                return json.loads(STATE_FILE.read_text())
+
+
+            def save(state):
+                STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+            def log(kind, args):
+                with Path(os.environ["CALL_LOG"]).open("a") as stream:
+                    stream.write(kind + " " + " ".join(args) + "\n")
+
+
+            def status(state):
+                keys = (
+                    "active_profile",
+                    "pending_transaction",
+                    "recovery_required",
+                    "recovery_reason",
+                    "pending_reboot",
+                    "pending_reboot_reasons",
+                    "last_transaction",
+                    "signature_policy",
+                )
+                return {key: state.get(key) for key in keys}
+
+
+            def watchdog_units():
+                for suffix in ("", "-confirm"):
+                    for kind in ("timer", "service"):
+                        yield suffix, kind, f"secure-profile-rollback-{TX}{suffix}.{kind}"
+
+
+            def remove_watchdogs():
+                for _, _, unit in watchdog_units():
+                    for sub in ("systemd/system", "systemd/transient"):
+                        (RUN_ROOT / sub / unit).unlink(missing_ok=True)
+
+
+            def watchdog_is_active(unit, state):
+                if not unit.endswith(".timer"):
+                    return False
+                suffix = "-confirm" if unit.endswith("-confirm.timer") else ""
+                return unit.startswith(f"secure-profile-rollback-{TX}") and state.get("watchdog_active") == suffix
+        '''))
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("ctl", args)
+state = c.load()
+
+if args[:2] == ["--offline", "lint"]:
+    raise SystemExit(int(os.environ.get("FAKE_LINT_RC", "0")))
+if args[:2] == ["--offline", "verify"]:
+    raise SystemExit(int(os.environ.get("FAKE_VERIFY_RC", "0")))
+if args[:2] == ["--offline", "repair"] and args[2:] == ["--exit-recovery"]:
+    if state.get("live_llmnr") != "no":
+        if os.environ.get("FAKE_NEGATIVE_REPAIR_SUCCESS") == "1":
+            raise SystemExit(0)
+        print("Refusing to exit recovery: live system still has 1 drifted control(s): resolved:LLMNR", file=sys.stderr)
+        raise SystemExit(1)
+    final_rc = int(os.environ.get("FAKE_FINAL_REPAIR_RC", "0"))
+    if final_rc:
+        raise SystemExit(final_rc)
+    c.remove_watchdogs()
+    state["watchdog_active"] = None
+    state["pending_transaction"] = None
+    state["recovery_required"] = False
+    state["recovery_reason"] = None
+    c.save(state)
+    print("Cleared recovery_required after passing profile signature and live audit checks")
+    raise SystemExit(0)
+
+cmd = args[0] if args else ""
+if cmd == "status":
+    print(json.dumps(c.status(state)))
+elif cmd == "apply":
+    apply_rc = int(os.environ.get("FAKE_APPLY_RC", "0"))
+    if apply_rc:
+        raise SystemExit(apply_rc)
+    profile = args[1]
+    snapshot = c.STATE_DIR / "snapshots" / c.TX
+    snapshot.mkdir(parents=True)
+    shutil.copyfile(c.MANAGED_RESOLVED, snapshot / "resolved-etc.conf")
+    (snapshot / "resolved-snapshot.flag").write_text("1\n")
+    shutil.copyfile(c.ETC_ROOT / "secure-profiled" / "profiles" / f"{profile}.toml", snapshot / "resolved-profile.toml")
+    (snapshot / "sysctl-live.json").write_text("{}\n")
+    c.PENDING_RESOLVED.parent.mkdir(parents=True, exist_ok=True)
+    c.PENDING_RESOLVED.write_text("[Resolve]\nLLMNR=yes\n")
+    for _, _, unit in c.watchdog_units():
+        (c.RUN_ROOT / "systemd" / "transient" / unit).write_text("[Unit]\n")
+    state["watchdog_active"] = "-confirm"
+    state["pending_transaction"] = {
+        "transaction_id": c.TX,
+        "target_profile": profile,
+        "target_sha256": "fake-sha",
+        "timeout_secs": 1800,
+        "phase": "RuntimeApplied",
+        "started_epoch_secs": 1,
+    }
+    state["live_llmnr"] = "yes"
+    c.save(state)
+elif cmd == "rollback":
+    requested = args[args.index("--transaction") + 1]
+    if requested != c.TX:
+        raise SystemExit(2)
+    c.PENDING_RESOLVED.unlink(missing_ok=True)
+    if os.environ.get("FAKE_ROLLBACK_SUCCESS") == "1":
+        c.remove_watchdogs()
+        state["watchdog_active"] = None
+        state["pending_transaction"] = None
+        state["recovery_required"] = False
+        state["recovery_reason"] = None
+        state["live_llmnr"] = "no"
+        state["last_transaction"] = {"transaction_id": c.TX, "outcome": "rolled_back"}
+        c.save(state)
+        raise SystemExit(0)
+    if c.FAULT_PATH.exists():
+        pending = state["pending_transaction"]
+        pending["phase"] = "RecoveryRequired"
+        state["recovery_required"] = True
+        state["recovery_reason"] = "resolved: simulated reload failure"
+        state["last_transaction"] = {
+            "transaction_id": c.TX,
+            "target_profile": pending["target_profile"],
+            "outcome": "rollback_failed",
+            "reason": "resolved: simulated reload failure",
+        }
+        c.DIRTY_MARKER.write_text("1\n")
+        c.save(state)
+        print("Rollback encountered errors (entered RECOVERY_REQUIRED state): resolved: simulated reload failure", file=sys.stderr)
+        raise SystemExit(1)
+    raise SystemExit(2)
+elif cmd == "audit":
+    drift = state.get("live_llmnr") != "no"
+    print(json.dumps([
+        {
+            "subsystem": "resolved",
+            "key": "LLMNR",
+            "expected": "no",
+            "actual": "yes" if drift else "no",
+            "status": "Drift" if drift else "Pass",
+            "compliant": not drift,
+            "note": None,
+        }
+    ]))
+    raise SystemExit(1 if drift else 0)
+else:
+    raise SystemExit(2)
+''')
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env python3
+import os
+import sys
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("sys", args)
+state = c.load()
+cmd = args[0] if args else ""
+if cmd == "is-active":
+    units = [arg for arg in args[1:] if arg != "--quiet"]
+    for unit in units:
+        if unit in ("secure-profiled.service", "systemd-resolved.service"):
+            continue
+        if not c.watchdog_is_active(unit, state):
+            raise SystemExit(1)
+    raise SystemExit(0)
+if cmd == "daemon-reload":
+    raise SystemExit(0)
+if cmd == "show":
+    unit = args[1]
+    if unit == "systemd-resolved.service" and "--property=ExecReload" in args:
+        if c.FAULT_PATH.exists():
+            print("ExecReload={ path=" + c.FALSE_BIN + " ; argv[]=false }")
+        else:
+            print("ExecReload={ path=/usr/lib/systemd/systemd-resolved ; argv[]=resolved }")
+        raise SystemExit(0)
+    loaded = any((c.RUN_ROOT / sub / unit).exists() for sub in ("systemd/system", "systemd/transient"))
+    active = c.watchdog_is_active(unit, state)
+    print(f"LoadState={'loaded' if loaded else 'not-found'}")
+    print(f"ActiveState={'active' if active else 'inactive'}")
+    print(f"SubState={'running' if active else 'dead'}")
+    raise SystemExit(0)
+if cmd == "reload" and len(args) > 1 and args[1] == "systemd-resolved.service":
+    if c.FAULT_PATH.exists():
+        print("Job for systemd-resolved.service failed", file=sys.stderr)
+        raise SystemExit(1)
+    state["live_llmnr"] = "yes" if c.PENDING_RESOLVED.exists() else "no"
+    c.save(state)
+    raise SystemExit(0)
+if cmd == "stop":
+    raise SystemExit(0)
+raise SystemExit(2)
+''')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_script(self, out, disposable=True, acknowledge=True, **fake_env):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_ETC_ROOT": str(self.etc),
+            "FAKE_STATE_DIR": str(self.state_dir),
+            "FAKE_RUN_ROOT": str(self.run_root),
+            "FAKE_FALSE_BIN": str(self.false_bin),
+            "FAKE_TX": self.TX,
+            "SECURE_PROFILED_TEST_ETC_ROOT": str(self.etc),
+            "SECURE_PROFILED_TEST_STATE_DIR": str(self.state_dir),
+            "SECURE_PROFILED_TEST_RUN_ROOT": str(self.run_root),
+            "SECURE_PROFILED_TEST_FALSE_BIN": str(self.false_bin),
+            "SECURE_PROFILED_TEST_BOOT_ID_FILE": str(self.boot_id),
+            "SECURE_PROFILED_TEST_RUN_ID": "test-run",
+        })
+        env.update({key: str(value) for key, value in fake_env.items()})
+        args = ["bash", str(ROOT / "scripts" / "vm-recovery-required-test.sh"), "--dir", str(out)]
+        if disposable:
+            args.append("--yes-disposable-vm")
+        if acknowledge:
+            args.append("--acknowledge-resolved-reload-fault")
+        return subprocess.run(
+            args,
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_recovery_workflow_preserves_negative_evidence_and_exits_cleanly(self):
+        out = self.root / "evidence"
+        result = self.run_script(out)
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertIn("RECOVERY_E2E_PASS", output(result))
+        exit_codes = (out / "exit-kody.txt").read_text()
+        for expected in (
+            "APPLY_EXIT=0\n",
+            "BASELINE_AUDIT_CLI_EXIT=0\n",
+            "APPLIED_AUDIT_CLI_EXIT=1\n",
+            "RECOVERY_AUDIT_CLI_EXIT=1\n",
+            "FINAL_AUDIT_CLI_EXIT=0\n",
+            "ROLLBACK_EXIT=1\n",
+            "NEGATIVE_REPAIR_EXIT=1\n",
+            "NEGATIVE_STATE_PRESERVED_EXIT=0\n",
+            "EXIT_RECOVERY_EXIT=0\n",
+            "WATCHDOG_CLEANUP_EXIT=0\n",
+            "SNAPSHOT_RETAINED_EXIT=0\n",
+            "RECOVERY_PHASE_EXIT=0\n",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, exit_codes)
+        self.assertTrue((out / "state-before-negative.json").is_file())
+        self.assertEqual((out / "status-before-negative.json").read_bytes(), (out / "status-after-negative.json").read_bytes())
+        self.assertEqual((out / "watchdogs-before-negative.txt").read_bytes(), (out / "watchdogs-after-negative.txt").read_bytes())
+        self.assertEqual((out / "snapshot-negative.diff").read_text(), "")
+        self.assertEqual((out / "snapshot-final.diff").read_text(), "")
+        final = json.loads((out / "final-status.json").read_text())
+        self.assertEqual(final["active_profile"], "base")
+        self.assertIsNone(final["pending_transaction"])
+        self.assertFalse(final["recovery_required"])
+        self.assertEqual(final["last_transaction"]["outcome"], "rollback_failed")
+        self.assertTrue((self.state_dir / "snapshots" / self.TX).is_dir())
+        self.assertFalse(self.fault_path.exists())
+        self.assertFalse(self.dirty_marker.exists())
+        self.assertFalse((self.profile_dir / "recovery-required-resolved-test-run.toml").exists())
+        calls = self.call_log.read_text()
+        self.assertIn("ctl apply recovery-required-resolved-test-run --timeout 1800", calls)
+        self.assertIn(f"ctl rollback --transaction {self.TX}", calls)
+        self.assertEqual(calls.count("ctl --offline repair --exit-recovery"), 2)
+        self.assertNotIn("ctl confirm", calls)
+
+    def test_both_guards_are_required_before_live_commands(self):
+        for disposable, acknowledge in ((False, True), (True, False), (False, False)):
+            with self.subTest(disposable=disposable, acknowledge=acknowledge):
+                out = self.root / f"guard-{disposable}-{acknowledge}"
+                result = self.run_script(out, disposable=disposable, acknowledge=acknowledge)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(out.exists())
+                self.assertEqual(self.call_log.read_text(), "")
+
+    def test_existing_fault_dropin_is_not_overwritten(self):
+        self.fault_path.parent.mkdir(parents=True)
+        self.fault_path.write_text("sentinel\n")
+        out = self.root / "existing-fault"
+        result = self.run_script(out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing to overwrite existing fault drop-in", output(result))
+        self.assertEqual(self.fault_path.read_text(), "sentinel\n")
+        self.assertFalse(out.exists())
+        self.assertEqual(self.call_log.read_text(), "")
+
+    def test_apply_failure_does_not_trigger_cleanup_rollback_or_repair(self):
+        out = self.root / "apply-failure"
+        result = self.run_script(out, FAKE_APPLY_RC=41)
+        self.assertEqual(result.returncode, 41, output(result))
+        calls = self.call_log.read_text()
+        self.assertNotIn("ctl rollback", calls)
+        self.assertNotIn("ctl --offline repair", calls)
+        self.assertIn("APPLY_EXIT=41\n", (out / "exit-kody.txt").read_text())
+        self.assertIn("RECOVERY_PHASE_EXIT=41\n", (out / "exit-kody.txt").read_text())
+
+    def test_unexpected_rollback_success_fails_the_scenario(self):
+        out = self.root / "rollback-success"
+        result = self.run_script(out, FAKE_ROLLBACK_SUCCESS=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("Rollback unexpectedly succeeded", output(result))
+        self.assertIn("ROLLBACK_EXIT=0\n", (out / "exit-kody.txt").read_text())
+
+    def test_unexpected_negative_repair_success_fails_the_scenario(self):
+        out = self.root / "negative-success"
+        result = self.run_script(out, FAKE_NEGATIVE_REPAIR_SUCCESS=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("Negative exit-recovery unexpectedly succeeded", output(result))
+        self.assertIn("NEGATIVE_REPAIR_EXIT=0\n", (out / "exit-kody.txt").read_text())
+
+    def test_final_repair_failure_preserves_exit_code_and_recovery_state(self):
+        out = self.root / "final-repair-failure"
+        result = self.run_script(out, FAKE_FINAL_REPAIR_RC=42)
+        self.assertEqual(result.returncode, 42, output(result))
+        self.assertIn("EXIT_RECOVERY_EXIT=42\n", (out / "exit-kody.txt").read_text())
+        self.assertIn("RECOVERY_PHASE_EXIT=42\n", (out / "exit-kody.txt").read_text())
+        state = json.loads(self.state_file.read_text())
+        self.assertTrue(state["recovery_required"])
+        self.assertIsNotNone(state["pending_transaction"])
+        self.assertEqual(self.call_log.read_text().count("ctl --offline repair --exit-recovery"), 2)
+
+    def test_verify_failure_preserves_exit_code_before_apply(self):
+        out = self.root / "verify-failure"
+        result = self.run_script(out, FAKE_VERIFY_RC=23)
+        self.assertEqual(result.returncode, 23, output(result))
+        self.assertIn("VERIFY_BASE_PREFLIGHT_EXIT=23\n", (out / "exit-kody.txt").read_text())
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_lint_failure_preserves_exit_code_before_apply(self):
+        out = self.root / "lint-failure"
+        result = self.run_script(out, FAKE_LINT_RC=24)
+        self.assertEqual(result.returncode, 24, output(result))
+        self.assertIn("LINT_TEMPORARY_PROFILE_EXIT=24\n", (out / "exit-kody.txt").read_text())
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_baseline_drift_refuses_before_apply(self):
+        state = json.loads(self.state_file.read_text())
+        state["live_llmnr"] = "yes"
+        self.state_file.write_text(json.dumps(state))
+        out = self.root / "baseline-drift"
+        result = self.run_script(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+        self.assertFalse(self.fault_path.exists())
+
+
+class LiveSystemDiffTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        self.state_file = self.root / "state.json"
+        self.state_file.write_text(json.dumps({"pending": None, "target": None}))
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["CALL_LOG"]).open("a") as stream:
+    stream.write("ctl " + " ".join(args) + "\n")
+state_path = Path(os.environ["STATE_FILE"])
+state = json.loads(state_path.read_text())
+if args and args[0] == "--offline":
+    args = args[1:]
+cmd = args[0] if args else ""
+if cmd == "status":
+    print(json.dumps({
+        "active_profile": "base",
+        "pending_transaction": state["pending"],
+        "recovery_required": False,
+    }))
+elif cmd == "apply":
+    state["pending"] = {"transaction_id": "tx-1"}
+    state["target"] = args[1]
+    state_path.write_text(json.dumps(state))
+elif cmd == "confirm":
+    rc = int(os.environ.get("FAKE_CONFIRM_RC", "0"))
+    if rc == 0:
+        state["pending"] = None
+        state["target"] = None
+        state_path.write_text(json.dumps(state))
+    raise SystemExit(rc)
+elif cmd == "rollback":
+    state["pending"] = None
+    state["target"] = None
+    state_path.write_text(json.dumps(state))
+elif cmd == "posture":
+    print("Score: 100")
+elif cmd == "audit":
+    print(json.dumps([
+        {"subsystem": "sysctl", "key": "net.ipv4.conf.all.log_martians"},
+        {"subsystem": "sysctl", "key": "net.ipv4.conf.all.secure_redirects"},
+    ]))
+''')
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env bash
+printf 'sys %s\n' "$*" >> "${CALL_LOG}"
+case "${1:-}" in
+    is-system-running)
+        printf '%s\n' running
+        ;;
+    is-active)
+        exit 1
+        ;;
+esac
+exit 0
+''')
+        write_executable(self.bin / "sysctl", "#!/usr/bin/env bash\nprintf '%s\\n' 'kernel.kptr_restrict = 1'\n")
+        write_executable(self.bin / "find", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "ip", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "ss", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "journalctl", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "dmesg", "#!/usr/bin/env bash\nexit 1\n")
+        write_executable(self.bin / "resolvectl", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "getenforce", "#!/usr/bin/env bash\nprintf '%s\\n' Enforcing\n")
+        write_executable(self.bin / "sestatus", "#!/usr/bin/env bash\nprintf '%s\\n' 'SELinux status: enabled'\n")
+        write_executable(self.bin / "ausearch", "#!/usr/bin/env bash\nprintf '%s\\n' '<no matches>'\n")
+        self.sys_class_net = self.root / "sys-class-net"
+        self.proc_conf = self.root / "proc-conf"
+        for interface, log_martians, secure_redirects in (
+            ("lo", "0", "1"),
+            ("enp2s0", "1", "0"),
+        ):
+            (self.sys_class_net / interface).mkdir(parents=True)
+            interface_conf = self.proc_conf / interface
+            interface_conf.mkdir(parents=True)
+            (interface_conf / "log_martians").write_text(log_martians + "\n")
+            (interface_conf / "secure_redirects").write_text(secure_redirects + "\n")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_diff(self, args, confirm_rc=0):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "STATE_FILE": str(self.state_file),
+            "FAKE_CONFIRM_RC": str(confirm_rc),
+            "SECURE_PROFILED_TEST_SYS_CLASS_NET": str(self.sys_class_net),
+            "SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF": str(self.proc_conf),
+        })
+        return subprocess.run(
+            ["bash", str(ROOT / "scripts" / "live-system-diff.sh"), *args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_capture_and_apply_requires_disposable_guard(self):
+        out = self.root / "guarded"
+        result = self.run_diff(["capture-and-apply", "--profile", "base", "--dir", str(out)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--yes-disposable-vm", output(result))
+        self.assertFalse(out.exists())
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_existing_output_directory_is_not_overwritten(self):
+        out = self.root / "existing"
+        out.mkdir()
+        sentinel = out / "sentinel"
+        sentinel.write_text("preserve")
+        result = self.run_diff([
+            "capture-and-apply",
+            "--profile",
+            "base",
+            "--dir",
+            str(out),
+            "--yes-disposable-vm",
+        ])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to overwrite", output(result))
+        self.assertEqual(sentinel.read_text(), "preserve")
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_confirm_failure_rolls_back_pending_transaction(self):
+        out = self.root / "rollback"
+        result = self.run_diff([
+            "capture-and-apply",
+            "--profile",
+            "base",
+            "--dir",
+            str(out),
+            "--yes-disposable-vm",
+            "--acknowledge-one-way",
+        ], confirm_rc=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        calls = self.call_log.read_text()
+        self.assertIn("ctl apply base --timeout 60 --acknowledge-one-way", calls)
+        self.assertIn("ctl confirm", calls)
+        self.assertIn("ctl rollback", calls)
+        self.assertIsNone(json.loads(self.state_file.read_text())["pending"])
+
+    def test_snapshot_contains_selinux_and_refuses_overwrite(self):
+        out = self.root / "snapshots"
+        args = ["snapshot", "--dir", str(out), "--label", "baseline"]
+        result = self.run_diff(args)
+        self.assertEqual(result.returncode, 0, output(result))
+        selinux = out / "baseline" / "selinux.txt"
+        original = selinux.read_bytes()
+        self.assertIn(b"Enforcing", original)
+        self.assertIn(b"SELinux status: enabled", original)
+        self.assertIn(b"<no matches>", original)
+        result = self.run_diff(args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to overwrite", output(result))
+        self.assertEqual(selinux.read_bytes(), original)
+
+    def test_capture_and_apply_asserts_non_loopback_interfaces(self):
+        out = self.root / "interface-pass"
+        result = self.run_diff([
+            "capture-and-apply",
+            "--profile",
+            "base",
+            "--dir",
+            str(out),
+            "--yes-disposable-vm",
+            "--acknowledge-one-way",
+        ])
+        self.assertEqual(result.returncode, 0, output(result))
+        evidence = (out / "after-apply" / "interface-sysctl.txt").read_text()
+        self.assertIn("PASS enp2s0 log_martians=1", evidence)
+        self.assertIn("PASS enp2s0 secure_redirects=0", evidence)
+        self.assertNotIn("PASS lo ", evidence)
+        self.assertNotIn("FAIL lo ", evidence)
+        report = (out / "report-after-apply.txt").read_text()
+        self.assertIn("non-loopback interface sysctls", report)
+        self.assertIn("PASS enp2s0 secure_redirects=0", report)
+
+    def test_interface_mismatch_returns_nonzero_after_confirm(self):
+        (self.proc_conf / "enp2s0" / "secure_redirects").write_text("1\n")
+        out = self.root / "interface-failure"
+        result = self.run_diff([
+            "capture-and-apply",
+            "--profile",
+            "base",
+            "--dir",
+            str(out),
+            "--yes-disposable-vm",
+            "--acknowledge-one-way",
+        ])
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("FAIL enp2s0 secure_redirects=1 expected=0", output(result))
+        self.assertIn("confirmed profile remains applied", output(result))
+
+    def test_post_reboot_asserts_non_loopback_interfaces(self):
+        out = self.root / "interface-reboot"
+        for label in ("baseline", "after-apply"):
+            result = self.run_diff([
+                "snapshot",
+                "--dir",
+                str(out),
+                "--label",
+                label,
+            ])
+            self.assertEqual(result.returncode, 0, output(result))
+        result = self.run_diff(["post-reboot", "--dir", str(out)])
+        self.assertEqual(result.returncode, 0, output(result))
+        evidence = (out / "after-reboot" / "interface-sysctl.txt").read_text()
+        self.assertIn("PASS enp2s0 log_martians=1", evidence)
+        self.assertIn("PASS enp2s0 secure_redirects=0", evidence)
+        self.assertNotIn("PASS lo ", evidence)
+
+    def test_selinux_is_included_in_diff_reports(self):
+        content = (ROOT / "scripts" / "live-system-diff.sh").read_text()
+        self.assertIn("sysctl.txt selinux.txt journal-errors.txt", content)
+        self.assertIn("trap cleanup_capture_apply EXIT", content)
+
+
+class RebootPendingScriptTest(unittest.TestCase):
+    TX = "33333333-3333-3333-3333-333333333333"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        self.etc = self.root / "etc"
+        self.state_dir = self.root / "state"
+        self.run_root = self.root / "run"
+        self.profile_dir = self.etc / "secure-profiled" / "profiles"
+        self.profile_dir.mkdir(parents=True)
+        self.state_dir.mkdir()
+        self.run_root.mkdir()
+        (self.state_dir / "snapshots").mkdir()
+        (self.run_root / "systemd" / "transient").mkdir(parents=True)
+        (self.run_root / "systemd" / "system").mkdir(parents=True)
+        self.managed_sysctl = self.etc / "sysctl.d" / "80-secure-profiled-managed.conf"
+        self.managed_sysctl.parent.mkdir(parents=True)
+        self.managed_sysctl.write_text("# Managed by secure-profiled (profile: base)\nkernel.kptr_restrict = 1\n")
+        self.managed_resolved = self.etc / "systemd" / "resolved.conf.d" / "80-secure-profiled-managed.conf"
+        self.managed_resolved.parent.mkdir(parents=True)
+        self.managed_resolved.write_text("# Managed by secure-profiled (profile: base)\n[Resolve]\nLLMNR=no\n")
+        self.boot_id = self.root / "boot-id"
+        self.boot_id.write_text("boot-reboot-1\n")
+        self.uptime = self.root / "uptime"
+        self.uptime.write_text("1.0 1.0\n")
+        self.kptr = self.root / "kptr-restrict"
+        self.kptr.write_text("1\n")
+        self.state_file = self.state_dir / "state.json"
+        self.state_file.write_text(json.dumps({
+            "active_profile": "base",
+            "profile_sha256": "base-sha",
+            "pending_transaction": None,
+            "recovery_required": False,
+            "recovery_reason": None,
+            "pending_reboot": False,
+            "pending_reboot_reasons": [],
+            "last_transaction": None,
+            "signature_policy": "warn",
+            "watchdog_active": None,
+            "history": [],
+        }))
+        (self.state_dir / "firewalld-owned.json").write_text(json.dumps({
+            "managed_zone": "public",
+            "owned_runtime_services": [],
+            "owned_permanent_services": [],
+            "managed_services": ["ssh"],
+        }))
+        self.sys_class_net = self.root / "sys-class-net"
+        self.proc_conf = self.root / "proc-conf"
+        for scope, log_martians, secure_redirects in (
+            ("all", "1", "0"),
+            ("default", "1", "0"),
+            ("lo", "0", "1"),
+            ("enp2s0", "1", "0"),
+        ):
+            if scope not in {"all", "default"}:
+                (self.sys_class_net / scope).mkdir(parents=True)
+            scope_conf = self.proc_conf / scope
+            scope_conf.mkdir(parents=True)
+            (scope_conf / "log_martians").write_text(log_martians + "\n")
+            (scope_conf / "secure_redirects").write_text(secure_redirects + "\n")
+        write_executable(self.bin / "id", "#!/usr/bin/env bash\nprintf '0\\n'\n")
+        write_executable(self.bin / "sync", "#!/usr/bin/env bash\nexit 0\n")
+        write_executable(self.bin / "getenforce", "#!/usr/bin/env bash\nprintf 'Enforcing\\n'\n")
+        write_executable(self.bin / "ausearch", "#!/usr/bin/env bash\nprintf '<no matches>\\n'\n")
+        write_executable(self.bin / "journalctl", "#!/usr/bin/env bash\nprintf 'startup completed\\n'\n")
+        (self.bin / "fake_common.py").write_text(textwrap.dedent(r'''
+            import json
+            import os
+            from pathlib import Path
+
+            ETC_ROOT = Path(os.environ["FAKE_ETC_ROOT"])
+            STATE_DIR = Path(os.environ["FAKE_STATE_DIR"])
+            RUN_ROOT = Path(os.environ["FAKE_RUN_ROOT"])
+            BOOT_ID = Path(os.environ["FAKE_BOOT_ID"])
+            UPTIME = Path(os.environ["FAKE_UPTIME"])
+            KPTR = Path(os.environ["FAKE_KPTR"])
+            TX = os.environ["FAKE_TX"]
+            STATE_FILE = STATE_DIR / "state.json"
+
+
+            def load():
+                return json.loads(STATE_FILE.read_text())
+
+
+            def save(state):
+                STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+            def log(kind, args):
+                with Path(os.environ["CALL_LOG"]).open("a") as stream:
+                    stream.write(kind + " " + " ".join(args) + "\n")
+
+
+            def status(state):
+                keys = (
+                    "active_profile",
+                    "profile_sha256",
+                    "pending_transaction",
+                    "recovery_required",
+                    "recovery_reason",
+                    "pending_reboot",
+                    "pending_reboot_reasons",
+                    "last_transaction",
+                    "signature_policy",
+                )
+                return {key: state.get(key) for key in keys}
+
+
+            def watchdog_units():
+                for suffix in ("", "-confirm"):
+                    for kind in ("timer", "service"):
+                        yield suffix, kind, f"secure-profile-rollback-{TX}{suffix}.{kind}"
+
+
+            def remove_watchdogs():
+                for _, _, unit in watchdog_units():
+                    for sub in ("systemd/system", "systemd/transient"):
+                        (RUN_ROOT / sub / unit).unlink(missing_ok=True)
+
+
+            def watchdog_is_active(unit, state):
+                if not unit.endswith(".timer"):
+                    return False
+                suffix = "-confirm" if unit.endswith("-confirm.timer") else ""
+                return unit.startswith(f"secure-profile-rollback-{TX}") and state.get("watchdog_active") == suffix
+
+
+            def simulate_reboot():
+                state = load()
+                if os.environ.get("FAKE_SKIP_BOOT_ID_CHANGE") != "1":
+                    BOOT_ID.write_text("boot-reboot-2\n")
+                UPTIME.write_text("0.0 0.0\n")
+                for path in RUN_ROOT.rglob("*"):
+                    if path.is_file():
+                        path.unlink()
+                state["watchdog_active"] = None
+                mode = os.environ.get("FAKE_STARTUP_MODE", "rollback")
+                pending = state.get("pending_transaction")
+                if mode == "rollback" and isinstance(pending, dict):
+                    KPTR.write_text("1\n")
+                    state["pending_transaction"] = None
+                    state["recovery_required"] = False
+                    state["recovery_reason"] = None
+                    state["last_transaction"] = {
+                        "transaction_id": TX,
+                        "target_profile": pending["target_profile"],
+                        "outcome": "rolled_back",
+                        "reason": "Rolled back via daemon-startup (user: root)",
+                    }
+                    state["history"].append({
+                        "transaction_id": TX,
+                        "action": "rollback",
+                        "outcome": "success",
+                        "source": "daemon-startup",
+                    })
+                elif mode == "confirm" and isinstance(pending, dict):
+                    state["active_profile"] = pending["target_profile"]
+                    state["profile_sha256"] = "temporary-sha"
+                    state["pending_transaction"] = None
+                    state["last_transaction"] = {
+                        "transaction_id": TX,
+                        "target_profile": pending["target_profile"],
+                        "outcome": "confirmed",
+                        "reason": None,
+                    }
+                    state["history"].append({
+                        "transaction_id": TX,
+                        "action": "confirm",
+                        "outcome": "success",
+                        "source": "daemon-startup",
+                    })
+                if os.environ.get("FAKE_SURVIVING_WATCHDOG") == "1":
+                    for _, _, unit in watchdog_units():
+                        (RUN_ROOT / "systemd" / "transient" / unit).write_text("[Unit]\n")
+                    state["watchdog_active"] = "-confirm"
+                save(state)
+        '''))
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import shutil
+import sys
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("ctl", args)
+state = c.load()
+if args[:2] in (["--offline", "lint"], ["--offline", "verify"]):
+    raise SystemExit(int(os.environ.get("FAKE_OFFLINE_RC", "0")))
+cmd = args[0] if args else ""
+if cmd == "status":
+    print(json.dumps(c.status(state)))
+elif cmd == "history":
+    print(json.dumps(state.get("history", [])))
+elif cmd == "apply":
+    apply_rc = int(os.environ.get("FAKE_APPLY_RC", "0"))
+    if apply_rc:
+        raise SystemExit(apply_rc)
+    profile = args[1]
+    snapshot = c.STATE_DIR / "snapshots" / c.TX
+    snapshot.mkdir(parents=True)
+    shutil.copyfile(c.ETC_ROOT / "secure-profiled" / "profiles" / f"{profile}.toml", snapshot / "resolved-profile.toml")
+    (snapshot / "sysctl-live.json").write_text('{"kernel.kptr_restrict": "1"}\n')
+    (snapshot / "sysctl-interfaces-live.json").write_text('[]\n')
+    (snapshot / "units-manifest.json").write_text('{"previous_units": [], "new_units": []}\n')
+    (snapshot / "resolved-snapshot.flag").write_text("1\n")
+    (snapshot / "firewalld.json").write_text('{"previous_zone": "public"}\n')
+    pending_sysctl = c.RUN_ROOT / "sysctl.d" / "85-secure-profiled-pending.conf"
+    pending_sysctl.parent.mkdir(parents=True, exist_ok=True)
+    pending_sysctl.write_text("kernel.kptr_restrict = 2\n")
+    for _, _, unit in c.watchdog_units():
+        (c.RUN_ROOT / "systemd" / "transient" / unit).write_text("[Unit]\n")
+    state["watchdog_active"] = "-confirm"
+    state["pending_transaction"] = {
+        "transaction_id": c.TX,
+        "target_profile": profile,
+        "target_sha256": "temporary-sha",
+        "timeout_secs": 120,
+        "phase": "RuntimeApplied",
+        "started_epoch_secs": 1,
+    }
+    state["history"].append({
+        "transaction_id": c.TX,
+        "action": "apply",
+        "outcome": "success",
+        "source": "local",
+    })
+    c.KPTR.write_text("2\n")
+    c.save(state)
+elif cmd == "audit":
+    actual = c.KPTR.read_text().strip()
+    drift = actual != "1"
+    print(json.dumps([{
+        "subsystem": "sysctl",
+        "key": "kernel.kptr_restrict",
+        "expected": "1",
+        "actual": actual,
+        "status": "Drift" if drift else "Pass",
+        "compliant": not drift,
+    }]))
+    raise SystemExit(1 if drift else 0)
+elif cmd in ("confirm", "rollback", "repair"):
+    raise SystemExit(97)
+else:
+    raise SystemExit(2)
+''')
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env python3
+import os
+import sys
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("sys", args)
+state = c.load()
+cmd = args[0] if args else ""
+if cmd == "is-active":
+    units = [arg for arg in args[1:] if arg != "--quiet"]
+    for unit in units:
+        if unit in ("secure-profiled.service", "systemd-resolved.service"):
+            continue
+        if not c.watchdog_is_active(unit, state):
+            raise SystemExit(1)
+    raise SystemExit(0)
+if cmd == "show":
+    unit = args[1]
+    loaded = any((c.RUN_ROOT / sub / unit).exists() for sub in ("systemd/system", "systemd/transient"))
+    active = c.watchdog_is_active(unit, state)
+    print(f"LoadState={'loaded' if loaded else 'not-found'}")
+    print(f"ActiveState={'active' if active else 'inactive'}")
+    print(f"SubState={'running' if active else 'dead'}")
+    raise SystemExit(0)
+if cmd == "reboot":
+    rc = int(os.environ.get("FAKE_REBOOT_RC", "0"))
+    if rc:
+        raise SystemExit(rc)
+    c.simulate_reboot()
+    raise SystemExit(0)
+raise SystemExit(2)
+''')
+        write_executable(self.bin / "sleep", r'''#!/usr/bin/env python3
+import os
+import sys
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("sleep", args)
+if os.environ.get("FAKE_LATE_ROLLBACK") == "1":
+    state = c.load()
+    state["history"].append({
+        "transaction_id": c.TX,
+        "action": "rollback",
+        "outcome": "success",
+        "source": "watchdog",
+    })
+    c.save(state)
+''')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_script(self, name, out, disposable=True, acknowledge=True, selinux=True, **fake_env):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_ETC_ROOT": str(self.etc),
+            "FAKE_STATE_DIR": str(self.state_dir),
+            "FAKE_RUN_ROOT": str(self.run_root),
+            "FAKE_BOOT_ID": str(self.boot_id),
+            "FAKE_UPTIME": str(self.uptime),
+            "FAKE_KPTR": str(self.kptr),
+            "FAKE_TX": self.TX,
+            "SECURE_PROFILED_TEST_ETC_ROOT": str(self.etc),
+            "SECURE_PROFILED_TEST_STATE_DIR": str(self.state_dir),
+            "SECURE_PROFILED_TEST_RUN_ROOT": str(self.run_root),
+            "SECURE_PROFILED_TEST_BOOT_ID_FILE": str(self.boot_id),
+            "SECURE_PROFILED_TEST_UPTIME_FILE": str(self.uptime),
+            "SECURE_PROFILED_TEST_KPTR_FILE": str(self.kptr),
+            "SECURE_PROFILED_TEST_SYS_CLASS_NET": str(self.sys_class_net),
+            "SECURE_PROFILED_TEST_PROC_SYS_NET_IPV4_CONF": str(self.proc_conf),
+            "SECURE_PROFILED_TEST_RUN_ID": "test-run",
+            "SECURE_PROFILED_TEST_OBSERVE_SECONDS": "135",
+        })
+        env.update({key: str(value) for key, value in fake_env.items()})
+        args = ["bash", str(ROOT / "scripts" / name), "--dir", str(out)]
+        if disposable:
+            args.append("--yes-disposable-vm")
+        if acknowledge and name.endswith("apply.sh"):
+            args.append("--acknowledge-reboot")
+        if selinux:
+            args.append("--require-selinux-enforcing")
+        return subprocess.run(
+            args,
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def run_apply(self, out, **kwargs):
+        return self.run_script("vm-reboot-pending-apply.sh", out, **kwargs)
+
+    def run_verify(self, out, **kwargs):
+        return self.run_script("vm-reboot-pending-verify.sh", out, acknowledge=False, **kwargs)
+
+    def test_reboot_workflow_preserves_evidence_and_cleans_watchdog(self):
+        out = self.root / "evidence"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        self.assertIn("APPLY_PHASE_OK", output(applied))
+        verified = self.run_verify(out)
+        self.assertEqual(verified.returncode, 0, output(verified))
+        self.assertIn("REBOOT_PENDING_E2E_PASS", output(verified))
+        exit_codes = (out / "exit-kody.txt").read_text()
+        for expected in (
+            "APPLY_EXIT=0\n",
+            "APPLIED_AUDIT_CLI_EXIT=1\n",
+            "EVIDENCE_COMPLETE_EXIT=0\n",
+            "REBOOT_COMMAND_EXIT=0\n",
+            "APPLY_PHASE_EXIT=0\n",
+            "BOOT_ID_CHANGED_EXIT=0\n",
+            "INITIAL_HISTORY_EXIT=0\n",
+            "FINAL_HISTORY_EXIT=0\n",
+            "INITIAL_WATCHDOG_CLEANUP_EXIT=0\n",
+            "FINAL_WATCHDOG_CLEANUP_EXIT=0\n",
+            "SNAPSHOT_DIFF_EXIT=0\n",
+            "FINAL_AUDIT_CLI_EXIT=0\n",
+            "SELINUX_FINAL_EXIT=0\n",
+            "VERIFY_PHASE_EXIT=0\n",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, exit_codes)
+        self.assertEqual((out / "snapshot-after-reboot.diff").read_text(), "")
+        self.assertEqual((out / "baseline-persistent.json").read_bytes(), (out / "final-persistent.json").read_bytes())
+        final = json.loads((out / "final-status.json").read_text())
+        self.assertEqual(final["active_profile"], "base")
+        self.assertEqual(final["profile_sha256"], "base-sha")
+        self.assertIsNone(final["pending_transaction"])
+        self.assertEqual(final["last_transaction"]["outcome"], "rolled_back")
+        history = json.loads((out / "final-history.json").read_text())
+        self.assertEqual(len([entry for entry in history if entry["action"] == "rollback"]), 1)
+        self.assertFalse([entry for entry in history if entry["action"] == "confirm"])
+        self.assertFalse((self.profile_dir / "reboot-pending-test-run.toml").exists())
+        self.assertTrue((self.state_dir / "snapshots" / self.TX).is_dir())
+        calls = self.call_log.read_text()
+        self.assertIn("sys reboot --no-block", calls)
+        self.assertNotIn("ctl confirm", calls)
+        self.assertNotIn("ctl rollback", calls)
+
+    def test_verify_accepts_loss_of_post_reboot_exit_trap(self):
+        out = self.root / "lost-exit-trap"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        exit_codes = out / "exit-kody.txt"
+        lines = [
+            line for line in exit_codes.read_text().splitlines()
+            if not line.startswith(("APPLY_PHASE_EXIT=", "REBOOT_COMMAND_EXIT=", "REBOOT_SYNC_EXIT="))
+        ]
+        exit_codes.write_text("\n".join(lines) + "\n")
+        verified = self.run_verify(out)
+        self.assertEqual(verified.returncode, 0, output(verified))
+        remaining = exit_codes.read_text()
+        self.assertIn("EVIDENCE_COMPLETE_EXIT=0\n", remaining)
+        self.assertIn("PRE_REBOOT_SYNC_EXIT=0\n", remaining)
+        self.assertNotIn("APPLY_PHASE_EXIT=", remaining)
+        self.assertNotIn("REBOOT_COMMAND_EXIT=", remaining)
+
+    def test_verify_rejects_legacy_log_without_pre_reboot_completion_marker(self):
+        out = self.root / "legacy-incomplete-log"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        exit_codes = out / "exit-kody.txt"
+        lines = [
+            line for line in exit_codes.read_text().splitlines()
+            if not line.startswith(("EVIDENCE_COMPLETE_EXIT=", "APPLY_PHASE_EXIT=", "REBOOT_SYNC_EXIT="))
+        ]
+        exit_codes.write_text("\n".join(lines) + "\n")
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("missing EVIDENCE_COMPLETE_EXIT=0", output(result))
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+
+    def test_verify_rejects_recorded_reboot_failure(self):
+        out = self.root / "recorded-reboot-failure"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        exit_codes = out / "exit-kody.txt"
+        original = exit_codes.read_text()
+        updated = original.replace("REBOOT_COMMAND_EXIT=0\n", "REBOOT_COMMAND_EXIT=42\n")
+        self.assertNotEqual(original, updated)
+        exit_codes.write_text(updated)
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("REBOOT_COMMAND_EXIT failure", output(result))
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+
+    def test_apply_guards_precede_live_commands(self):
+        for disposable, acknowledge in ((False, True), (True, False), (False, False)):
+            with self.subTest(disposable=disposable, acknowledge=acknowledge):
+                out = self.root / f"guard-{disposable}-{acknowledge}"
+                result = self.run_apply(out, disposable=disposable, acknowledge=acknowledge)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(out.exists())
+                self.assertEqual(self.call_log.read_text(), "")
+
+    def test_verify_guard_precedes_live_commands(self):
+        out = self.root / "verify-guard"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        self.call_log.write_text("")
+        result = self.run_verify(out, disposable=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--yes-disposable-vm", output(result))
+        self.assertEqual(self.call_log.read_text(), "")
+
+    def test_silent_confirm_fails_and_preserves_temporary_profile(self):
+        out = self.root / "silent-confirm"
+        applied = self.run_apply(out, FAKE_STARTUP_MODE="confirm")
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+        self.assertNotIn("TEMP_PROFILE_CLEANUP_EXIT=0", (out / "exit-kody.txt").read_text())
+
+    def test_pending_transaction_after_reboot_fails(self):
+        out = self.root / "still-pending"
+        applied = self.run_apply(out, FAKE_STARTUP_MODE="pending")
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIsNotNone(json.loads(self.state_file.read_text())["pending_transaction"])
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+
+    def test_surviving_watchdog_fails(self):
+        out = self.root / "surviving-watchdog"
+        applied = self.run_apply(out, FAKE_SURVIVING_WATCHDOG="1")
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("Watchdog", output(result))
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+
+    def test_changed_snapshot_evidence_fails(self):
+        out = self.root / "changed-snapshot"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        snapshot_profile = self.state_dir / "snapshots" / self.TX / "resolved-profile.toml"
+        snapshot_profile.write_text("changed\n")
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("SNAPSHOT_DIFF_EXIT=1", (out / "exit-kody.txt").read_text())
+        self.assertNotEqual((out / "snapshot-after-reboot.diff").read_text(), "")
+
+    def test_late_watchdog_history_fails(self):
+        out = self.root / "late-watchdog"
+        applied = self.run_apply(out)
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out, FAKE_LATE_ROLLBACK="1")
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertNotIn("FINAL_HISTORY_EXIT=0", (out / "exit-kody.txt").read_text())
+
+    def test_same_boot_is_rejected(self):
+        out = self.root / "same-boot"
+        applied = self.run_apply(out, FAKE_SKIP_BOOT_ID_CHANGE="1")
+        self.assertEqual(applied.returncode, 0, output(applied))
+        result = self.run_verify(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("Boot ID did not change", output(result))
+
+    def test_reboot_failure_preserves_exit_code_and_evidence(self):
+        out = self.root / "reboot-failure"
+        result = self.run_apply(out, FAKE_REBOOT_RC="42")
+        self.assertEqual(result.returncode, 42, output(result))
+        exit_codes = (out / "exit-kody.txt").read_text()
+        self.assertIn("REBOOT_COMMAND_EXIT=42\n", exit_codes)
+        self.assertIn("APPLY_PHASE_EXIT=42\n", exit_codes)
+        self.assertTrue((self.profile_dir / "reboot-pending-test-run.toml").exists())
+        self.assertIsNotNone(json.loads(self.state_file.read_text())["pending_transaction"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+```
+
+---
+
+## `secure-profiled/tests/test_vm_packaging_scripts.py`
+
+```python
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD_DEB = ROOT / "scripts" / "build-deb.sh"
+VM_BUILD_TEST = ROOT / "scripts" / "vm-build-test.sh"
+VM_FIREWALLD_TEST = ROOT / "scripts" / "vm-firewalld-transaction-test.sh"
+VM_SYSTEMD_TEST = ROOT / "scripts" / "vm-systemd-least-privilege-test.sh"
+MAINTAINER_SCRIPTS = [
+    ROOT / "packaging" / "debian" / f"secure-profiled.{script}"
+    for script in ("postinst", "prerm", "postrm")
+]
+
+
+def run_command(args, **kwargs):
+    return subprocess.run(args, text=True, capture_output=True, **kwargs)
+
+
+def write_executable(path, content):
+    path.write_text(textwrap.dedent(content))
+    path.chmod(0o755)
+
+
+class VmPackagingScriptTest(unittest.TestCase):
+    def test_shell_syntax(self):
+        for script in (BUILD_DEB, VM_BUILD_TEST, VM_FIREWALLD_TEST, VM_SYSTEMD_TEST):
+            with self.subTest(script=script.name):
+                result = run_command(["bash", "-n", str(script)])
+                self.assertEqual(result.returncode, 0, result.stderr)
+        for script in MAINTAINER_SCRIPTS:
+            with self.subTest(script=script.name):
+                result = run_command(["sh", "-n", str(script)])
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_vm_script_installs_and_checks_dbus_daemon(self):
+        content = VM_BUILD_TEST.read_text()
+        self.assertIn("pkg-config dpkg-dev dbus", content)
+        self.assertIn("pkgconf-pkg-config rpm-build dbus-daemon", content)
+        self.assertRegex(content, r"(?m)^for cmd in .*dbus-daemon; do$")
+
+    def run_fake_install_build(self, active_state, active_rc, autostart_state, autostart_rc):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            script = scripts / "vm-build-test.sh"
+            script.write_text(VM_BUILD_TEST.read_text())
+            script.chmod(0o755)
+            write_executable(scripts / "build-rpm.sh", r'''#!/usr/bin/env bash
+set -euo pipefail
+topdir=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --topdir)
+            topdir="$2"
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+mkdir -p "${topdir}/RPMS/x86_64"
+printf 'fake rpm\n' > "${topdir}/RPMS/x86_64/secure-profiled-1.6.0-0.6.beta1.fc45.x86_64.rpm"
+''')
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            write_executable(fake_bin / "sudo", "#!/usr/bin/env bash\nexec \"$@\"\n")
+            write_executable(fake_bin / "dnf", "#!/usr/bin/env bash\nexit 0\n")
+            write_executable(fake_bin / "cargo", r'''#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    printf '%s\n' 'cargo 1.100.1 (fake)'
+fi
+exit 0
+''')
+            write_executable(fake_bin / "rustc", r'''#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    printf '%s\n' 'rustc 1.100.1 (fake)'
+fi
+exit 0
+''')
+            write_executable(fake_bin / "meson", r'''#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+    printf '%s\n' '1.12.1'
+fi
+exit 0
+''')
+            for name in ("ninja", "dbus-daemon"):
+                write_executable(fake_bin / name, "#!/usr/bin/env bash\nexit 0\n")
+            write_executable(fake_bin / "secureprofilectl", r'''#!/usr/bin/env bash
+case " $* " in
+    *" --version "*)
+        printf '%s\n' 'secureprofilectl 1.6.0-beta1'
+        ;;
+    *" --offline list "*)
+        printf '%s\n' base
+        ;;
+    *" status "*)
+        printf '%s\n' '{"active_profile":null,"pending_transaction":null,"recovery_required":false,"signature_policy":"warn"}'
+        ;;
+esac
+exit 0
+''')
+            write_executable(fake_bin / "systemctl", r'''#!/usr/bin/env bash
+case "${1:-}" in
+    is-active)
+        printf '%s\n' "${FAKE_ACTIVE_STATE}"
+        exit "${FAKE_ACTIVE_RC}"
+        ;;
+    is-enabled)
+        printf '%s\n' "${FAKE_AUTOSTART_STATE}" "${FAKE_AUTOSTART_STATE}"
+        exit "${FAKE_AUTOSTART_RC}"
+        ;;
+esac
+exit 2
+''')
+            os_release = root / "os-release"
+            os_release.write_text('ID="fedora"\nVERSION_ID="45"\n')
+            log_file = root / "build.log"
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(fake_bin) + os.pathsep + env["PATH"],
+                "OS_RELEASE_FILE": str(os_release),
+                "FAKE_ACTIVE_STATE": active_state,
+                "FAKE_ACTIVE_RC": str(active_rc),
+                "FAKE_AUTOSTART_STATE": autostart_state,
+                "FAKE_AUTOSTART_RC": str(autostart_rc),
+            })
+            result = run_command(
+                [
+                    str(script),
+                    "--install-deps",
+                    "--install-package",
+                    "--yes-disposable-vm",
+                    "--work-dir",
+                    str(root),
+                    "--min-free-gb",
+                    "0",
+                    "--log",
+                    str(log_file),
+                ],
+                env=env,
+                timeout=30,
+            )
+            log = log_file.read_text() if log_file.exists() else ""
+            return result, log
+
+    def test_install_build_accepts_disabled_autostart_with_active_daemon(self):
+        result, log = self.run_fake_install_build("active", 0, "disabled", 1)
+        output = result.stdout + result.stderr + log
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("boot autostart is not required for this build test", output)
+        self.assertIn("VM build/test finished successfully", output)
+
+    def test_install_build_still_rejects_inactive_daemon(self):
+        result, log = self.run_fake_install_build("inactive", 1, "disabled", 1)
+        output = result.stdout + result.stderr + log
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertNotIn("VM build/test finished successfully", output)
+
+    def test_vm_script_rejects_unsupported_os(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            os_release.write_text('ID="ubuntu"\nVERSION_ID="24.04"\n')
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command([str(VM_BUILD_TEST)], env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unsupported OS ID 'ubuntu'", result.stderr)
+
+    def test_vm_script_rejects_wrong_release(self):
+        cases = (("debian", "13"), ("almalinux", "9"))
+        for os_id, version in cases:
+            with self.subTest(os_id=os_id), tempfile.TemporaryDirectory() as temp:
+                os_release = Path(temp) / "os-release"
+                os_release.write_text(f'ID="{os_id}"\nVERSION_ID="{version}"\n')
+                env = os.environ.copy()
+                env["OS_RELEASE_FILE"] = str(os_release)
+                result = run_command([str(VM_BUILD_TEST)], env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires", result.stderr)
+
+    def test_fedora_45_preflight_and_rpm_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+
+            os_release.write_text('ID="fedora"\nVERSION_ID="45"\n')
+            result = run_command([str(VM_BUILD_TEST), "--install-deps"], env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--yes-disposable-vm", result.stderr)
+            self.assertNotIn("Unsupported OS ID", result.stderr)
+
+            os_release.write_text('ID="fedora"\nVERSION_ID="44"\n')
+            for script in (VM_BUILD_TEST, VM_SYSTEMD_TEST):
+                with self.subTest(script=script.name):
+                    args = [str(script)]
+                    if script == VM_SYSTEMD_TEST:
+                        args.append("--yes-disposable-vm")
+                    result = run_command(args, env=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("requires Fedora 45", result.stderr)
+
+        build_content = VM_BUILD_TEST.read_text()
+        self.assertEqual(build_content.count("almalinux|rhel|fedora)"), 3)
+        self.assertIn("rpm-build dbus-daemon systemd-rpm-macros", build_content)
+        systemd_content = VM_SYSTEMD_TEST.read_text()
+        self.assertIn('fedora)\n        [[ "$OS_VERSION_ID" == "45" ]]', systemd_content)
+        spec = (ROOT / "packaging" / "secure-profiled.spec").read_text()
+        self.assertIn("%if 0%{?rhel} || 0%{?fedora}", spec)
+
+    def test_vm_script_accepts_debian_codename_without_version_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            os_release.write_text(
+                'PRETTY_NAME="Debian GNU/Linux forky/sid"\n'
+                'NAME="Debian GNU/Linux"\n'
+                "VERSION_CODENAME=forky\n"
+                "ID=debian\n"
+            )
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command([str(VM_BUILD_TEST), "--install-deps"], env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--yes-disposable-vm", result.stderr)
+            self.assertNotIn("requires Debian 14", result.stderr)
+
+    def test_vm_script_rejects_invalid_debian_release_metadata(self):
+        cases = (
+            ("VERSION_CODENAME=bookworm\n", "VERSION_CODENAME='bookworm'"),
+            ("VERSION_ID=13\nVERSION_CODENAME=forky\n", "VERSION_ID='13'"),
+            ("", "Cannot identify Debian 14"),
+        )
+        for metadata, expected in cases:
+            with self.subTest(metadata=metadata), tempfile.TemporaryDirectory() as temp:
+                os_release = Path(temp) / "os-release"
+                os_release.write_text("ID=debian\n" + metadata)
+                env = os.environ.copy()
+                env["OS_RELEASE_FILE"] = str(os_release)
+                result = run_command([str(VM_BUILD_TEST)], env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
+    def test_vm_script_disk_guard_uses_selected_work_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            log_file = Path(temp) / "vm.log"
+            os_release.write_text("ID=debian\nVERSION_CODENAME=forky\n")
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command(
+                [
+                    str(VM_BUILD_TEST),
+                    "--work-dir",
+                    temp,
+                    "--min-free-gb",
+                    "999999999",
+                    "--log",
+                    str(log_file),
+                ],
+                env=env,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr + log_file.read_text()
+            self.assertIn("Insufficient free space", output)
+            self.assertIn(temp, output)
+            self.assertIn("--work-dir", output)
+
+    def test_vm_script_rejects_invalid_min_free_gb(self):
+        result = run_command([str(VM_BUILD_TEST), "--min-free-gb", "invalid"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("non-negative integer", result.stderr)
+
+    def test_system_changes_require_disposable_vm_confirmation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            os_release.write_text('ID="debian"\nVERSION_ID="14"\n')
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            for option in ("--install-deps", "--install-package"):
+                with self.subTest(option=option):
+                    result = run_command([str(VM_BUILD_TEST), option], env=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("--yes-disposable-vm", result.stderr)
+
+    def test_firewalld_script_validates_arguments_and_disposable_confirmation(self):
+        target = "root@192.0.2.10"
+        url = "https://192.0.2.10:9090"
+        cases = (
+            ([], "--vm-target is required"),
+            (["--vm-target", target], "--cockpit-url is required"),
+            (
+                ["--vm-target", target, "--cockpit-url", url],
+                "--yes-disposable-vm",
+            ),
+            (
+                [
+                    "--vm-target",
+                    target,
+                    "--cockpit-url",
+                    url,
+                    "--target-zone",
+                    "drop; reboot",
+                    "--yes-disposable-vm",
+                ],
+                "Invalid target zone",
+            ),
+        )
+        for args, expected in cases:
+            with self.subTest(expected=expected):
+                result = run_command([str(VM_FIREWALLD_TEST), *args])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
+    def test_firewalld_script_covers_live_scenarios_with_standalone_profiles(self):
+        content = VM_FIREWALLD_TEST.read_text()
+        for expected in (
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "polkit.service",
+            "FIREWALLD_POLKIT_RULES",
+            "remote systemctl restart polkit.service",
+            "remote secureprofilectl --offline lint",
+            "remote firewall-cmd --reload",
+            "permanent_default_zone",
+            "DefaultZone",
+            "wait_for_firewalld",
+            "read_firewall_state >/dev/null 2>&1",
+            "remote systemctl restart firewalld.service",
+            "secureprofilectl apply",
+            "secureprofilectl confirm --transaction",
+            "secureprofilectl rollback --transaction",
+            'apply_profile "$TARGET_PROFILE" 8',
+            "rolled_back",
+            "open_services = []",
+            "preserve_ssh = true",
+            "preserve_ssh = false",
+            "preserve_cockpit = true",
+            "preserve_cockpit = false",
+            "check_connectivity",
+            "scp",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, content)
+        self.assertEqual(content.count("wait_for_firewalld"), 4)
+        self.assertNotIn("inherits =", content)
+        self.assertNotIn("--permanent --get-default-zone", content)
+        self.assertNotIn("firewall-cmd --set-default-zone", content)
+        self.assertNotIn("remote secureprofilectl lint", content)
+        for curated in ("server-hardened", "cis-server-l1", "desktop-gaming"):
+            self.assertNotIn(curated, content)
+
+    def test_systemd_least_privilege_unit_directives(self):
+        main = (ROOT / "systemd" / "secure-profiled.service").read_text()
+        rw_line = next(
+            line for line in main.splitlines() if line.startswith("ReadWritePaths=")
+        )
+        paths = set(rw_line.split("=", 1)[1].split())
+        self.assertNotIn("/run", paths)
+        for path in (
+            "/run/secure-profiled",
+            "/run/sysctl.d",
+            "/run/systemd/system",
+            "/run/systemd/transient",
+            "/run/systemd/resolved.conf.d",
+        ):
+            with self.subTest(path=path):
+                self.assertIn(path, paths)
+        self.assertIn("RemoveIPC=yes", main)
+        self.assertIn("Environment=RUST_LOG=error,secure_profiled::polkit=warn", main)
+        self.assertIn("CAP_SETGID", main)
+        systemd_script = VM_SYSTEMD_TEST.read_text()
+        self.assertIn(
+            'FIXTURE_UNIT="secure-profiled-least-privilege-fixture-${RUN_ID}.service"',
+            systemd_script,
+        )
+        self.assertIn('[[ ! -e "$path" ]] || fail "Refusing to overwrite existing test path', systemd_script)
+
+        tmpfiles = (ROOT / "systemd" / "secure-profiled-tmpfiles.conf").read_text()
+        for path in (
+            "/run/secure-profiled",
+            "/run/sysctl.d",
+            "/run/systemd/system",
+            "/run/systemd/transient",
+            "/run/systemd/resolved.conf.d",
+        ):
+            with self.subTest(tmpfiles_path=path):
+                self.assertIn(f"d {path} 0755 root root -", tmpfiles)
+
+        audit = (ROOT / "systemd" / "secure-profile-audit.service").read_text()
+        self.assertIn("RemoveIPC=yes", audit)
+        capability_line = next(
+            line
+            for line in audit.splitlines()
+            if line.startswith("CapabilityBoundingSet=")
+        )
+        capabilities = set(capability_line.split("=", 1)[1].split())
+        self.assertEqual(
+            capabilities,
+            {
+                "CAP_DAC_OVERRIDE",
+                "CAP_CHOWN",
+                "CAP_FOWNER",
+                "CAP_SETGID",
+                "CAP_SYS_PTRACE",
+            },
+        )
+
+    def test_systemd_vm_script_validates_arguments_and_disposable_confirmation(self):
+        result = run_command([str(VM_SYSTEMD_TEST)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--yes-disposable-vm", result.stderr)
+
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            os_release.write_text('ID="ubuntu"\nVERSION_ID="26.04"\n')
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command(
+                [str(VM_SYSTEMD_TEST), "--yes-disposable-vm"], env=env
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unsupported OS ID 'ubuntu'", result.stderr)
+
+    def test_systemd_vm_script_covers_live_scenarios_and_restores_baseline(self):
+        content = VM_SYSTEMD_TEST.read_text()
+        for expected in (
+            "--yes-disposable-vm",
+            "cmp -s",
+            "systemd-analyze verify",
+            "secureprofilectl apply",
+            "secureprofilectl confirm --transaction",
+            "secureprofilectl rollback --transaction",
+            'apply_profile "$RESTORE_PROFILE"',
+            'confirm_profile "$RESTORE_PROFILE"',
+            'apply_profile "$RESTORE_PROFILE"\nrollback_profile "$TEST_PROFILE"\nrestore_baseline',
+            "secureprofilectl --offline lint",
+            "secure-profiled-tmpfiles.conf",
+            "export-facts --if-enabled --stdout",
+            "trap cleanup EXIT",
+            'systemctl reset-failed "$FIXTURE_UNIT" 2>/dev/null || true',
+            "Retaining generated restore profile",
+            "[network.resolved]",
+            "[kernel.sysctl]",
+            "[services.hardening]",
+            "systemctl restart secure-profiled.service",
+            "run rm -f /run/secure-profiled/facts.json",
+            "systemctl start secure-profile-audit.service",
+            "/run/secure-profiled/facts.json",
+            "SUCCESS=1",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, content)
+        self.assertNotIn("apply_profile base", content)
+
+    def test_vm_script_does_not_apply_or_roll_back_profiles(self):
+        content = VM_BUILD_TEST.read_text()
+        for command in (
+            "secureprofilectl apply",
+            "secureprofilectl confirm",
+            "secureprofilectl rollback",
+            "firewall-cmd --set-default-zone",
+        ):
+            self.assertNotIn(command, content)
+
+    def test_vm_script_scopes_tmpdir_to_package_builds(self):
+        content = VM_BUILD_TEST.read_text()
+        self.assertNotIn("export TMPDIR=", content)
+        self.assertIn('run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-deb.sh"', content)
+        self.assertIn('run env TMPDIR="${WORK_DIR}" "${SCRIPT_DIR}/build-rpm.sh"', content)
+
+    def test_vm_script_sets_deterministic_umask(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os_release = Path(temp) / "os-release"
+            log_file = Path(temp) / "vm.log"
+            os_release.write_text("ID=debian\nVERSION_CODENAME=forky\n")
+            env = os.environ.copy()
+            env["OS_RELEASE_FILE"] = str(os_release)
+            result = run_command(
+                [
+                    str(VM_BUILD_TEST),
+                    "--work-dir",
+                    temp,
+                    "--min-free-gb",
+                    "999999999",
+                    "--log",
+                    str(log_file),
+                ],
+                env=env,
+                preexec_fn=lambda: os.umask(0),
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(stat.S_IMODE(log_file.stat().st_mode), 0o644)
+
+    def test_maintainer_scripts_preserve_profiles_and_state(self):
+        for script in MAINTAINER_SCRIPTS:
+            content = script.read_text()
+            self.assertNotIn("rm -rf", content)
+            self.assertNotIn("rm -r /etc", content)
+            self.assertNotIn("rm -r /var/lib", content)
+
+    def test_build_deb_packages_and_signed_artifacts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            fixture_root = temp_path / "fixture-root"
+            fake_bin = temp_path / "bin"
+            output_dir = temp_path / "out"
+            fake_bin.mkdir()
+
+            files = [
+                "usr/bin/secureprofilectl",
+                "usr/bin/secure-profile-notifier",
+                "usr/bin/secure-profiled-kde",
+                "usr/libexec/secure-profiled",
+                "usr/lib/secure-profiled/profiles/base.toml",
+                "usr/lib/secure-profiled/profiles/base.toml.sig",
+                "usr/lib/systemd/system/secure-profiled.service",
+                "usr/lib/systemd/system/secure-profile-audit.service",
+                "usr/lib/systemd/system/secure-profile-audit.timer",
+                "usr/lib/systemd/user/secure-profile-notifier.service",
+                "usr/lib/tmpfiles.d/secure-profiled.conf",
+                "usr/share/dbus-1/system.d/io.github.namar66.SecureProfile1.conf",
+                "usr/share/dbus-1/system-services/io.github.namar66.SecureProfile1.service",
+                "usr/share/polkit-1/actions/io.github.namar66.SecureProfile1.policy",
+                "usr/share/polkit-1/rules.d/50-secure-profiled.rules",
+                "usr/share/bash-completion/completions/secureprofilectl.bash",
+                "usr/share/zsh/site-functions/_secureprofilectl",
+                "usr/share/fish/vendor_completions.d/secureprofilectl.fish",
+                "usr/share/man/man1/secureprofilectl.1",
+                "usr/share/man/man8/secure-profiled.8",
+                "usr/share/secure-profiled/trusted-keys.d/namar66-2026.pub",
+                "usr/share/secure-profiled/kde/helpers.py",
+                "usr/share/secure-profiled/kde/builder_tab.py",
+                "usr/share/applications/io.github.namar66.SecureProfile1.desktop",
+                "usr/share/applications/io.github.namar66.SecureProfile1.kde.desktop",
+                "usr/share/cockpit/secure-profiled/manifest.json",
+                "usr/share/cockpit/secure-profiled/index.html",
+                "usr/share/cockpit/secure-profiled/secure-profiled.css",
+                "usr/share/cockpit/secure-profiled/secure-profiled.js",
+            ]
+            for relative in files:
+                path = fixture_root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(relative + "\n")
+                if relative.startswith("usr/bin/") or relative.startswith("usr/libexec/"):
+                    path.chmod(0o755)
+
+            meson = fake_bin / "meson"
+            meson.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, shutil, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[0] == 'setup':\n"
+                "    pathlib.Path(args[1]).mkdir(parents=True, exist_ok=True)\n"
+                "elif args[0] == 'compile':\n"
+                "    pass\n"
+                "elif args[0] == 'install':\n"
+                "    shutil.copytree(os.environ['FAKE_MESON_ROOT'], os.environ['DESTDIR'], dirs_exist_ok=True)\n"
+                "else:\n"
+                "    raise SystemExit(2)\n"
+            )
+            meson.chmod(0o755)
+
+            for tool in ("cargo", "rustc", "ninja"):
+                path = fake_bin / tool
+                path.write_text("#!/bin/sh\nexit 0\n")
+                path.chmod(0o755)
+
+            dpkg = fake_bin / "dpkg"
+            dpkg.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--print-architecture\" ]; then\n"
+                "    echo amd64\n"
+                "else\n"
+                "    exit 1\n"
+                "fi\n"
+            )
+            dpkg.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+            env["FAKE_MESON_ROOT"] = str(fixture_root)
+            result = run_command(
+                [str(BUILD_DEB), "--output-dir", str(output_dir)], env=env
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            spec = (ROOT / "packaging" / "secure-profiled.spec").read_text()
+            version = re.search(r"^Version:\s*(\S+)", spec, re.MULTILINE).group(1)
+            release = re.search(r"^Release:\s*(\S+)", spec, re.MULTILINE).group(1)
+            release = release.replace("%{?dist}", "")
+            deb_version = f"{version}-{release}"
+            expected = {
+                f"secure-profiled_{deb_version}_amd64.deb",
+                f"secure-profiled-notifier_{deb_version}_amd64.deb",
+                f"secure-profiled-cockpit_{deb_version}_all.deb",
+                f"secure-profiled-kde_{deb_version}_all.deb",
+            }
+            self.assertEqual({path.name for path in output_dir.glob("*.deb")}, expected)
+
+            main_deb = output_dir / f"secure-profiled_{deb_version}_amd64.deb"
+            fields = run_command(["dpkg-deb", "-f", str(main_deb)])
+            self.assertEqual(fields.returncode, 0, fields.stderr)
+            self.assertIn(f"Version: {deb_version}", fields.stdout)
+            self.assertIn("Architecture: amd64", fields.stdout)
+            self.assertIn("polkitd | policykit-1", fields.stdout)
+
+            contents = run_command(["dpkg-deb", "-c", str(main_deb)])
+            self.assertEqual(contents.returncode, 0, contents.stderr)
+            self.assertIn("usr/lib/secure-profiled/profiles/base.toml.sig", contents.stdout)
+            self.assertIn("usr/share/secure-profiled/trusted-keys.d/namar66-2026.pub", contents.stdout)
+            self.assertIn("var/lib/secure-profiled", contents.stdout)
+
+            control_dir = temp_path / "control"
+            extracted = run_command(["dpkg-deb", "-e", str(main_deb), str(control_dir)])
+            self.assertEqual(extracted.returncode, 0, extracted.stderr)
+            for script in ("postinst", "prerm", "postrm"):
+                path = control_dir / script
+                self.assertTrue(path.is_file(), script)
+                self.assertTrue(path.stat().st_mode & stat.S_IXUSR, script)
+
+            for package in ("notifier", "cockpit", "kde"):
+                deb = next(output_dir.glob(f"secure-profiled-{package}_*.deb"))
+                package_fields = run_command(["dpkg-deb", "-f", str(deb), "Depends"])
+                self.assertEqual(package_fields.returncode, 0, package_fields.stderr)
+                self.assertIn(f"secure-profiled (= {deb_version})", package_fields.stdout)
 
 
 if __name__ == "__main__":
@@ -36752,20 +48037,19 @@ async fn test_pending_reboot_clears_after_boot_id_change() {
 ## `secure-profiled/tests/units_restarts.rs`
 
 ```rust
-//! Verifies which services get restarted, using a fake `systemctl` on PATH.
-//! Lives in its own test binary because it mutates PATH.
-
 use async_trait::async_trait;
 use secure_profiled::backends::units::SystemdUnitsBackend;
 use secure_profiled::backends::{
     AuditItem, BackendOutcome, DiffItem, SubsystemBackend, SystemPaths,
 };
 use secure_profiled::profile::Profile;
+use secure_profiled::sys_ops::LiveSystemOps;
 use secure_profiled::transaction::TransactionManager;
 use secure_profiled::{build_loader, AppConfig};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 struct FailingApply;
@@ -36809,9 +48093,11 @@ struct Host {
     _tmp: TempDir,
     cfg: AppConfig,
     log: PathBuf,
+    state: PathBuf,
+    systemctl: PathBuf,
 }
 
-fn host() -> Host {
+fn host(systemctl: &Path) -> Host {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     fs::set_permissions(
@@ -36844,22 +48130,30 @@ fn host() -> Host {
     }
     let log = root.join("systemctl.log");
     fs::write(&log, "").unwrap();
+    let state = root.join("systemctl-state");
+    fs::create_dir_all(&state).unwrap();
+    std::env::set_var("FAKE_SYSTEMCTL_STATE", &state);
+    std::env::remove_var("FAKE_SYSTEMCTL_FAIL_RESET");
     Host {
         _tmp: tmp,
         cfg,
         log,
+        state,
+        systemctl: systemctl.to_path_buf(),
     }
 }
 
 impl Host {
     fn paths(&self) -> SystemPaths {
-        SystemPaths::live(
+        let mut paths = SystemPaths::live(
             self.cfg.state_dir.clone(),
             self.cfg.run_root.clone(),
             self.cfg.etc_root.clone(),
             self.cfg.dry_run_root.clone(),
             false,
-        )
+        );
+        paths.ops = Arc::new(LiveSystemOps::with_systemctl_binary(self.systemctl.clone()));
+        paths
     }
     fn calls(&self) -> Vec<String> {
         fs::read_to_string(&self.log)
@@ -36868,9 +48162,30 @@ impl Host {
             .map(String::from)
             .collect()
     }
+    fn call_count(&self, call: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|line| line.as_str() == call)
+            .count()
+    }
     fn restarts(&self, unit: &str) -> usize {
-        let needle = format!("try-restart {}", unit);
-        self.calls().iter().filter(|l| **l == needle).count()
+        self.call_count(&format!("try-restart {unit}"))
+    }
+    fn set_active(&self, unit: &str, active: bool) {
+        let active_path = self.state.join(format!("{unit}.active"));
+        let failed_path = self.state.join(format!("{unit}.failed"));
+        fs::remove_file(&active_path).ok();
+        fs::remove_file(&failed_path).ok();
+        if active {
+            fs::write(active_path, "").unwrap();
+        }
+    }
+    fn set_failed(&self, unit: &str) {
+        fs::remove_file(self.state.join(format!("{unit}.active"))).ok();
+        fs::write(self.state.join(format!("{unit}.failed")), "").unwrap();
+    }
+    fn is_active(&self, unit: &str) -> bool {
+        self.state.join(format!("{unit}.active")).exists()
     }
     fn manager(&self, backends: Vec<Box<dyn SubsystemBackend>>) -> TransactionManager {
         TransactionManager::new(self.cfg.state_dir.clone(), self.paths(), backends, false)
@@ -36878,25 +48193,56 @@ impl Host {
 }
 
 #[tokio::test]
-async fn service_restarts_are_limited_to_what_changed() {
+async fn service_restarts_and_rollback_preserve_unit_state() {
     let bin = TempDir::new().unwrap();
     let script = bin.path().join("systemctl");
     fs::write(
         &script,
-        "#!/bin/sh\necho \"$@\" >> \"$FAKE_SYSTEMCTL_LOG\"\nexit 0\n",
+        r#"#!/bin/sh
+state=$FAKE_SYSTEMCTL_STATE
+unit=
+for arg in "$@"; do
+    unit=$arg
+done
+if [ "$1" = "is-active" ]; then
+    [ -f "$state/$unit.active" ]
+    exit
+fi
+if [ "$1" = "show" ]; then
+    if [ -f "$state/$unit.failed" ]; then
+        active=failed
+    elif [ -f "$state/$unit.active" ]; then
+        active=active
+    else
+        active=inactive
+    fi
+    printf 'LoadState=loaded\nActiveState=%s\n' "$active"
+    exit 0
+fi
+echo "$@" >> "$FAKE_SYSTEMCTL_LOG"
+case "$1" in
+    reset-failed)
+        if [ "${FAKE_SYSTEMCTL_FAIL_RESET:-}" = "$unit" ]; then
+            exit 1
+        fi
+        rm -f "$state/$unit.failed"
+        ;;
+    try-restart)
+        if [ -f "$state/$unit.active" ]; then
+            rm -f "$state/$unit.failed"
+        fi
+        ;;
+    restart)
+        rm -f "$state/$unit.failed"
+        : > "$state/$unit.active"
+        ;;
+esac
+exit 0
+"#,
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var(
-        "PATH",
-        format!(
-            "{}:{}",
-            bin.path().display(),
-            std::env::var("PATH").unwrap()
-        ),
-    );
-
-    let h = host();
+    let h = host(&script);
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
     let (p, toml, sha) = build_loader(&h.cfg)
         .load_resolved("server-hardened")
@@ -36909,7 +48255,7 @@ async fn service_restarts_are_limited_to_what_changed() {
         h.calls()
     );
 
-    let h = host();
+    let h = host(&script);
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
     let (p, toml, sha) = build_loader(&h.cfg)
         .load_resolved("server-hardened")
@@ -36934,7 +48280,7 @@ async fn service_restarts_are_limited_to_what_changed() {
         .join("systemd/system/nginx.service.d/85-secure-profiled-pending.conf")
         .exists());
 
-    let h = host();
+    let h = host(&script);
     std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
     let (p, toml, sha) = build_loader(&h.cfg)
         .load_resolved("server-hardened")
@@ -36945,13 +48291,53 @@ async fn service_restarts_are_limited_to_what_changed() {
     assert_eq!(
         h.restarts("nginx.service"),
         2,
-        "apply + rollback each restart nginx once"
+        "apply + rollback each try-restart nginx once"
     );
     assert!(!h
         .cfg
         .run_root
         .join("systemd/system/nginx.service.d/85-secure-profiled-pending.conf")
         .exists());
+
+    let h = host(&script);
+    std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
+    h.set_active("nginx.service", true);
+    h.set_active("postgresql.service", false);
+    let (p, toml, sha) = build_loader(&h.cfg)
+        .load_resolved("server-hardened")
+        .unwrap();
+    let mgr = h.manager(vec![Box::new(SystemdUnitsBackend)]);
+    let tx = mgr.begin_apply(&p, &toml, sha, Some(30)).await.unwrap();
+    h.set_failed("nginx.service");
+    h.set_failed("postgresql.service");
+    mgr.rollback(Some(&tx.transaction_id)).await.unwrap();
+    assert!(h.is_active("nginx.service"));
+    assert!(!h.is_active("postgresql.service"));
+    assert_eq!(h.call_count("reset-failed --quiet nginx.service"), 1);
+    assert_eq!(h.call_count("restart nginx.service"), 1);
+    assert_eq!(h.call_count("reset-failed --quiet postgresql.service"), 1);
+    assert_eq!(h.call_count("try-restart postgresql.service"), 2);
+    assert_eq!(h.call_count("restart postgresql.service"), 0);
+    assert!(!h.state.join("postgresql.service.failed").exists());
+
+    let h = host(&script);
+    std::env::set_var("FAKE_SYSTEMCTL_LOG", &h.log);
+    h.set_active("nginx.service", true);
+    let (p, toml, sha) = build_loader(&h.cfg)
+        .load_resolved("server-hardened")
+        .unwrap();
+    let mgr = h.manager(vec![Box::new(SystemdUnitsBackend)]);
+    let tx = mgr.begin_apply(&p, &toml, sha, Some(30)).await.unwrap();
+    h.set_failed("nginx.service");
+    std::env::set_var("FAKE_SYSTEMCTL_FAIL_RESET", "nginx.service");
+    let err = mgr.rollback(Some(&tx.transaction_id)).await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("Failed resetting failed state for nginx.service")
+            && message.contains("RECOVERY_REQUIRED"),
+        "unexpected rollback error: {message}"
+    );
+    assert_eq!(h.call_count("restart nginx.service"), 0);
 }
 ```
 
@@ -36985,6 +48371,64 @@ fn override_spec(
         sysctl_overrides,
         ..Default::default()
     }
+}
+
+fn run_offline_wizard(
+    cfg: &secure_profiled::AppConfig,
+    name: &str,
+    inherits: &str,
+) -> std::process::Output {
+    run_offline_wizard_with_policy(cfg, name, inherits, "off", true)
+}
+
+fn run_offline_wizard_with_policy(
+    cfg: &secure_profiled::AppConfig,
+    name: &str,
+    inherits: &str,
+    signature_policy: &str,
+    acknowledge_one_way: bool,
+) -> std::process::Output {
+    use std::process::Command;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_secureprofilectl"));
+    command.args([
+        "--offline",
+        "--no-watchdog",
+        "--signature-policy",
+        signature_policy,
+        "--facts-export",
+        "false",
+        "--profiles-dir",
+        cfg.profiles_dir.to_str().unwrap(),
+        "--etc-profiles-dir",
+        cfg.etc_profiles_dir.to_str().unwrap(),
+        "--signatures-dir",
+        cfg.signatures_dir.to_str().unwrap(),
+        "--trusted-keys-dir",
+        cfg.trusted_keys_dir.to_str().unwrap(),
+        "--vendor-trusted-keys-dir",
+        cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+        "--state-dir",
+        cfg.state_dir.to_str().unwrap(),
+        "--run-root",
+        cfg.run_root.to_str().unwrap(),
+        "--etc-root",
+        cfg.etc_root.to_str().unwrap(),
+    ]);
+    command.args([
+        "wizard",
+        "--non-interactive",
+        "--name",
+        name,
+        "--inherits",
+        inherits,
+        "--role",
+        "server",
+    ]);
+    if acknowledge_one_way {
+        command.arg("--acknowledge-one-way");
+    }
+    command.output().unwrap()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -37390,6 +48834,337 @@ async fn wizard_builds_probes_and_saves_tailored_server_and_workstation_profiles
 }
 
 #[tokio::test]
+async fn wizard_propagates_parent_load_errors() {
+    use secure_profiled::advisor::{
+        build_wizard_profile, suggest_profile, AdvisorRole, WizardSpec,
+    };
+    use secure_profiled::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+
+    let (_tmp, mut cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let spec = |name: &str, parent: &str| WizardSpec {
+        name: name.to_string(),
+        role: AdvisorRole::Server,
+        inherits: parent.to_string(),
+        ..Default::default()
+    };
+    let parent_error = |err: anyhow::Error, parent: &str| {
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&format!("Failed to load parent profile '{parent}'")),
+            "{message}"
+        );
+        message
+    };
+
+    let err = suggest_profile(
+        &cfg,
+        &paths,
+        "missing-parent-child",
+        AdvisorRole::Server,
+        "missing-parent",
+    )
+    .await
+    .expect_err("missing parent must not be ignored");
+    let _message = parent_error(err, "missing-parent");
+
+    fs::write(
+        cfg.etc_profiles_dir.join("unreadable-parent.toml"),
+        b"\xff\xfe",
+    )
+    .unwrap();
+    let err = build_wizard_profile(
+        &cfg,
+        &paths,
+        &spec("unreadable-parent-child", "unreadable-parent"),
+    )
+    .await
+    .expect_err("unreadable parent must not be ignored");
+    let message = parent_error(err, "unreadable-parent");
+    assert!(
+        message.contains("UTF-8") || message.contains("utf-8"),
+        "{message}"
+    );
+
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::create_dir_all(&cfg.trusted_keys_dir).unwrap();
+    let priv_key = cfg.state_dir.join("wizard-parent.key");
+    let pub_key = cfg.trusted_keys_dir.join("wizard-parent.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+    let parent_path = cfg.etc_profiles_dir.join("invalid-signature-parent.toml");
+    fs::write(
+        &parent_path,
+        "[meta]\nname = \"invalid-signature-parent\"\n",
+    )
+    .unwrap();
+    sign_profile_file(&parent_path, &priv_key).unwrap();
+    fs::write(
+        &parent_path,
+        "[meta]\nname = \"invalid-signature-parent\"\ndescription = \"tampered\"\n",
+    )
+    .unwrap();
+    cfg.signature_policy = SignaturePolicy::Enforce;
+
+    let err = build_wizard_profile(
+        &cfg,
+        &paths,
+        &spec("invalid-signature-child", "invalid-signature-parent"),
+    )
+    .await
+    .expect_err("invalid parent signature must not be ignored");
+    let message = parent_error(err, "invalid-signature-parent");
+    assert!(
+        message.contains("Signature verification failed") || message.contains("SHA-256 mismatch"),
+        "{message}"
+    );
+}
+
+#[test]
+fn offline_wizard_validates_candidate_before_creating_or_overwriting() {
+    let (_tmp, cfg, _host) = setup_host_env();
+    fs::write(
+        cfg.etc_profiles_dir.join("legacy-parent.toml"),
+        r#"[meta]
+name = "legacy-parent"
+
+[kernel.sysctl]
+"kernel.randomize_va_space" = { min = 1 }
+"#,
+    )
+    .unwrap();
+    let target = cfg.etc_profiles_dir.join("legacy-child.toml");
+
+    let first = run_offline_wizard(&cfg, "legacy-child", "legacy-parent");
+    let first_message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        !first.status.success(),
+        "invalid merged candidate was written: {first_message}"
+    );
+    assert!(
+        first_message.contains("Range rules are not allowed"),
+        "{first_message}"
+    );
+    assert!(!target.exists(), "invalid candidate created {target:?}");
+
+    fs::write(&target, "original content\n").unwrap();
+    let second = run_offline_wizard(&cfg, "legacy-child", "legacy-parent");
+    let second_message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        !second.status.success(),
+        "invalid merged candidate overwrote an existing file: {second_message}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "original content\n");
+}
+
+#[test]
+fn offline_wizard_parent_errors_preserve_destination_files() {
+    use secure_profiled::signing::{generate_keypair, sign_profile_file};
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    fs::write(
+        cfg.etc_profiles_dir.join("unreadable-parent.toml"),
+        b"\xff\xfe",
+    )
+    .unwrap();
+
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::create_dir_all(&cfg.trusted_keys_dir).unwrap();
+    let priv_key = cfg.state_dir.join("offline-parent.key");
+    let pub_key = cfg.trusted_keys_dir.join("offline-parent.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+    let invalid_parent = cfg.etc_profiles_dir.join("invalid-signature-parent.toml");
+    fs::write(
+        &invalid_parent,
+        "[meta]\nname = \"invalid-signature-parent\"\n",
+    )
+    .unwrap();
+    sign_profile_file(&invalid_parent, &priv_key).unwrap();
+    fs::write(
+        &invalid_parent,
+        "[meta]\nname = \"invalid-signature-parent\"\ndescription = \"tampered\"\n",
+    )
+    .unwrap();
+
+    let output_message = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    for (parent, signature_policy) in [
+        ("missing-parent", "off"),
+        ("unreadable-parent", "off"),
+        ("invalid-signature-parent", "enforce"),
+    ] {
+        let child = format!("{parent}-child");
+        let target = cfg.etc_profiles_dir.join(format!("{child}.toml"));
+        for destination_exists in [false, true] {
+            if destination_exists {
+                fs::write(&target, "original content\n").unwrap();
+            }
+            let output =
+                run_offline_wizard_with_policy(&cfg, &child, parent, signature_policy, true);
+            let message = output_message(&output);
+            assert!(
+                !output.status.success(),
+                "parent '{parent}' unexpectedly allowed saving with destination_exists={destination_exists}: {message}"
+            );
+            assert!(message.contains(parent), "{message}");
+            if destination_exists {
+                assert_eq!(fs::read_to_string(&target).unwrap(), "original content\n");
+            } else {
+                assert!(!target.exists(), "parent error created {target:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn offline_wizard_protects_active_pending_and_unreadable_state() {
+    use secure_profiled::transaction::{ActiveState, PendingTransaction, TransactionPhase};
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    let write_profile = |name: &str, inherits: &str| {
+        fs::write(
+            cfg.etc_profiles_dir.join(format!("{name}.toml")),
+            format!("[meta]\nname = \"{name}\"\ninherits = \"{inherits}\"\n"),
+        )
+        .unwrap();
+    };
+    let write_state = |state: &ActiveState| {
+        fs::create_dir_all(&cfg.state_dir).unwrap();
+        fs::write(
+            cfg.state_dir.join("state.json"),
+            serde_json::to_string_pretty(state).unwrap(),
+        )
+        .unwrap();
+    };
+    let output_message = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    write_profile("active-parent", "base");
+    write_profile("active-child", "active-parent");
+    let active_target = cfg.etc_profiles_dir.join("active-parent.toml");
+    let active_original = fs::read_to_string(&active_target).unwrap();
+    write_state(&ActiveState {
+        active_profile: Some("active-child".to_string()),
+        ..Default::default()
+    });
+    let active = run_offline_wizard(&cfg, "active-parent", "base");
+    let active_message = output_message(&active);
+    assert!(
+        !active.status.success(),
+        "active inheritance chain was overwritten: {active_message}"
+    );
+    assert!(
+        active_message.contains("active or pending profile or one of its parents"),
+        "{active_message}"
+    );
+    assert_eq!(fs::read_to_string(&active_target).unwrap(), active_original);
+
+    write_profile("pending-parent", "base");
+    write_profile("pending-child", "pending-parent");
+    let pending_target = cfg.etc_profiles_dir.join("pending-parent.toml");
+    let pending_original = fs::read_to_string(&pending_target).unwrap();
+    write_state(&ActiveState {
+        pending_transaction: Some(PendingTransaction {
+            transaction_id: "tx-pending".to_string(),
+            target_profile: "pending-child".to_string(),
+            target_sha256: "deadbeef".to_string(),
+            timeout_secs: 30,
+            phase: TransactionPhase::RuntimeApplied,
+            started_epoch_secs: 0,
+        }),
+        ..Default::default()
+    });
+    let pending = run_offline_wizard(&cfg, "pending-parent", "base");
+    let pending_message = output_message(&pending);
+    assert!(
+        !pending.status.success(),
+        "pending inheritance chain was overwritten: {pending_message}"
+    );
+    assert!(
+        pending_message.contains("active or pending profile or one of its parents"),
+        "{pending_message}"
+    );
+    assert_eq!(
+        fs::read_to_string(&pending_target).unwrap(),
+        pending_original
+    );
+
+    fs::write(cfg.state_dir.join("state.json"), "{broken").unwrap();
+    let state_target = cfg.etc_profiles_dir.join("state-child.toml");
+    let corrupt = run_offline_wizard(&cfg, "state-child", "base");
+    let corrupt_message = output_message(&corrupt);
+    assert!(
+        !corrupt.status.success(),
+        "corrupt transaction state did not block write: {corrupt_message}"
+    );
+    assert!(
+        corrupt_message.contains("transaction state cannot be verified"),
+        "{corrupt_message}"
+    );
+    assert!(!state_target.exists());
+}
+
+#[tokio::test]
+async fn wizard_signature_helper_relabels_detached_signature() {
+    use secure_profiled::advisor::sign_wizard_profile;
+    use secure_profiled::signing::{detached_sig_target, generate_keypair};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::create_dir_all(&cfg.trusted_keys_dir).unwrap();
+    let priv_key = cfg.state_dir.join("wizard-signing.key");
+    let pub_key = cfg.trusted_keys_dir.join("wizard-signing.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+    let target = cfg.etc_profiles_dir.join("signed-profile.toml");
+    fs::write(&target, "[meta]\nname = \"signed-profile\"\n").unwrap();
+    let target_sig = detached_sig_target(&target, &cfg.profiles_dir, &cfg.signatures_dir);
+
+    let signature = sign_wizard_profile(&paths, &target, &priv_key, &target_sig)
+        .await
+        .unwrap();
+
+    assert_eq!(signature, target_sig);
+    assert!(signature.exists());
+    assert_eq!(
+        host.inner.lock().unwrap().restorecon_calls,
+        vec![target_sig]
+    );
+}
+
+#[tokio::test]
 async fn wizard_oneof_override_warns_about_exact_int_narrowing() {
     use secure_profiled::advisor::build_wizard_profile;
     use secure_profiled::profile::{Profile, SysctlRule};
@@ -37725,7 +49500,12 @@ targets_remove = ["bluetooth.service"]
 
     // Apply `custom-child` -> attempting to overwrite while pending must fail closed
     let _tx_id = svc2
-        .apply_profile(hdr.clone(), "custom-child".to_string(), 30)
+        .apply_profile_with_one_way_acknowledgment(
+            hdr.clone(),
+            "custom-child".to_string(),
+            30,
+            true,
+        )
         .await
         .unwrap();
     let overwrite_pending = svc2
@@ -37740,6 +49520,57 @@ targets_remove = ["bluetooth.service"]
         overwrite_pending.is_err(),
         "SaveCustomProfile must refuse overwriting a pending profile"
     );
+}
+
+#[test]
+fn offline_apply_rejects_unacknowledged_one_way_before_mutation() {
+    use std::process::Command;
+
+    let (_tmp, cfg, _host) = setup_host_env();
+    fs::write(
+        cfg.etc_profiles_dir.join("offline-one-way.toml"),
+        r#"
+[meta]
+name = "offline-one-way"
+
+[kernel.sysctl]
+"kernel.kexec_load_disabled" = 1
+"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_secureprofilectl"))
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            cfg.etc_profiles_dir.to_str().unwrap(),
+            "--state-dir",
+            cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            cfg.etc_root.to_str().unwrap(),
+        ])
+        .args(["apply", "offline-one-way"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--acknowledge-one-way"),
+        "unexpected error: {stderr}"
+    );
+    assert!(!cfg
+        .etc_root
+        .join("sysctl.d/80-secure-profiled-managed.conf")
+        .exists());
+    assert!(!cfg.state_dir.join("state.json").exists());
 }
 
 #[test]
@@ -37965,6 +49796,298 @@ description = "blocked"
     );
 }
 
+#[tokio::test]
+async fn custom_profile_review_and_save_require_one_way_acknowledgment() {
+    use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+    use secure_profiled::profile_review::OneWaySysctlSelection;
+    use tokio::sync::RwLock;
+
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+        .build(&("", "", false))
+        .unwrap();
+    let hdr = msg.header();
+    let (_tmp, cfg, host) = setup_host_env();
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let mgr = Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(host))));
+    let svc = SecureProfileService::new(cell, true, cfg.clone(), build_loader(&cfg), mgr);
+    let profile_name = "manual-one-way".to_string();
+    let locked_toml = r#"
+[meta]
+name = "manual-one-way"
+
+[kernel.sysctl]
+"kernel.yama.ptrace_scope" = 3
+"#;
+
+    let reviewed = svc
+        .review_custom_profile(hdr.clone(), profile_name.clone(), locked_toml.to_string())
+        .await
+        .unwrap();
+    let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&reviewed).unwrap();
+    assert_eq!(selections.len(), 1);
+    assert_eq!(selections[0].key, "kernel.yama.ptrace_scope");
+    assert_eq!(selections[0].value, "3");
+
+    let target = cfg.etc_profiles_dir.join("manual-one-way.toml");
+    let unacknowledged = svc
+        .save_custom_profile(
+            hdr.clone(),
+            profile_name.clone(),
+            locked_toml.to_string(),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unacknowledged
+            .to_string()
+            .contains("explicit one-way acknowledgment is required"),
+        "{unacknowledged}"
+    );
+    assert!(!target.exists());
+
+    let acknowledged = svc
+        .save_custom_profile_with_one_way_acknowledgment(
+            hdr.clone(),
+            profile_name.clone(),
+            locked_toml.to_string(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(acknowledged, target.to_string_lossy());
+    let original = fs::read_to_string(&target).unwrap();
+
+    let overwritten = svc
+        .save_custom_profile(
+            hdr.clone(),
+            profile_name.clone(),
+            locked_toml.replace(
+                "ptrace_scope\" = 3",
+                "ptrace_scope\" = 3\n\"kernel.kexec_load_disabled\" = 1",
+            ),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        overwritten
+            .to_string()
+            .contains("explicit one-way acknowledgment is required"),
+        "{overwritten}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+    let reversible_name = "manual-reversible".to_string();
+    let reversible_toml = r#"
+[meta]
+name = "manual-reversible"
+
+[kernel.sysctl]
+"kernel.yama.ptrace_scope" = 2
+"#;
+    let reversible_review = svc
+        .review_custom_profile(
+            hdr.clone(),
+            reversible_name.clone(),
+            reversible_toml.to_string(),
+        )
+        .await
+        .unwrap();
+    let reversible_selections: Vec<OneWaySysctlSelection> =
+        serde_json::from_str(&reversible_review).unwrap();
+    assert!(reversible_selections.is_empty());
+    svc.save_custom_profile(hdr, reversible_name, reversible_toml.to_string(), false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn review_and_apply_profile_enforce_resolved_one_way_acknowledgment() {
+    use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+    use secure_profiled::profile_review::OneWaySysctlSelection;
+    use tokio::sync::RwLock;
+
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "ReviewProfile")
+        .build(&(""))
+        .unwrap();
+    let hdr = msg.header();
+    let (_tmp, cfg, host) = setup_host_env();
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let mgr = Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(host))));
+    let svc = SecureProfileService::new(cell, true, cfg.clone(), build_loader(&cfg), mgr);
+
+    svc.save_custom_profile_with_one_way_acknowledgment(
+        hdr.clone(),
+        "locked-parent".to_string(),
+        r#"
+[meta]
+name = "locked-parent"
+
+[kernel.sysctl]
+"kernel.kexec_load_disabled" = 1
+"#
+        .to_string(),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    svc.save_custom_profile(
+        hdr.clone(),
+        "locked-child".to_string(),
+        r#"
+[meta]
+name = "locked-child"
+inherits = "locked-parent"
+"#
+        .to_string(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let reviewed = svc
+        .review_profile(hdr.clone(), "locked-child".to_string())
+        .await
+        .unwrap();
+    let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&reviewed).unwrap();
+    assert!(selections
+        .iter()
+        .any(|selection| selection.key == "kernel.kexec_load_disabled" && selection.value == "1"));
+
+    svc.save_custom_profile_with_one_way_acknowledgment(
+        hdr.clone(),
+        "oneof-parent".to_string(),
+        r#"
+[meta]
+name = "oneof-parent"
+
+[kernel.sysctl]
+"kernel.unprivileged_bpf_disabled" = { one_of = [2, 1] }
+"#
+        .to_string(),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let reviewed = svc
+        .review_profile(hdr.clone(), "oneof-parent".to_string())
+        .await
+        .unwrap();
+    let selections: Vec<OneWaySysctlSelection> = serde_json::from_str(&reviewed).unwrap();
+    assert!(!selections
+        .iter()
+        .any(|selection| selection.key == "kernel.unprivileged_bpf_disabled"));
+
+    let unacknowledged = svc
+        .apply_profile(hdr.clone(), "locked-child".to_string(), 30)
+        .await
+        .unwrap_err();
+    assert!(
+        unacknowledged
+            .to_string()
+            .contains("explicit one-way acknowledgment is required"),
+        "{unacknowledged}"
+    );
+    let false_acknowledgment = svc
+        .apply_profile_with_one_way_acknowledgment(
+            hdr.clone(),
+            "locked-child".to_string(),
+            30,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        false_acknowledgment
+            .to_string()
+            .contains("explicit one-way acknowledgment is required"),
+        "{false_acknowledgment}"
+    );
+    let transaction = svc
+        .apply_profile_with_one_way_acknowledgment(hdr, "locked-child".to_string(), 30, true)
+        .await
+        .unwrap();
+    assert!(!transaction.is_empty());
+}
+
+#[tokio::test]
+async fn dbus_generate_keypair_rejects_dot_components_but_allows_initial_missing_dirs() {
+    use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
+    use tokio::sync::RwLock;
+
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "GenerateKeypair")
+        .build(&("", "", ""))
+        .unwrap();
+    let hdr = msg.header();
+    let (_tmp, cfg, host) = setup_host_env();
+    let private_dir = cfg.etc_root.join("secure-profiled");
+    let svc = SecureProfileService::new(
+        Arc::new(std::sync::OnceLock::new()),
+        true,
+        cfg.clone(),
+        build_loader(&cfg),
+        Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(host)))),
+    );
+
+    let private_path = private_dir.join(".").join("signing.key");
+    let public_path = cfg.trusted_keys_dir.join(".").join("local-admin.pub");
+    let error = svc
+        .generate_keypair(
+            hdr.clone(),
+            private_path.to_string_lossy().into_owned(),
+            public_path.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("must not contain '.' or '..'"),
+        "{error}"
+    );
+    assert!(!private_dir.join("signing.key").exists());
+    assert!(!cfg.trusted_keys_dir.join("local-admin.pub").exists());
+
+    let error = svc
+        .generate_keypair(
+            hdr.clone(),
+            private_dir
+                .join("signing.key")
+                .to_string_lossy()
+                .into_owned(),
+            public_path.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Public key path over D-Bus must not contain '.' or '..'"),
+        "{error}"
+    );
+    assert!(!private_dir.join("signing.key").exists());
+    assert!(!cfg.trusted_keys_dir.join("local-admin.pub").exists());
+
+    svc.generate_keypair(
+        hdr,
+        private_dir
+            .join("signing.key")
+            .to_string_lossy()
+            .into_owned(),
+        cfg.trusted_keys_dir
+            .join("local-admin.pub")
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .await
+    .unwrap();
+    assert!(private_dir.join("signing.key").is_file());
+    assert!(cfg.trusted_keys_dir.join("local-admin.pub").is_file());
+}
+
 #[cfg(feature = "oscap")]
 #[test]
 fn import_oscap_arf_parses_failed_rules_into_valid_profile() {
@@ -38085,6 +50208,7 @@ use tempfile::TempDir;
 pub(crate) struct FakeHostState {
     /// Simulated `/proc/sys` keys. Missing keys behave as unsupported by the running kernel.
     pub(crate) proc_sys: BTreeMap<String, String>,
+    pub(crate) network_interfaces: Vec<String>,
     /// Keys that cannot be lowered at runtime once set to their one-way lock value.
     pub(crate) locked_sysctl: BTreeSet<String>,
 
@@ -38101,6 +50225,10 @@ pub(crate) struct FakeHostState {
 
     /// Simulated firewalld zones -> enabled services (runtime and permanent).
     pub(crate) fw_default_zone: String,
+    pub(crate) fw_default_zone_error_remaining: usize,
+    pub(crate) fw_default_zone_error_message: String,
+    pub(crate) fw_default_zone_calls: usize,
+    pub(crate) fw_permanent_default_zone: String,
     pub(crate) fw_runtime_zones: BTreeMap<String, BTreeSet<String>>,
     pub(crate) fw_permanent_zones: BTreeMap<String, BTreeSet<String>>,
     /// Simulated default route and DNS resolution behavior for post-apply health checks.
@@ -38153,6 +50281,7 @@ impl FakeHost {
     fn fedora_workstation() -> Self {
         let mut st = FakeHostState {
             fw_default_zone: "FedoraWorkstation".to_string(),
+            fw_permanent_default_zone: "FedoraWorkstation".to_string(),
             has_default_route: true,
             secure_boot: Some(true),
             ..Default::default()
@@ -38259,6 +50388,10 @@ impl SystemOps for FakeHost {
 
     fn read_proc_sys(&self, key: &str) -> Option<String> {
         self.inner.lock().unwrap().proc_sys.get(key).cloned()
+    }
+
+    fn network_interfaces(&self) -> Result<Vec<String>> {
+        Ok(self.inner.lock().unwrap().network_interfaces.clone())
     }
 
     fn vendor_sysctl_dirs(&self) -> Vec<PathBuf> {
@@ -38484,7 +50617,18 @@ impl SystemOps for FakeHost {
     }
 
     async fn firewalld_default_zone(&self) -> Result<String> {
-        Ok(self.inner.lock().unwrap().fw_default_zone.clone())
+        let mut st = self.inner.lock().unwrap();
+        st.fw_default_zone_calls += 1;
+        if st.fw_default_zone_error_remaining > 0 {
+            st.fw_default_zone_error_remaining -= 1;
+            let message = if st.fw_default_zone_error_message.is_empty() {
+                "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable".to_string()
+            } else {
+                st.fw_default_zone_error_message.clone()
+            };
+            bail!("{}", message);
+        }
+        Ok(st.fw_default_zone.clone())
     }
 
     async fn firewalld_set_default_zone(&self, zone: &str) -> Result<()> {
@@ -38496,6 +50640,7 @@ impl SystemOps for FakeHost {
             bail!("Unknown zone {}", zone);
         }
         st.fw_default_zone = zone.to_string();
+        st.fw_permanent_default_zone = zone.to_string();
         st.fw_events.push(format!("set_default_zone:{}", zone));
         Ok(())
     }
