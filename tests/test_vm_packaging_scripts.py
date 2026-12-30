@@ -68,7 +68,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 mkdir -p "${topdir}/RPMS/x86_64"
-printf 'fake rpm\n' > "${topdir}/RPMS/x86_64/secure-profiled-1.6.0-alpha5.fc45.x86_64.rpm"
+printf 'fake rpm\n' > "${topdir}/RPMS/x86_64/secure-profiled-1.6.0-0.6.beta1.fc45.x86_64.rpm"
 ''')
             fake_bin = root / "bin"
             fake_bin.mkdir()
@@ -97,7 +97,7 @@ exit 0
             write_executable(fake_bin / "secureprofilectl", r'''#!/usr/bin/env bash
 case " $* " in
     *" --version "*)
-        printf '%s\n' 'secureprofilectl 1.6.0-alpha5'
+        printf '%s\n' 'secureprofilectl 1.6.0-beta1'
         ;;
     *" --offline list "*)
         printf '%s\n' base
