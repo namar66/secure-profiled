@@ -536,6 +536,423 @@ exit 99
         self.assertNotIn("secureprofilectl lint", content)
 
 
+class RecoveryRequiredScriptTest(unittest.TestCase):
+    TX = "22222222-2222-2222-2222-222222222222"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.call_log = self.root / "calls.log"
+        self.call_log.touch()
+        self.etc = self.root / "etc"
+        self.state_dir = self.root / "state"
+        self.run_root = self.root / "run"
+        self.profile_dir = self.etc / "secure-profiled" / "profiles"
+        self.profile_dir.mkdir(parents=True)
+        self.state_dir.mkdir()
+        self.run_root.mkdir()
+        self.managed_resolved = self.etc / "systemd" / "resolved.conf.d" / "80-secure-profiled-managed.conf"
+        self.managed_resolved.parent.mkdir(parents=True)
+        self.managed_resolved.write_text("# Managed by secure-profiled (profile: base)\n[Resolve]\nLLMNR=no\n")
+        self.pending_resolved = self.run_root / "systemd" / "resolved.conf.d" / "85-secure-profiled-pending.conf"
+        self.fault_path = self.etc / "systemd" / "system" / "systemd-resolved.service.d" / "99-secure-profiled-recovery-test.conf"
+        self.dirty_marker = self.state_dir / "resolved-dirty.flag"
+        self.boot_id = self.root / "boot-id"
+        self.boot_id.write_text("boot-recovery-1\n")
+        self.false_bin = self.root / "false"
+        write_executable(self.false_bin, "#!/usr/bin/env bash\nexit 1\n")
+        self.state_file = self.state_dir / "state.json"
+        self.state_file.write_text(json.dumps({
+            "active_profile": "base",
+            "pending_transaction": None,
+            "recovery_required": False,
+            "recovery_reason": None,
+            "pending_reboot": False,
+            "pending_reboot_reasons": [],
+            "last_transaction": None,
+            "signature_policy": "warn",
+            "live_llmnr": "no",
+            "watchdog_active": None,
+        }))
+        (self.state_dir / "snapshots").mkdir()
+        (self.run_root / "systemd" / "transient").mkdir(parents=True)
+        (self.run_root / "systemd" / "system").mkdir(parents=True)
+        write_executable(self.bin / "id", "#!/usr/bin/env bash\nprintf '0\\n'\n")
+        (self.bin / "fake_common.py").write_text(textwrap.dedent(r'''
+            import json
+            import os
+            from pathlib import Path
+
+            ETC_ROOT = Path(os.environ["FAKE_ETC_ROOT"])
+            STATE_DIR = Path(os.environ["FAKE_STATE_DIR"])
+            RUN_ROOT = Path(os.environ["FAKE_RUN_ROOT"])
+            FALSE_BIN = os.environ["FAKE_FALSE_BIN"]
+            TX = os.environ["FAKE_TX"]
+            STATE_FILE = STATE_DIR / "state.json"
+            MANAGED_RESOLVED = ETC_ROOT / "systemd" / "resolved.conf.d" / "80-secure-profiled-managed.conf"
+            PENDING_RESOLVED = RUN_ROOT / "systemd" / "resolved.conf.d" / "85-secure-profiled-pending.conf"
+            FAULT_PATH = ETC_ROOT / "systemd" / "system" / "systemd-resolved.service.d" / "99-secure-profiled-recovery-test.conf"
+            DIRTY_MARKER = STATE_DIR / "resolved-dirty.flag"
+
+
+            def load():
+                return json.loads(STATE_FILE.read_text())
+
+
+            def save(state):
+                STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+            def log(kind, args):
+                with Path(os.environ["CALL_LOG"]).open("a") as stream:
+                    stream.write(kind + " " + " ".join(args) + "\n")
+
+
+            def status(state):
+                keys = (
+                    "active_profile",
+                    "pending_transaction",
+                    "recovery_required",
+                    "recovery_reason",
+                    "pending_reboot",
+                    "pending_reboot_reasons",
+                    "last_transaction",
+                    "signature_policy",
+                )
+                return {key: state.get(key) for key in keys}
+
+
+            def watchdog_units():
+                for suffix in ("", "-confirm"):
+                    for kind in ("timer", "service"):
+                        yield suffix, kind, f"secure-profile-rollback-{TX}{suffix}.{kind}"
+
+
+            def remove_watchdogs():
+                for _, _, unit in watchdog_units():
+                    for sub in ("systemd/system", "systemd/transient"):
+                        (RUN_ROOT / sub / unit).unlink(missing_ok=True)
+
+
+            def watchdog_is_active(unit, state):
+                if not unit.endswith(".timer"):
+                    return False
+                suffix = "-confirm" if unit.endswith("-confirm.timer") else ""
+                return unit.startswith(f"secure-profile-rollback-{TX}") and state.get("watchdog_active") == suffix
+        '''))
+        write_executable(self.bin / "secureprofilectl", r'''#!/usr/bin/env python3
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("ctl", args)
+state = c.load()
+
+if args[:2] == ["--offline", "lint"]:
+    raise SystemExit(int(os.environ.get("FAKE_LINT_RC", "0")))
+if args[:2] == ["--offline", "verify"]:
+    raise SystemExit(int(os.environ.get("FAKE_VERIFY_RC", "0")))
+if args[:2] == ["--offline", "repair"] and args[2:] == ["--exit-recovery"]:
+    if state.get("live_llmnr") != "no":
+        if os.environ.get("FAKE_NEGATIVE_REPAIR_SUCCESS") == "1":
+            raise SystemExit(0)
+        print("Refusing to exit recovery: live system still has 1 drifted control(s): resolved:LLMNR", file=sys.stderr)
+        raise SystemExit(1)
+    final_rc = int(os.environ.get("FAKE_FINAL_REPAIR_RC", "0"))
+    if final_rc:
+        raise SystemExit(final_rc)
+    c.remove_watchdogs()
+    state["watchdog_active"] = None
+    state["pending_transaction"] = None
+    state["recovery_required"] = False
+    state["recovery_reason"] = None
+    c.save(state)
+    print("Cleared recovery_required after passing profile signature and live audit checks")
+    raise SystemExit(0)
+
+cmd = args[0] if args else ""
+if cmd == "status":
+    print(json.dumps(c.status(state)))
+elif cmd == "apply":
+    apply_rc = int(os.environ.get("FAKE_APPLY_RC", "0"))
+    if apply_rc:
+        raise SystemExit(apply_rc)
+    profile = args[1]
+    snapshot = c.STATE_DIR / "snapshots" / c.TX
+    snapshot.mkdir(parents=True)
+    shutil.copyfile(c.MANAGED_RESOLVED, snapshot / "resolved-etc.conf")
+    (snapshot / "resolved-snapshot.flag").write_text("1\n")
+    shutil.copyfile(c.ETC_ROOT / "secure-profiled" / "profiles" / f"{profile}.toml", snapshot / "resolved-profile.toml")
+    (snapshot / "sysctl-live.json").write_text("{}\n")
+    c.PENDING_RESOLVED.parent.mkdir(parents=True, exist_ok=True)
+    c.PENDING_RESOLVED.write_text("[Resolve]\nLLMNR=yes\n")
+    for _, _, unit in c.watchdog_units():
+        (c.RUN_ROOT / "systemd" / "transient" / unit).write_text("[Unit]\n")
+    state["watchdog_active"] = "-confirm"
+    state["pending_transaction"] = {
+        "transaction_id": c.TX,
+        "target_profile": profile,
+        "target_sha256": "fake-sha",
+        "timeout_secs": 1800,
+        "phase": "RuntimeApplied",
+        "started_epoch_secs": 1,
+    }
+    state["live_llmnr"] = "yes"
+    c.save(state)
+elif cmd == "rollback":
+    requested = args[args.index("--transaction") + 1]
+    if requested != c.TX:
+        raise SystemExit(2)
+    c.PENDING_RESOLVED.unlink(missing_ok=True)
+    if os.environ.get("FAKE_ROLLBACK_SUCCESS") == "1":
+        c.remove_watchdogs()
+        state["watchdog_active"] = None
+        state["pending_transaction"] = None
+        state["recovery_required"] = False
+        state["recovery_reason"] = None
+        state["live_llmnr"] = "no"
+        state["last_transaction"] = {"transaction_id": c.TX, "outcome": "rolled_back"}
+        c.save(state)
+        raise SystemExit(0)
+    if c.FAULT_PATH.exists():
+        pending = state["pending_transaction"]
+        pending["phase"] = "RecoveryRequired"
+        state["recovery_required"] = True
+        state["recovery_reason"] = "resolved: simulated reload failure"
+        state["last_transaction"] = {
+            "transaction_id": c.TX,
+            "target_profile": pending["target_profile"],
+            "outcome": "rollback_failed",
+            "reason": "resolved: simulated reload failure",
+        }
+        c.DIRTY_MARKER.write_text("1\n")
+        c.save(state)
+        print("Rollback encountered errors (entered RECOVERY_REQUIRED state): resolved: simulated reload failure", file=sys.stderr)
+        raise SystemExit(1)
+    raise SystemExit(2)
+elif cmd == "audit":
+    drift = state.get("live_llmnr") != "no"
+    print(json.dumps([
+        {
+            "subsystem": "resolved",
+            "key": "LLMNR",
+            "expected": "no",
+            "actual": "yes" if drift else "no",
+            "status": "Drift" if drift else "Pass",
+            "compliant": not drift,
+            "note": None,
+        }
+    ]))
+else:
+    raise SystemExit(2)
+''')
+        write_executable(self.bin / "systemctl", r'''#!/usr/bin/env python3
+import os
+import sys
+
+import fake_common as c
+
+args = sys.argv[1:]
+c.log("sys", args)
+state = c.load()
+cmd = args[0] if args else ""
+if cmd == "is-active":
+    units = [arg for arg in args[1:] if arg != "--quiet"]
+    for unit in units:
+        if unit in ("secure-profiled.service", "systemd-resolved.service"):
+            continue
+        if not c.watchdog_is_active(unit, state):
+            raise SystemExit(1)
+    raise SystemExit(0)
+if cmd == "daemon-reload":
+    raise SystemExit(0)
+if cmd == "show":
+    unit = args[1]
+    if unit == "systemd-resolved.service" and "--property=ExecReload" in args:
+        if c.FAULT_PATH.exists():
+            print("ExecReload={ path=" + c.FALSE_BIN + " ; argv[]=false }")
+        else:
+            print("ExecReload={ path=/usr/lib/systemd/systemd-resolved ; argv[]=resolved }")
+        raise SystemExit(0)
+    loaded = any((c.RUN_ROOT / sub / unit).exists() for sub in ("systemd/system", "systemd/transient"))
+    active = c.watchdog_is_active(unit, state)
+    print(f"LoadState={'loaded' if loaded else 'not-found'}")
+    print(f"ActiveState={'active' if active else 'inactive'}")
+    print(f"SubState={'running' if active else 'dead'}")
+    raise SystemExit(0)
+if cmd == "reload" and len(args) > 1 and args[1] == "systemd-resolved.service":
+    if c.FAULT_PATH.exists():
+        print("Job for systemd-resolved.service failed", file=sys.stderr)
+        raise SystemExit(1)
+    state["live_llmnr"] = "yes" if c.PENDING_RESOLVED.exists() else "no"
+    c.save(state)
+    raise SystemExit(0)
+if cmd == "stop":
+    raise SystemExit(0)
+raise SystemExit(2)
+''')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_script(self, out, disposable=True, acknowledge=True, **fake_env):
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_ETC_ROOT": str(self.etc),
+            "FAKE_STATE_DIR": str(self.state_dir),
+            "FAKE_RUN_ROOT": str(self.run_root),
+            "FAKE_FALSE_BIN": str(self.false_bin),
+            "FAKE_TX": self.TX,
+            "SECURE_PROFILED_TEST_ETC_ROOT": str(self.etc),
+            "SECURE_PROFILED_TEST_STATE_DIR": str(self.state_dir),
+            "SECURE_PROFILED_TEST_RUN_ROOT": str(self.run_root),
+            "SECURE_PROFILED_TEST_FALSE_BIN": str(self.false_bin),
+            "SECURE_PROFILED_TEST_BOOT_ID_FILE": str(self.boot_id),
+            "SECURE_PROFILED_TEST_RUN_ID": "test-run",
+        })
+        env.update({key: str(value) for key, value in fake_env.items()})
+        args = ["bash", str(ROOT / "scripts" / "vm-recovery-required-test.sh"), "--dir", str(out)]
+        if disposable:
+            args.append("--yes-disposable-vm")
+        if acknowledge:
+            args.append("--acknowledge-resolved-reload-fault")
+        return subprocess.run(
+            args,
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_recovery_workflow_preserves_negative_evidence_and_exits_cleanly(self):
+        out = self.root / "evidence"
+        result = self.run_script(out)
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertIn("RECOVERY_E2E_PASS", output(result))
+        exit_codes = (out / "exit-kody.txt").read_text()
+        for expected in (
+            "APPLY_EXIT=0\n",
+            "ROLLBACK_EXIT=1\n",
+            "NEGATIVE_REPAIR_EXIT=1\n",
+            "NEGATIVE_STATE_PRESERVED_EXIT=0\n",
+            "EXIT_RECOVERY_EXIT=0\n",
+            "WATCHDOG_CLEANUP_EXIT=0\n",
+            "SNAPSHOT_RETAINED_EXIT=0\n",
+            "RECOVERY_PHASE_EXIT=0\n",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, exit_codes)
+        self.assertTrue((out / "state-before-negative.json").is_file())
+        self.assertEqual((out / "status-before-negative.json").read_bytes(), (out / "status-after-negative.json").read_bytes())
+        self.assertEqual((out / "watchdogs-before-negative.txt").read_bytes(), (out / "watchdogs-after-negative.txt").read_bytes())
+        self.assertEqual((out / "snapshot-negative.diff").read_text(), "")
+        self.assertEqual((out / "snapshot-final.diff").read_text(), "")
+        final = json.loads((out / "final-status.json").read_text())
+        self.assertEqual(final["active_profile"], "base")
+        self.assertIsNone(final["pending_transaction"])
+        self.assertFalse(final["recovery_required"])
+        self.assertEqual(final["last_transaction"]["outcome"], "rollback_failed")
+        self.assertTrue((self.state_dir / "snapshots" / self.TX).is_dir())
+        self.assertFalse(self.fault_path.exists())
+        self.assertFalse(self.dirty_marker.exists())
+        self.assertFalse((self.profile_dir / "recovery-required-resolved-test-run.toml").exists())
+        calls = self.call_log.read_text()
+        self.assertIn("ctl apply recovery-required-resolved-test-run --timeout 1800", calls)
+        self.assertIn(f"ctl rollback --transaction {self.TX}", calls)
+        self.assertEqual(calls.count("ctl --offline repair --exit-recovery"), 2)
+        self.assertNotIn("ctl confirm", calls)
+
+    def test_both_guards_are_required_before_live_commands(self):
+        for disposable, acknowledge in ((False, True), (True, False), (False, False)):
+            with self.subTest(disposable=disposable, acknowledge=acknowledge):
+                out = self.root / f"guard-{disposable}-{acknowledge}"
+                result = self.run_script(out, disposable=disposable, acknowledge=acknowledge)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(out.exists())
+                self.assertEqual(self.call_log.read_text(), "")
+
+    def test_existing_fault_dropin_is_not_overwritten(self):
+        self.fault_path.parent.mkdir(parents=True)
+        self.fault_path.write_text("sentinel\n")
+        out = self.root / "existing-fault"
+        result = self.run_script(out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing to overwrite existing fault drop-in", output(result))
+        self.assertEqual(self.fault_path.read_text(), "sentinel\n")
+        self.assertFalse(out.exists())
+        self.assertEqual(self.call_log.read_text(), "")
+
+    def test_apply_failure_does_not_trigger_cleanup_rollback_or_repair(self):
+        out = self.root / "apply-failure"
+        result = self.run_script(out, FAKE_APPLY_RC=41)
+        self.assertEqual(result.returncode, 41, output(result))
+        calls = self.call_log.read_text()
+        self.assertNotIn("ctl rollback", calls)
+        self.assertNotIn("ctl --offline repair", calls)
+        self.assertIn("APPLY_EXIT=41\n", (out / "exit-kody.txt").read_text())
+        self.assertIn("RECOVERY_PHASE_EXIT=41\n", (out / "exit-kody.txt").read_text())
+
+    def test_unexpected_rollback_success_fails_the_scenario(self):
+        out = self.root / "rollback-success"
+        result = self.run_script(out, FAKE_ROLLBACK_SUCCESS=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("Rollback unexpectedly succeeded", output(result))
+        self.assertIn("ROLLBACK_EXIT=0\n", (out / "exit-kody.txt").read_text())
+
+    def test_unexpected_negative_repair_success_fails_the_scenario(self):
+        out = self.root / "negative-success"
+        result = self.run_script(out, FAKE_NEGATIVE_REPAIR_SUCCESS=1)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertIn("Negative exit-recovery unexpectedly succeeded", output(result))
+        self.assertIn("NEGATIVE_REPAIR_EXIT=0\n", (out / "exit-kody.txt").read_text())
+
+    def test_final_repair_failure_preserves_exit_code_and_recovery_state(self):
+        out = self.root / "final-repair-failure"
+        result = self.run_script(out, FAKE_FINAL_REPAIR_RC=42)
+        self.assertEqual(result.returncode, 42, output(result))
+        self.assertIn("EXIT_RECOVERY_EXIT=42\n", (out / "exit-kody.txt").read_text())
+        self.assertIn("RECOVERY_PHASE_EXIT=42\n", (out / "exit-kody.txt").read_text())
+        state = json.loads(self.state_file.read_text())
+        self.assertTrue(state["recovery_required"])
+        self.assertIsNotNone(state["pending_transaction"])
+        self.assertEqual(self.call_log.read_text().count("ctl --offline repair --exit-recovery"), 2)
+
+    def test_verify_failure_preserves_exit_code_before_apply(self):
+        out = self.root / "verify-failure"
+        result = self.run_script(out, FAKE_VERIFY_RC=23)
+        self.assertEqual(result.returncode, 23, output(result))
+        self.assertIn("VERIFY_BASE_PREFLIGHT_EXIT=23\n", (out / "exit-kody.txt").read_text())
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_lint_failure_preserves_exit_code_before_apply(self):
+        out = self.root / "lint-failure"
+        result = self.run_script(out, FAKE_LINT_RC=24)
+        self.assertEqual(result.returncode, 24, output(result))
+        self.assertIn("LINT_TEMPORARY_PROFILE_EXIT=24\n", (out / "exit-kody.txt").read_text())
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+
+    def test_baseline_drift_refuses_before_apply(self):
+        state = json.loads(self.state_file.read_text())
+        state["live_llmnr"] = "yes"
+        self.state_file.write_text(json.dumps(state))
+        out = self.root / "baseline-drift"
+        result = self.run_script(out)
+        self.assertNotEqual(result.returncode, 0, output(result))
+        self.assertNotIn("ctl apply", self.call_log.read_text())
+        self.assertFalse(self.fault_path.exists())
+
+
 class LiveSystemDiffTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

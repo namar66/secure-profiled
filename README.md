@@ -169,6 +169,25 @@ Build targets and package staging use `/tmp` by default. Before building, the sc
 
 `--package` builds distribution packages without installing them. `--install-deps` and `--install-package` change the host and therefore require explicit `--yes-disposable-vm` confirmation. Package installation uses `apt-get` on Debian and `dnf` on AlmaLinux/RHEL, followed only by read-only CLI and systemd smoke checks. Package artifacts are written to a new timestamped directory under `build/vm-packages-<os>-<timestamp>/`.
 
+### Live RecoveryRequired and Exit-Recovery Test
+
+**Warning:** `scripts/vm-recovery-required-test.sh` deliberately breaks `systemd-resolved` reloads with a temporary `ExecReload=` drop-in, applies a temporary child of `base`, and forces an explicit rollback to fail. Run it only on a disposable VM with a fresh snapshot and both explicit flags; never run it on a production host or in the development sandbox. Establish a confirmed `base` profile with zero drift first, then create the fresh snapshot from that clean baseline.
+
+```bash
+sudo secureprofilectl apply base --timeout 1800
+sudo secureprofilectl confirm
+sudo secureprofilectl audit --quiet
+OUT="/var/tmp/recovery-required-$(date +%Y%m%d-%H%M%S)"
+sudo ./scripts/vm-recovery-required-test.sh \
+  --dir "${OUT}" \
+  --yes-disposable-vm \
+  --acknowledge-resolved-reload-fault
+```
+
+The script changes only LLMNR in the temporary profile. After the deliberate reload fault it requires `RecoveryRequired` and `rollback_failed`, then proves that the first `secureprofilectl --offline repair --exit-recovery` refuses the resolved drift without changing `state.json`, status, watchdogs, or the transaction snapshot. It subsequently removes the fault, restores and audits the exact resolved baseline, and requires the second exit-recovery to clear pending state and watchdogs. The final `last_transaction.outcome=rollback_failed` is intentional evidence that recovery came from repair, not from a successful rollback.
+
+Cleanup never invokes rollback or repair automatically. The transaction snapshot is retained as evidence, and `RECOVERY_E2E_PASS` still requires an immediate VM snapshot revert because the test does not prove whole-VM restoration. On failure, preserve the evidence directory and revert the snapshot rather than retrying blindly.
+
 ### Live Firewalld Transaction Test on a Disposable VM (F-04)
 
 **Warning:** `scripts/vm-firewalld-transaction-test.sh` changes live firewall state, reloads or restarts `firewalld`, and applies/confirms/rolls back transactions. Run it only from a second control host against a disposable AlmaLinux/RHEL 10 VM with a fresh snapshot; never run it against a production host or from the development sandbox.
