@@ -169,6 +169,18 @@ Build targets and package staging use `/tmp` by default. Before building, the sc
 
 `--package` builds distribution packages without installing them. `--install-deps` and `--install-package` change the host and therefore require explicit `--yes-disposable-vm` confirmation. Package installation uses `apt-get` on Debian and `dnf` on AlmaLinux/RHEL, followed only by read-only CLI and systemd smoke checks. Package artifacts are written to a new timestamped directory under `build/vm-packages-<os>-<timestamp>/`.
 
+### Live First-Apply and Explicit Sysctl Rollback Test
+
+**Warning:** these two scripts apply the curated `base` profile to live runtime state and then explicitly roll it back. Run them only on a disposable VM with a fresh snapshot, no active profile, and no pending transaction, recovery, or reboot. They intentionally do not run `confirm`; the second script must run within 30 minutes on the same boot. Revert the snapshot after collecting evidence because exact restoration of the captured sysctls does not prove that the whole VM returned to its original state.
+
+```bash
+OUT="/var/tmp/sp-interface-rollback-$(date +%Y%m%d-%H%M%S)"
+sudo ./scripts/e2e-sysctl-rollback-apply.sh --dir "${OUT}" --yes-disposable-vm
+sudo ./scripts/e2e-sysctl-rollback-verify.sh --dir "${OUT}" --yes-disposable-vm
+```
+
+The first script captures `all`, `default`, and every interface, including `lo`, for `log_martians` and `secure_redirects`. After apply it requires `1`/`0` on `all`, `default`, and every non-`lo` interface, requires `lo` to remain unchanged, and validates the original non-`lo` values in `sysctl-interfaces-live.json`. The second script requires the same boot ID and pending transaction, performs an explicit D-Bus rollback, requires an empty before/after diff for every captured value, and verifies `last_transaction.outcome=rolled_back`, no pending transaction or recovery, and an active daemon. Evidence and explicit exit codes are stored beneath `--dir`.
+
 ### Live RecoveryRequired and Exit-Recovery Test
 
 **Warning:** `scripts/vm-recovery-required-test.sh` deliberately breaks `systemd-resolved` reloads with a temporary `ExecReload=` drop-in, applies a temporary child of `base`, and forces an explicit rollback to fail. Run it only on a disposable VM with a fresh snapshot and both explicit flags; never run it on a production host or in the development sandbox. Establish a confirmed `base` profile with zero drift first, then create the fresh snapshot from that clean baseline.
