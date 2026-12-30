@@ -10,7 +10,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::time::Duration;
 use tracing::{info, warn};
+
+const FIREWALLD_DBUS_READY_ATTEMPTS: usize = 300;
+const FIREWALLD_DBUS_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 struct FirewallManifest {
@@ -135,6 +139,29 @@ impl FirewalldBackend {
             return true;
         }
         paths.ops.is_unit_active("firewalld.service").await
+    }
+
+    async fn default_zone_for_rollback(paths: &SystemPaths) -> Result<String> {
+        for attempt in 1..=FIREWALLD_DBUS_READY_ATTEMPTS {
+            match paths.ops.firewalld_default_zone().await {
+                Ok(zone) => return Ok(zone),
+                Err(error)
+                    if attempt < FIREWALLD_DBUS_READY_ATTEMPTS
+                        && error
+                            .to_string()
+                            .contains("org.freedesktop.DBus.Error.ServiceUnknown") =>
+                {
+                    if attempt == 1 {
+                        warn!(
+                            "firewalld D-Bus name is not ready during rollback; retrying for up to 30 seconds"
+                        );
+                    }
+                    tokio::time::sleep(FIREWALLD_DBUS_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("firewalld D-Bus retry loop always returns")
     }
 
     /// Detects active remote management channels (SSH, Cockpit) that must remain reachable
@@ -1097,7 +1124,7 @@ impl SubsystemBackend for FirewalldBackend {
         // 1. Restore the previous default zone FIRST so removing temporary services from a
         //    restrictive zone (e.g. `drop`) can never sever active SSH/Cockpit access mid-rollback.
         let mut zone_restored = false;
-        match paths.ops.firewalld_default_zone().await {
+        match Self::default_zone_for_rollback(paths).await {
             Ok(current_zone) => {
                 if current_zone == snap.previous_zone {
                     zone_restored = true;

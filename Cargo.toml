@@ -43,6 +43,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
 zbus = { version = "6.10.0", default-features = false, features = ["tokio", "proxy", "service"] }
 
+[dev-dependencies]
+tokio = { version = "1.40", features = ["test-util"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

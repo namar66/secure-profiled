@@ -205,6 +205,8 @@ sudo ./scripts/vm-reboot-pending-verify.sh \
 
 The expected contract derived from `src/main.rs` and `src/transaction.rs` is an automatic **daemon-startup rollback**, not a silent confirm. The second script performs no apply, confirm, rollback, repair, or reboot. It requires a changed boot ID, active `base` with its original profile hash, no pending/recovery/reboot state, `last_transaction.outcome=rolled_back` with a `daemon-startup` reason, exactly one apply success and one startup rollback in history, no confirm entry, unchanged managed persistent files and firewall ownership, and an unchanged retained transaction snapshot. It also requires restored `kernel.kptr_restrict=1`, zero final audit drift, `log_martians=1` and `secure_redirects=0` on `all`, `default`, and every non-`lo` interface, unchanged `lo`, and SELinux Enforcing without AVC when the flag is used.
 
+During rollback, the initial firewalld default-zone read retries `org.freedesktop.DBus.Error.ServiceUnknown` for up to 30 seconds so daemon startup can wait for firewalld to register its D-Bus name. Other firewalld errors are not retried, and exhausting the limit remains fail-closed with `RecoveryRequired`.
+
 Transient watchdog units are expected to disappear with `/run`. The verifier checks that none is active or file-backed before and after an observation window ending at least 135 seconds after boot, longer than the 120-second test watchdog, and requires status and history to remain unchanged throughout that window. Success removes only the temporary child profile; transaction evidence is retained. Preserve the evidence directory and revert the VM snapshot after success or failure.
 
 ### Live RecoveryRequired and Exit-Recovery Test
