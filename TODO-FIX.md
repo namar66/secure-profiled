@@ -4,7 +4,17 @@ Plán oprav založený na čtyřech nezávislých auditech v1.6.0-alpha4 a na n�
 
 **Stav:** checkboxy zůstávají otevřené, dokud není příslušná oprava sloučena a ověřena. Tento soubor sám o sobě neopravuje žádný nález a nemění historický alpha4 bundle.
 
-**Poslední kontrola kódu:** výchozí stav byl ověřen proti commitu `e637eca6755e4f4ee8ac889ffded6edeaa12ff3f` (merge PR #76); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44 a #62), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50), živý firewalld test F-04 (PR #51 a #52), CLI testy chybných rodičů F-05 (PR #54) a rozhodnutí o exportu F-05 (PR #56 a #57), UI-01 (PR #58, #63 a #64) a LEG-01 (PR #60 a #61) jsou níže označené jako hotové. Všechny P1 body jsou uzavřené. Testy `read_proc_tcp_table()` jsou sloučené v PR #65. Oprava TOCTOU u klíčů a podpisů je sloučená v PR #67. Oprava blokování async workeru při NSS/getent je sloučená v PR #69 a její dokumentace v PR #70. Systemd least privilege je sloučený a uzavřený v PR #71; doplňková Fedora 45 podpora v PR #72 je popsaná níže. Polkit firewalld rule je sloučený v PR #73 a dokumentačně uzavřený v PR #74. DT_UNKNOWN je sloučený v PR #75; aktuální verze je v1.6.0-alpha5 z PR #76. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+**Historie kontrol kódu:** výchozí stav byl ověřen proti commitu `e637eca6755e4f4ee8ac889ffded6edeaa12ff3f` (merge PR #76); sloučené opravy KDE-01 (PR #25), DRY-01 (PR #26), KDE TOML escapingu (PR #27), DNS voleb v KDE (PR #28), Posture chyb (PR #29), Cockpit timeoutu (PR #30), atomického dry-run zápisu (PR #31), lock souboru (PR #32), keygen úklidu (PR #34), notifier statusu (PR #35), support-bundle hlášení (PR #36), legacy log spamu (PR #37), číslování kroků wizardu (PR #38), propagace chyb rodiče (PR #39), offline validace kandidáta (PR #40), offline ochrany inheritance chain (PR #41), relabelu offline signatur (PR #42), validace OpenSCAP rodiče a kandidáta (PR #43), dokumentace a chybové hlášky `openat2()` (PR #44 a #62), D-Bus path confinement (PR #45), VM/Debian packaging (PR #46), VM portability (PR #47 a #48), externí VM ověření (PR #49), sémantický D-Bus test F-01 (PR #50), živý firewalld test F-04 (PR #51 a #52), CLI testy chybných rodičů F-05 (PR #54) a rozhodnutí o exportu F-05 (PR #56 a #57), UI-01 (PR #58, #63 a #64) a LEG-01 (PR #60 a #61) jsou níže označené jako hotové. Všechny P1 body jsou uzavřené. Testy `read_proc_tcp_table()` jsou sloučené v PR #65. Oprava TOCTOU u klíčů a podpisů je sloučená v PR #67. Oprava blokování async workeru při NSS/getent je sloučená v PR #69 a její dokumentace v PR #70. Systemd least privilege je sloučený a uzavřený v PR #71; doplňková Fedora 45 podpora v PR #72 je popsaná níže. Polkit firewalld rule je sloučený v PR #73 a dokumentačně uzavřený v PR #74. DT_UNKNOWN je sloučený v PR #75; aktuální verze je v1.6.0-alpha5 z PR #76. Zaškrtnuté body odpovídají implementaci a dostupným testům. Externí build/test na Debian 14 a AlmaLinux 10 je ověřený; fokusovaný živý firewalld scénář F-04 je úspěšně ověřený, zatímco širší live transakční, rollback a SELinux scénáře zůstávají otevřené. Výsledky spuštěných kontrol jsou uvedeny v sekci Definition of Done.
+
+## Aktuální stav po PR #79
+
+Aktuální `main` obsahuje sloučenou PR #79, merge commit `1923641bb2a13834705bc93c0e28446381b4a7f4`, s head `48946fb08e9e1ef834b9f766f869f56c758e4517`. Historii mezi původním stavem a touto kontrolou doplňují PR #77 s dokumentací DT_UNKNOWN a PR #78 s hardeningem live skriptů.
+
+- Závislosti jsou opravené proti RUSTSEC-2026-0740: minimální `zbus` je 6.10.0, lockfile používá `zbus 6.11.0` a `curve25519-dalek 4.1.4`; zastaralá výjimka RUSTSEC-2026-0620 je odstraněná.
+- Na head PR #79 prošly formátování, oba Clippy běhy, Rust testy 206/202, kontroly na Rust 1.89, 88 Python testů, `cargo deny check`, `cargo audit` 0.23.0 a všech 10 CI kontrol.
+- Clean Fedora 45 build/install na fresh VM provedl 408 Rust testů napříč oběma konfiguracemi bez chyby, nainstaloval čtyři projektové RPM a ověřil aktivní daemon. `disabled` autostart byl pouze poznámka; navazující systemd least-privilege test skončil `SYSTEMD_EXIT=0` a `SYSTEMD LEAST-PRIVILEGE PASS`.
+- Podman E2E skončil `PODMAN_EXIT=0` včetně nového action-specific Polkit denial záznamu. Profilová matrix skončila `MATRIX_EXIT=0`, `passed=10, failed=0`, se 0 drift a SELinux Enforcing po každém profilu; v dodaném logu nebyl AVC záznam. Fokusovaný F-04 na fresh AlmaLinux/RHEL 10 VM skončil `F04_EXIT=0` a obnovil původní firewall stav.
+- **Stále otevřená je širší live/reboot transakční, rollback, firewalld a SELinux matrix před beta1.** Beta1 source bundle se má generovat až při release. Historické body původního alpha4 patchi jsou níže uzavřené jako neaplikované nebo nahrazené aktuálním kódem.
 
 ## Priority
 
@@ -28,6 +38,8 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 **Soubory:** `Cargo.toml`, `Cargo.lock`, `.github/workflows/ci.yml`, `packaging/secure-profiled.spec`, `scripts/vm-build-test.sh`, `scripts/build-deb.sh`, `packaging/debian/`, dokumentace toolchainu.
 
 **Poznámka ke kontrole:** CI ověřuje MSRV, ale její joby běží na `ubuntu-latest`. Reprodukovatelný VM build/test skript a `.deb` build jsou sloučené v PR #46 a následné portability opravy v PR #47 a #48. Externí logy z 28. 12. 2026 potvrdily úspěšný kompletní běh `./scripts/vm-build-test.sh --work-dir /var/tmp --min-free-gb 20 --package` na AlmaLinux 10.3 i Debian 14: obě Cargo testovací konfigurace, Meson compile/test a Clippy prošly; AlmaLinux vytvořil čtyři RPM a Debian čtyři `.deb` balíčky. Tento běh balíčky neinstaloval; dřívější instalace RPM a chybějící instalace `.deb` jsou evidované samostatně níže.
+
+**Navazující advisory RUSTSEC-2026-0740:** PR #79 zvýšila minimální verzi `zbus` na 6.10.0 a lockfile na `zbus 6.11.0`, aktualizovala `curve25519-dalek` na 4.1.4 a odstranila už nepotřebnou výjimku RUSTSEC-2026-0620. Oprava advisory, které mohlo jednou D-Bus zprávou vyčerpat paměť, ukončit spojení nebo způsobit panic, prošla `cargo deny check`, `cargo audit` 0.23.0, oběma kontrolami na Rust 1.89 a všemi 10 CI kontrolami. Sloučeno v PR #79, merge commit `1923641bb2a13834705bc93c0e28446381b4a7f4`.
 
 ### F-01 – Globální D-Bus pravidla bez `send_destination`
 
@@ -75,6 +87,8 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 **Původní důvod:** oficiální firewalld dokumentace označuje `setDefaultZone()` jako runtime **a permanent** změnu. V aktuálním kódu `apply` default zone nemění; permanentní anti-lockout služby a přepnutí runtime i permanentní zóny probíhají až při `confirm`.
 
 **Stav F-04:** skript pro AlmaLinux/RHEL 10 VM vyžaduje root SSH, strict host-key checking, aktivní SSH/Cockpit/firewalld/daemon, shodný runtime a permanentní výchozí stav a výslovné `--yes-disposable-vm`. Pokryvá explicitní rollback po reloadu, confirm po reloadu, confirm po restartu a watchdog rollback po simulovaném výpadku controlleru bez confirm. Ověřuje runtime/permanent zóny a služby, obnovení přesného výchozího firewall stavu a SSH/Cockpit ze druhého hostitele. První živé běhy odhalily neplatný dotaz na permanentní zónu a příliš brzký D-Bus dotaz po reloadu; PR #52 obojí opravilo. Finální externí log `secure-profiled-f04.log` z 28. 12. 2026 pro commit `acfe445` končí `F-04 PASS` po všech čtyřech scénářích. Živý běh ve vývojovém sandboxu neproběhl a záměrně se tam nespouští.
+
+**Novější final-head důkaz:** na head `48946fb08e9e1ef834b9f766f869f56c758e4517` proběhl po čisté instalaci na fresh AlmaLinux/RHEL 10 VM další běh se `F04_EXIT=0`. Všechny čtyři scénáře prošly, SSH a Cockpit zůstaly dostupné a původní firewall stav byl obnoven; původní aktivní profil byl `null`. Tento běh doplňuje historický záznam PR #52 a je součástí sloučené PR #79.
 
 ## P1 – opravit před beta1
 
@@ -185,16 +199,16 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 - [x] Recovery testy pokrývají pending `RecoveryRequired`, ne pouze ručně nastavený příznak bez pending transakce.
 - [x] D-Bus politika má sémantický test s druhou službou, ne pouze XML parse/model s výchozím `deny`. Sloučeno v PR #50; `tests/dbus_policy_semantics.rs` používá privátní `dbus-daemon`, negativní kontrolu a `org.example.OtherService`.
 - [x] One-way testy používají skutečný editovaný TOML, ne jen katalogové checkboxy nebo kontrolu textu zdrojáku. Rust, KDE a behaviorální Cockpit testy jsou sloučené v PR #58.
-- [ ] Před beta1 dokončit zbývající transakční/rollback/firewalld/SELinux matrix na disposable VM; fokusovaný F-04 už je uzavřený a destruktivní live matrix se nespouští ve vývojovém sandboxu.
+- [ ] Před beta1 dokončit zbývající transakční/rollback/firewalld/SELinux matrix na disposable VM; fokusovaný F-04 už je uzavřený a destruktivní live matrix se nespouští ve vývojovém sandboxu. Na head `48946fb` už prošla profilová matrix 10/10 se 0 drift a SELinux Enforcing a final-head F-04 4/4, ale stále chybí širší reboot/persistence a rollback/recovery scénáře. Dokončení má používat fresh snapshot pro každý profil, before/after logy s explicitními exit kódy, audit 0 drift, žádný unexpected pending/recovery stav, SELinux Enforcing bez AVC, per-interface asserty `log_martians=1` a `secure_redirects=0`, one-way profily až na konci a následný snapshot revert.
 
-## Původně přiložený patch `secure-profiled-v160-alpha4-fixes.patch`
+## Původně přiložený patch `secure-profiled-v160-alpha4-fixes.patch` – historický, neaplikovaný
 
-**Stav:** patch soubor není v klonu kontrolovaného commitu, takže jej nelze posoudit ani potvrdit jeho kompilaci. Před případným použitím jej znovu samostatně revidovat.
+**Stav:** patch soubor není v klonu kontrolovaného commitu a původní patch se nepoužil. Následující checkboxy jsou uzavřené jako **neaplikované, nahrazené nebo neaplikovatelné**; neznamenají úspěšnou kompilaci původního patchi. Při případném záměru patch znovu použít je nutná nová samostatná revize.
 
-- [ ] Neaplikovat původní patch beze změn; jeho XDG hunk nelze v aktuálním klonu ověřit. Symlinkované předky řeší aktuální `src/dry_run.rs` a fallback, dokumentace i testy byly doplněny v PR #26.
-- [ ] Neomezenou `HashSet` cache varování nahradit ohraničeným řešením a ošetřit poisoned mutex; aktuální kód již používá ohraničenou FIFO cache a poison recovery z PR #37, původní patch tím není aplikován.
-- [ ] Doplnit integrační testy logování a výběru dry-run kořene; pro aktuální kód je logování pokryté PR #37 a výběr dry-run kořene PR #26.
-- [ ] Po případné úpravě patch spustit formátování, Clippy a obě testovací konfigurace; původní patch nebyl kompilován. Obě testovací konfigurace samotného výchozího commitu proběhly úspěšně, fmt a Clippy v sandboxu dostupné nebyly.
+- [x] **XDG část je nahrazená aktuálním kódem:** původní patch se neaplikoval. Symlinkované předky řeší aktuální `src/dry_run.rs` a fallback, dokumentace i testy byly doplněny v PR #26.
+- [x] **Cache varování je nahrazená aktuálním kódem:** aktuální kód používá ohraničenou FIFO cache a poison recovery z PR #37; neomezená `HashSet` cache z původního patchi se nepoužila.
+- [x] **Integrační testy aktuálního kódu jsou doplněné:** logování je pokryté PR #37 a výběr dry-run kořene PR #26. Nejde o dodatečné testy původního patchi.
+- [x] **Kontrola původního patchi není aplikovatelná:** patch se neupravoval ani nekompiloval. Aktuální `main` má samostatně ověřené formátování, Clippy a obě testovací konfigurace; na head PR #79 prošly Rust testy 206/202 a všech 10 CI kontrol.
 
 ## Co není potvrzeným nálezem
 
@@ -209,18 +223,19 @@ Při opravách zachovat podepsané profily, signatury, veřejné klíče a vendo
 
 - [x] Všechny P0 body jsou uzavřené; F-04 byl živě ověřený a sloučený v PR #52.
 - [x] P1 body jsou uzavřené; poslední centrální UI-01 Apply acknowledgment bylo sloučené v PR #63.
-- [x] `cargo fmt --all -- --check` — v aktuální kontrole prošlo.
-- [x] `cargo clippy --locked --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked` — v lokální kontrole DT_UNKNOWN opravy prošlo 205 testů.
-- [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — v aktuální kontrole prošlo.
-- [x] `cargo test --locked --no-default-features` — v lokální kontrole DT_UNKNOWN opravy prošlo 201 testů.
-- [x] KDE (17 testů), Cockpit včetně behaviorálního testu ručně editovaného TOML, JSON/XML, bash a hermetické CUPS testy procházejí; prošly i D-Bus policy, bundle a 20 hermetických VM/Debian packaging testů včetně bezpečnostních kontrol skriptů F-04 a systemd least privilege.
+- [x] `cargo fmt --all -- --check` — na head `48946fb` prošlo.
+- [x] `cargo clippy --locked --all-targets -- -D warnings` — na head `48946fb` prošlo.
+- [x] `cargo test --locked` — na head `48946fb` prošlo 206 testů; clean VM běh napříč oběma konfiguracemi provedl celkem 408 testů bez chyby.
+- [x] `cargo clippy --locked --no-default-features --all-targets -- -D warnings` — na head `48946fb` prošlo.
+- [x] `cargo test --locked --no-default-features` — na head `48946fb` prošlo 202 testů.
+- [x] KDE, Cockpit včetně behaviorálního testu ručně editovaného TOML, JSON/XML, bash, D-Bus policy, bundle a hermetické CUPS testy procházejí. `python3 -m unittest discover -s tests -p 'test_*.py'` provedlo 88 testů; samostatné běhy potvrdily 29 live-script a 22 VM/packaging testů. ShellCheck 0.10.0 prošel na všech `scripts/*.sh`.
 - [x] Vendor signatury procházejí 9/9; profily, klíče a trust anchors nejsou změněné.
-- [x] `cargo-deny check` a `cargo audit` nemají nové nálezy — CI job `Dependency Audit & Deny` s `cargo-deny-action` a `cargo audit` 0.23.0 proběhl úspěšně v PR #48 dne 28. 12. 2026.
+- [x] `cargo-deny check` a `cargo audit` 0.23.0 nemají nové nálezy na head `48946fb`; po opravě `zbus 6.11.0` a `curve25519-dalek 4.1.4` prošel v PR #79 i CI job `Dependency Audit & Deny` včetně `cargo-deny-action` a `cargo audit`.
 - [x] Nové stavové regresní testy pro F-02 až F-04 procházejí.
 - [x] Sémantický D-Bus test pro F-01 a one-way testy pro UI-01 se skutečně editovaným TOML. D-Bus část je sloučená a ověřená v PR #50; UI-01 testy jsou sloučené a ověřené v PR #58.
-- [ ] Live transakční, rollback, firewalld a SELinux ověření proběhlo na disposable VM. Fokusovaný F-04 běh úspěšně proběhl na commitu `acfe445` a byl sloučený v PR #52. Širší transakční/rollback/firewalld/SELinux matrix tím není dokončená a zůstává otevřená.
-- [x] RPM validace proběhla pomocí `rpmbuild` — externí AlmaLinux 10.3 log potvrdil sestavení a instalaci čtyř RPM balíčků; v kontrolním sandboxu nástroje dostupné nejsou.
+- [x] Na head `48946fb` prošly final-head Podman E2E, clean build/install, systemd least-privilege, profilová matrix 10/10 a fokusovaný F-04 4/4. Podman prokázal action-specific Polkit denial, matrix měla 0 drift a SELinux Enforcing a F-04 obnovila původní firewall stav.
+- [ ] **Širší** live transakční, rollback, firewalld a SELinux ověření zůstává otevřené. Final-head profilová matrix a F-04 na head `48946fb` nenahrazují chybějící reboot/persistence a širší rollback/recovery scénáře s fresh snapshotem pro každý profil; dokončovací kritéria jsou uvedena v sekci Testovací mezery k uzavření.
+- [x] RPM validace proběhla pomocí `rpmbuild` — externí AlmaLinux 10.3 log potvrdil sestavení a instalaci čtyř RPM balíčků. Na head `48946fb` navíc clean Fedora 45 VM vytvořila a fresh instalací ověřila čtyři projektové RPM `1.6.0-0.5.alpha5`, aktivní daemon a `BUILD_EXIT=0`.
 - [x] Kompletní externí VM build/test z 28. 12. 2026 prošel na Debian 14 i AlmaLinux 10.3 a vytvořil čtyři `.deb`, respektive čtyři RPM balíčky. Volba `--install-package` v tomto běhu použitá nebyla.
 - [x] Lokální `.deb` build vytvořil čtyři balíčky se 9 signaturami a 1 vendor klíčem; binárka z rozbaleného balíčku prošla `--version`. Instalace `.deb` na Debian 14 VM zatím neproběhla.
 - [ ] Případný beta1 source bundle se vygeneruje až jako součást release; historický alpha4 bundle se tímto TODO nemění.
