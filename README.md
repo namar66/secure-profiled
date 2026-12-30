@@ -99,7 +99,7 @@ secureprofilectl --session-bus \
 
 ### Rust Toolchain
 
-Rust 1.89 or newer is required by `zbus 6.9`. Debian 14 (forky) and current AlmaLinux/RHEL 10 AppStream repositories provide newer suitable toolchains. Older RHEL/AlmaLinux 10 minor repositories must be updated to a current AppStream toolchain, or Rust 1.89+ must be installed through `rustup`.
+Rust 1.89 or newer is required by `zbus 6.11`. Debian 14 (forky) and current AlmaLinux/RHEL 10 AppStream repositories provide newer suitable toolchains. Older RHEL/AlmaLinux 10 minor repositories must be updated to a current AppStream toolchain, or Rust 1.89+ must be installed through `rustup`.
 
 The full test suite also requires `dbus-daemon` (Debian package `dbus`, AlmaLinux/RHEL package `dbus-daemon`). `tests/dbus_policy_semantics.rs` starts private system-type buses on temporary Unix sockets, includes the real project policy, and compares them with a negative control; it does not connect to or reload the host's system or session bus.
 
@@ -117,6 +117,8 @@ The full test suite also requires `dbus-daemon` (Debian package `dbus`, AlmaLinu
 All four policy/facts defaults can also be overridden at runtime via CLI flags (`--signature-policy`, `--facts-export`, `--facts-mode`, `--facts-group`) on both `secure-profiled` and `secureprofilectl`.
 
 RPM builds additionally accept `--without oscap` (see `packaging/secure-profiled.spec`) to build the `secure-profiled` daemon without OpenSCAP support while the CLI keeps `import-oscap`.
+
+When the optional Podman smoke test fails in phase 6, it prints daemon, D-Bus, and Polkit diagnostics and retains the privileged test container for inspection. After collecting the logs, remove it explicitly with `podman rm -f <container>`; successful runs and failures before phase 6 keep the normal automatic cleanup. The daemon unit keeps the default ERROR log filter and enables WARN only for `secure_profiled::polkit`, so authorization failures are visible without enabling verbose logging for every module.
 
 ```bash
 # 1. Static analysis and full unit + FakeHost integration test suite

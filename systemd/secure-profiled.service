@@ -8,6 +8,7 @@ Wants=dbus.service
 Type=dbus
 BusName=io.github.namar66.SecureProfile1
 ExecStart=/usr/libexec/secure-profiled
+Environment=RUST_LOG=error,secure_profiled::polkit=warn
 Restart=on-failure
 RestartSec=5s
 StateDirectory=secure-profiled

@@ -147,7 +147,7 @@ fi
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 remote() {
-    ssh "${SSH_OPTS[@]}" "$VM_TARGET" "$@"
+    command ssh "${SSH_OPTS[@]}" "$VM_TARGET" "$@"
 }
 
 json_query() {
@@ -236,8 +236,7 @@ read_firewall_state() {
 }
 
 wait_for_firewalld() {
-    local attempt
-    for attempt in {1..30}; do
+    for _ in {1..30}; do
         if remote systemctl is-active --quiet firewalld.service &&
             read_firewall_state >/dev/null 2>&1; then
             log "firewalld is active and its D-Bus configuration queries are ready"
@@ -335,8 +334,8 @@ check_ssh() {
 }
 
 check_cockpit() {
-    local attempt code
-    for attempt in 1 2 3 4 5 6; do
+    local code
+    for _ in 1 2 3 4 5 6; do
         if code="$(curl "${CURL_OPTS[@]}" "$COCKPIT_URL")"; then
             case "$code" in
                 200|301|302|401|403)
@@ -425,8 +424,7 @@ cleanup() {
     set +e
     if [[ "$SUCCESS" -ne 1 && "$SCENARIO_STARTED" -eq 1 && "$BASELINE_READY" -eq 1 ]]; then
         printf '\n==> Attempting failure cleanup; original exit code %s will be preserved\n' "$rc" >&2
-        status="$(remote secureprofilectl status 2>&1)"
-        if [[ $? -eq 0 ]]; then
+        if status="$(remote secureprofilectl status 2>&1)"; then
             pending="$(json_query "$status" pending_transaction.transaction_id 2>/dev/null)"
             pending_target="$(json_query "$status" pending_transaction.target_profile 2>/dev/null)"
             if [[ "$pending" != "null" && -n "$pending" ]]; then
@@ -436,8 +434,7 @@ cleanup() {
                     printf 'ERROR: unexpected pending transaction %s\n' "$pending" >&2
                 fi
             fi
-            status="$(remote secureprofilectl status 2>&1)"
-            if [[ $? -eq 0 ]]; then
+            if status="$(remote secureprofilectl status 2>&1)"; then
                 active="$(json_query "$status" active_profile 2>/dev/null)"
                 recovery="$(json_query "$status" recovery_required 2>/dev/null)"
                 pending="$(json_query "$status" pending_transaction 2>/dev/null)"
@@ -452,8 +449,7 @@ cleanup() {
             fi
         fi
         cleanup_ok=1
-        status="$(remote secureprofilectl status 2>/dev/null)"
-        if [[ $? -ne 0 ]]; then
+        if ! status="$(remote secureprofilectl status 2>/dev/null)"; then
             cleanup_ok=0
         else
             [[ "$(json_query "$status" pending_transaction 2>/dev/null)" == "null" ]] || cleanup_ok=0
@@ -620,7 +616,7 @@ TX="$LAST_APPLY_TX"
 assert_apply_state "$TX"
 check_connectivity
 ROLLED_BACK=0
-for attempt in $(seq 1 30); do
+for _ in {1..30}; do
     STATUS="$(remote secureprofilectl status)"
     if [[ "$(json_query "$STATUS" pending_transaction)" == "null" ]]; then
         ROLLED_BACK=1

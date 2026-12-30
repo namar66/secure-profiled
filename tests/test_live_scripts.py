@@ -146,6 +146,29 @@ printf 'su %s\n' "$*" >> "${CALL_LOG}"
 printf '%s\n' "${FAKE_POLKIT_OUTPUT}"
 exit "${FAKE_POLKIT_RC}"
 ''')
+        write_executable(self.bin / "journalctl", r'''#!/usr/bin/env bash
+printf 'journalctl %s\n' "$*" >> "${CALL_LOG}"
+if [[ " $* " == *" --show-cursor "* ]]; then
+    printf '%s\n' "${FAKE_CURSOR_OUTPUT}"
+    exit "${FAKE_CURSOR_RC:-0}"
+fi
+if [[ " $* " == *" --after-cursor "* ]]; then
+    count=0
+    if [[ -f "${FAKE_JOURNAL_COUNT}" ]]; then
+        count="$(cat "${FAKE_JOURNAL_COUNT}")"
+    fi
+    count=$((count + 1))
+    printf '%s\n' "${count}" > "${FAKE_JOURNAL_COUNT}"
+    if [[ "${count}" -ge 2 && -n "${FAKE_JOURNAL_OUTPUT_SECOND:-}" ]]; then
+        printf '%s\n' "${FAKE_JOURNAL_OUTPUT_SECOND}"
+    else
+        printf '%s\n' "${FAKE_JOURNAL_OUTPUT}"
+    fi
+    exit "${FAKE_JOURNAL_RC:-0}"
+fi
+exit 2
+''')
+        write_executable(self.bin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
 
     def tearDown(self):
         self.temp.cleanup()
@@ -154,17 +177,34 @@ exit "${FAKE_POLKIT_RC}"
         content = (ROOT / "scripts" / "e2e-podman-smoke.sh").read_text()
         marker = 'echo "==> [6/6]'
         start = content.index(marker)
-        heredoc = content.index("<< 'EOF'\n", start) + len("<< 'EOF'\n")
+        heredoc_marker = content.index("<< 'EOF'", start)
+        heredoc = content.index("\n", heredoc_marker) + 1
         end = content.index("\nEOF", heredoc)
         return content[heredoc:end]
 
-    def run_polkit_block(self, rc, stdout):
+    def run_polkit_block(
+        self,
+        rc,
+        stdout,
+        journal="Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42' (challenge=false)",
+        journal_second="",
+        cursor="-- cursor: fake-cursor",
+        journal_rc=0,
+    ):
+        count_file = self.root / "journal-count"
+        if count_file.exists():
+            count_file.unlink()
         env = os.environ.copy()
         env.update({
             "PATH": str(self.bin) + os.pathsep + env["PATH"],
             "CALL_LOG": str(self.call_log),
             "FAKE_POLKIT_RC": str(rc),
             "FAKE_POLKIT_OUTPUT": stdout,
+            "FAKE_JOURNAL_OUTPUT": journal,
+            "FAKE_JOURNAL_OUTPUT_SECOND": journal_second,
+            "FAKE_JOURNAL_COUNT": str(count_file),
+            "FAKE_JOURNAL_RC": str(journal_rc),
+            "FAKE_CURSOR_OUTPUT": cursor,
         })
         return subprocess.run(
             ["bash", "-euo", "pipefail"],
@@ -177,20 +217,28 @@ exit "${FAKE_POLKIT_RC}"
             check=False,
         )
 
-    def test_expected_apply_access_denied_passes(self):
-        result = self.run_polkit_block(
-            1,
-            "AccessDenied: Not authorized by Polkit for action 'io.github.namar66.SecureProfile1.apply'",
-        )
+    def test_expected_apply_access_denied_passes_with_new_journal_proof(self):
+        result = self.run_polkit_block(1, "Call failed: Access denied")
         self.assertEqual(result.returncode, 0, output(result))
         calls = self.call_log.read_text()
         self.assertIn("ApplyProfile st e2e-smoke 15", calls)
+        self.assertIn("--after-cursor fake-cursor", calls)
         self.assertNotIn("secureprofilectl apply", calls)
+        self.assertIn("daemon logged the Polkit apply-action denial", output(result))
+
+    def test_polkit_api_error_journal_proof_passes(self):
+        result = self.run_polkit_block(
+            1,
+            "Call failed: Access denied",
+            journal="Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42': authentication agent unavailable",
+        )
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertIn("daemon logged the Polkit apply-action denial", output(result))
 
     def test_unrelated_failure_does_not_pass_as_polkit_denial(self):
         result = self.run_polkit_block(1, "Failed to connect to bus: No such file or directory")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("without the expected Polkit AccessDenied", output(result))
+        self.assertIn("without an access-denied result", output(result))
 
     def test_unexpected_apply_success_fails(self):
         result = self.run_polkit_block(0, "apply unexpectedly allowed")
@@ -200,9 +248,32 @@ exit "${FAKE_POLKIT_RC}"
     def test_read_denial_does_not_prove_apply_denial(self):
         result = self.run_polkit_block(
             1,
-            "AccessDenied: Not authorized by Polkit for action 'io.github.namar66.SecureProfile1.read'",
+            "Call failed: Access denied",
+            journal="Polkit denied action 'io.github.namar66.SecureProfile1.read' for caller ':1.42' (challenge=false)",
         )
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not log a new Polkit denial for the apply action", output(result))
+
+    def test_dbus_policy_denial_without_apply_journal_entry_fails(self):
+        result = self.run_polkit_block(1, "Call failed: Access denied", journal="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not log a new Polkit denial for the apply action", output(result))
+
+    def test_journal_denial_is_retried(self):
+        result = self.run_polkit_block(
+            1,
+            "Call failed: Access denied",
+            journal="no new entries",
+            journal_second="Polkit denied action 'io.github.namar66.SecureProfile1.apply' for caller ':1.42' (challenge=false)",
+        )
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertEqual((self.root / "journal-count").read_text().strip(), "2")
+
+    def test_missing_journal_cursor_fails_before_apply_call(self):
+        result = self.run_polkit_block(1, "Call failed: Access denied", cursor="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot capture secure-profiled journal cursor", output(result))
+        self.assertNotIn("su ", self.call_log.read_text())
 
     def test_readiness_timeout_returns_nonzero_before_build(self):
         write_executable(self.bin / "podman", r'''#!/usr/bin/env bash
@@ -235,6 +306,7 @@ exit 0
         calls = self.call_log.read_text().splitlines()
         self.assertEqual(sum("busctl list" in call for call in calls), 30)
         self.assertFalse(any("podman exec -i" in call for call in calls))
+        self.assertTrue(any("podman rm -f" in call for call in calls))
 
     def test_image_and_service_failures_are_not_ignored(self):
         content = (ROOT / "scripts" / "e2e-podman-smoke.sh").read_text()
@@ -243,6 +315,74 @@ exit 0
         self.assertIn("systemctl reload dbus\nsystemctl restart polkit", content)
         self.assertNotIn("systemctl restart polkit || true", content)
         self.assertIn("secureprofilectl --offline lint e2e-smoke", content)
+        self.assertIn("--after-cursor", content)
+        self.assertIn("Polkit denied action 'io.github.namar66.SecureProfile1.apply'", content)
+
+    def run_full_with_fake_podman(self, phase6_rc, diagnostic_rc=0):
+        write_executable(self.bin / "podman", r'''#!/usr/bin/env bash
+printf 'podman %s\n' "$*" >> "${CALL_LOG}"
+if [[ "${1:-}" == "build" ]]; then
+    cat >/dev/null
+    exit 0
+fi
+if [[ "${1:-}" == "exec" && " $* " != *" -i "* && " $* " != *" busctl list "* ]]; then
+    exit "${FAKE_DIAGNOSTIC_RC}"
+fi
+if [[ "${1:-}" == "exec" && " $* " == *" -i "* ]]; then
+    input="$(cat)"
+    if [[ "${input}" == *"useradd -m e2e-unpriv"* ]]; then
+        printf 'Call failed: Access denied\n'
+        exit "${FAKE_PHASE6_RC}"
+    fi
+fi
+exit 0
+''')
+        env = os.environ.copy()
+        env.update({
+            "PATH": str(self.bin) + os.pathsep + env["PATH"],
+            "CALL_LOG": str(self.call_log),
+            "FAKE_PHASE6_RC": str(phase6_rc),
+            "FAKE_DIAGNOSTIC_RC": str(diagnostic_rc),
+        })
+        return subprocess.run(
+            ["bash", str(ROOT / "scripts" / "e2e-podman-smoke.sh")],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_phase6_failure_collects_diagnostics_and_preserves_container(self):
+        result = self.run_full_with_fake_podman(42, diagnostic_rc=1)
+        self.assertEqual(result.returncode, 42, output(result))
+        output_text = output(result)
+        self.assertIn("Phase 6 failed with exit 42", output_text)
+        self.assertIn("Collecting phase 6 diagnostics", output_text)
+        self.assertIn("retained for diagnostics", output_text)
+        for expected in (
+            "secure-profiled journal",
+            "D-Bus journal",
+            "Polkit journal",
+            "D-Bus policy (/etc)",
+            "Polkit action policy",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, output_text)
+        calls = self.call_log.read_text()
+        self.assertIn("journalctl -u secure-profiled.service -n 200", calls)
+        self.assertIn("journalctl -u dbus.service -u dbus-broker.service", calls)
+        self.assertIn("journalctl -u polkit.service", calls)
+        self.assertIn("cat /etc/dbus-1/system.d/io.github.namar66.SecureProfile1.conf", calls)
+        self.assertNotIn("podman rm -f", calls)
+
+    def test_phase6_success_uses_normal_cleanup(self):
+        result = self.run_full_with_fake_podman(0)
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertIn("==> SUCCESS: All secure-profiled E2E Podman/systemd checks passed!", output(result))
+        self.assertNotIn("Collecting phase 6 diagnostics", output(result))
+        self.assertIn("podman rm -f", self.call_log.read_text())
 
 
 class ResolvedRollbackScriptTest(unittest.TestCase):
