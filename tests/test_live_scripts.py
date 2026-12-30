@@ -750,6 +750,7 @@ elif cmd == "audit":
             "note": None,
         }
     ]))
+    raise SystemExit(1 if drift else 0)
 else:
     raise SystemExit(2)
 ''')
@@ -843,6 +844,10 @@ raise SystemExit(2)
         exit_codes = (out / "exit-kody.txt").read_text()
         for expected in (
             "APPLY_EXIT=0\n",
+            "BASELINE_AUDIT_CLI_EXIT=0\n",
+            "APPLIED_AUDIT_CLI_EXIT=1\n",
+            "RECOVERY_AUDIT_CLI_EXIT=1\n",
+            "FINAL_AUDIT_CLI_EXIT=0\n",
             "ROLLBACK_EXIT=1\n",
             "NEGATIVE_REPAIR_EXIT=1\n",
             "NEGATIVE_STATE_PRESERVED_EXIT=0\n",

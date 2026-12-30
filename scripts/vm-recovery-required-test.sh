@@ -141,8 +141,12 @@ capture_status() {
 
 capture_audit() {
     local file="$1" mode="$2"
-    secureprofilectl audit --json > "${file}"
-    python3 - "${file}" "${mode}" <<'PY'
+    AUDIT_CLI_EXIT=0
+    secureprofilectl audit --json > "${file}" || AUDIT_CLI_EXIT=$?
+    if [[ "${AUDIT_CLI_EXIT}" -ne 0 && "${AUDIT_CLI_EXIT}" -ne 1 ]]; then
+        return "${AUDIT_CLI_EXIT}"
+    fi
+    python3 - "${file}" "${mode}" "${AUDIT_CLI_EXIT}" <<'PY'
 import json
 import sys
 
@@ -168,15 +172,18 @@ unexpected_unsupported = [
     )
 ]
 mode = sys.argv[2]
+cli_exit = int(sys.argv[3])
 if mode == "resolved-drift":
+    assert cli_exit == 1, {"cli_exit": cli_exit, "drifted": drifted}
     assert drifted == ["resolved:LLMNR"], {
         "drifted": drifted,
         "unsupported": unexpected_unsupported,
     }
 else:
+    assert cli_exit == 0, {"cli_exit": cli_exit, "drifted": drifted}
     assert not drifted, {"drifted": drifted}
     assert not unexpected_unsupported, {"unsupported": unexpected_unsupported}
-print(f"AUDIT_{mode}: drifted={drifted} allowed_unsupported={len(unsupported) - len(unexpected_unsupported)}")
+print(f"AUDIT_{mode}: cli_exit={cli_exit} drifted={drifted} allowed_unsupported={len(unsupported) - len(unexpected_unsupported)}")
 PY
 }
 
@@ -247,6 +254,7 @@ systemctl is-active --quiet secure-profiled.service systemd-resolved.service
 record SERVICES_PREFLIGHT_EXIT=0
 capture_audit "${OUT}/baseline-audit.json" baseline
 record BASELINE_AUDIT_EXIT=0
+record BASELINE_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
 cp -- "${MANAGED_RESOLVED}" "${OUT}/baseline-resolved.conf"
 VERIFY_BASE_PREFLIGHT_EXIT=0
 secureprofilectl --offline verify base 2>&1 | tee "${OUT}/verify-base-preflight.log" || VERIFY_BASE_PREFLIGHT_EXIT="${PIPESTATUS[0]}"
@@ -298,6 +306,7 @@ printf '%s\n' "${TX}" > "${OUT}/transaction-id.txt"
 record APPLIED_STATUS_EXIT=0
 capture_audit "${OUT}/applied-audit.json" resolved-drift
 record APPLIED_AUDIT_EXIT=0
+record APPLIED_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
 assert_watchdog_active
 record WATCHDOG_APPLIED_EXIT=0
 
@@ -355,6 +364,7 @@ PY
 record RECOVERY_STATUS_EXIT=0
 capture_audit "${OUT}/recovery-audit.json" resolved-drift
 record RECOVERY_AUDIT_EXIT=0
+record RECOVERY_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
 [[ -f "${DIRTY_MARKER}" ]] || fail "Resolved dirty marker is missing after the failed rollback"
 [[ ! -e "${PENDING_RESOLVED}" ]] || fail "Pending resolved drop-in remains after rollback"
 cmp -s "${OUT}/baseline-resolved.conf" "${MANAGED_RESOLVED}" || fail "Persistent resolved baseline differs after failed rollback"
@@ -395,6 +405,7 @@ cmp -s "${OUT}/baseline-resolved.conf" "${MANAGED_RESOLVED}" || fail "Persistent
 [[ ! -e "${PENDING_RESOLVED}" ]] || fail "Pending resolved drop-in returned during manual repair"
 capture_audit "${OUT}/repaired-audit.json" baseline
 record REPAIRED_AUDIT_EXIT=0
+record REPAIRED_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
 cp -- "${DIRTY_MARKER}" "${OUT}/resolved-dirty.flag"
 rm -f -- "${DIRTY_MARKER}"
 record DIRTY_MARKER_CLEANUP_EXIT=0
@@ -428,6 +439,7 @@ PY
 record FINAL_STATUS_EXIT=0
 capture_audit "${OUT}/final-audit.json" baseline
 record FINAL_AUDIT_EXIT=0
+record FINAL_AUDIT_CLI_EXIT="${AUDIT_CLI_EXIT}"
 capture_watchdogs "${OUT}/watchdogs-final.txt"
 assert_watchdogs_cleaned
 record WATCHDOG_CLEANUP_EXIT=0
