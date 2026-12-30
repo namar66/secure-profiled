@@ -16,6 +16,7 @@ use tempfile::TempDir;
 pub(crate) struct FakeHostState {
     /// Simulated `/proc/sys` keys. Missing keys behave as unsupported by the running kernel.
     pub(crate) proc_sys: BTreeMap<String, String>,
+    pub(crate) network_interfaces: Vec<String>,
     /// Keys that cannot be lowered at runtime once set to their one-way lock value.
     pub(crate) locked_sysctl: BTreeSet<String>,
 
@@ -192,6 +193,10 @@ impl SystemOps for FakeHost {
 
     fn read_proc_sys(&self, key: &str) -> Option<String> {
         self.inner.lock().unwrap().proc_sys.get(key).cloned()
+    }
+
+    fn network_interfaces(&self) -> Result<Vec<String>> {
+        Ok(self.inner.lock().unwrap().network_interfaces.clone())
     }
 
     fn vendor_sysctl_dirs(&self) -> Vec<PathBuf> {

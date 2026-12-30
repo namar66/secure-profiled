@@ -115,6 +115,20 @@ pub trait SystemOps: Send + Sync {
     // Kernel /proc/sys
     fn read_proc_sys(&self, key: &str) -> Option<String>;
     fn write_proc_sys(&self, key: &str, value: &str) -> Result<()>;
+    fn network_interfaces(&self) -> Result<Vec<String>>;
+
+    fn read_ipv4_interface_sysctl(&self, interface: &str, parameter: &str) -> Option<String> {
+        self.read_proc_sys(&format!("net.ipv4.conf.{interface}.{parameter}"))
+    }
+
+    fn write_ipv4_interface_sysctl(
+        &self,
+        interface: &str,
+        parameter: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.write_proc_sys(&format!("net.ipv4.conf.{interface}.{parameter}"), value)
+    }
 
     /// Vendor `sysctl.d` directories (lowest precedence, after `/etc` and `/run`).
     /// Part of the host abstraction so audits are hermetic under test doubles.
@@ -235,39 +249,90 @@ impl LiveSystemOps {
     }
 }
 
+fn read_sysctl_path(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn write_sysctl_path(path: &Path, key: &str, value: &str) -> Result<()> {
+    if !path.exists() {
+        bail!("Sysctl key '{}' does not exist at {}", key, path.display());
+    }
+    fs::write(path, format!("{}\n", value))
+        .with_context(|| format!("Failed writing {}={} to {}", key, value, path.display()))?;
+    let normalized_target = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let verify = read_sysctl_path(path).unwrap_or_default();
+    if verify != normalized_target {
+        bail!(
+            "Verification failed for sysctl '{}': wrote '{}', read back '{}'",
+            key,
+            normalized_target,
+            verify
+        );
+    }
+    Ok(())
+}
+
+fn ipv4_interface_sysctl_path(interface: &str, parameter: &str) -> Result<PathBuf> {
+    if interface.is_empty() || matches!(interface, "." | "..") || interface.contains(['/', '\0']) {
+        bail!("Unsafe network interface name '{}'", interface);
+    }
+    if parameter.is_empty() || matches!(parameter, "." | "..") || parameter.contains(['/', '\0']) {
+        bail!("Unsafe IPv4 interface sysctl parameter '{}'", parameter);
+    }
+    Ok(Path::new("/proc/sys/net/ipv4/conf")
+        .join(interface)
+        .join(parameter))
+}
+
 #[async_trait]
 impl SystemOps for LiveSystemOps {
     fn read_proc_sys(&self, key: &str) -> Option<String> {
-        let proc_path = Path::new("/proc/sys").join(key.replace('.', "/"));
-        fs::read_to_string(proc_path)
-            .ok()
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        read_sysctl_path(&Path::new("/proc/sys").join(key.replace('.', "/")))
     }
 
     fn write_proc_sys(&self, key: &str, value: &str) -> Result<()> {
-        let proc_path = Path::new("/proc/sys").join(key.replace('.', "/"));
-        if !proc_path.exists() {
-            bail!("Sysctl key '{}' does not exist in /proc/sys", key);
+        write_sysctl_path(
+            &Path::new("/proc/sys").join(key.replace('.', "/")),
+            key,
+            value,
+        )
+    }
+
+    fn network_interfaces(&self) -> Result<Vec<String>> {
+        let entries = fs::read_dir("/sys/class/net")
+            .with_context(|| "Failed reading /sys/class/net for per-interface sysctls")?;
+        let mut interfaces = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| "Failed reading a /sys/class/net entry")?;
+            let name = entry.file_name();
+            let interface = name.into_string().map_err(|name| {
+                anyhow::anyhow!("Network interface name is not valid UTF-8: {:?}", name)
+            })?;
+            interfaces.push(interface);
         }
-        fs::write(&proc_path, format!("{}\n", value)).with_context(|| {
-            format!(
-                "Failed writing {}={} to {}",
-                key,
-                value,
-                proc_path.display()
-            )
-        })?;
-        let normalized_target = value.split_whitespace().collect::<Vec<_>>().join(" ");
-        let verify = self.read_proc_sys(key).unwrap_or_default();
-        if verify != normalized_target {
-            bail!(
-                "Verification failed for sysctl '{}': wrote '{}', read back '{}'",
-                key,
-                normalized_target,
-                verify
-            );
-        }
-        Ok(())
+        interfaces.sort();
+        interfaces.dedup();
+        Ok(interfaces)
+    }
+
+    fn read_ipv4_interface_sysctl(&self, interface: &str, parameter: &str) -> Option<String> {
+        read_sysctl_path(&ipv4_interface_sysctl_path(interface, parameter).ok()?)
+    }
+
+    fn write_ipv4_interface_sysctl(
+        &self,
+        interface: &str,
+        parameter: &str,
+        value: &str,
+    ) -> Result<()> {
+        let key = format!("net.ipv4.conf.{interface}.{parameter}");
+        write_sysctl_path(
+            &ipv4_interface_sysctl_path(interface, parameter)?,
+            &key,
+            value,
+        )
     }
 
     async fn is_unit_active(&self, unit: &str) -> bool {
@@ -873,5 +938,26 @@ mod ipv6_mapped_loopback_tests {
         let ext: Ipv6Addr = "::ffff:192.0.2.10".parse().unwrap();
         let (_, is_lo_ext) = decode_proc_net_addr(&encode_proc_v6(ext), true);
         assert!(!is_lo_ext);
+    }
+}
+
+#[cfg(test)]
+mod ipv4_interface_sysctl_path_tests {
+    use super::ipv4_interface_sysctl_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn interface_dots_are_preserved_as_path_components() {
+        assert_eq!(
+            ipv4_interface_sysctl_path("eth0.100", "log_martians").unwrap(),
+            PathBuf::from("/proc/sys/net/ipv4/conf/eth0.100/log_martians")
+        );
+    }
+
+    #[test]
+    fn traversal_components_are_rejected() {
+        assert!(ipv4_interface_sysctl_path("../eth0", "log_martians").is_err());
+        assert!(ipv4_interface_sysctl_path("eth0", "../log_martians").is_err());
+        assert!(ipv4_interface_sysctl_path("eth0/other", "log_martians").is_err());
     }
 }
