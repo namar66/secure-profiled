@@ -2629,6 +2629,100 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             ]
             self.assertEqual(started, [])
 
+    def test_r6_stage_and_run_with_stage_enabled_reject_top_level_scripts_symlink_before_vm_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_scripts = Path(tmp) / "external-scripts"
+            ext_scripts.mkdir()
+            (ext_scripts / "top.sh").write_text("#!/usr/bin/env bash\necho TOP_EXTERN\n", encoding="utf-8")
+
+            repo_ext = Path(tmp) / "repo-ext"
+            repo_ext.mkdir()
+            (repo_ext / "scripts").symlink_to(ext_scripts)
+
+            repo_int = Path(tmp) / "repo-int"
+            (repo_int / "real-scripts").mkdir(parents=True)
+            (repo_int / "real-scripts" / "ok.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            (repo_int / "scripts").symlink_to("real-scripts")
+
+            # Direct create_source_archive(..., working_tree=True) must also reject top-level symlink
+            for label, bad_repo in (("external", repo_ext), ("internal", repo_int)):
+                with self.assertRaises(runner.SafetyError, msg=f"create_source_archive should reject {label}"):
+                    runner.create_source_archive(
+                        bad_repo, Path(tmp) / f"{label}-src.tar.gz", git_ref="HEAD", working_tree=True
+                    )
+
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "r6-stage-symlink"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                shutdown_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = true
+                build_cmd = "STAGE_BUILD_CMD"
+
+                [[tests]]
+                id = "t1"
+                mode = "guest"
+                cmd = "echo ok"
+                """,
+            )
+            calls_before = len(fake.read_calls())
+            for label, bad_repo in (("external", repo_ext), ("internal", repo_int)):
+                # 1. stage --working-tree MUST reject before any VM reset/start
+                res_stage = self._run_runner(
+                    fake,
+                    [
+                        "stage",
+                        "--suite",
+                        str(suite),
+                        "--yes-disposable-vm",
+                        "--working-tree",
+                        "--repo-root",
+                        str(bad_repo),
+                    ],
+                )
+                self.assertEqual(res_stage.returncode, 2, msg=f"stage {label}: {res_stage.stderr}")
+                self.assertIn("top-level symlinked scripts directory", res_stage.stderr)
+
+                # 2. run --working-tree with stage.enabled=true MUST reject before any stage VM reset/start
+                res_run = self._run_runner(
+                    fake,
+                    [
+                        "run",
+                        "--suite",
+                        str(suite),
+                        "--yes-disposable-vm",
+                        "--working-tree",
+                        "--run-dir",
+                        str(Path(tmp) / f"run-{label}"),
+                        "--repo-root",
+                        str(bad_repo),
+                    ],
+                )
+                self.assertEqual(res_run.returncode, 2, msg=f"run {label}: {res_run.stderr}")
+                self.assertIn("top-level symlinked scripts directory", res_run.stderr)
+
+            dangerous = [
+                c for c in fake.read_calls()[calls_before:]
+                if (c["bin"] == "virsh" and any(op in c["args"] for op in ("start", "destroy", "shutdown")))
+                or (c["bin"] == "qemu-img" and "create" in c["args"])
+            ]
+            self.assertEqual(dangerous, [], msg=f"Unexpected VM operations occurred: {dangerous}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

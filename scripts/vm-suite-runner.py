@@ -1398,6 +1398,7 @@ def create_source_archive(
             raise InfraError(f"git archive {full_sha} failed: {arch.stderr.strip()}")
         return short_sha
 
+    ensure_working_tree_scripts_dir(repo_root)
     digest = hashlib.sha256()
     with tarfile.open(dest_tar, "w:gz") as tf:
         for full, rel, kind in iter_working_tree_entries(repo_root):
@@ -1593,6 +1594,8 @@ def prepare_stage_layer(
     skip_hash_check: bool,
     stage_log_dir: Path | None = None,
 ) -> tuple[str, LayerAssets]:
+    if working_tree:
+        ensure_working_tree_scripts_dir(repo_root)
     golden = verify_layer_dir(cfg.vm.golden_dir, check_hashes=not skip_hash_check)
 
     with tempfile.TemporaryDirectory(prefix="sp-stage-src-") as tmp:
@@ -1881,10 +1884,8 @@ def execute_job(
                 f"Refusing to execute exact-commit job without a pinned full hex git_commit (got {git_commit!r})"
             )
         git_commit = str(git_commit).strip().lower()
-    elif (repo_root / "scripts").is_symlink():
-        raise SafetyError(
-            f"Refusing to follow top-level symlinked scripts directory in working-tree mode: {repo_root / 'scripts'}"
-        )
+    else:
+        ensure_working_tree_scripts_dir(repo_root)
 
     try:
         serial_log_path = libvirt.reset_work_from_layer(base_layer)
@@ -2197,6 +2198,8 @@ def cmd_stage(args: argparse.Namespace) -> int:
     require_disposable_confirmation(args, "stage")
     cfg = parse_suite_config(Path(args.suite))
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parent.parent
+    if args.working_tree:
+        ensure_working_tree_scripts_dir(repo_root)
     vm_lock = cfg.vm.work_dir / f".{cfg.vm.name}.lock"
     with ExclusiveFileLock(vm_lock):
         stage_key, assets = prepare_stage_layer(
@@ -2341,6 +2344,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 raise ConfigError(f"Corrupt state.json in {run_dir}: missing base_layer_dir")
 
             if pinned_working_tree:
+                ensure_working_tree_scripts_dir(repo_root)
                 expected_wt_digest = state.get("working_tree_digest") or pinned_stage_key
                 if not expected_wt_digest:
                     raise ConfigError(f"Corrupt state.json in {run_dir}: missing working_tree_digest")
@@ -2363,6 +2367,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             effective_git_ref = args.git_ref or "HEAD"
             effective_working_tree = bool(args.working_tree)
             if effective_working_tree:
+                ensure_working_tree_scripts_dir(repo_root)
                 effective_git_commit = None
                 working_tree_digest = compute_working_tree_digest(repo_root)
                 scripts_source = f"working-tree:{working_tree_digest}"
