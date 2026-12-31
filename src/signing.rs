@@ -816,8 +816,14 @@ fn normalize_nonexistent_root_path(path: &Path) -> Result<PathBuf> {
 pub fn open_and_validate_profile_roots(
     roots: &[ProfileSearchRoot],
 ) -> Result<Vec<OpenedProfileRoot>> {
+    struct RootCanonEntry {
+        canonical_path: PathBuf,
+        origin: SignatureOrigin,
+        dev_ino: Option<(u64, u64)>,
+    }
+
     let mut seen_origins: Vec<SignatureOrigin> = Vec::new();
-    let mut all_canon_paths: Vec<(PathBuf, SignatureOrigin, Option<(u64, u64)>)> = Vec::new();
+    let mut all_canon_paths: Vec<RootCanonEntry> = Vec::new();
     let mut opened = Vec::new();
 
     for root in roots {
@@ -869,7 +875,11 @@ pub fn open_and_validate_profile_roots(
                 })?;
                 let dev = meta.dev();
                 let ino = meta.ino();
-                all_canon_paths.push((canonical_path.clone(), root.origin, Some((dev, ino))));
+                all_canon_paths.push(RootCanonEntry {
+                    canonical_path: canonical_path.clone(),
+                    origin: root.origin,
+                    dev_ino: Some((dev, ino)),
+                });
                 opened.push(OpenedProfileRoot {
                     logical_path: root.path.clone(),
                     canonical_path,
@@ -881,7 +891,11 @@ pub fn open_and_validate_profile_roots(
             }
             Err(Errno::NOENT) => {
                 let norm = normalize_nonexistent_root_path(&root.path)?;
-                all_canon_paths.push((norm, root.origin, None));
+                all_canon_paths.push(RootCanonEntry {
+                    canonical_path: norm,
+                    origin: root.origin,
+                    dev_ino: None,
+                });
             }
             Err(err) => {
                 return Err(err).with_context(|| {
@@ -897,24 +911,27 @@ pub fn open_and_validate_profile_roots(
     // Fail closed if any two roots resolve to the same directory or are nested inside each other.
     for i in 0..all_canon_paths.len() {
         for j in (i + 1)..all_canon_paths.len() {
-            let (ref path_a, origin_a, id_a) = all_canon_paths[i];
-            let (ref path_b, origin_b, id_b) = all_canon_paths[j];
-            if id_a.is_some() && id_a == id_b {
+            let a = &all_canon_paths[i];
+            let b = &all_canon_paths[j];
+            if a.dev_ino.is_some() && a.dev_ino == b.dev_ino {
                 bail!(
                     "Ambiguous profile roots: '{}' ({}) and '{}' ({}) refer to the same directory",
-                    path_a.display(),
-                    origin_a,
-                    path_b.display(),
-                    origin_b
+                    a.canonical_path.display(),
+                    a.origin,
+                    b.canonical_path.display(),
+                    b.origin
                 );
             }
-            if path_a == path_b || path_a.starts_with(path_b) || path_b.starts_with(path_a) {
+            if a.canonical_path == b.canonical_path
+                || a.canonical_path.starts_with(&b.canonical_path)
+                || b.canonical_path.starts_with(&a.canonical_path)
+            {
                 bail!(
                     "Ambiguous nested or identical profile roots: '{}' ({}) and '{}' ({})",
-                    path_a.display(),
-                    origin_a,
-                    path_b.display(),
-                    origin_b
+                    a.canonical_path.display(),
+                    a.origin,
+                    b.canonical_path.display(),
+                    b.origin
                 );
             }
         }
