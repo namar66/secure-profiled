@@ -21,7 +21,8 @@ const SNAPSHOT_META_FILE: &str = "resolved-snapshot.json";
 ///
 /// Backward-compatibility contract for legacy snapshots that only contain `resolved-snapshot.flag`
 /// (without `resolved-snapshot.json` / `previously_active`):
-/// - Currently `active` (or `reloading`): reload `systemd-resolved.service` cleanly if changed.
+/// - Currently `active` (or `reloading`): always reload `systemd-resolved.service` cleanly before
+///   clearing the dirty marker and returning `Ok`.
 /// - Currently `inactive` with a present unit (`LoadState` in `loaded`/`masked`/`static`/`disabled`):
 ///   leave it stopped (never start a previously disabled optional service).
 /// - Currently `failed`, `LoadState=not-found`, other unexpected state, or state query error:

@@ -1006,8 +1006,13 @@ async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not
     assert!(failed_err.to_string().contains("previously_active"));
 
     // 2. No-op legacy + LoadState=not-found & ActiveState=inactive -> fail closed (fresh dirty=false)
+    let clear_dirty_flag = |path: &std::path::Path| match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("failed clearing dirty flag {}: {}", path.display(), e),
+    };
     let dirty_flag = cfg.state_dir.join("resolved-dirty.flag");
-    let _ = fs::remove_file(&dirty_flag);
+    clear_dirty_flag(&dirty_flag);
     assert!(!dirty_flag.exists());
     {
         let mut st = host.inner.lock().unwrap();
@@ -1025,7 +1030,7 @@ async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not
     assert!(not_found_err.to_string().contains("NotFound"));
 
     // 3. No-op legacy + unreadable / query failure -> fail closed (fresh dirty=false)
-    let _ = fs::remove_file(&dirty_flag);
+    clear_dirty_flag(&dirty_flag);
     assert!(!dirty_flag.exists());
     {
         let mut st = host.inner.lock().unwrap();
@@ -1042,7 +1047,7 @@ async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not
     assert!(query_err.to_string().contains("systemd-resolved.service"));
 
     // 4. No-op legacy + LoadState=loaded & ActiveState=inactive -> succeeds without starting service
-    let _ = fs::remove_file(&dirty_flag);
+    clear_dirty_flag(&dirty_flag);
     assert!(!dirty_flag.exists());
     {
         let mut st = host.inner.lock().unwrap();
@@ -1059,7 +1064,7 @@ async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not
     );
 
     // 5. Modern snapshot with previously_active=true + LoadState=not-found -> fail closed without blind restart
-    let _ = fs::remove_file(&dirty_flag);
+    clear_dirty_flag(&dirty_flag);
     assert!(!dirty_flag.exists());
     let modern_snap = cfg.state_dir.join("snapshots/modern-not-found");
     fs::create_dir_all(&modern_snap).unwrap();
