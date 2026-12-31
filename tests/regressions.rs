@@ -1256,7 +1256,7 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
                 return false;
             };
             let ok = rx::fchown(&file, None, Some(Gid::from_raw(gid))).is_ok();
-            let _ = fs::remove_file(&probe);
+            fs::remove_file(&probe).ok();
             ok
         });
 
