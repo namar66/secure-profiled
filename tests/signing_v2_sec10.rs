@@ -404,7 +404,7 @@ fn sec10_v2_1_and_c1_ambiguous_roots_symlinks_and_pinned_fd_confinement() {
 #[test]
 fn sec10_v1_override_rejected_downgrade_upgrade_strict_json_and_no_fallback() {
     let env = setup_env(SignaturePolicy::Enforce);
-    let trusted = load_trusted_keys(&[env.cfg.trusted_keys_dir.clone()]).unwrap();
+    let trusted = load_trusted_keys(std::slice::from_ref(&env.cfg.trusted_keys_dir)).unwrap();
 
     // 1. v1 override rejected immediately in Enforce; warns and verified=false in Warn
     let p_path = env.cfg.etc_profiles_dir.join("ovp.toml");
@@ -559,7 +559,7 @@ fn sec10_v1_override_rejected_downgrade_upgrade_strict_json_and_no_fallback() {
     .is_err());
 
     // Payload exceeding MAX_SIGNED_PAYLOAD_BYTES -> rejected
-    let oversized = vec![b'a'; (MAX_SIGNED_PAYLOAD_BYTES as usize) + 1];
+    let oversized = vec![b'a'; usize::try_from(MAX_SIGNED_PAYLOAD_BYTES).unwrap() + 1];
     assert!(build_v2_transcript(&SignatureContext::profile("ovp").unwrap(), &oversized).is_err());
 
     // 5. D3 NO FALLBACK: vendor profile has valid lower-priority v1 sidecar, but higher-priority
