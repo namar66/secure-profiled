@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use rustix::fs as rx;
 use rustix::io::Errno;
-use rustix::process::{getegid, geteuid, Gid, Uid};
+use rustix::process::{geteuid, Gid, Uid};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -155,9 +155,25 @@ pub fn atomic_write_synced_with_mode_and_root(
     atomic_write_synced_with_mode(target, content, mode, group)
 }
 
+fn process_umask() -> u32 {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(val) = line.strip_prefix("Umask:") {
+                if let Ok(mask) = u32::from_str_radix(val.trim(), 8) {
+                    return mask & 0o777;
+                }
+            }
+        }
+    }
+    0o077
+}
+
 /// Atomically writes `content` to `target` via a `create_new` (`O_CREAT|O_EXCL`) temp file,
 /// applying optional `group` ownership and exact octal `mode` *before* renaming into place so
 /// restrictive permissions (e.g. `0600` or `0640`) never experience a world-readable race window.
+/// When `mode` is `None`, the final permissions preserve `0644 & !umask` (matching `O_CREAT`
+/// semantics and dry-run parity) while still keeping the temp file `0600` until written and
+/// group-adjusted.
 pub fn atomic_write_synced_with_mode(
     target: &Path,
     content: &str,
@@ -183,61 +199,42 @@ pub fn atomic_write_synced_with_mode(
         .unwrap_or("file");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{}.tmp.{}.{}", fname, std::process::id(), seq));
-    let init_mode = mode.unwrap_or(0o644);
+    let final_mode = match mode {
+        Some(m) => m & 0o7777,
+        None => 0o644 & !process_umask(),
+    };
 
+    // SEC-08: always create temp file restrictively (0600, O_NOFOLLOW) so neither world-read
+    // nor setgid-group-read races can occur before fchown/fchmod on the open file descriptor.
     let write_res = (|| -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(init_mode)
+            .mode(0o600)
             .open(&tmp)
             .with_context(|| format!("Failed creating temp file {}", tmp.display()))?;
         file.write_all(content.as_bytes())?;
         if let Some(grp) = group {
-            if let Some(chgrp_bin) = ["/usr/bin/chgrp", "/bin/chgrp"]
-                .into_iter()
-                .find(|p| Path::new(p).exists())
-            {
-                let out = std::process::Command::new(chgrp_bin)
-                    .arg("--")
-                    .arg(grp)
-                    .arg(&tmp)
-                    .output()
-                    .with_context(|| {
-                        format!(
-                            "Failed invoking {} for group '{}' on {}",
-                            chgrp_bin,
-                            grp,
-                            target.display()
-                        )
-                    })?;
-                if !out.status.success() {
-                    anyhow::bail!(
-                        "Failed setting group '{}' on {} via {}: {}",
-                        grp,
-                        target.display(),
-                        chgrp_bin,
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-            } else {
-                anyhow::bail!(
-                    "Cannot set group '{}' on {}: neither /usr/bin/chgrp nor /bin/chgrp was found",
+            let gid = crate::dry_run::resolve_group(grp).with_context(|| {
+                format!("Failed resolving group '{}' for {}", grp, target.display())
+            })?;
+            rx::fchown(&file, None, Some(gid)).with_context(|| {
+                format!(
+                    "Failed setting group '{}' (gid {}) on {}",
                     grp,
+                    gid.as_raw(),
                     target.display()
-                );
-            }
+                )
+            })?;
         }
-        if let Some(exact_mode) = mode {
-            file.set_permissions(fs::Permissions::from_mode(exact_mode))
-                .with_context(|| {
-                    format!(
-                        "Failed setting permissions {:04o} on {}",
-                        exact_mode,
-                        tmp.display()
-                    )
-                })?;
-        }
+        file.set_permissions(fs::Permissions::from_mode(final_mode))
+            .with_context(|| {
+                format!(
+                    "Failed setting permissions {:04o} on {}",
+                    final_mode,
+                    tmp.display()
+                )
+            })?;
         file.sync_all()?;
         Ok(())
     })();
@@ -569,6 +566,29 @@ impl SafeDirectFileTarget {
         }
     }
 
+    pub fn atomic_write_with_group(
+        &self,
+        content: &[u8],
+        mode: u32,
+        group: Option<&str>,
+    ) -> Result<()> {
+        match &self.inner {
+            SafeTargetInner::DryRun { root, target_path } => {
+                root.atomic_write(target_path, content, Some(mode & 0o7777), group)
+            }
+            SafeTargetInner::Live { .. } => {
+                let restore_owner = match group {
+                    Some(grp) => {
+                        let gid = crate::dry_run::resolve_group(grp)?;
+                        Some((geteuid().as_raw(), gid.as_raw()))
+                    }
+                    None => None,
+                };
+                self.atomic_write(content, mode, restore_owner)
+            }
+        }
+    }
+
     pub fn atomic_write(
         &self,
         content: &[u8],
@@ -620,11 +640,18 @@ impl SafeDirectFileTarget {
                 let write_res = (|| -> Result<()> {
                     file.write_all(content)?;
                     if let Some((uid, gid)) = restore_owner {
-                        let cur_uid = geteuid().as_raw();
-                        let cur_gid = getegid().as_raw();
-                        if uid != cur_uid || gid != cur_gid {
-                            let target_uid = (uid != cur_uid).then(|| Uid::from_raw(uid));
-                            let target_gid = (gid != cur_gid).then(|| Gid::from_raw(gid));
+                        // SEC-08 (R4): compare against the temp FD's actual st_uid/st_gid (not
+                        // process EUID/EGID) so a setgid parent directory cannot cause fchown
+                        // to be skipped when the requested group matches the process EGID.
+                        let st = rx::fstat(&file).with_context(|| {
+                            format!(
+                                "Failed inspecting temp file for '{}'",
+                                target_path.display()
+                            )
+                        })?;
+                        let target_uid = (st.st_uid != uid).then(|| Uid::from_raw(uid));
+                        let target_gid = (st.st_gid != gid).then(|| Gid::from_raw(gid));
+                        if target_uid.is_some() || target_gid.is_some() {
                             rx::fchown(&file, target_uid, target_gid).with_context(|| {
                                 format!(
                                     "Failed restoring ownership {}:{} on '{}'",

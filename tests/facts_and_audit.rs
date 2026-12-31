@@ -1225,3 +1225,251 @@ mod recovery_required_tests {
         assert_eq!(report.pending_transaction_id, None);
     }
 }
+
+#[test]
+fn parse_facts_mode_rejects_execute_and_group_world_write_bits() {
+    for valid in ["0600", "0640", "0644", "0400", "0440", "0444", "640"] {
+        assert!(
+            secure_profiled::parse_facts_mode(valid).is_ok(),
+            "expected '{}' to be accepted",
+            valid
+        );
+    }
+    for invalid in [
+        "0666", "0777", "0660", "0642", "0750", "0700", "0620", "0602", "4640", "0000", "0200",
+    ] {
+        assert!(
+            secure_profiled::parse_facts_mode(invalid).is_err(),
+            "expected '{}' to be rejected",
+            invalid
+        );
+    }
+}
+
+#[tokio::test]
+async fn export_host_facts_refuses_symlinks_and_applies_mode_via_fd() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let (_tmp, mut cfg, host) = setup_host_env();
+    cfg.facts_mode = 0o640;
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+
+    // 1. Refuse writing to an existing target symlink (and preserve its target untouched)
+    let victim = cfg.run_root.join("victim.txt");
+    fs::write(&victim, "untouched").unwrap();
+    let sym_target = cfg.run_root.join("facts-symlink.json");
+    symlink(&victim, &sym_target).unwrap();
+    let sym_err =
+        secure_profiled::facts::export_host_facts_file_with_paths(&cfg, &mgr, &paths, &sym_target)
+            .await
+            .expect_err("export-facts must refuse symlink output path");
+    assert!(
+        format!("{sym_err:#}").contains("symlink"),
+        "unexpected symlink error: {sym_err:#}"
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+
+    // 2. Refuse writing through a symlinked parent directory
+    let real_dir = cfg.run_root.join("real-facts-dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = cfg.run_root.join("link-facts-dir");
+    symlink(&real_dir, &link_dir).unwrap();
+    let via_link = link_dir.join("facts.json");
+    let parent_err =
+        secure_profiled::facts::export_host_facts_file_with_paths(&cfg, &mgr, &paths, &via_link)
+            .await
+            .expect_err("export-facts must refuse symlinked parent directory");
+    let parent_err_msg = format!("{parent_err:#}");
+    assert!(
+        parent_err_msg.contains("link-facts-dir")
+            && (parent_err_msg.contains("symlink") || parent_err_msg.contains("Not a directory")),
+        "unexpected symlinked parent error: {parent_err_msg}"
+    );
+    assert!(!real_dir.join("facts.json").exists());
+
+    // 3. Normal live write applies exact 0640 mode and optional group via fchown without chgrp
+    let gid = fs::metadata(&real_dir).unwrap().gid();
+    let group_name = std::process::Command::new("/usr/bin/getent")
+        .args(["group", &gid.to_string()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.split(':').next().map(str::to_string));
+    cfg.facts_group = group_name;
+    let ok_out = real_dir.join("facts.json");
+    secure_profiled::facts::export_host_facts_file_with_paths(&cfg, &mgr, &paths, &ok_out)
+        .await
+        .unwrap();
+    let meta = fs::symlink_metadata(&ok_out).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    assert_eq!(meta.gid(), gid);
+}
+
+#[test]
+fn atomic_write_respects_umask_parity_and_setgid_parent_group() {
+    use rustix::fs::{chown, Gid};
+    use rustix::process::{getegid, getgroups};
+    use secure_profiled::backends::{atomic_write_synced_with_mode, SafeDirectFileTarget};
+    use secure_profiled::dry_run::DryRunRoot;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. R5: live `atomic_write_synced_with_mode(..., None, None)` matches DryRunRoot::atomic_write
+    //    default `0644 & !umask` permissions (never widens past restrictive umask).
+    let live_file = tmp.path().join("live-default.txt");
+    atomic_write_synced_with_mode(&live_file, "live", None, None).unwrap();
+    let dry_tmp = TempDir::new().unwrap();
+    fs::set_permissions(dry_tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let dry_root = DryRunRoot::create(dry_tmp.path()).unwrap();
+    let dry_file = dry_tmp.path().join("dry-default.txt");
+    dry_root
+        .atomic_write(&dry_file, b"dry", None, None)
+        .unwrap();
+    let live_mode = fs::symlink_metadata(&live_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let dry_mode = fs::symlink_metadata(&dry_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        live_mode, dry_mode,
+        "live and dry-run default mode must match under process umask"
+    );
+
+    // Subprocess check under restrictive `umask 077` using the real CLI binary writing state.json
+    // via `atomic_write_synced_and_root(..., None, None)`: mode must be 0600, NOT 0644!
+    let umask_dir = tmp.path().join("umask077");
+    let etc_dir = umask_dir.join("etc");
+    let state_dir = umask_dir.join("state");
+    let run_dir = umask_dir.join("run");
+    let etc_prof_dir = umask_dir.join("etc-profiles");
+    let vendor_prof_dir = umask_dir.join("vendor-profiles");
+    let sigs_dir = umask_dir.join("signatures");
+    let keys_dir = umask_dir.join("keys");
+    for d in [
+        &etc_dir.join("sysctl.d"),
+        &state_dir,
+        &run_dir,
+        &etc_prof_dir,
+        &vendor_prof_dir,
+        &sigs_dir,
+        &keys_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        etc_prof_dir.join("umask-prof.toml"),
+        "[meta]\nname = \"umask-prof\"\ndescription = \"Umask test\"\n",
+    )
+    .unwrap();
+    fs::write(
+        etc_dir.join("sysctl.d/80-secure-profiled-managed.conf"),
+        "# Managed by secure-profiled (profile: umask-prof)\n",
+    )
+    .unwrap();
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("umask 077 && exec \"$@\"")
+        .arg("sh")
+        .arg(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            vendor_prof_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            etc_prof_dir.to_str().unwrap(),
+            "--signatures-dir",
+            sigs_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            keys_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--run-root",
+            run_dir.to_str().unwrap(),
+            "--etc-root",
+            etc_dir.to_str().unwrap(),
+            "repair",
+            "--rebuild-state",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "repair --rebuild-state under umask 077 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rebuilt_state = state_dir.join("state.json");
+    let rebuilt_mode = fs::symlink_metadata(&rebuilt_state)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        rebuilt_mode, 0o600,
+        "atomic_write_synced_with_mode(..., None, None) under umask 077 must produce 0600, got {:04o}",
+        rebuilt_mode
+    );
+
+    // 2. R4: setgid parent directory owned by a different group A must NOT cause fchown to be
+    //    skipped when the requested facts_group matches the process EGID B.
+    let egid = getegid();
+    let egid_group_name = std::process::Command::new("/usr/bin/getent")
+        .args(["group", &egid.as_raw().to_string()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.split(':').next().map(str::to_string));
+    if let Some(ref grp_name) = egid_group_name {
+        let setgid_dir = tmp.path().join("setgid-parent");
+        fs::create_dir_all(&setgid_dir).unwrap();
+        for other_gid in getgroups()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| *g != egid)
+        {
+            if chown(&setgid_dir, None, Some(Gid::from_raw(other_gid.as_raw()))).is_ok() {
+                break;
+            }
+        }
+        fs::set_permissions(&setgid_dir, fs::Permissions::from_mode(0o2755)).unwrap();
+
+        let target_path = setgid_dir.join("facts.json");
+        let target = SafeDirectFileTarget::open(&target_path, None).unwrap();
+        target
+            .atomic_write_with_group(b"{\"ok\":true}\n", 0o640, Some(grp_name))
+            .unwrap();
+        let meta = fs::symlink_metadata(&target_path).unwrap();
+        assert_eq!(
+            meta.gid(),
+            egid.as_raw(),
+            "published file in setgid parent must have requested group GID {} (not inherited parent GID)",
+            egid.as_raw()
+        );
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    }
+}

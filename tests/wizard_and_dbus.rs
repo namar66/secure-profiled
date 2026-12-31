@@ -1835,3 +1835,773 @@ fn import_oscap_arf_parses_failed_rules_into_valid_profile() {
         Some(false)
     );
 }
+
+#[tokio::test]
+async fn bug02_wizard_sparse_inheritance_preserves_parent_services_booleans_and_multilevel_overrides(
+) {
+    use secure_profiled::advisor::{build_wizard_profile, AdvisorRole, WizardSpec};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    // Multi-level hierarchy:
+    //   grandparent (`gp-net`): zone = "home", open_services = ["http"], firewall.required = true,
+    //     resolved.required = true, check_selinux_enforcing = true, check_secure_boot = true,
+    //     preserve_ssh = false, preserve_cockpit = false, rollback_timeout = 90
+    //   midparent (`mid-net`, inherits `gp-net`): does NOT mention open_services or booleans
+    fs::write(
+        cfg.etc_profiles_dir.join("gp-net.toml"),
+        r#"
+[meta]
+name = "gp-net"
+description = "Grandparent policy"
+rollback_timeout = 90
+check_selinux_enforcing = true
+check_secure_boot = true
+
+[network.firewall]
+required = true
+default_zone = "home"
+open_services = ["http"]
+preserve_ssh = false
+preserve_cockpit = false
+
+[network.resolved]
+required = true
+
+[checks]
+verify_default_route = true
+"#,
+    )
+    .unwrap();
+    fs::write(
+        cfg.etc_profiles_dir.join("mid-net.toml"),
+        r#"
+[meta]
+name = "mid-net"
+description = "Intermediate parent"
+inherits = "gp-net"
+"#,
+    )
+    .unwrap();
+
+    // Simulate a host WITHOUT firewalld, WITHOUT resolved, WITHOUT Secure Boot!
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.remove("firewalld.service");
+        st.active_units.remove("systemd-resolved.service");
+        st.secure_boot = Some(false);
+        st.listening_ports.clear();
+    }
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+
+    // 1. Default workstation wizard inheriting `mid-net` (same zone `home`, adds `mdns` on workstation):
+    //    - Must NOT emit `required = false`, `check_selinux_enforcing = false`, `check_secure_boot = false`,
+    //      `preserve_ssh = true`, or `preserve_cockpit = true`.
+    //    - Must emit warnings about host lacking firewalld/resolved/Secure Boot.
+    //    - Resolved child must preserve `http` from grandparent + add `mdns`, preserve all inherited
+    //      booleans (including `preserve_ssh = false`, `preserve_cockpit = false`, `resolved.required = true`
+    //      from overrides.d, `rollback_timeout = 90`).
+    let spec1 = WizardSpec {
+        name: "child-default".to_string(),
+        role: AdvisorRole::Workstation,
+        inherits: "mid-net".to_string(),
+        ..Default::default()
+    };
+    let probed_caps =
+        secure_profiled::capabilities::SystemCapabilities::probe_with_ops(&cfg, paths.ops.as_ref())
+            .await;
+    let rep1 = build_wizard_profile(&cfg, &paths, &spec1).await.unwrap();
+    assert!(!rep1.rendered_profile_toml.contains("required = false"));
+    assert!(!rep1
+        .rendered_profile_toml
+        .contains("check_selinux_enforcing = false"));
+    assert!(!rep1
+        .rendered_profile_toml
+        .contains("check_secure_boot = false"));
+    assert!(!rep1.rendered_profile_toml.contains("preserve_ssh = true"));
+    assert!(!rep1
+        .rendered_profile_toml
+        .contains("preserve_cockpit = true"));
+    if !probed_caps.firewalld.available {
+        assert!(
+            rep1.warnings
+                .iter()
+                .any(|w| w.contains("firewall.required = true")),
+            "expected warning when host lacks firewalld: {:?}",
+            rep1.warnings
+        );
+    }
+    if !probed_caps.resolved.available {
+        assert!(
+            rep1.warnings
+                .iter()
+                .any(|w| w.contains("resolved.required = true")),
+            "expected warning when host lacks resolved: {:?}",
+            rep1.warnings
+        );
+    }
+    assert!(
+        rep1.warnings
+            .iter()
+            .any(|w| w.contains("check_secure_boot = true")),
+        "expected warning when host lacks Secure Boot: {:?}",
+        rep1.warnings
+    );
+
+    fs::write(
+        cfg.etc_profiles_dir.join("child-default.toml"),
+        &rep1.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res1, _, _) = build_loader(&cfg).load_resolved("child-default").unwrap();
+    assert_eq!(res1.meta.rollback_timeout, 90);
+    assert!(res1.meta.check_selinux_enforcing);
+    assert!(res1.meta.check_secure_boot);
+    assert!(res1.network.firewall.required);
+    assert!(res1.network.resolved.required);
+    assert!(!res1.network.firewall.preserve_ssh);
+    assert!(!res1.network.firewall.preserve_cockpit);
+    assert!(res1.checks.verify_default_route);
+    assert_eq!(res1.network.firewall.default_zone.as_deref(), Some("home"));
+    assert!(res1
+        .network
+        .firewall
+        .open_services
+        .contains(&"http".to_string()));
+    assert!(res1
+        .network
+        .firewall
+        .open_services
+        .contains(&"mdns".to_string()));
+
+    // 2. Same zone & no extra services (Server role on parent with zone="drop", open_services=["ssh"]):
+    //    rendered TOML MUST omit `open_services` completely and `load_resolved` preserves `ssh`!
+    fs::write(
+        cfg.etc_profiles_dir.join("srv-parent.toml"),
+        r#"
+[meta]
+name = "srv-parent"
+description = "Server parent"
+[network.firewall]
+default_zone = "drop"
+open_services = ["ssh"]
+"#,
+    )
+    .unwrap();
+    let spec2 = WizardSpec {
+        name: "child-same-svcs".to_string(),
+        role: AdvisorRole::Server,
+        inherits: "srv-parent".to_string(),
+        ..Default::default()
+    };
+    let rep2 = build_wizard_profile(&cfg, &paths, &spec2).await.unwrap();
+    assert!(
+        !rep2.rendered_profile_toml.contains("open_services"),
+        "unchanged open_services must be omitted from child TOML:\n{}",
+        rep2.rendered_profile_toml
+    );
+    fs::write(
+        cfg.etc_profiles_dir.join("child-same-svcs.toml"),
+        &rep2.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res2, _, _) = build_loader(&cfg).load_resolved("child-same-svcs").unwrap();
+    assert_eq!(res2.network.firewall.default_zone.as_deref(), Some("drop"));
+    assert_eq!(res2.network.firewall.open_services, vec!["ssh".to_string()]);
+
+    // 3. Explicit spec.open_services = Some(vec![]) MUST emit `open_services = []` even after dedup
+    //    and clear inherited services in `load_resolved()`.
+    let spec3 = WizardSpec {
+        name: "child-clear-svcs".to_string(),
+        role: AdvisorRole::Workstation,
+        inherits: "mid-net".to_string(),
+        open_services: Some(Vec::new()),
+        ..Default::default()
+    };
+    let rep3 = build_wizard_profile(&cfg, &paths, &spec3).await.unwrap();
+    assert!(
+        rep3.rendered_profile_toml.contains("open_services = []"),
+        "explicit empty open_services must be emitted:\n{}",
+        rep3.rendered_profile_toml
+    );
+    fs::write(
+        cfg.etc_profiles_dir.join("child-clear-svcs.toml"),
+        &rep3.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res3, _, _) = build_loader(&cfg)
+        .load_resolved("child-clear-svcs")
+        .unwrap();
+    assert!(res3.network.firewall.open_services.is_empty());
+
+    // 4. Zone change (`home` -> `block`) with empty detected services MUST emit new zone AND explicit
+    //    `open_services = []` so old zone's `http` service does NOT leak into `block`!
+    let spec4 = WizardSpec {
+        name: "child-zone-switch".to_string(),
+        role: AdvisorRole::Server,
+        inherits: "mid-net".to_string(),
+        firewall_zone: Some("block".to_string()),
+        ..Default::default()
+    };
+    // Ensure server role's auto-detected `ssh` isn't present by passing explicit empty or checking server
+    // Wait: test BOTH auto-detected (no ssh on host? server always adds ssh) and explicit zone switch with Workstation/empty
+    let rep4 = build_wizard_profile(&cfg, &paths, &spec4).await.unwrap();
+    assert!(rep4
+        .rendered_profile_toml
+        .contains("default_zone = \"block\""));
+    fs::write(
+        cfg.etc_profiles_dir.join("child-zone-switch.toml"),
+        &rep4.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res4, _, _) = build_loader(&cfg)
+        .load_resolved("child-zone-switch")
+        .unwrap();
+    assert_eq!(res4.network.firewall.default_zone.as_deref(), Some("block"));
+    assert!(
+        !res4
+            .network
+            .firewall
+            .open_services
+            .contains(&"http".to_string()),
+        "old zone's http service must not leak into new zone: {:?}",
+        res4.network.firewall.open_services
+    );
+
+    // Zone switch with explicitly empty target services (`open_services = []` on new zone)
+    let spec4b = WizardSpec {
+        name: "child-zone-switch-empty".to_string(),
+        role: AdvisorRole::Workstation,
+        inherits: "mid-net".to_string(),
+        firewall_zone: Some("block".to_string()),
+        open_services: Some(Vec::new()),
+        ..Default::default()
+    };
+    let rep4b = build_wizard_profile(&cfg, &paths, &spec4b).await.unwrap();
+    assert!(rep4b
+        .rendered_profile_toml
+        .contains("default_zone = \"block\""));
+    assert!(rep4b.rendered_profile_toml.contains("open_services = []"));
+    fs::write(
+        cfg.etc_profiles_dir.join("child-zone-switch-empty.toml"),
+        &rep4b.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res4b, _, _) = build_loader(&cfg)
+        .load_resolved("child-zone-switch-empty")
+        .unwrap();
+    assert_eq!(
+        res4b.network.firewall.default_zone.as_deref(),
+        Some("block")
+    );
+    assert!(res4b.network.firewall.open_services.is_empty());
+
+    // 5. Explicit `WizardSpec.check_secure_boot = Some(false)` overrides parent's `true`
+    let spec5 = WizardSpec {
+        name: "child-override-sb".to_string(),
+        role: AdvisorRole::Workstation,
+        inherits: "mid-net".to_string(),
+        check_secure_boot: Some(false),
+        ..Default::default()
+    };
+    let rep5 = build_wizard_profile(&cfg, &paths, &spec5).await.unwrap();
+    assert!(rep5
+        .rendered_profile_toml
+        .contains("check_secure_boot = false"));
+    fs::write(
+        cfg.etc_profiles_dir.join("child-override-sb.toml"),
+        &rep5.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res5, _, _) = build_loader(&cfg)
+        .load_resolved("child-override-sb")
+        .unwrap();
+    assert!(!res5.meta.check_secure_boot);
+    assert!(res5.meta.check_selinux_enforcing);
+}
+
+#[cfg(feature = "oscap")]
+#[test]
+fn bug02_oscap_sparse_inheritance_preserves_parent_controls_and_standalone_defaults() {
+    use secure_profiled::AppConfig;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        profiles_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles"),
+        etc_profiles_dir: tmp.path().join("etc-profiles"),
+        signatures_dir: tmp.path().join("signatures"),
+        trusted_keys_dir: tmp.path().join("trusted-keys.d"),
+        vendor_trusted_keys_dir: tmp.path().join("vendor-trusted-keys.d"),
+        signature_policy: secure_profiled::signing::SignaturePolicy::Off,
+        ..AppConfig::default()
+    };
+    fs::create_dir_all(&cfg.etc_profiles_dir).unwrap();
+
+    // Parent with firewall zone=drop, open_services=["https"], and strict booleans enabled
+    fs::write(
+        cfg.etc_profiles_dir.join("oscap-parent.toml"),
+        r#"
+[meta]
+name = "oscap-parent"
+description = "Strict parent"
+rollback_timeout = 90
+check_selinux_enforcing = true
+check_secure_boot = true
+
+[network.firewall]
+required = true
+default_zone = "drop"
+open_services = ["https"]
+preserve_ssh = false
+preserve_cockpit = false
+
+[network.resolved]
+required = true
+
+[checks]
+verify_default_route = true
+"#,
+    )
+    .unwrap();
+
+    // 1. Inherited OpenSCAP import with only a sysctl failure: must NOT clobber any parent boolean/service
+    let sysctl_only_xml = r#"<TestResult id="r1">
+      <rule-result idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_kptr_restrict">
+        <result>fail</result>
+      </rule-result>
+    </TestResult>"#;
+    let rep1 = secure_profiled::oscap::import_oscap_arf_str(
+        &cfg,
+        "sysctl.xml",
+        sysctl_only_xml,
+        &secure_profiled::oscap::OscapImportOptions {
+            profile_name: "oscap-child-sysctl".to_string(),
+            inherits: Some("oscap-parent".to_string()),
+            include_passed: false,
+            deduplicate_inherited: true,
+            test_result_id: None,
+        },
+    )
+    .unwrap();
+    assert!(!rep1.rendered_profile_toml.contains("open_services = []"));
+    assert!(!rep1
+        .rendered_profile_toml
+        .contains("check_selinux_enforcing = false"));
+    assert!(!rep1
+        .rendered_profile_toml
+        .contains("check_secure_boot = false"));
+    assert!(!rep1.rendered_profile_toml.contains("required = false"));
+    assert!(!rep1
+        .rendered_profile_toml
+        .contains("verify_default_route = false"));
+
+    fs::write(
+        cfg.etc_profiles_dir.join("oscap-child-sysctl.toml"),
+        &rep1.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res1, _, _) = build_loader(&cfg)
+        .load_resolved("oscap-child-sysctl")
+        .unwrap();
+    assert_eq!(res1.meta.rollback_timeout, 90);
+    assert!(res1.meta.check_selinux_enforcing);
+    assert!(res1.meta.check_secure_boot);
+    assert!(res1.network.firewall.required);
+    assert!(res1.network.resolved.required);
+    assert!(!res1.network.firewall.preserve_ssh);
+    assert!(!res1.network.firewall.preserve_cockpit);
+    assert!(res1.checks.verify_default_route);
+    assert_eq!(
+        res1.network.firewall.open_services,
+        vec!["https".to_string()]
+    );
+
+    // 2. OpenSCAP firewall rule (`set_firewalld_default_zone` -> zone="drop", adds "ssh")
+    //    with `deduplicate_inherited = false`: must STILL emit union ["https", "ssh"], never delta-only!
+    let fw_xml = r#"<TestResult id="r2">
+      <rule-result idref="xccdf_org.ssgproject.content_rule_set_firewalld_default_zone">
+        <result>fail</result>
+      </rule-result>
+    </TestResult>"#;
+    let rep2 = secure_profiled::oscap::import_oscap_arf_str(
+        &cfg,
+        "fw.xml",
+        fw_xml,
+        &secure_profiled::oscap::OscapImportOptions {
+            profile_name: "oscap-child-fw".to_string(),
+            inherits: Some("oscap-parent".to_string()),
+            include_passed: false,
+            deduplicate_inherited: false,
+            test_result_id: None,
+        },
+    )
+    .unwrap();
+    fs::write(
+        cfg.etc_profiles_dir.join("oscap-child-fw.toml"),
+        &rep2.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res2, _, _) = build_loader(&cfg).load_resolved("oscap-child-fw").unwrap();
+    assert_eq!(res2.network.firewall.default_zone.as_deref(), Some("drop"));
+    assert_eq!(
+        res2.network.firewall.open_services,
+        vec!["https".to_string(), "ssh".to_string()]
+    );
+
+    // 2b. OpenSCAP firewall rule switching zone (`home` -> `drop`) must NOT carry old zone's services
+    fs::write(
+        cfg.etc_profiles_dir.join("oscap-home-parent.toml"),
+        r#"
+[meta]
+name = "oscap-home-parent"
+description = "Home zone parent"
+[network.firewall]
+default_zone = "home"
+open_services = ["http", "mdns"]
+"#,
+    )
+    .unwrap();
+    let rep2b = secure_profiled::oscap::import_oscap_arf_str(
+        &cfg,
+        "fw-switch.xml",
+        fw_xml,
+        &secure_profiled::oscap::OscapImportOptions {
+            profile_name: "oscap-child-fw-switch".to_string(),
+            inherits: Some("oscap-home-parent".to_string()),
+            include_passed: false,
+            deduplicate_inherited: true,
+            test_result_id: None,
+        },
+    )
+    .unwrap();
+    fs::write(
+        cfg.etc_profiles_dir.join("oscap-child-fw-switch.toml"),
+        &rep2b.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res2b, _, _) = build_loader(&cfg)
+        .load_resolved("oscap-child-fw-switch")
+        .unwrap();
+    assert_eq!(res2b.network.firewall.default_zone.as_deref(), Some("drop"));
+    assert_eq!(
+        res2b.network.firewall.open_services,
+        vec!["ssh".to_string()]
+    );
+
+    // 3. Standalone import (`inherits: None`) preserves rollback_timeout=60 and serde defaults
+    let rep3 = secure_profiled::oscap::import_oscap_arf_str(
+        &cfg,
+        "standalone.xml",
+        sysctl_only_xml,
+        &secure_profiled::oscap::OscapImportOptions {
+            profile_name: "oscap-standalone".to_string(),
+            inherits: None,
+            include_passed: false,
+            deduplicate_inherited: false,
+            test_result_id: None,
+        },
+    )
+    .unwrap();
+    fs::write(
+        cfg.etc_profiles_dir.join("oscap-standalone.toml"),
+        &rep3.rendered_profile_toml,
+    )
+    .unwrap();
+    let (res3, _, _) = build_loader(&cfg)
+        .load_resolved("oscap-standalone")
+        .unwrap();
+    assert_eq!(res3.meta.rollback_timeout, 60);
+    assert!(!res3.meta.check_selinux_enforcing);
+    assert!(!res3.meta.check_secure_boot);
+    assert!(!res3.network.firewall.required);
+    assert!(res3.network.firewall.preserve_ssh);
+    assert!(res3.network.firewall.preserve_cockpit);
+    assert!(res3.network.firewall.open_services.is_empty());
+    assert!(!res3.checks.verify_default_route);
+}
+
+#[tokio::test]
+async fn bug02_r3_dedup_ignores_parent_overrides_dropins_matching_child_load_resolved() {
+    use secure_profiled::advisor::{build_wizard_profile, AdvisorRole, WizardSpec};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    // Raw parent has firewall.required = false and open_services = ["http"] in zone "home".
+    fs::write(
+        cfg.etc_profiles_dir.join("ov-parent.toml"),
+        r#"
+[meta]
+name = "ov-parent"
+description = "Parent with separate overrides.d drop-in"
+
+[network.firewall]
+required = false
+default_zone = "home"
+open_services = ["http"]
+"#,
+    )
+    .unwrap();
+    // Ancestor overrides.d/ov-parent.d/ sets firewall.required = true and open_services = ["ssh"].
+    // `load_resolved(child)` does NOT apply `overrides.d/ov-parent.d/`, so generators must
+    // deduplicate against `load_inherited_base("ov-parent")` (raw parent), NOT `load_resolved("ov-parent")`.
+    let ov_dir = cfg.etc_profiles_dir.join("overrides.d/ov-parent.d");
+    fs::create_dir_all(&ov_dir).unwrap();
+    fs::write(
+        ov_dir.join("10-dropin.toml"),
+        r#"
+[network.firewall]
+required = true
+open_services = ["ssh"]
+"#,
+    )
+    .unwrap();
+
+    // 1. OpenSCAP: `firewalld_activation` sets `firewall.required = true`.
+    //    Must NOT be deduplicated away due to overrides.d/ov-parent.d/.
+    #[cfg(feature = "oscap")]
+    {
+        let xml = r#"<TestResult id="r3">
+          <rule-result idref="xccdf_org.ssgproject.content_rule_service_firewalld_enabled">
+            <result>fail</result>
+          </rule-result>
+        </TestResult>"#;
+        let rep = secure_profiled::oscap::import_oscap_arf_str(
+            &cfg,
+            "r3.xml",
+            xml,
+            &secure_profiled::oscap::OscapImportOptions {
+                profile_name: "ov-oscap-child".to_string(),
+                inherits: Some("ov-parent".to_string()),
+                include_passed: false,
+                deduplicate_inherited: true,
+                test_result_id: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            rep.rendered_profile_toml.contains("required = true"),
+            "OpenSCAP child must keep firewall.required = true when raw parent has false:\n{}",
+            rep.rendered_profile_toml
+        );
+        fs::write(
+            cfg.etc_profiles_dir.join("ov-oscap-child.toml"),
+            &rep.rendered_profile_toml,
+        )
+        .unwrap();
+        let (resolved, _, _) = build_loader(&cfg).load_resolved("ov-oscap-child").unwrap();
+        assert!(resolved.network.firewall.required);
+    }
+
+    // 2. Wizard: inheriting `ov-parent` (raw open_services=["http"], drop-in=["ssh"]).
+    //    Child on same zone "home" must inherit/union raw parent's "http" + "mdns", NOT strip
+    //    "ssh" or falsely assume drop-in services are inherited.
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.listening_ports.clear();
+    }
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+    let spec = WizardSpec {
+        name: "ov-wiz-child".to_string(),
+        role: AdvisorRole::Workstation,
+        inherits: "ov-parent".to_string(),
+        ..Default::default()
+    };
+    let rep = build_wizard_profile(&cfg, &paths, &spec).await.unwrap();
+    fs::write(
+        cfg.etc_profiles_dir.join("ov-wiz-child.toml"),
+        &rep.rendered_profile_toml,
+    )
+    .unwrap();
+    let (resolved, _, _) = build_loader(&cfg).load_resolved("ov-wiz-child").unwrap();
+    assert!(resolved
+        .network
+        .firewall
+        .open_services
+        .contains(&"http".to_string()));
+    assert!(resolved
+        .network
+        .firewall
+        .open_services
+        .contains(&"mdns".to_string()));
+    assert!(
+        !resolved
+            .network
+            .firewall
+            .open_services
+            .contains(&"ssh".to_string()),
+        "wizard child must not assume parent overrides.d drop-in services were inherited: {:?}",
+        resolved.network.firewall.open_services
+    );
+}
+
+#[test]
+fn bug02_p1_non_interactive_cli_wizard_preserves_inherited_open_services() {
+    use secure_profiled::AppConfig;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let vendor_dir = root.join("vendor-profiles");
+    let etc_prof_dir = root.join("etc-profiles");
+    let sigs_dir = root.join("signatures");
+    let keys_dir = root.join("keys");
+    let state_dir = root.join("state");
+    let run_dir = root.join("run");
+    let etc_dir = root.join("etc");
+    for d in [
+        &vendor_dir,
+        &etc_prof_dir,
+        &sigs_dir,
+        &keys_dir,
+        &state_dir,
+        &run_dir,
+        &etc_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        etc_prof_dir.join("p1-parent.toml"),
+        r#"
+[meta]
+name = "p1-parent"
+description = "Parent with open_services and strict booleans"
+check_secure_boot = true
+
+[network.firewall]
+required = true
+default_zone = "drop"
+open_services = ["ssh", "https"]
+preserve_cockpit = false
+"#,
+    )
+    .unwrap();
+
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+    let common_args = [
+        "--offline",
+        "--no-watchdog",
+        "--signature-policy",
+        "off",
+        "--facts-export",
+        "false",
+        "--profiles-dir",
+        vendor_dir.to_str().unwrap(),
+        "--etc-profiles-dir",
+        etc_prof_dir.to_str().unwrap(),
+        "--signatures-dir",
+        sigs_dir.to_str().unwrap(),
+        "--trusted-keys-dir",
+        keys_dir.to_str().unwrap(),
+        "--vendor-trusted-keys-dir",
+        keys_dir.to_str().unwrap(),
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--run-root",
+        run_dir.to_str().unwrap(),
+        "--etc-root",
+        etc_dir.to_str().unwrap(),
+    ];
+
+    // 1. Non-interactive CLI wizard WITHOUT `--services` must preserve inherited open_services
+    let out_keep = etc_prof_dir.join("p1-child-keep.toml");
+    let cmd1 = std::process::Command::new(ctl)
+        .args(common_args)
+        .args([
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+            "--name",
+            "p1-child-keep",
+            "--role",
+            "server",
+            "--inherits",
+            "p1-parent",
+            "--out",
+            out_keep.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cmd1.status.success(),
+        "CLI wizard failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cmd1.stdout),
+        String::from_utf8_lossy(&cmd1.stderr)
+    );
+    let raw_keep = fs::read_to_string(&out_keep).unwrap();
+    assert!(
+        !raw_keep.contains("open_services = []"),
+        "non-interactive wizard without --services must not emit open_services = []:\n{}",
+        raw_keep
+    );
+    let cfg = AppConfig {
+        profiles_dir: vendor_dir.clone(),
+        etc_profiles_dir: etc_prof_dir.clone(),
+        signatures_dir: sigs_dir.clone(),
+        trusted_keys_dir: keys_dir.clone(),
+        vendor_trusted_keys_dir: keys_dir.clone(),
+        signature_policy: secure_profiled::signing::SignaturePolicy::Off,
+        ..AppConfig::default()
+    };
+    let (res_keep, _, _) = build_loader(&cfg).load_resolved("p1-child-keep").unwrap();
+    assert!(res_keep
+        .network
+        .firewall
+        .open_services
+        .contains(&"ssh".to_string()));
+    assert!(res_keep
+        .network
+        .firewall
+        .open_services
+        .contains(&"https".to_string()));
+    assert!(res_keep.meta.check_secure_boot);
+    assert!(res_keep.network.firewall.required);
+    assert!(!res_keep.network.firewall.preserve_cockpit);
+
+    // 2. Non-interactive CLI wizard WITH explicit `--services ""` intentionally clears open_services
+    let out_clear = etc_prof_dir.join("p1-child-clear.toml");
+    let cmd2 = std::process::Command::new(ctl)
+        .args(common_args)
+        .args([
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+            "--name",
+            "p1-child-clear",
+            "--role",
+            "server",
+            "--inherits",
+            "p1-parent",
+            "--services",
+            "",
+            "--out",
+            out_clear.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cmd2.status.success(),
+        "CLI wizard --services '' failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cmd2.stdout),
+        String::from_utf8_lossy(&cmd2.stderr)
+    );
+    let (res_clear, _, _) = build_loader(&cfg).load_resolved("p1-child-clear").unwrap();
+    assert!(
+        res_clear.network.firewall.open_services.is_empty(),
+        "explicit --services '' must clear inherited open_services, got: {:?}",
+        res_clear.network.firewall.open_services
+    );
+}

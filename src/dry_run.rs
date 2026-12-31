@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use rustix::fs as rx;
-use rustix::process::{getegid, geteuid, Gid, Uid};
+use rustix::process::{geteuid, Gid, Uid};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -634,11 +634,10 @@ impl DryRunRoot {
         let write_result = (|| -> Result<()> {
             file.write_all(content)?;
             if let Some((uid, gid)) = owner {
-                let cur_uid = geteuid().as_raw();
-                let cur_gid = getegid().as_raw();
-                if uid != cur_uid || gid != cur_gid {
-                    let target_uid = (uid != cur_uid).then(|| Uid::from_raw(uid));
-                    let target_gid = (gid != cur_gid).then(|| Gid::from_raw(gid));
+                let st = rx::fstat(&file)?;
+                let target_uid = (st.st_uid != uid).then(|| Uid::from_raw(uid));
+                let target_gid = (st.st_gid != gid).then(|| Gid::from_raw(gid));
+                if target_uid.is_some() || target_gid.is_some() {
                     rx::fchown(&file, target_uid, target_gid)?;
                 }
             }
@@ -826,13 +825,14 @@ fn remove_directory_entry(directory: &File, name: &OsStr) -> Result<()> {
     Ok(())
 }
 
-fn resolve_group(group: &str) -> Result<Gid> {
+pub(crate) fn resolve_group(group: &str) -> Result<Gid> {
     for binary in ["/usr/bin/getent", "/bin/getent"] {
         if !Path::new(binary).exists() {
             continue;
         }
         let output = Command::new(binary)
             .arg("group")
+            .arg("--")
             .arg(group)
             .output()
             .with_context(|| format!("Failed resolving group '{}'", group))?;

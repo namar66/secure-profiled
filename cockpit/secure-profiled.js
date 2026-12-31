@@ -492,7 +492,8 @@ if (typeof document !== "undefined") {
     const svcsRaw = document.getElementById("wiz-services").value.trim();
     const unitsRaw = document.getElementById("wiz-units").value.trim();
     const containers = document.getElementById("wiz-containers").checked;
-    const secureBoot = document.getElementById("wiz-secure-boot").checked;
+    const sbRaw = document.getElementById("wiz-secure-boot").value;
+    const secureBoot = sbRaw === "true" ? true : sbRaw === "false" ? false : null;
 
     return {
       name: name,

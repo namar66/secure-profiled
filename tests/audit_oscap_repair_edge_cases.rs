@@ -25,6 +25,7 @@ struct MockHostState {
     fw_permanent_svcs: Vec<String>,
     fail_unit_query: bool,
     fail_systemctl_stop: bool,
+    systemctl_calls: Vec<Vec<String>>,
     resolved_live: HashMap<String, String>,
 }
 
@@ -83,6 +84,11 @@ impl SystemOps for MockSystemOps {
             .any(|u| u == unit)
     }
     async fn run_systemctl(&self, args: &[&str]) -> Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .systemctl_calls
+            .push(args.iter().map(|s| (*s).to_string()).collect());
         if args.first() == Some(&"stop") && self.state.lock().unwrap().fail_systemctl_stop {
             anyhow::bail!("simulated systemctl stop failure");
         }
@@ -1026,4 +1032,569 @@ async fn rc2_audit_fixes_critical_optional_targets_oscap_nesting_and_selinux_pro
     let ops = MockSystemOps::default();
     let caps = secure_profiled::capabilities::SystemCapabilities::probe_with_ops(&cfg, &ops).await;
     assert_eq!(caps.selinux.status, "enforcing");
+}
+
+#[tokio::test]
+async fn repair_exit_recovery_and_rebuild_state_enforce_stricter_stored_signature_policy() {
+    use secure_profiled::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+    use secure_profiled::transaction::ActiveState;
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.dry_run_mode = false;
+    cfg.signature_policy = SignaturePolicy::Warn;
+
+    let keys_dir = tmp.path().join("keys");
+    fs::create_dir_all(&keys_dir).unwrap();
+    let priv_key = keys_dir.join("admin.key");
+    let pub_key = cfg.trusted_keys_dir.join("admin.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+
+    let prof_path = cfg.etc_profiles_dir.join("sec07-prof.toml");
+    fs::write(
+        &prof_path,
+        "[meta]\nname = \"sec07-prof\"\ndescription = \"SEC-07 profile\"\n[kernel.sysctl]\n\"kernel.kptr_restrict\" = 2\n",
+    )
+    .unwrap();
+
+    let sysctl_dir = cfg.etc_root.join("sysctl.d");
+    fs::create_dir_all(&sysctl_dir).unwrap();
+    fs::write(
+        sysctl_dir.join("80-secure-profiled-managed.conf"),
+        "# Managed by secure-profiled (profile: sec07-prof)\nkernel.kptr_restrict = 2\n",
+    )
+    .unwrap();
+
+    let mock = MockSystemOps::default();
+    mock.state
+        .lock()
+        .unwrap()
+        .proc_sys
+        .insert("kernel.kptr_restrict".to_string(), "2".to_string());
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock.clone()),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, paths.ops.clone());
+
+    // Stored state.json records SignaturePolicy::Enforce + recovery_required = true
+    let state = ActiveState {
+        active_profile: Some("sec07-prof".to_string()),
+        recovery_required: true,
+        recovery_reason: Some("prior rollback error".to_string()),
+        signature_policy: Some(SignaturePolicy::Enforce),
+        ..Default::default()
+    };
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::write(
+        cfg.state_dir.join("state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Offline CLI runs with weaker cfg.signature_policy = Warn while profile is unsigned:
+    //    both --exit-recovery and --rebuild-state --force MUST fail closed under stored Enforce.
+    let exit_err = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            exit_recovery: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("--exit-recovery must enforce stricter stored signature_policy=enforce");
+    assert!(
+        format!("{exit_err:#}").contains("Signature verification failed"),
+        "unexpected --exit-recovery error: {exit_err:#}"
+    );
+    assert!(mgr.load_state().unwrap().recovery_required);
+
+    let rebuild_err = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            rebuild_state: true,
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("--rebuild-state --force must enforce stricter stored signature_policy=enforce");
+    assert!(
+        format!("{rebuild_err:#}").contains("Signature verification failed"),
+        "unexpected --rebuild-state error: {rebuild_err:#}"
+    );
+
+    // 2. Once signed with trusted key, both succeed and preserve signature_policy=Enforce
+    sign_profile_file(&prof_path, &priv_key).unwrap();
+    run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            exit_recovery: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after_exit = mgr.load_state().unwrap();
+    assert!(!after_exit.recovery_required);
+    assert_eq!(after_exit.signature_policy, Some(SignaturePolicy::Enforce));
+
+    run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            rebuild_state: true,
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after_rebuild = mgr.load_state().unwrap();
+    assert_eq!(
+        after_rebuild.signature_policy,
+        Some(SignaturePolicy::Enforce)
+    );
+
+    // 3. TransactionManager built with Enforce persists signature_policy on begin_apply/confirm
+    let mut enforce_cfg = cfg.clone();
+    enforce_cfg.signature_policy = SignaturePolicy::Enforce;
+    fs::remove_file(cfg.state_dir.join("state.json")).unwrap();
+    let enforce_mgr = build_tx_manager_with_ops(&enforce_cfg, paths.ops.clone());
+    let (prof, canon, sha) = build_loader(&enforce_cfg)
+        .load_resolved("sec07-prof")
+        .unwrap();
+    let tx = enforce_mgr
+        .begin_apply(&prof, &canon, sha, Some(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        enforce_mgr.load_state().unwrap().signature_policy,
+        Some(SignaturePolicy::Enforce)
+    );
+    enforce_mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+    assert_eq!(
+        enforce_mgr.load_state().unwrap().signature_policy,
+        Some(SignaturePolicy::Enforce)
+    );
+}
+
+#[tokio::test]
+async fn repair_fix_safe_refuses_mutating_when_state_json_missing_with_active_watchdog() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.dry_run_mode = false;
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    assert!(!cfg.state_dir.join("state.json").exists());
+
+    let wd_dir = cfg.run_root.join("systemd/transient");
+    fs::create_dir_all(&wd_dir).unwrap();
+    let wd_timer = wd_dir.join("secure-profile-rollback-tx08live.timer");
+    fs::write(&wd_timer, "[Timer]\nOnActiveSec=60s\n").unwrap();
+
+    let mock = MockSystemOps::default();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock),
+    };
+    let mgr = build_tx_manager_with_ops(&cfg, paths.ops.clone());
+
+    // TX-08: missing state.json alongside active watchdog unit must fail closed
+    let err = run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err(
+        "repair --fix-safe must refuse mutation when state.json is missing and watchdog exists",
+    );
+    assert!(
+        err.to_string()
+            .contains("is missing while rollback watchdog"),
+        "unexpected TX-08 error: {err}"
+    );
+    assert!(
+        wd_timer.exists(),
+        "active watchdog unit must remain untouched when repair refuses"
+    );
+
+    // Once no watchdog units exist, --fix-safe succeeds cleanly even with missing state.json
+    fs::remove_file(&wd_timer).unwrap();
+    run_repair(
+        &cfg,
+        &mgr,
+        &paths,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tx_manager_never_downgrades_stored_signature_policy_on_success_or_failure() {
+    use secure_profiled::backends::{
+        AuditItem, BackendOutcome, DiffItem, SubsystemBackend, SystemPaths,
+    };
+    use secure_profiled::profile::Profile;
+    use secure_profiled::signing::SignaturePolicy;
+    use secure_profiled::transaction::{ActiveState, TransactionManager};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleFailBackend {
+        fail_apply: Arc<AtomicBool>,
+        fail_confirm: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl SubsystemBackend for ToggleFailBackend {
+        fn name(&self) -> &'static str {
+            "toggle-fail"
+        }
+        async fn capture_snapshot(
+            &self,
+            _profile: &Profile,
+            _paths: &SystemPaths,
+            _snapshot_dir: &Path,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn apply_runtime(
+            &self,
+            _profile: &Profile,
+            _paths: &SystemPaths,
+            _timeout_secs: u64,
+        ) -> Result<BackendOutcome> {
+            if self.fail_apply.load(Ordering::SeqCst) {
+                anyhow::bail!("injected apply failure");
+            }
+            Ok(BackendOutcome::default())
+        }
+        async fn persist_confirmed(
+            &self,
+            _profile: &Profile,
+            _paths: &SystemPaths,
+            _snapshot_dir: &Path,
+        ) -> Result<BackendOutcome> {
+            if self.fail_confirm.load(Ordering::SeqCst) {
+                anyhow::bail!("injected confirm failure");
+            }
+            Ok(BackendOutcome::default())
+        }
+        async fn rollback(
+            &self,
+            _paths: &SystemPaths,
+            _snapshot_dir: &Path,
+        ) -> Result<BackendOutcome> {
+            Ok(BackendOutcome::default())
+        }
+        async fn diff(&self, _profile: &Profile, _paths: &SystemPaths) -> Result<Vec<DiffItem>> {
+            Ok(Vec::new())
+        }
+        async fn audit(&self, _profile: &Profile, _paths: &SystemPaths) -> Result<Vec<AuditItem>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path());
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    let mock = MockSystemOps::default();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock),
+    };
+
+    let prof: Profile =
+        toml::from_str("[meta]\nname = \"r1-prof\"\ndescription = \"R1\"\n").unwrap();
+    let canon = toml::to_string_pretty(&prof).unwrap();
+    let sha = "deadbeef".to_string();
+
+    // Seed stored state.json with SignaturePolicy::Enforce
+    let seed = ActiveState {
+        active_profile: Some("r1-prof".to_string()),
+        signature_policy: Some(SignaturePolicy::Enforce),
+        ..Default::default()
+    };
+    fs::write(
+        cfg.state_dir.join("state.json"),
+        serde_json::to_string_pretty(&seed).unwrap(),
+    )
+    .unwrap();
+
+    let fail_apply = Arc::new(AtomicBool::new(false));
+    let fail_confirm = Arc::new(AtomicBool::new(false));
+    let make_mgr = |policy: SignaturePolicy| {
+        TransactionManager::new(
+            cfg.state_dir.clone(),
+            paths.clone(),
+            vec![Box::new(ToggleFailBackend {
+                fail_apply: fail_apply.clone(),
+                fail_confirm: fail_confirm.clone(),
+            })],
+            false,
+        )
+        .with_signature_policy(policy)
+    };
+
+    // 1. Successful begin_apply + confirm under weaker Off/Warn must preserve Enforce
+    let warn_mgr = make_mgr(SignaturePolicy::Warn);
+    let tx1 = warn_mgr
+        .begin_apply(&prof, &canon, sha.clone(), Some(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        warn_mgr.load_state().unwrap().signature_policy,
+        Some(SignaturePolicy::Enforce)
+    );
+    warn_mgr.confirm(Some(&tx1.transaction_id)).await.unwrap();
+    assert_eq!(
+        warn_mgr.load_state().unwrap().signature_policy,
+        Some(SignaturePolicy::Enforce)
+    );
+
+    // 2. Injected confirm failure under Off triggers rollback and still preserves Enforce
+    let off_mgr = make_mgr(SignaturePolicy::Off);
+    let tx2 = off_mgr
+        .begin_apply(&prof, &canon, sha.clone(), Some(30))
+        .await
+        .unwrap();
+    fail_confirm.store(true, Ordering::SeqCst);
+    let confirm_err = off_mgr
+        .confirm(Some(&tx2.transaction_id))
+        .await
+        .expect_err("injected confirm failure must fail");
+    assert!(format!("{confirm_err:#}").contains("injected confirm failure"));
+    let st_after_confirm_fail = off_mgr.load_state().unwrap();
+    assert!(st_after_confirm_fail.pending_transaction.is_none());
+    assert_eq!(
+        st_after_confirm_fail.signature_policy,
+        Some(SignaturePolicy::Enforce)
+    );
+    fail_confirm.store(false, Ordering::SeqCst);
+
+    // 3. Injected apply failure under Off triggers rollback and still preserves Enforce
+    fail_apply.store(true, Ordering::SeqCst);
+    let apply_err = off_mgr
+        .begin_apply(&prof, &canon, sha.clone(), Some(30))
+        .await
+        .expect_err("injected apply failure must fail");
+    assert!(format!("{apply_err:#}").contains("injected apply failure"));
+    let st_after_apply_fail = off_mgr.load_state().unwrap();
+    assert!(st_after_apply_fail.pending_transaction.is_none());
+    assert_eq!(
+        st_after_apply_fail.signature_policy,
+        Some(SignaturePolicy::Enforce)
+    );
+    fail_apply.store(false, Ordering::SeqCst);
+
+    // 4. Watchdog arm failure restores previous signature_policy (Warn -> Enforce -> restored Warn)
+    let warn_seed = ActiveState {
+        active_profile: Some("r1-prof".to_string()),
+        signature_policy: Some(SignaturePolicy::Warn),
+        ..Default::default()
+    };
+    fs::write(
+        cfg.state_dir.join("state.json"),
+        serde_json::to_string_pretty(&warn_seed).unwrap(),
+    )
+    .unwrap();
+    // enable_watchdog = true with non-root test binary causes arm_external_watchdog to fail cleanly
+    let wd_mgr = TransactionManager::new(
+        cfg.state_dir.clone(),
+        paths.clone(),
+        vec![Box::new(ToggleFailBackend {
+            fail_apply: fail_apply.clone(),
+            fail_confirm: fail_confirm.clone(),
+        })],
+        true,
+    )
+    .with_signature_policy(SignaturePolicy::Enforce);
+    let wd_err = wd_mgr
+        .begin_apply(&prof, &canon, sha, Some(30))
+        .await
+        .expect_err("watchdog arm must fail in unprivileged test harness");
+    assert!(
+        format!("{wd_err:#}").contains("rollback watchdog failed to arm"),
+        "unexpected watchdog error: {wd_err:#}"
+    );
+    let st_after_wd_fail = wd_mgr.load_state().unwrap();
+    assert!(st_after_wd_fail.pending_transaction.is_none());
+    assert_eq!(
+        st_after_wd_fail.signature_policy,
+        Some(SignaturePolicy::Warn)
+    );
+}
+
+#[tokio::test]
+async fn repair_refuses_dangling_state_symlink_unreadable_watchdogs_and_creates_no_lock() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    // 1. Refused missing state.json + active watchdog must NOT create state_dir or state.lock
+    let tmp1 = TempDir::new().unwrap();
+    let mut cfg1 = test_cfg(tmp1.path());
+    cfg1.dry_run_mode = false;
+    let wd_dir1 = cfg1.run_root.join("systemd/transient");
+    fs::create_dir_all(&wd_dir1).unwrap();
+    let wd_timer1 = wd_dir1.join("secure-profile-rollback-nolock.timer");
+    fs::write(&wd_timer1, "[Timer]\nOnActiveSec=60s\n").unwrap();
+    let mock1 = MockSystemOps::default();
+    let paths1 = SystemPaths {
+        state_dir: cfg1.state_dir.clone(),
+        run_root: cfg1.run_root.clone(),
+        etc_root: cfg1.etc_root.clone(),
+        dry_run_root: cfg1.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock1.clone()),
+    };
+    let mgr1 = build_tx_manager_with_ops(&cfg1, paths1.ops.clone());
+    if cfg1.state_dir.exists() {
+        fs::remove_dir_all(&cfg1.state_dir).unwrap();
+    }
+    assert!(!cfg1.state_dir.exists());
+    let err1 = run_repair(
+        &cfg1,
+        &mgr1,
+        &paths1,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("missing state.json + watchdog must fail closed");
+    assert!(err1
+        .to_string()
+        .contains("is missing while rollback watchdog"));
+    assert!(
+        !cfg1.state_dir.join("state.lock").exists(),
+        "refused repair must not create state.lock"
+    );
+    assert!(wd_timer1.exists());
+    assert!(mock1.state.lock().unwrap().systemctl_calls.is_empty());
+
+    // 2. Dangling symlink state.json + watchdog + stale tmp file -> fail closed, no lock/unlink/stop
+    let tmp2 = TempDir::new().unwrap();
+    let mut cfg2 = test_cfg(tmp2.path());
+    cfg2.dry_run_mode = false;
+    fs::create_dir_all(&cfg2.state_dir).unwrap();
+    symlink(
+        "/nonexistent/dangling-state.json",
+        cfg2.state_dir.join("state.json"),
+    )
+    .unwrap();
+    let stale_tmp = cfg2.state_dir.join("leftover.tmp");
+    fs::write(&stale_tmp, "keep").unwrap();
+    let wd_dir2 = cfg2.run_root.join("systemd/transient");
+    fs::create_dir_all(&wd_dir2).unwrap();
+    let wd_timer2 = wd_dir2.join("secure-profile-rollback-dangling.timer");
+    fs::write(&wd_timer2, "[Timer]\nOnActiveSec=60s\n").unwrap();
+    let mock2 = MockSystemOps::default();
+    let paths2 = SystemPaths {
+        state_dir: cfg2.state_dir.clone(),
+        run_root: cfg2.run_root.clone(),
+        etc_root: cfg2.etc_root.clone(),
+        dry_run_root: cfg2.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(mock2.clone()),
+    };
+    let mgr2 = build_tx_manager_with_ops(&cfg2, paths2.ops.clone());
+
+    let err2 = run_repair(
+        &cfg2,
+        &mgr2,
+        &paths2,
+        &RepairOptions {
+            fix_safe: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("dangling state.json symlink must fail closed");
+    assert!(
+        err2.to_string().contains("symlink"),
+        "unexpected dangling symlink error: {err2}"
+    );
+    assert!(wd_timer2.exists(), "watchdog unit must not be unlinked");
+    assert!(
+        stale_tmp.exists(),
+        "tmp file must not be removed on refusal"
+    );
+    assert!(
+        !cfg2.state_dir.join("state.lock").exists(),
+        "state.lock must not be created on dangling symlink refusal"
+    );
+    assert!(mock2.state.lock().unwrap().systemctl_calls.is_empty());
+
+    // Read-only scan must also flag dangling symlink state.json as Error (not Ok)
+    let scan2 = run_repair(&cfg2, &mgr2, &paths2, &RepairOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(scan2.state, CheckHealth::Error);
+
+    // 3. Unreadable /run/systemd/transient (EACCES) -> mutating repair fails closed with no lock
+    if rustix::process::geteuid().as_raw() != 0 {
+        let tmp3 = TempDir::new().unwrap();
+        let mut cfg3 = test_cfg(tmp3.path());
+        cfg3.dry_run_mode = false;
+        let wd_dir3 = cfg3.run_root.join("systemd/transient");
+        fs::create_dir_all(&wd_dir3).unwrap();
+        fs::set_permissions(&wd_dir3, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mock3 = MockSystemOps::default();
+        let paths3 = SystemPaths {
+            state_dir: cfg3.state_dir.clone(),
+            run_root: cfg3.run_root.clone(),
+            etc_root: cfg3.etc_root.clone(),
+            dry_run_root: cfg3.dry_run_root.clone(),
+            dry_run_mode: false,
+            ops: Arc::new(mock3.clone()),
+        };
+        let mgr3 = build_tx_manager_with_ops(&cfg3, paths3.ops.clone());
+        let res3 = run_repair(
+            &cfg3,
+            &mgr3,
+            &paths3,
+            &RepairOptions {
+                fix_safe: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        fs::set_permissions(&wd_dir3, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err3 = res3.expect_err("unreadable watchdog directory must fail closed");
+        assert!(
+            format!("{err3:#}").contains("could not be inspected"),
+            "unexpected EACCES watchdog error: {err3:#}"
+        );
+        assert!(!cfg3.state_dir.join("state.lock").exists());
+        assert!(mock3.state.lock().unwrap().systemctl_calls.is_empty());
+    }
 }

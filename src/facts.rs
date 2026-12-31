@@ -1,5 +1,5 @@
 use crate::audit_log::format_epoch_iso8601;
-use crate::backends::{atomic_write_synced_with_mode_and_root, AuditStatus, SystemPaths};
+use crate::backends::{AuditStatus, SafeDirectFileTarget, SystemPaths};
 use crate::capabilities::SystemCapabilities;
 use crate::posture::{evaluate_posture_report, PostureStatus};
 use crate::signing::SignaturePolicy;
@@ -304,13 +304,14 @@ pub async fn export_host_facts_file_with_paths(
     let group = cfg.facts_group.clone();
     let dry_run_root = paths.dry_run_root_opt().map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
-        atomic_write_synced_with_mode_and_root(
-            &out_owned,
-            &json,
-            Some(mode),
-            group.as_deref(),
-            dry_run_root.as_deref(),
-        )
+        let safe_target = SafeDirectFileTarget::open(&out_owned, dry_run_root.as_deref())
+            .with_context(|| {
+                format!(
+                    "Failed preparing safe facts export target {}",
+                    out_owned.display()
+                )
+            })?;
+        safe_target.atomic_write_with_group(json.as_bytes(), mode, group.as_deref())
     })
     .await
     .map_err(|e| anyhow::anyhow!("Host facts write task failed: {}", e))?
