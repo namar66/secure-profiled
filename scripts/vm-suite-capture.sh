@@ -150,7 +150,8 @@ DOMAIN_XML_TMP="${TMP_STAGE}/${VM_NAME}-domain.xml"
 virsh -c "${LIBVIRT_URI}" dumpxml "${VM_NAME}" > "${DOMAIN_XML_TMP}" || \
     fail "Failed to dump domain XML for '${VM_NAME}'"
 
-mapfile -t XML_PATHS < <(python3 - "${DOMAIN_XML_TMP}" << 'PYEOF'
+XML_PARSE_OUT=""
+if ! XML_PARSE_OUT="$(python3 - "${DOMAIN_XML_TMP}" << 'PYEOF'
 import sys
 import xml.etree.ElementTree as ET
 
@@ -158,20 +159,25 @@ tree = ET.parse(sys.argv[1])
 root = tree.getroot()
 
 file_disks = []
-non_file_disks = []
+unsupported_disks = []
 for disk in root.findall("./devices/disk"):
-    if disk.attrib.get("device") != "disk":
-        continue
-    src = disk.find("source")
+    device_type = disk.attrib.get("device", "")
     disk_type = disk.attrib.get("type", "")
+    src = disk.find("source")
+    if device_type != "disk":
+        detail = f"device={device_type or 'unknown'}"
+        if src is not None and src.attrib:
+            detail += "(" + ",".join(f"{k}={v}" for k, v in sorted(src.attrib.items())) + ")"
+        unsupported_disks.append(detail)
+        continue
     if disk_type == "file" and src is not None and src.attrib.get("file"):
         file_disks.append(src.attrib["file"].strip())
     else:
-        non_file_disks.append(disk_type or "unknown")
+        unsupported_disks.append(f"type={disk_type or 'unknown'}")
 
-if non_file_disks:
+if unsupported_disks:
     print(
-        f"ERROR: Unsupported non-file disk(s) in domain XML ({', '.join(non_file_disks)}); "
+        f"ERROR: Unsupported disk(s) in domain XML ({', '.join(unsupported_disks)}); "
         "refusing incomplete golden capture",
         file=sys.stderr,
     )
@@ -187,20 +193,65 @@ if len(file_disks) > 1:
 
 disk_path = file_disks[0] if file_disks else ""
 
+nvram_elems = root.findall("./os/nvram")
+if len(nvram_elems) > 1:
+    print(
+        f"ERROR: Domain XML defines {len(nvram_elems)} <nvram> elements; refusing capture",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
 nvram_path = ""
-nvram = root.find("./os/nvram")
-if nvram is not None:
-    if nvram.text and nvram.text.strip():
+if nvram_elems:
+    nvram = nvram_elems[0]
+    nvram_type = nvram.attrib.get("type", "")
+    if nvram_type not in ("", "file"):
+        print(
+            f"ERROR: Unsupported non-file <nvram type='{nvram_type}'> in domain XML; refusing capture",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    src = nvram.find("source")
+    if src is not None:
+        extra_keys = [k for k in src.attrib if k != "file"]
+        if extra_keys or not src.attrib.get("file"):
+            print(
+                f"ERROR: Unsupported <nvram><source> attributes ({sorted(src.attrib.keys())}); refusing capture",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        nvram_path = src.attrib["file"].strip()
+    elif nvram.text and nvram.text.strip():
         nvram_path = nvram.text.strip()
     else:
-        src = nvram.find("source")
-        if src is not None and src.attrib.get("file"):
-            nvram_path = src.attrib["file"].strip()
+        print(
+            "ERROR: Domain XML <nvram> has no explicit file path (e.g. template-only auto NVRAM); "
+            "refusing capture",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+for tag in ("serial", "console"):
+    for elem in root.findall(f"./devices/{tag}"):
+        stype = elem.attrib.get("type", "")
+        src = elem.find("source")
+        if stype not in ("", "pty") or (
+            src is not None and any(k in src.attrib for k in ("path", "file", "dev", "host", "service"))
+        ):
+            print(
+                f"ERROR: Unsupported <{tag} type='{stype}'> or external <source> in domain XML; "
+                "refusing capture",
+                file=sys.stderr,
+            )
+            sys.exit(2)
 
 print(disk_path)
 print(nvram_path)
 PYEOF
-) || fail "Refusing to capture VM '${VM_NAME}' due to unsupported disk configuration"
+)"; then
+    fail "Refusing to capture VM '${VM_NAME}' due to unsupported domain XML configuration"
+fi
+mapfile -t XML_PATHS <<< "${XML_PARSE_OUT}"
 
 DETECTED_DISK="${XML_PATHS[0]:-}"
 DETECTED_NVRAM="${XML_PATHS[1]:-}"

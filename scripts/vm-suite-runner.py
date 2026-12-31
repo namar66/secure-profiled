@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -243,7 +244,7 @@ def render_template(template: str, mapping: dict[str, str]) -> str:
     return result
 
 
-def parse_suite_config(path: Path) -> SuiteConfig:
+def parse_suite_config(path: Path, *, base_dir: Path | None = None) -> SuiteConfig:
     if not path.is_file():
         raise ConfigError(f"Suite config file not found: {path}")
     try:
@@ -265,8 +266,10 @@ def parse_suite_config(path: Path) -> SuiteConfig:
     if not isinstance(tests_raw, list) or not tests_raw:
         raise ConfigError("At least one [[tests]] entry is required")
 
+    effective_base = base_dir if base_dir is not None else Path.cwd()
+
     suite_name = validate_safe_name(str(suite_tbl.get("name", "")), "suite.name")
-    results_root = expand_path(str(suite_tbl.get("results_root", "./vm-test-runs")), Path.cwd())
+    results_root = expand_path(str(suite_tbl.get("results_root", "./vm-test-runs")), effective_base)
 
     vm_name = validate_safe_name(str(vm_tbl.get("name", "")), "vm.name")
     libvirt_uri = str(vm_tbl.get("libvirt_uri", "qemu:///system")).strip()
@@ -288,7 +291,7 @@ def parse_suite_config(path: Path) -> SuiteConfig:
     ssh_key_raw = str(vm_tbl.get("ssh_key", "")).strip()
     if not ssh_key_raw:
         raise ConfigError("vm.ssh_key is required")
-    ssh_key = expand_path(ssh_key_raw, Path.cwd())
+    ssh_key = expand_path(ssh_key_raw, effective_base)
 
     storage_root_raw = str(vm_tbl.get("storage_root", "")).strip()
     if not storage_root_raw:
@@ -299,7 +302,7 @@ def parse_suite_config(path: Path) -> SuiteConfig:
 
     known_hosts_raw = vm_tbl.get("known_hosts")
     if known_hosts_raw:
-        known_hosts = expand_path(str(known_hosts_raw), Path.cwd())
+        known_hosts = expand_path(str(known_hosts_raw), effective_base)
     else:
         known_hosts = storage_root / "os-golden" / vm_name / "known_hosts"
 
@@ -565,44 +568,186 @@ def verify_layer_dir(layer_dir: Path, *, check_hashes: bool = True) -> LayerAsse
     )
 
 
-def parse_domain_xml(xml_text: str) -> tuple[list[Path], list[str], Path | None, list[Path]]:
+@dataclasses.dataclass(frozen=True)
+class ParsedDomainXml:
+    file_disks: list[Path]
+    unsupported_disks: list[str]
+    nvram_present: bool
+    nvram_path: Path | None
+    nvram_issues: list[str]
+    serial_logs: list[Path]
+    serial_issues: list[str]
+
+
+def inspect_domain_xml(xml_text: str) -> ParsedDomainXml:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         raise InfraError(f"Failed to parse libvirt domain XML: {exc}") from exc
 
     file_disks: list[Path] = []
-    non_file_disks: list[str] = []
+    unsupported_disks: list[str] = []
     for disk in root.findall("./devices/disk"):
-        if disk.attrib.get("device") != "disk":
-            continue
+        device_type = disk.attrib.get("device", "")
         disk_type = disk.attrib.get("type", "")
         src = disk.find("source")
+        if device_type != "disk":
+            detail = f"device={device_type or 'unknown'}"
+            if src is not None and src.attrib:
+                detail += f"({','.join(f'{k}={v}' for k, v in sorted(src.attrib.items()))})"
+            unsupported_disks.append(detail)
+            continue
         if disk_type == "file" and src is not None and src.attrib.get("file"):
             file_disks.append(Path(src.attrib["file"].strip()))
         else:
             detail = disk_type or "unknown"
-            if src is not None:
+            if src is not None and src.attrib:
                 detail = f"{detail}({','.join(f'{k}={v}' for k, v in sorted(src.attrib.items()))})"
-            non_file_disks.append(detail)
+            unsupported_disks.append(detail)
 
+    nvram_elems = root.findall("./os/nvram")
+    nvram_present = len(nvram_elems) > 0
     nvram_path: Path | None = None
-    nvram = root.find("./os/nvram")
-    if nvram is not None:
-        if nvram.text and nvram.text.strip():
+    nvram_issues: list[str] = []
+    if len(nvram_elems) > 1:
+        nvram_issues.append(f"multiple <nvram> elements ({len(nvram_elems)})")
+    elif nvram_elems:
+        nvram = nvram_elems[0]
+        nvram_type = nvram.attrib.get("type", "")
+        if nvram_type not in ("", "file"):
+            nvram_issues.append(f"unsupported NVRAM type '{nvram_type}'")
+        for forbidden_attr in ("template", "templateFormat"):
+            if forbidden_attr in nvram.attrib:
+                nvram_issues.append(f"forbidden NVRAM attribute {forbidden_attr}='{nvram.attrib[forbidden_attr]}'")
+        src = nvram.find("source")
+        if src is not None:
+            extra_keys = [k for k in src.attrib if k != "file"]
+            if extra_keys:
+                nvram_issues.append(f"unsupported NVRAM <source> attributes {sorted(extra_keys)}")
+            if src.attrib.get("file"):
+                nvram_path = Path(src.attrib["file"].strip())
+            else:
+                nvram_issues.append("<nvram><source> is missing file attribute")
+        elif nvram.text and nvram.text.strip():
             nvram_path = Path(nvram.text.strip())
         else:
-            src = nvram.find("source")
-            if src is not None and src.attrib.get("file"):
-                nvram_path = Path(src.attrib["file"].strip())
+            nvram_issues.append("<nvram> is missing an explicit file path")
 
     serial_logs: list[Path] = []
-    for elem in root.findall("./devices/serial/log") + root.findall("./devices/console/log"):
-        fattr = elem.attrib.get("file")
-        if fattr and fattr.strip():
-            serial_logs.append(Path(fattr.strip()))
+    serial_issues: list[str] = []
+    for tag in ("serial", "console"):
+        for elem in root.findall(f"./devices/{tag}"):
+            stype = elem.attrib.get("type", "")
+            if stype not in ("", "pty"):
+                serial_issues.append(f"<{tag}> has unsupported type '{stype}'")
+            src = elem.find("source")
+            if src is not None:
+                bad_keys = [k for k in src.attrib if k in ("path", "file", "dev", "host", "service")]
+                if bad_keys:
+                    attrs = ",".join(f"{k}={src.attrib[k]}" for k in sorted(bad_keys))
+                    serial_issues.append(f"<{tag}><source {attrs}> is not permitted")
+            for log_elem in elem.findall("log"):
+                fattr = log_elem.attrib.get("file")
+                if fattr and fattr.strip():
+                    serial_logs.append(Path(fattr.strip()))
+                else:
+                    serial_issues.append(f"<{tag}><log> is missing file attribute")
 
-    return file_disks, non_file_disks, nvram_path, serial_logs
+    return ParsedDomainXml(
+        file_disks=file_disks,
+        unsupported_disks=unsupported_disks,
+        nvram_present=nvram_present,
+        nvram_path=nvram_path,
+        nvram_issues=nvram_issues,
+        serial_logs=serial_logs,
+        serial_issues=serial_issues,
+    )
+
+
+def parse_domain_xml(xml_text: str) -> tuple[list[Path], list[str], Path | None, list[Path]]:
+    parsed = inspect_domain_xml(xml_text)
+    return parsed.file_disks, parsed.unsupported_disks, parsed.nvram_path, parsed.serial_logs
+
+
+def verify_domain_xml_text_safety(vm: VmConfig, xml_text: str, *, expect_nvram: bool) -> Path:
+    """Strictly require every disk, NVRAM, and serial/console element to stay confined to work/."""
+    parsed = inspect_domain_xml(xml_text)
+
+    golden_root = vm.storage_root / "os-golden"
+    staged_root = vm.storage_root / "staged"
+
+    if parsed.unsupported_disks:
+        raise SafetyError(
+            f"SAFETY BLOCK: Domain '{vm.name}' has unsupported/non-file disk(s) "
+            f"({', '.join(parsed.unsupported_disks)}); refusing to run against non-ephemeral storage"
+        )
+
+    if len(parsed.file_disks) == 0:
+        raise SafetyError(f"Domain '{vm.name}' has no file-backed disk in libvirt XML")
+
+    if len(parsed.file_disks) > 1:
+        raise SafetyError(
+            f"SAFETY BLOCK: Domain '{vm.name}' defines {len(parsed.file_disks)} disks "
+            f"({', '.join(str(d) for d in parsed.file_disks)}); multi-disk VMs are not permitted"
+        )
+
+    disk = parsed.file_disks[0]
+    if is_within(disk, golden_root) or is_within(disk, staged_root):
+        raise SafetyError(
+            f"SAFETY BLOCK: Domain '{vm.name}' disk points into immutable layer: {disk}"
+        )
+    if disk.resolve(strict=False) != vm.work_disk.resolve(strict=False):
+        raise SafetyError(
+            f"SAFETY BLOCK: Domain '{vm.name}' primary disk is '{disk}', "
+            f"expected ephemeral work disk '{vm.work_disk}'"
+        )
+
+    if parsed.nvram_issues:
+        raise SafetyError(
+            f"SAFETY BLOCK: Domain '{vm.name}' has unsafe/unsupported <nvram>: "
+            f"{'; '.join(parsed.nvram_issues)}"
+        )
+
+    if parsed.nvram_present:
+        nvram_path = parsed.nvram_path
+        assert nvram_path is not None
+        if is_within(nvram_path, golden_root) or is_within(nvram_path, staged_root):
+            raise SafetyError(
+                f"SAFETY BLOCK: Domain '{vm.name}' NVRAM points into immutable layer: {nvram_path}"
+            )
+        if nvram_path.resolve(strict=False) != vm.work_nvram.resolve(strict=False):
+            raise SafetyError(
+                f"SAFETY BLOCK: Domain '{vm.name}' NVRAM is '{nvram_path}', "
+                f"expected ephemeral work NVRAM '{vm.work_nvram}'"
+            )
+        if not expect_nvram:
+            raise SafetyError(
+                f"SAFETY BLOCK: Domain '{vm.name}' defines <nvram> '{nvram_path}', "
+                "but golden/staged layer has no UEFI VARS.fd"
+            )
+    elif expect_nvram:
+        raise SafetyError(
+            f"SAFETY BLOCK: Golden image has UEFI VARS.fd but domain '{vm.name}' XML has no <nvram>"
+        )
+
+    if parsed.serial_issues:
+        raise SafetyError(
+            f"SAFETY BLOCK: Domain '{vm.name}' has unsafe/unsupported serial/console device: "
+            f"{'; '.join(parsed.serial_issues)}"
+        )
+
+    for slog in parsed.serial_logs:
+        if is_within(slog, golden_root) or is_within(slog, staged_root):
+            raise SafetyError(
+                f"SAFETY BLOCK: Domain '{vm.name}' serial log points into immutable layer: {slog}"
+            )
+        if not is_within(slog, vm.work_dir) or slog.resolve(strict=False) != vm.work_serial.resolve(strict=False):
+            raise SafetyError(
+                f"SAFETY BLOCK: Domain '{vm.name}' serial log is '{slog}', "
+                f"expected ephemeral work serial log '{vm.work_serial}'"
+            )
+
+    return parsed.serial_logs[0] if parsed.serial_logs else vm.work_serial
 
 
 def rewrite_domain_xml_for_work(xml_text: str, vm: VmConfig, *, expect_nvram: bool) -> str:
@@ -617,20 +762,22 @@ def rewrite_domain_xml_for_work(xml_text: str, vm: VmConfig, *, expect_nvram: bo
         raise SafetyError(f"Domain '{vm.name}' XML is missing <devices>")
 
     file_disk_elems = []
-    non_file_disks = []
+    unsupported_disks = []
     for disk in devices.findall("disk"):
-        if disk.attrib.get("device") != "disk":
-            continue
+        device_type = disk.attrib.get("device", "")
         disk_type = disk.attrib.get("type", "")
         src = disk.find("source")
+        if device_type != "disk":
+            unsupported_disks.append(f"device={device_type or 'unknown'}")
+            continue
         if disk_type == "file" and src is not None and src.attrib.get("file"):
             file_disk_elems.append(disk)
         else:
-            non_file_disks.append(disk_type or "unknown")
+            unsupported_disks.append(f"type={disk_type or 'unknown'}")
 
-    if non_file_disks:
+    if unsupported_disks:
         raise SafetyError(
-            f"Domain '{vm.name}' XML has unsupported non-file disk(s): {', '.join(non_file_disks)}"
+            f"Domain '{vm.name}' XML has unsupported/non-file disk(s): {', '.join(unsupported_disks)}"
         )
     if len(file_disk_elems) != 1:
         raise SafetyError(
@@ -646,23 +793,50 @@ def rewrite_domain_xml_for_work(xml_text: str, vm: VmConfig, *, expect_nvram: bo
     if driver is not None and not driver.attrib.get("type"):
         driver.attrib["type"] = "qcow2"
 
-    nvram = root.find("./os/nvram")
+    nvram_elems = root.findall("./os/nvram")
+    if len(nvram_elems) > 1:
+        raise SafetyError(f"Domain '{vm.name}' XML defines multiple <os><nvram> elements")
+    nvram = nvram_elems[0] if nvram_elems else None
+
     if expect_nvram:
         if nvram is None:
             raise SafetyError(
                 f"Golden image for '{vm.name}' includes UEFI VARS.fd, but domain XML has no <os><nvram>"
             )
+        nvram_type = nvram.attrib.get("type", "")
+        if nvram_type not in ("", "file"):
+            raise SafetyError(f"Domain '{vm.name}' XML has unsupported non-file <nvram type='{nvram_type}'>")
+        # Strip template attributes so libvirt never copies external firmware templates behind our back.
+        nvram.attrib.pop("template", None)
+        nvram.attrib.pop("templateFormat", None)
         nvram_src = nvram.find("source")
-        if nvram_src is not None and "file" in nvram_src.attrib:
+        if nvram_src is not None:
+            extra_keys = [k for k in nvram_src.attrib if k != "file"]
+            if extra_keys or "file" not in nvram_src.attrib:
+                raise SafetyError(
+                    f"Domain '{vm.name}' XML has unsupported <nvram><source> attributes: {sorted(nvram_src.attrib)}"
+                )
             nvram_src.attrib["file"] = str(vm.work_nvram)
         else:
             nvram.text = str(vm.work_nvram)
     elif nvram is not None:
-        nvram_src = nvram.find("source")
-        if nvram_src is not None and "file" in nvram_src.attrib:
-            nvram_src.attrib["file"] = str(vm.work_nvram)
-        elif nvram.text and nvram.text.strip():
-            nvram.text = str(vm.work_nvram)
+        raise SafetyError(
+            f"Domain '{vm.name}' XML defines <os><nvram>, but golden image has no UEFI VARS.fd"
+        )
+
+    # Reject any unsafe serial/console type or external <source path/file/dev> before rewriting logs.
+    for tag in ("serial", "console"):
+        for elem in devices.findall(tag):
+            stype = elem.attrib.get("type", "")
+            if stype not in ("", "pty"):
+                raise SafetyError(
+                    f"Domain '{vm.name}' XML has unsupported <{tag} type='{stype}'>; expected pty"
+                )
+            csrc = elem.find("source")
+            if csrc is not None and any(k in csrc.attrib for k in ("path", "file", "dev", "host", "service")):
+                raise SafetyError(
+                    f"Domain '{vm.name}' XML has external <{tag}><source> target; refusing unsafe rewrite"
+                )
 
     # Ensure every existing serial/console <log> points to work_serial, and add one if absent.
     existing_logs = devices.findall("./serial/log") + devices.findall("./console/log")
@@ -680,7 +854,10 @@ def rewrite_domain_xml_for_work(xml_text: str, vm: VmConfig, *, expect_nvram: bo
         log_elem.attrib["append"] = "off"
 
     ET.indent(root, space="  ")
-    return ET.tostring(root, encoding="unicode") + "\n"
+    rewritten = ET.tostring(root, encoding="unicode") + "\n"
+    # Validate the rewritten XML BEFORE caller can ever pass it to `virsh define`.
+    verify_domain_xml_text_safety(vm, rewritten, expect_nvram=expect_nvram)
+    return rewritten
 
 
 class ExclusiveFileLock:
@@ -750,65 +927,7 @@ class LibvirtController:
 
     def verify_domain_xml_safety(self, *, expect_nvram: bool) -> Path:
         """Strictly require every disk, NVRAM, and serial log path to stay confined to work/."""
-        xml_text = self.dumpxml()
-        file_disks, non_file_disks, nvram_path, serial_logs = parse_domain_xml(xml_text)
-
-        golden_root = self.vm.storage_root / "os-golden"
-        staged_root = self.vm.storage_root / "staged"
-
-        if non_file_disks:
-            raise SafetyError(
-                f"SAFETY BLOCK: Domain '{self.vm.name}' has non-file disk(s) ({', '.join(non_file_disks)}); "
-                "refusing to run against non-ephemeral storage"
-            )
-
-        if len(file_disks) == 0:
-            raise SafetyError(f"Domain '{self.vm.name}' has no file-backed disk in libvirt XML")
-
-        if len(file_disks) > 1:
-            raise SafetyError(
-                f"SAFETY BLOCK: Domain '{self.vm.name}' defines {len(file_disks)} disks "
-                f"({', '.join(str(d) for d in file_disks)}); multi-disk VMs are not permitted"
-            )
-
-        disk = file_disks[0]
-        if is_within(disk, golden_root) or is_within(disk, staged_root):
-            raise SafetyError(
-                f"SAFETY BLOCK: Domain '{self.vm.name}' disk points into immutable layer: {disk}"
-            )
-        if disk.resolve(strict=False) != self.vm.work_disk.resolve(strict=False):
-            raise SafetyError(
-                f"SAFETY BLOCK: Domain '{self.vm.name}' primary disk is '{disk}', "
-                f"expected ephemeral work disk '{self.vm.work_disk}'"
-            )
-
-        if nvram_path is not None:
-            if is_within(nvram_path, golden_root) or is_within(nvram_path, staged_root):
-                raise SafetyError(
-                    f"SAFETY BLOCK: Domain '{self.vm.name}' NVRAM points into immutable layer: {nvram_path}"
-                )
-            if nvram_path.resolve(strict=False) != self.vm.work_nvram.resolve(strict=False):
-                raise SafetyError(
-                    f"SAFETY BLOCK: Domain '{self.vm.name}' NVRAM is '{nvram_path}', "
-                    f"expected ephemeral work NVRAM '{self.vm.work_nvram}'"
-                )
-        elif expect_nvram:
-            raise SafetyError(
-                f"SAFETY BLOCK: Golden image has UEFI VARS.fd but domain '{self.vm.name}' XML has no <nvram>"
-            )
-
-        for slog in serial_logs:
-            if is_within(slog, golden_root) or is_within(slog, staged_root):
-                raise SafetyError(
-                    f"SAFETY BLOCK: Domain '{self.vm.name}' serial log points into immutable layer: {slog}"
-                )
-            if not is_within(slog, self.vm.work_dir) or slog.resolve(strict=False) != self.vm.work_serial.resolve(strict=False):
-                raise SafetyError(
-                    f"SAFETY BLOCK: Domain '{self.vm.name}' serial log is '{slog}', "
-                    f"expected ephemeral work serial log '{self.vm.work_serial}'"
-                )
-
-        return serial_logs[0] if serial_logs else self.vm.work_serial
+        return verify_domain_xml_text_safety(self.vm, self.dumpxml(), expect_nvram=expect_nvram)
 
     def ensure_shut_off(self, *, graceful: bool = False) -> None:
         state = self.domstate()
@@ -1047,7 +1166,11 @@ def create_scripts_tarball(
     git_commit: str | None = None,
     working_tree: bool = False,
 ) -> None:
-    if not working_tree and git_commit:
+    if not working_tree:
+        if not git_commit:
+            raise SafetyError(
+                "Refusing to fall back to working-tree scripts when working_tree=False and git_commit is missing"
+            )
         arch = run_cmd(
             ["git", "archive", "--format=tar.gz", "-o", str(dest_tar), f"{git_commit}:scripts"],
             cwd=repo_root,
@@ -1061,11 +1184,8 @@ def create_scripts_tarball(
     if not scripts_dir.is_dir():
         raise InfraError(f"Repository scripts directory not found: {scripts_dir}")
     with tarfile.open(dest_tar, "w:gz") as tf:
-        for child in sorted(scripts_dir.rglob("*")):
-            if "__pycache__" in child.parts:
-                continue
-            rel = child.relative_to(scripts_dir)
-            tf.add(child, arcname=str(rel), recursive=False)
+        for full, rel, _kind in iter_working_tree_entries(scripts_dir):
+            tf.add(full, arcname=str(rel), recursive=False)
 
 
 def sync_scripts_to_guest(
@@ -1100,7 +1220,7 @@ def sync_scripts_to_guest(
             raise InfraError(f"Failed to extract scripts inside VM: {res_ex.stderr.strip() or res_ex.stdout.strip()}")
 
 
-WORKING_TREE_EXCLUDED_DIRS = {".git", "target", "vm-test-runs", "__pycache__", ".pytest_cache"}
+WORKING_TREE_EXCLUDED_NAMES = {".git", "target", "vm-test-runs", "__pycache__", ".pytest_cache"}
 
 
 def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
@@ -1133,24 +1253,44 @@ def materialize_host_commit_tree(repo_root: Path, dest_dir: Path, *, git_commit:
         _safe_extract_tar(tar_path, dest_dir)
 
 
-def iter_working_tree_files(repo_root: Path) -> list[tuple[Path, Path]]:
-    files: list[tuple[Path, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in WORKING_TREE_EXCLUDED_DIRS)
+def iter_working_tree_entries(root_dir: Path) -> list[tuple[Path, Path, str]]:
+    """Return deterministic (full_path, rel_path, kind) for regular files and symlinks."""
+    entries: list[tuple[Path, Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in WORKING_TREE_EXCLUDED_NAMES)
         for fname in sorted(filenames):
-            full = Path(dirpath) / fname
-            if full.is_symlink() or not full.is_file():
+            if fname in WORKING_TREE_EXCLUDED_NAMES:
                 continue
-            files.append((full, full.relative_to(repo_root)))
-    return files
+            full = Path(dirpath) / fname
+            rel = full.relative_to(root_dir)
+            if full.is_symlink():
+                entries.append((full, rel, "symlink"))
+            elif full.is_file():
+                entries.append((full, rel, "file"))
+    return entries
+
+
+def _update_entry_digest(digest: "hashlib._Hash", full: Path, rel: Path, kind: str) -> None:
+    if kind == "symlink":
+        target = os.readlink(full)
+        digest.update(b"L\0")
+        digest.update(str(rel).encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(target.encode("utf-8"))
+        digest.update(b"\0")
+        return
+    mode = stat.S_IMODE(full.lstat().st_mode)
+    digest.update(b"F\0")
+    digest.update(str(rel).encode("utf-8"))
+    digest.update(f"\0{mode:o}\0".encode("ascii"))
+    digest.update(full.read_bytes())
+    digest.update(b"\0")
 
 
 def compute_working_tree_digest(repo_root: Path) -> str:
     digest = hashlib.sha256()
-    for full, rel in iter_working_tree_files(repo_root):
-        digest.update(str(rel).encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(full.read_bytes())
+    for full, rel, kind in iter_working_tree_entries(repo_root):
+        _update_entry_digest(digest, full, rel, kind)
     return f"wt-{digest.hexdigest()[:12]}"
 
 
@@ -1174,11 +1314,9 @@ def create_source_archive(
 
     digest = hashlib.sha256()
     with tarfile.open(dest_tar, "w:gz") as tf:
-        for full, rel in iter_working_tree_files(repo_root):
+        for full, rel, kind in iter_working_tree_entries(repo_root):
             tf.add(full, arcname=str(rel), recursive=False)
-            digest.update(str(rel).encode("utf-8"))
-            digest.update(b"\0")
-            digest.update(full.read_bytes())
+            _update_entry_digest(digest, full, rel, kind)
     return f"wt-{digest.hexdigest()[:12]}"
 
 
@@ -1222,11 +1360,14 @@ def init_avc_checkpoint(ssh: SshClient) -> tuple[bool, str]:
         f"sudo ausearch --checkpoint {shlex.quote(GUEST_AVC_CHECKPOINT)} -m AVC,USER_AVC"
     )
     res = ssh.run(cmd, timeout=20.0)
-    combined = f"{res.stdout}\n{res.stderr}"
-    if res.returncode == 0 or (res.returncode == 1 and "<no matches>" in combined):
-        return True, ""
-    detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-    return False, f"Failed to initialize ausearch checkpoint ({res.returncode}): {detail}"
+    count, err = parse_ausearch_result(res)
+    if count is None:
+        return False, f"Failed to initialize ausearch checkpoint: {err}"
+    chk = ssh.run(f"sudo test -r {shlex.quote(GUEST_AVC_CHECKPOINT)}", timeout=15.0)
+    if chk.timed_out or chk.returncode != 0:
+        detail = chk.stderr.strip() or chk.stdout.strip() or f"exit code {chk.returncode}"
+        return False, f"ausearch checkpoint file missing or unreadable after init: {detail}"
+    return True, ""
 
 
 def probe_selinux_enforcing(ssh: SshClient, out_file: Path) -> tuple[str | None, str]:
@@ -1531,6 +1672,7 @@ def write_reports(run_dir: Path, state: dict[str, Any]) -> None:
         "resolved_git_commit": state.get("resolved_git_commit"),
         "working_tree": bool(state.get("working_tree", False)),
         "working_tree_digest": state.get("working_tree_digest"),
+        "suite_sha256": state.get("suite_sha256"),
         "scripts_source": state.get("scripts_source"),
         "stage_key": state.get("stage_key"),
         "skip_hash_check": bool(state.get("skip_hash_check", False)),
@@ -1637,6 +1779,9 @@ def execute_job(
         else cfg.vm.require_selinux_enforcing
     )
 
+    if not working_tree and not git_commit:
+        raise SafetyError("Refusing to execute exact-commit job without a pinned git_commit")
+
     try:
         serial_log_path = libvirt.reset_work_from_layer(base_layer)
         vm_safety_verified = True
@@ -1645,6 +1790,14 @@ def execute_job(
         boot_ids.append(initial_boot_id)
 
         if effective_require_selinux:
+            init_mode, init_mode_err = probe_selinux_enforcing(
+                ssh, collected_dir / "getenforce-boot01.txt"
+            )
+            if init_mode != "Enforcing":
+                pre_reboot_selinux_failures.append(
+                    f"Initial boot (boot01) SELinux mode is '{init_mode}' "
+                    f"({init_mode_err or 'expected Enforcing'})"
+                )
             avc_checkpoint_ready, avc_checkpoint_error = init_avc_checkpoint(ssh)
 
         if job.test.mode == "guest":
@@ -1661,7 +1814,8 @@ def execute_job(
             if prep.returncode != 0:
                 raise InfraError(f"Failed to prepare guest job directory: {prep.stderr.strip()}")
         else:
-            if not working_tree and git_commit:
+            if not working_tree:
+                assert git_commit is not None
                 host_snapshot_tmp = tempfile.TemporaryDirectory(prefix="sp-host-commit-")
                 host_cwd = Path(host_snapshot_tmp.name)
                 materialize_host_commit_tree(repo_root, host_cwd, git_commit=git_commit)
@@ -1689,6 +1843,17 @@ def execute_job(
             rendered_cmd = render_template(phase.cmd, placeholders)
             phase_timeout = float(phase.timeout_secs or job.test.timeout_secs)
             p_start = time.monotonic()
+
+            if phase.expect_self_reboot and effective_require_selinux:
+                boot_tag = f"boot{len(boot_ids):02d}"
+                pre_mode, pre_mode_err = probe_selinux_enforcing(
+                    ssh, collected_dir / f"getenforce-{boot_tag}-before-phase{idx:02d}.txt"
+                )
+                if pre_mode != "Enforcing":
+                    pre_reboot_selinux_failures.append(
+                        f"Pre-self-reboot ({boot_tag}) SELinux mode is '{pre_mode}' "
+                        f"({pre_mode_err or 'expected Enforcing'})"
+                    )
 
             if job.test.mode == "guest":
                 res = ssh.run(rendered_cmd, timeout=phase_timeout)
@@ -1822,20 +1987,26 @@ def execute_job(
             expect_workdir=False,
         )
     finally:
+        cleanup_errors: list[str] = []
         if host_snapshot_tmp is not None:
-            host_snapshot_tmp.cleanup()
+            try:
+                host_snapshot_tmp.cleanup()
+            except Exception as exc:
+                cleanup_errors.append(f"host snapshot cleanup failed: {exc}")
         if vm_safety_verified:
             try:
                 libvirt.ensure_shut_off(graceful=False)
             except Exception as exc:
-                cleanup_error = str(exc)
+                cleanup_errors.append(f"VM cleanup failed: {exc}")
+        if cleanup_errors:
+            cleanup_error = "; ".join(cleanup_errors)
 
     if cleanup_error:
         status = "infra_error"
         if failure_reason:
-            failure_reason = f"{failure_reason}; VM cleanup failed: {cleanup_error}"
+            failure_reason = f"{failure_reason}; {cleanup_error}"
         else:
-            failure_reason = f"VM cleanup failed: {cleanup_error}"
+            failure_reason = cleanup_error
 
     finished_at = utc_now()
     duration_secs = round(time.monotonic() - t_start, 2)
@@ -1931,6 +2102,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     require_disposable_confirmation(args, "run")
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parent.parent
 
+    run_base_dir = Path.cwd().resolve()
+    frozen_suite_sha256: str | None = None
+
     if args.resume:
         run_dir = Path(args.resume).resolve()
         state_path = run_dir / "state.json"
@@ -1939,6 +2113,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         frozen_suite = run_dir / "suite.toml"
         if not frozen_suite.is_file():
             raise ConfigError(f"Cannot resume: missing frozen {frozen_suite}")
+        try:
+            pre_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"Corrupt state.json in {run_dir}: {exc}") from exc
+        expected_suite_sha = pre_state.get("suite_sha256")
+        if not isinstance(expected_suite_sha, str) or len(expected_suite_sha) != 64:
+            raise ConfigError(f"Corrupt state.json in {run_dir}: missing suite_sha256")
+        actual_suite_sha = sha256_file(frozen_suite)
+        if actual_suite_sha != expected_suite_sha:
+            raise ConfigError(
+                f"Frozen suite config {frozen_suite} was modified since run started "
+                f"(expected SHA-256 {expected_suite_sha}, got {actual_suite_sha})"
+            )
         if args.suite:
             req_suite = Path(args.suite).resolve()
             if req_suite != frozen_suite.resolve():
@@ -1947,11 +2134,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                         f"Cannot resume with a different --suite file than frozen {frozen_suite}; "
                         "omit --suite when using --resume"
                     )
-        cfg = parse_suite_config(frozen_suite)
+        saved_base_dir = pre_state.get("base_dir")
+        cfg = parse_suite_config(
+            frozen_suite,
+            base_dir=Path(saved_base_dir) if isinstance(saved_base_dir, str) and saved_base_dir else None,
+        )
     else:
         if not args.suite:
             raise ConfigError("--suite is required when starting a new run")
-        cfg = parse_suite_config(Path(args.suite))
+        cfg = parse_suite_config(Path(args.suite), base_dir=run_base_dir)
         if args.run_dir:
             run_dir = Path(args.run_dir).resolve()
             if (run_dir / "state.json").exists():
@@ -1961,6 +2152,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             run_dir = (cfg.results_root / f"{ts}_{cfg.name}").resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(cfg.source_path, run_dir / "suite.toml")
+        frozen_suite_sha256 = sha256_file(run_dir / "suite.toml")
 
     vm_lock = cfg.vm.work_dir / f".{cfg.vm.name}.lock"
     run_lock = run_dir / "runner.lock"
@@ -1995,11 +2187,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                 raise ConfigError(
                     "Cannot resume a staged run with --skip-stage (would mix os-golden and staged evidence)"
                 )
+            if not pinned_working_tree:
+                if not isinstance(pinned_git_commit, str) or not pinned_git_commit.strip():
+                    raise ConfigError(
+                        f"Corrupt state.json in {run_dir}: missing resolved_git_commit for exact-commit run"
+                    )
+                pinned_git_commit = validate_safe_name(pinned_git_commit.strip(), "resolved_git_commit")
             if args.git_ref is not None:
                 if pinned_working_tree:
                     raise ConfigError("Cannot override --git-ref when resuming a --working-tree run")
                 req_full, _req_short = resolve_git_commit(repo_root, args.git_ref)
-                if pinned_git_commit and req_full != pinned_git_commit:
+                if req_full != pinned_git_commit:
                     raise ConfigError(
                         f"Cannot resume run pinned to commit '{pinned_git_commit}' using different ref "
                         f"'{args.git_ref}' (resolved to '{req_full}')"
@@ -2060,6 +2258,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "run_id": run_dir.name,
                 "suite_name": cfg.name,
                 "suite_file": str(run_dir / "suite.toml"),
+                "suite_sha256": frozen_suite_sha256,
+                "base_dir": str(run_base_dir),
                 "vm_name": cfg.vm.name,
                 "git_ref": effective_git_ref,
                 "resolved_git_commit": effective_git_commit,

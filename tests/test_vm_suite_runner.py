@@ -274,7 +274,23 @@ class FakeEnv:
                     if beh.get("getenforce_fail"):
                         print("getenforce: command not found", file=sys.stderr)
                         sys.exit(127)
+                    mode_seq = beh.get("selinux_mode_sequence")
+                    if mode_seq:
+                        idx_file = state_dir / "getenforce_idx.txt"
+                        idx = int(idx_file.read_text(encoding="utf-8")) if idx_file.exists() else 0
+                        idx_file.write_text(str(idx + 1), encoding="utf-8")
+                        print(mode_seq[min(idx, len(mode_seq) - 1)])
+                        sys.exit(0)
+                    by_boot = beh.get("selinux_mode_by_boot")
+                    if by_boot:
+                        boot_key = str(st.get("boot_counter", 0))
+                        print(by_boot.get(boot_key, beh.get("selinux_mode", "Enforcing")))
+                        sys.exit(0)
                     print(beh.get("selinux_mode", "Enforcing"))
+                    sys.exit(0)
+                if "test -r" in remote_cmd and "sp-ausearch.ckpt" in remote_cmd:
+                    if beh.get("ckpt_unreadable"):
+                        sys.exit(1)
                     sys.exit(0)
                 if "ausearch" in remote_cmd:
                     # Handle checkpoint initialization vs post-job query realistically
@@ -283,6 +299,8 @@ class FakeEnv:
                         print("sudo: ausearch: command not found", file=sys.stderr)
                         sys.exit(127)
                     if is_init:
+                        if beh.get("ausearch_init_empty_rc0"):
+                            sys.exit(0)
                         # Checkpoint init always succeeds with exit 1 + <no matches> on clean boot
                         print("<no matches>", file=sys.stderr)
                         sys.exit(1)
@@ -1675,8 +1693,544 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             st2 = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
             self.assertEqual([j["status"] for j in st2["jobs"]], ["passed", "passed"])
 
+    def test_b1_xml_guard_rewrite_and_capture_reject_floppy_cdrom_serial_source_and_nvram_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            work_disk = fake.storage_root / "work" / f"{fake.vm_name}-run.qcow2"
+            work_nvram = fake.storage_root / "work" / f"{fake.vm_name}-run-VARS.fd"
+            work_serial = fake.storage_root / "work" / f"{fake.vm_name}-serial.log"
+
+            # Capture clean UEFI golden first so we can test configure-vm too
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "b1-strict-xml"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "t1"
+                cmd = "echo ok"
+                """,
+            )
+            cfg = runner.parse_suite_config(suite)
+
+            # Unsafe XML cases that MUST be rejected by guard, rewrite (configure-vm without virsh define!), and capture
+            unsafe_cases = [
+                (
+                    "device=floppy",
+                    f"""<domain type='kvm'><name>{fake.vm_name}</name>
+                    <os><type>hvm</type><nvram>{work_nvram}</nvram></os><devices>
+                    <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+                    <disk type='file' device='floppy'><source file='/tmp/external-floppy.img'/></disk>
+                    <serial type='pty'><log file='{work_serial}' append='off'/></serial>
+                    </devices></domain>""",
+                ),
+                (
+                    "device=cdrom",
+                    f"""<domain type='kvm'><name>{fake.vm_name}</name>
+                    <os><type>hvm</type><nvram>{work_nvram}</nvram></os><devices>
+                    <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+                    <disk type='file' device='cdrom'><source file='/tmp/install.iso'/></disk>
+                    <serial type='pty'><log file='{work_serial}' append='off'/></serial>
+                    </devices></domain>""",
+                ),
+                (
+                    "serial",
+                    f"""<domain type='kvm'><name>{fake.vm_name}</name>
+                    <os><type>hvm</type><nvram>{work_nvram}</nvram></os><devices>
+                    <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+                    <serial type='file'><source path='/tmp/external-serial.log'/></serial>
+                    </devices></domain>""",
+                ),
+                (
+                    "nvram",
+                    f"""<domain type='kvm'><name>{fake.vm_name}</name>
+                    <os><type>hvm</type><nvram template='/tmp/external-template.fd'/></os><devices>
+                    <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+                    <serial type='pty'><log file='{work_serial}' append='off'/></serial>
+                    </devices></domain>""",
+                ),
+            ]
+            for label, bad_xml in unsafe_cases:
+                with self.assertRaises(runner.SafetyError, msg=f"Guard must reject {label}"):
+                    runner.verify_domain_xml_text_safety(cfg.vm, bad_xml, expect_nvram=True)
+
+                fake.xml_file.write_text(bad_xml, encoding="utf-8")
+                calls_before = len(fake.read_calls())
+                if label != "nvram":
+                    # configure-vm must reject and NEVER call virsh define
+                    res_cfg = self._run_runner(
+                        fake, ["configure-vm", "--suite", str(suite), "--yes-disposable-vm"]
+                    )
+                    self.assertEqual(res_cfg.returncode, 2, msg=f"configure-vm should reject {label}: {res_cfg.stderr}")
+                    define_calls = [
+                        c for c in fake.read_calls()[calls_before:]
+                        if c["bin"] == "virsh" and "define" in c["args"]
+                    ]
+                    self.assertEqual(define_calls, [], msg=f"configure-vm called virsh define for {label}!")
+
+                # capture must reject too
+                res_cap = self._capture_golden(fake, ["--force"])
+                self.assertNotEqual(res_cap.returncode, 0, msg=f"capture should reject {label}")
+
+            # NVRAM with template attribute + work path must be rejected by guard,
+            # while rewrite_domain_xml_for_work strips the template attribute cleanly.
+            xml_with_template = f"""<domain type='kvm'><name>{fake.vm_name}</name>
+            <os><type>hvm</type><nvram template='/usr/share/edk2/ovmf/OVMF_VARS.fd'>{work_nvram}</nvram></os><devices>
+            <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+            <serial type='pty'><log file='{work_serial}' append='off'/></serial>
+            </devices></domain>"""
+            with self.assertRaises(runner.SafetyError):
+                runner.verify_domain_xml_text_safety(cfg.vm, xml_with_template, expect_nvram=True)
+            rewritten = runner.rewrite_domain_xml_for_work(xml_with_template, cfg.vm, expect_nvram=True)
+            self.assertNotIn("template=", rewritten)
+            runner.verify_domain_xml_text_safety(cfg.vm, rewritten, expect_nvram=True)
+
+    def test_b2_capture_rejects_multidisk_and_invalid_xml_even_with_disk_and_nvram_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            golden_dir = fake.storage_root / "os-golden" / fake.vm_name
+
+            bad_xmls = [
+                # Multi-disk VM
+                f"""<domain type='kvm'><name>{fake.vm_name}</name><os><type>hvm</type></os><devices>
+                <disk type='file' device='disk'><source file='{fake.source_disk}'/></disk>
+                <disk type='file' device='disk'><source file='/tmp/secondary.qcow2'/></disk>
+                </devices></domain>""",
+                # Non-file block disk
+                f"""<domain type='kvm'><name>{fake.vm_name}</name><os><type>hvm</type></os><devices>
+                <disk type='file' device='disk'><source file='{fake.source_disk}'/></disk>
+                <disk type='block' device='disk'><source dev='/dev/sdb'/></disk>
+                </devices></domain>""",
+                # Floppy device
+                f"""<domain type='kvm'><name>{fake.vm_name}</name><os><type>hvm</type></os><devices>
+                <disk type='file' device='disk'><source file='{fake.source_disk}'/></disk>
+                <disk type='file' device='floppy'><source file='/tmp/floppy.img'/></disk>
+                </devices></domain>""",
+            ]
+            for idx, xml_body in enumerate(bad_xmls):
+                fake.xml_file.write_text(xml_body, encoding="utf-8")
+                res = self._capture_golden(
+                    fake,
+                    ["--disk", str(fake.source_disk), "--nvram", str(fake.source_nvram)],
+                )
+                self.assertNotEqual(res.returncode, 0, msg=f"Case {idx} must fail even with --disk/--nvram override")
+                self.assertFalse(golden_dir.exists(), msg=f"Case {idx} must not create golden dir")
+
+    def test_b3_missing_commit_pin_blocks_resume_and_never_falls_back_to_working_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+
+            # 1. Direct unit check: create_scripts_tarball refuses git_commit=None when working_tree=False
+            with self.assertRaises(runner.SafetyError):
+                runner.create_scripts_tarball(
+                    fake.repo_dir,
+                    Path(tmp) / "out.tar.gz",
+                    git_commit=None,
+                    working_tree=False,
+                )
+
+            # 2. End-to-end resume check: corrupt state.json missing resolved_git_commit must fail!
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "b3-pin"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "job-a"
+                cmd = "echo a"
+
+                [[tests]]
+                id = "job-b"
+                cmd = "echo b"
+                """,
+            )
+            run_dir = Path(tmp) / "run-b3"
+            res1 = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--only",
+                    "job-a*",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr)
+
+            state_path = run_dir / "state.json"
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            st.pop("resolved_git_commit", None)
+            state_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
+
+            res_bad = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--resume",
+                    str(run_dir),
+                    "--yes-disposable-vm",
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res_bad.returncode, 2, msg=res_bad.stderr)
+            self.assertIn("missing resolved_git_commit", res_bad.stderr)
+
+    def test_b4_host_snapshot_cleanup_failure_still_shuts_down_vm_and_writes_meta(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "b4-cleanup"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "host-job"
+                mode = "host"
+                cmd = "echo host-ok"
+                """,
+            )
+            cfg = runner.parse_suite_config(suite)
+            golden = runner.verify_layer_dir(cfg.vm.golden_dir)
+            job = runner.expand_jobs(cfg)[0]
+            orig_cleanup = tempfile.TemporaryDirectory.cleanup
+
+            def raising_host_cleanup(self_td):
+                name = getattr(self_td, "name", "")
+                orig_cleanup(self_td)
+                if "sp-host-commit-" in str(name):
+                    raise RuntimeError("synthetic snapshot cleanup failure")
+
+            with mock.patch.dict(os.environ, fake.env()):
+                # Case 1: snapshot cleanup fails, VM shutdown succeeds
+                art1 = Path(tmp) / "art1"
+                with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", raising_host_cleanup):
+                    meta1 = runner.execute_job(
+                        cfg,
+                        job,
+                        golden,
+                        fake.repo_dir,
+                        art1,
+                        git_commit="c4d0721abc120000000000000000000000000000",
+                        working_tree=False,
+                    )
+                self.assertEqual(meta1["status"], "infra_error")
+                self.assertIn("host snapshot cleanup failed", meta1["cleanup_error"])
+                self.assertTrue((art1 / "meta.json").is_file())
+                self.assertEqual(fake.get_vm_state()["state"], "shut off")
+
+                # Case 2: BOTH snapshot cleanup AND VM shutdown fail
+                fake.set_behavior({"destroy_fail": True})
+                art2 = Path(tmp) / "art2"
+                with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", raising_host_cleanup):
+                    meta2 = runner.execute_job(
+                        cfg,
+                        job,
+                        golden,
+                        fake.repo_dir,
+                        art2,
+                        git_commit="c4d0721abc120000000000000000000000000000",
+                        working_tree=False,
+                    )
+                self.assertEqual(meta2["status"], "infra_error")
+                self.assertIn("host snapshot cleanup failed", meta2["cleanup_error"])
+                self.assertIn("VM cleanup failed", meta2["cleanup_error"])
+                self.assertTrue((art2 / "meta.json").is_file())
+
+    def test_b5_working_tree_digest_tracks_chmod_symlinks_and_excludes_git_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "scripts").mkdir(parents=True)
+            script = repo / "scripts" / "run.sh"
+            script.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            script.chmod(0o644)
+
+            d0 = runner.compute_working_tree_digest(repo)
+
+            # 1. Linked worktree `.git` regular file must be excluded (digest unchanged)
+            (repo / ".git").write_text("gitdir: /tmp/some-main-repo/.git/worktrees/wt1\n", encoding="utf-8")
+            self.assertEqual(runner.compute_working_tree_digest(repo), d0)
+
+            # 2. Digest matches create_source_archive(..., working_tree=True)
+            tar_path = Path(tmp) / "src.tar.gz"
+            self.assertEqual(
+                runner.create_source_archive(repo, tar_path, git_ref="HEAD", working_tree=True),
+                d0,
+            )
+
+            # 3. chmod +x MUST change digest
+            script.chmod(0o755)
+            d_chmod = runner.compute_working_tree_digest(repo)
+            self.assertNotEqual(d_chmod, d0)
+
+            # 4. Adding a symlink MUST change digest and be consistent with archive
+            link = repo / "scripts" / "alias.sh"
+            link.symlink_to("run.sh")
+            d_link = runner.compute_working_tree_digest(repo)
+            self.assertNotEqual(d_link, d_chmod)
+            self.assertEqual(
+                runner.create_source_archive(repo, tar_path, git_ref="HEAD", working_tree=True),
+                d_link,
+            )
+
+            # 5. Changing symlink target MUST change digest
+            link.unlink()
+            link.symlink_to("other.sh")
+            self.assertNotEqual(runner.compute_working_tree_digest(repo), d_link)
+
+    def test_b6_resume_blocks_direct_frozen_suite_edit_and_preserves_relative_paths_across_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+
+            dir_a = Path(tmp) / "cwd-a"
+            dir_b = Path(tmp) / "cwd-b"
+            (dir_a / "keys").mkdir(parents=True)
+            dir_b.mkdir(parents=True)
+            rel_key = dir_a / "keys" / "vm_id_ed25519"
+            rel_key.write_text("FAKE-REL-KEY\n", encoding="utf-8")
+
+            suite = dir_a / "suite.toml"
+            suite.write_text(
+                textwrap.dedent(
+                    f"""\
+                    [suite]
+                    name = "b6-frozen-cwd"
+                    results_root = "./runs"
+
+                    [vm]
+                    name = "{fake.vm_name}"
+                    ssh_host = "192.168.122.45"
+                    ssh_key = "./keys/vm_id_ed25519"
+                    storage_root = "{fake.storage_root}"
+                    boot_timeout_secs = 10
+                    poll_interval_secs = 0.02
+
+                    [stage]
+                    enabled = false
+
+                    [[tests]]
+                    id = "job-a"
+                    cmd = "echo a"
+
+                    [[tests]]
+                    id = "job-b"
+                    cmd = "echo b"
+                    """
+                ),
+                encoding="utf-8",
+            )
+            run_dir = Path(tmp) / "run-b6"
+            res1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(RUNNER_PY),
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--only",
+                    "job-a*",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+                cwd=dir_a,
+                env=fake.env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr + res1.stdout)
+
+            # 1. Directly edit frozen run_dir/suite.toml -> resume MUST fail!
+            frozen = run_dir / "suite.toml"
+            orig_frozen = frozen.read_text(encoding="utf-8")
+            frozen.write_text(orig_frozen.replace("echo b", "echo TAMPERED"), encoding="utf-8")
+            res_tampered = subprocess.run(
+                [
+                    sys.executable,
+                    str(RUNNER_PY),
+                    "run",
+                    "--resume",
+                    str(run_dir),
+                    "--yes-disposable-vm",
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+                cwd=dir_b,
+                env=fake.env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_tampered.returncode, 2, msg=res_tampered.stderr)
+            self.assertIn("Frozen suite config", res_tampered.stderr)
+
+            # 2. Restore frozen suite and resume from a DIFFERENT cwd (dir_b):
+            #    relative ssh_key must still resolve to dir_a/keys/vm_id_ed25519!
+            frozen.write_text(orig_frozen, encoding="utf-8")
+            calls_before = len(fake.read_calls())
+            res2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(RUNNER_PY),
+                    "run",
+                    "--resume",
+                    str(run_dir),
+                    "--yes-disposable-vm",
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+                cwd=dir_b,
+                env=fake.env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr + res2.stdout)
+            ssh_calls = [c for c in fake.read_calls()[calls_before:] if c["bin"] == "ssh"]
+            self.assertTrue(ssh_calls)
+            self.assertTrue(all(str(rel_key) in c["args"] for c in ssh_calls))
+
+    def test_b7_selinux_enforcing_across_initial_and_self_reboot_boots_and_strict_ckpt_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "b7-selinux"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                require_selinux_enforcing = true
+                boot_timeout_secs = 10
+                reboot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "self-reboot-se"
+                phases = [
+                  {{ name = "prep", cmd = "echo prep" }},
+                  {{ name = "apply", cmd = "SELF_REBOOT_CMD", expect_self_reboot = true }},
+                  {{ name = "verify", cmd = "echo verify" }},
+                ]
+                """,
+            )
+
+            # 1. Initial boot Permissive, post-reboot Enforcing -> MUST FAIL
+            fake.set_vm_state({"state": "shut off", "boot_counter": 0})
+            fake.set_behavior({"selinux_mode_by_boot": {"1": "Permissive", "2": "Enforcing"}})
+            run1 = Path(tmp) / "run-b7-init-perm"
+            r1 = self._run_runner(
+                fake,
+                ["run", "--suite", str(suite), "--yes-disposable-vm", "--run-dir", str(run1), "--repo-root", str(fake.repo_dir)],
+            )
+            self.assertEqual(r1.returncode, 1)
+            j1 = json.loads((run1 / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j1["status"], "failed")
+            self.assertIn("Initial boot", j1["failure_reason"])
+
+            # 2. Initial boot Enforcing, turns Permissive before expect_self_reboot, then Enforcing after reboot -> MUST FAIL
+            (fake.state_dir / "getenforce_idx.txt").unlink(missing_ok=True)
+            fake.set_behavior({"selinux_mode_sequence": ["Enforcing", "Permissive", "Enforcing"]})
+            run2 = Path(tmp) / "run-b7-pre-self-perm"
+            r2 = self._run_runner(
+                fake,
+                ["run", "--suite", str(suite), "--yes-disposable-vm", "--run-dir", str(run2), "--repo-root", str(fake.repo_dir)],
+            )
+            self.assertEqual(r2.returncode, 1)
+            j2 = json.loads((run2 / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j2["status"], "failed")
+            self.assertIn("Pre-self-reboot", j2["failure_reason"])
+
+            # 3. ausearch init returning empty rc=0 -> MUST FAIL
+            (fake.state_dir / "getenforce_idx.txt").unlink(missing_ok=True)
+            fake.set_behavior({"ausearch_init_empty_rc0": True})
+            run3 = Path(tmp) / "run-b7-empty-rc0"
+            r3 = self._run_runner(
+                fake,
+                ["run", "--suite", str(suite), "--yes-disposable-vm", "--run-dir", str(run3), "--repo-root", str(fake.repo_dir)],
+            )
+            self.assertEqual(r3.returncode, 1)
+            j3 = json.loads((run3 / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j3["status"], "failed")
+            self.assertIn("checkpoint unavailable", j3["failure_reason"])
+
+            # 4. Checkpoint file unreadable after init -> MUST FAIL
+            fake.set_behavior({"ckpt_unreadable": True})
+            run4 = Path(tmp) / "run-b7-ckpt-unreadable"
+            r4 = self._run_runner(
+                fake,
+                ["run", "--suite", str(suite), "--yes-disposable-vm", "--run-dir", str(run4), "--repo-root", str(fake.repo_dir)],
+            )
+            self.assertEqual(r4.returncode, 1)
+            j4 = json.loads((run4 / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j4["status"], "failed")
+            self.assertIn("missing or unreadable", j4["failure_reason"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-
