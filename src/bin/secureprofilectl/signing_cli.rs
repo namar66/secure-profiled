@@ -1,13 +1,51 @@
-use anyhow::Result;
-use std::path::{Path, PathBuf};
+use anyhow::{bail, Result};
+use std::path::{Component, Path, PathBuf};
 use zbus::Connection;
 
 use crate::SecureProfileManagerProxy;
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::signing::{
-    detached_sig_target, generate_keypair_with_root, sign_profile_to_sig_path_with_root,
+    detached_sig_target, generate_keypair_with_root, open_and_read_beneath_opened_root,
+    open_and_validate_profile_roots, open_managed_toml_with_context, sig_path_for,
+    sign_file_with_context, sign_loaded_file_with_key, LoadedSignedFile, ProfileSearchRoot,
+    SignatureContext, SignatureOrigin,
 };
 use secure_profiled::{build_loader, AppConfig};
+
+pub(crate) struct SignCliArgs<'a> {
+    pub profile: &'a str,
+    pub private_key: &'a Path,
+    pub profile_name: Option<&'a str>,
+    pub override_for: Option<&'a str>,
+    pub layer: Option<&'a str>,
+    pub origin: Option<SignatureOrigin>,
+    pub sig_out: Option<&'a Path>,
+}
+
+fn parse_explicit_context(args: &SignCliArgs<'_>) -> Result<Option<SignatureContext>> {
+    let any_override = args.override_for.is_some() || args.layer.is_some() || args.origin.is_some();
+    if args.profile_name.is_some() && any_override {
+        bail!("Cannot combine --profile-name with --override-for/--layer/--origin");
+    }
+    if let Some(name) = args.profile_name {
+        return Ok(Some(SignatureContext::profile(name)?));
+    }
+    if any_override {
+        let Some(target) = args.override_for else {
+            bail!("--override-for <PROFILE> is required when signing an override drop-in");
+        };
+        let Some(layer) = args.layer else {
+            bail!("--layer <FILENAME.toml> is required when signing an override drop-in");
+        };
+        let Some(origin) = args.origin else {
+            bail!("--origin <etc|vendor> is required when signing an override drop-in");
+        };
+        return Ok(Some(SignatureContext::override_layer(
+            target, layer, origin,
+        )?));
+    }
+    Ok(None)
+}
 
 pub(crate) async fn run_keygen(
     cfg: &AppConfig,
@@ -59,29 +97,146 @@ pub(crate) async fn run_sign(
     cfg: &AppConfig,
     offline: bool,
     session_bus: bool,
-    profile: &str,
-    private_key: &Path,
+    args: &SignCliArgs<'_>,
 ) -> Result<()> {
+    let explicit_ctx = parse_explicit_context(args)?;
+
     if offline {
-        let candidate = PathBuf::from(profile);
-        let explicit_path =
-            (profile.contains('/') || profile.ends_with(".toml")) && candidate.is_file();
-        let toml_path = if explicit_path {
-            candidate
+        let candidate = PathBuf::from(args.profile);
+        let explicit_path = args.profile.contains('/') || args.profile.ends_with(".toml");
+
+        let (toml_path, signed_ctx, sig_path) = if explicit_path {
+            if candidate
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                bail!("Refusing path '{}' containing '..'", candidate.display());
+            }
+            let abs_candidate = if candidate.is_absolute() {
+                candidate.clone()
+            } else {
+                std::env::current_dir()?.join(&candidate)
+            };
+            let opened_roots = open_and_validate_profile_roots(&[
+                ProfileSearchRoot::etc(&cfg.etc_profiles_dir),
+                ProfileSearchRoot::vendor(&cfg.profiles_dir),
+            ])?;
+            let inside_managed = opened_roots.iter().any(|root| {
+                abs_candidate.starts_with(&root.logical_path)
+                    || abs_candidate.starts_with(&root.canonical_path)
+            });
+
+            if inside_managed {
+                let loaded = open_managed_toml_with_context(
+                    &candidate,
+                    &cfg.etc_profiles_dir,
+                    &cfg.profiles_dir,
+                )?;
+                if let Some(ref req_ctx) = explicit_ctx {
+                    if req_ctx != &loaded.context {
+                        bail!(
+                            "Explicit signing context ({}) disagrees with managed path '{}' ({})",
+                            req_ctx,
+                            loaded.path.display(),
+                            loaded.context
+                        );
+                    }
+                }
+                let (target_sig, create_parents) = match args.sig_out {
+                    Some(out) => (out.to_path_buf(), false),
+                    None => (
+                        detached_sig_target(&loaded.path, &cfg.profiles_dir, &cfg.signatures_dir),
+                        true,
+                    ),
+                };
+                if cfg.dry_run_mode {
+                    cfg.validate_dry_run_output_path(&target_sig)?;
+                }
+                let sig_p = sign_loaded_file_with_key(
+                    &loaded,
+                    args.private_key,
+                    &target_sig,
+                    cfg.dry_run_root_opt(),
+                    create_parents,
+                )?;
+                (loaded.path, loaded.context, sig_p)
+            } else {
+                // Out-of-root offline signing (D2, C1): never guess context from path suffix;
+                // require explicit --profile-name or --override-for/--layer/--origin flags.
+                let Some(ctx) = explicit_ctx else {
+                    bail!(
+                        "Refusing to infer signing context for out-of-root path '{}'; pass --profile-name <NAME> or --override-for <NAME> --layer <FILE.toml> --origin <etc|vendor>",
+                        candidate.display()
+                    );
+                };
+                let (target_sig, create_parents) = match args.sig_out {
+                    Some(out) => (out.to_path_buf(), false),
+                    None => (sig_path_for(&candidate), false),
+                };
+                if cfg.dry_run_mode {
+                    cfg.validate_dry_run_output_path(&target_sig)?;
+                }
+                let sig_p = sign_file_with_context(
+                    &candidate,
+                    &ctx,
+                    args.private_key,
+                    &target_sig,
+                    cfg.dry_run_root_opt(),
+                    create_parents,
+                )?;
+                (candidate, ctx, sig_p)
+            }
         } else {
-            let loader = build_loader(cfg);
-            loader.find_profile_file_public(profile)?
+            let ctx = SignatureContext::profile(args.profile)?;
+            if let Some(ref req_ctx) = explicit_ctx {
+                if req_ctx != &ctx {
+                    bail!(
+                        "Explicit signing context ({}) disagrees with profile name '{}'",
+                        req_ctx,
+                        args.profile
+                    );
+                }
+            }
+            let opened_roots = open_and_validate_profile_roots(&[
+                ProfileSearchRoot::etc(&cfg.etc_profiles_dir),
+                ProfileSearchRoot::vendor(&cfg.profiles_dir),
+            ])?;
+            let rel = PathBuf::from(format!("{}.toml", args.profile));
+            let mut found: Option<(PathBuf, Vec<u8>)> = None;
+            for root in &opened_roots {
+                if let Some(entry) = open_and_read_beneath_opened_root(root, &rel)? {
+                    found = Some(entry);
+                    break;
+                }
+            }
+            let Some((path, bytes)) = found else {
+                bail!("Profile '{}' not found in search directories", args.profile);
+            };
+            let loaded = LoadedSignedFile {
+                path: path.clone(),
+                bytes,
+                context: ctx.clone(),
+            };
+            let (target_sig, create_parents) = match args.sig_out {
+                Some(out) => (out.to_path_buf(), false),
+                None => (
+                    detached_sig_target(&path, &cfg.profiles_dir, &cfg.signatures_dir),
+                    true,
+                ),
+            };
+            if cfg.dry_run_mode {
+                cfg.validate_dry_run_output_path(&target_sig)?;
+            }
+            let sig_p = sign_loaded_file_with_key(
+                &loaded,
+                args.private_key,
+                &target_sig,
+                cfg.dry_run_root_opt(),
+                create_parents,
+            )?;
+            (path, ctx, sig_p)
         };
-        let target_sig = detached_sig_target(&toml_path, &cfg.profiles_dir, &cfg.signatures_dir);
-        if cfg.dry_run_mode {
-            cfg.validate_dry_run_output_path(&target_sig)?;
-        }
-        let sig_path = sign_profile_to_sig_path_with_root(
-            &toml_path,
-            private_key,
-            &target_sig,
-            cfg.dry_run_root_opt(),
-        )?;
+
         AuditLogger::with_dry_run_root(
             cfg.state_dir.clone(),
             cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
@@ -89,34 +244,48 @@ pub(crate) async fn run_sign(
         .append(
             &AuditActor::current_process_async("offline-cli").await,
             "sign",
-            profile,
+            &signed_ctx.target_profile,
             None,
             "success",
-            Some(format!("Signed -> {}", sig_path.display())),
+            Some(format!("Signed ({}) -> {}", signed_ctx, sig_path.display())),
         );
-        println!("Signed {} -> {}", toml_path.display(), sig_path.display());
+        println!(
+            "Signed {} ({}) -> {}",
+            toml_path.display(),
+            signed_ctx,
+            sig_path.display()
+        );
     } else {
+        if explicit_ctx.is_some() || args.sig_out.is_some() {
+            bail!(
+                "--profile-name, --override-for/--layer/--origin, and --sig-out are only supported with --offline"
+            );
+        }
         let conn = if session_bus {
             Connection::session().await?
         } else {
             Connection::system().await?
         };
-        let candidate = PathBuf::from(profile);
+        let candidate = PathBuf::from(args.profile);
         let explicit_path =
-            (profile.contains('/') || profile.ends_with(".toml")) && candidate.is_file();
+            (args.profile.contains('/') || args.profile.ends_with(".toml")) && candidate.is_file();
         let target_arg = if explicit_path {
-            std::fs::canonicalize(&candidate)
-                .unwrap_or(candidate)
-                .to_string_lossy()
-                .to_string()
+            if candidate.is_absolute() {
+                candidate.to_string_lossy().to_string()
+            } else {
+                std::env::current_dir()?
+                    .join(&candidate)
+                    .to_string_lossy()
+                    .to_string()
+            }
         } else {
-            profile.to_string()
+            args.profile.to_string()
         };
         let proxy = SecureProfileManagerProxy::new(&conn).await?;
         let sig_path = proxy
-            .sign_profile(&target_arg, &private_key.to_string_lossy())
+            .sign_profile(&target_arg, &args.private_key.to_string_lossy())
             .await?;
-        println!("Signed '{}' -> {}", profile, sig_path);
+        println!("Signed '{}' -> {}", args.profile, sig_path);
     }
     Ok(())
 }
@@ -133,6 +302,9 @@ pub(crate) fn run_verify(cfg: &AppConfig, profile: &str, json: bool) -> Result<(
             rep.checked_files.len(),
             rep.key_ids.join(", ")
         );
+        for warning in &rep.warnings {
+            println!("WARNING: {}", warning);
+        }
     }
     Ok(())
 }

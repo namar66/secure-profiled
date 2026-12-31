@@ -403,17 +403,48 @@ pub fn detect_installed_wizard_units(etc_root: &std::path::Path) -> Vec<String> 
         .collect()
 }
 
+/// Validates that a wizard `--sign` output path is an unambiguous `<profile_name>.toml` file
+/// and never an `overrides.d` / `*.d/` drop-in path (SEC-10 / D2).
+pub fn validate_wizard_sign_output_path(profile_name: &str, target_path: &Path) -> Result<()> {
+    crate::profile::ProfileLoader::validate_profile_name(profile_name)?;
+    if target_path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(s) if s == "overrides.d" || s.to_str().is_some_and(|n| n.ends_with(".d")))
+    }) {
+        bail!(
+            "Refusing to sign wizard profile '{}' at override-shaped path '{}'",
+            profile_name,
+            target_path.display()
+        );
+    }
+    let expected_name = format!("{}.toml", profile_name);
+    let actual_name = target_path.file_name().and_then(|s| s.to_str());
+    if actual_name != Some(expected_name.as_str()) {
+        bail!(
+            "Refusing to sign wizard profile '{}' at '{}' (output filename must be '{}')",
+            profile_name,
+            target_path.display(),
+            expected_name
+        );
+    }
+    Ok(())
+}
+
 pub async fn sign_wizard_profile(
     paths: &SystemPaths,
+    profile_name: &str,
     target_path: &Path,
     priv_key_path: &Path,
     target_sig: &Path,
 ) -> Result<PathBuf> {
-    let signature = crate::signing::sign_profile_to_sig_path_with_root(
+    validate_wizard_sign_output_path(profile_name, target_path)?;
+    let ctx = crate::signing::SignatureContext::profile(profile_name)?;
+    let signature = crate::signing::sign_file_with_context(
         target_path,
+        &ctx,
         priv_key_path,
         target_sig,
         paths.dry_run_root_opt(),
+        true,
     )?;
     relabel_if_selinux(paths, &signature).await;
     Ok(signature)

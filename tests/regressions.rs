@@ -661,7 +661,7 @@ fn enforce_rejects_unsigned_dropins_and_untrusted_keys() {
     sign_profile_file(&base, &trusted_priv).unwrap();
     assert!(build_loader(&cfg).load_resolved("base").is_ok());
 
-    // An unsigned override drop-in must be rejected as well, then accepted once signed.
+    // An unsigned override drop-in must be rejected as well, then accepted once signed as v2.
     let dropin_dir = cfg.etc_profiles_dir.join("overrides.d/base.d");
     fs::create_dir_all(&dropin_dir).unwrap();
     let dropin = dropin_dir.join("10-local.toml");
@@ -670,7 +670,21 @@ fn enforce_rejects_unsigned_dropins_and_untrusted_keys() {
         build_loader(&cfg).load_resolved("base").is_err(),
         "unsigned drop-in accepted"
     );
-    sign_profile_file(&dropin, &trusted_priv).unwrap();
+    let override_ctx = secure_profiled::signing::SignatureContext::override_layer(
+        "base",
+        "10-local.toml",
+        secure_profiled::signing::SignatureOrigin::Etc,
+    )
+    .unwrap();
+    secure_profiled::signing::sign_file_with_context(
+        &dropin,
+        &override_ctx,
+        &trusted_priv,
+        &secure_profiled::signing::sig_path_for(&dropin),
+        None,
+        false,
+    )
+    .unwrap();
     assert!(build_loader(&cfg).load_resolved("base").is_ok());
 }
 

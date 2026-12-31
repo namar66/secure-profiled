@@ -298,7 +298,15 @@ pub struct SafeDirectFileTarget {
     inner: SafeTargetInner,
 }
 
-fn open_live_parent_dir_nofollow(parent: &Path, full_target: &Path) -> Result<File> {
+pub(crate) fn open_existing_parent_dir_nofollow(parent: &Path, full_target: &Path) -> Result<File> {
+    open_live_parent_dir_nofollow(parent, full_target, false)
+}
+
+fn open_live_parent_dir_nofollow(
+    parent: &Path,
+    full_target: &Path,
+    create_parents: bool,
+) -> Result<File> {
     let abs_parent = if parent.is_absolute() {
         parent.to_path_buf()
     } else {
@@ -344,7 +352,7 @@ fn open_live_parent_dir_nofollow(parent: &Path, full_target: &Path) -> Result<Fi
             resolve,
         ) {
             Ok(fd) => fd,
-            Err(Errno::NOENT) => {
+            Err(Errno::NOENT) if create_parents => {
                 match rx::mkdirat(&current, component, rx::Mode::from_raw_mode(0o755)) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(err) => {
@@ -421,6 +429,20 @@ fn ensure_target_not_symlink_or_special(
 
 impl SafeDirectFileTarget {
     pub fn open(target_path: &Path, dry_run_root: Option<&Path>) -> Result<Self> {
+        Self::open_internal(target_path, dry_run_root, true)
+    }
+
+    /// Opens a descriptor-pinned target whose parent directory MUST already exist (C2: never
+    /// creates missing parent directories via `mkdirat` in either live or dry-run mode).
+    pub fn open_existing_parent(target_path: &Path, dry_run_root: Option<&Path>) -> Result<Self> {
+        Self::open_internal(target_path, dry_run_root, false)
+    }
+
+    fn open_internal(
+        target_path: &Path,
+        dry_run_root: Option<&Path>,
+        create_parents: bool,
+    ) -> Result<Self> {
         if target_path
             .components()
             .any(|c| matches!(c, Component::ParentDir))
@@ -441,8 +463,24 @@ impl SafeDirectFileTarget {
                 )
             })?;
 
+        let raw_parent = target_path.parent().unwrap_or_else(|| Path::new(""));
+        let parent = if raw_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            raw_parent
+        };
+
         if let Some(root) = dry_run_root {
             let dry_root = crate::dry_run::DryRunRoot::open(root)?;
+            if !create_parents && parent != root {
+                dry_root.open_directory(parent).with_context(|| {
+                    format!(
+                        "Refusing to create missing parent directory '{}' for '{}'",
+                        parent.display(),
+                        target_path.display()
+                    )
+                })?;
+            }
             return Ok(Self {
                 inner: SafeTargetInner::DryRun {
                     root: dry_root,
@@ -451,13 +489,7 @@ impl SafeDirectFileTarget {
             });
         }
 
-        let raw_parent = target_path.parent().unwrap_or_else(|| Path::new(""));
-        let parent = if raw_parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            raw_parent
-        };
-        let parent_dir = open_live_parent_dir_nofollow(parent, target_path)?;
+        let parent_dir = open_live_parent_dir_nofollow(parent, target_path, create_parents)?;
         Ok(Self {
             inner: SafeTargetInner::Live {
                 parent_dir,
@@ -465,6 +497,11 @@ impl SafeDirectFileTarget {
                 target_path: target_path.to_path_buf(),
             },
         })
+    }
+
+    pub fn atomic_write_default_mode(&self, content: &[u8]) -> Result<()> {
+        let mode = 0o644 & !process_umask();
+        self.atomic_write(content, mode, None)
     }
 
     pub fn read_existing(&self) -> Result<Option<PreviousFileSnapshot>> {

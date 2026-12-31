@@ -1175,16 +1175,33 @@ async fn scan_repair_state(
                 if effective_scan_sig_policy != SignaturePolicy::Off {
                     match loader.verify_profile_signatures(name) {
                         Ok(rep) => {
-                            findings.push(RepairFinding {
-                                component: "signatures".to_string(),
-                                status: CheckHealth::Ok,
-                                message: format!(
-                                    "signatures valid for '{}' ({} file(s))",
-                                    name,
-                                    rep.checked_files.len()
-                                ),
-                                suggested_action: None,
-                            });
+                            if !rep.legacy_v1_files.is_empty() || !rep.warnings.is_empty() {
+                                health = CheckHealth::Warn;
+                                let suggest = format!("sudo secureprofilectl sign {}", name);
+                                findings.push(RepairFinding {
+                                    component: "signatures".to_string(),
+                                    status: CheckHealth::Warn,
+                                    message: format!(
+                                        "signatures valid for '{}' ({} file(s)), with legacy v1 warning(s): {}",
+                                        name,
+                                        rep.checked_files.len(),
+                                        rep.warnings.join("; ")
+                                    ),
+                                    suggested_action: Some(suggest.clone()),
+                                });
+                                add_suggestion(&suggest);
+                            } else {
+                                findings.push(RepairFinding {
+                                    component: "signatures".to_string(),
+                                    status: CheckHealth::Ok,
+                                    message: format!(
+                                        "signatures valid for '{}' ({} file(s))",
+                                        name,
+                                        rep.checked_files.len()
+                                    ),
+                                    suggested_action: None,
+                                });
+                            }
                         }
                         Err(e) => {
                             health = CheckHealth::Warn;

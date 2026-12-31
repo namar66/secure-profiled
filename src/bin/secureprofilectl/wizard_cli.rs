@@ -632,6 +632,10 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             );
         }
         if should_sign {
+            secure_profiled::advisor::validate_wizard_sign_output_path(
+                &profile_name,
+                &target_path,
+            )?;
             secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
                 "Refusing to save profile with --sign because signing key cannot be loaded"
             })?;
@@ -670,8 +674,14 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         if should_sign {
             let target_sig =
                 detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
-            let sig_p = match sign_wizard_profile(&paths, &target_path, &priv_key_path, &target_sig)
-                .await
+            let sig_p = match sign_wizard_profile(
+                &paths,
+                &profile_name,
+                &target_path,
+                &priv_key_path,
+                &target_sig,
+            )
+            .await
             {
                 Ok(p) => p,
                 Err(e) => {

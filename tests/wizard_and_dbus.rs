@@ -804,7 +804,7 @@ async fn wizard_signature_helper_relabels_detached_signature() {
     fs::write(&target, "[meta]\nname = \"signed-profile\"\n").unwrap();
     let target_sig = detached_sig_target(&target, &cfg.profiles_dir, &cfg.signatures_dir);
 
-    let signature = sign_wizard_profile(&paths, &target, &priv_key, &target_sig)
+    let signature = sign_wizard_profile(&paths, "signed-profile", &target, &priv_key, &target_sig)
         .await
         .unwrap();
 

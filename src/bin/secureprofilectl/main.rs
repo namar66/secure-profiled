@@ -7,7 +7,7 @@ use display::{
     print_audit, print_completions, print_diff, print_history, print_posture,
     print_recovery_status, print_repair_report, ColorMode,
 };
-use signing_cli::{run_keygen, run_sign, run_verify};
+use signing_cli::{run_keygen, run_sign, run_verify, SignCliArgs};
 use support_bundle::run_support_bundle;
 use wizard_cli::{run_sysctl_catalog, run_wizard, WizardCliArgs};
 
@@ -324,12 +324,27 @@ enum Commands {
         )]
         public_key: PathBuf,
     },
-    /// Sign a profile TOML file with an Ed25519 private key, writing a detached .toml.sig
+    /// Sign a profile or override TOML file with an Ed25519 private key, writing a v2 detached .sig
     Sign {
         /// Profile name (resolved from profile search dirs) or explicit path to a .toml file
         profile: String,
         #[arg(long, default_value = "/etc/secure-profiled/signing.key")]
         private_key: PathBuf,
+        /// Explicit profile name for out-of-root offline profile signing (role=profile)
+        #[arg(long)]
+        profile_name: Option<String>,
+        /// Target profile name for out-of-root offline override drop-in signing (role=override)
+        #[arg(long)]
+        override_for: Option<String>,
+        /// Override drop-in filename (e.g. 10-local.toml) paired with --override-for
+        #[arg(long)]
+        layer: Option<String>,
+        /// Override origin ('etc' or 'vendor') paired with --override-for and --layer
+        #[arg(long)]
+        origin: Option<secure_profiled::signing::SignatureOrigin>,
+        /// Explicit output path for the detached .sig file (offline only; parent must exist)
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
     },
     /// Verify detached Ed25519 signatures across a profile and its inheritance/override chain
     Verify {
@@ -509,9 +524,23 @@ async fn main() -> Result<()> {
     if let Commands::Sign {
         profile,
         private_key,
+        profile_name,
+        override_for,
+        layer,
+        origin,
+        sig_out,
     } = &cli.command
     {
-        return run_sign(&cfg, cli.offline, cli.session_bus, profile, private_key).await;
+        let args = SignCliArgs {
+            profile,
+            private_key,
+            profile_name: profile_name.as_deref(),
+            override_for: override_for.as_deref(),
+            layer: layer.as_deref(),
+            origin: *origin,
+            sig_out: sig_out.as_deref(),
+        };
+        return run_sign(&cfg, cli.offline, cli.session_bus, &args).await;
     }
 
     if let Commands::AnalyzeUnit {

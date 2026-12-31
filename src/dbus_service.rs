@@ -13,8 +13,9 @@ use crate::profile_review::{
 };
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
-    canonical_toml_within, detached_sig_target, generate_keypair_with_root, sig_path_for,
-    sign_profile_to_sig_path_with_root,
+    detached_sig_target, generate_keypair_with_root, open_and_read_beneath_opened_root,
+    open_and_validate_profile_roots, open_managed_toml_with_context, sig_path_for,
+    sign_loaded_file_with_key, LoadedSignedFile, ProfileSearchRoot, SignatureContext,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -704,18 +705,6 @@ impl SecureProfileService {
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
         let candidate = PathBuf::from(&profile_or_path);
-        let toml_path = if candidate.is_absolute() && candidate.exists() {
-            let roots = [
-                self.cfg.etc_profiles_dir.as_path(),
-                self.cfg.profiles_dir.as_path(),
-            ];
-            canonical_toml_within(&candidate, &roots)
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?
-        } else {
-            self.loader
-                .find_profile_file_public(&profile_or_path)
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?
-        };
         let default_priv_dir = self.cfg.etc_root.join("secure-profiled");
         let priv_p = if private_key_path.is_empty() {
             default_priv_dir.join("signing.key")
@@ -727,14 +716,56 @@ impl SecureProfileService {
         let actor = self.caller_actor(&hdr).await?;
         let sig_path = {
             let _mut_guard = self.mutation_lock.lock().await;
-            let target_sig =
-                detached_sig_target(&toml_path, &self.cfg.profiles_dir, &self.cfg.signatures_dir);
+            let loaded = if candidate.is_absolute() {
+                open_managed_toml_with_context(
+                    &candidate,
+                    &self.cfg.etc_profiles_dir,
+                    &self.cfg.profiles_dir,
+                )
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?
+            } else {
+                let ctx = SignatureContext::profile(&profile_or_path)
+                    .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+                let opened_roots = open_and_validate_profile_roots(&[
+                    ProfileSearchRoot::etc(&self.cfg.etc_profiles_dir),
+                    ProfileSearchRoot::vendor(&self.cfg.profiles_dir),
+                ])
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+                let rel = PathBuf::from(format!("{}.toml", profile_or_path));
+                let mut found: Option<(PathBuf, Vec<u8>)> = None;
+                for root in &opened_roots {
+                    if let Some(entry) = open_and_read_beneath_opened_root(root, &rel)
+                        .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                    {
+                        found = Some(entry);
+                        break;
+                    }
+                }
+                let Some((path, bytes)) = found else {
+                    return Err(fdo::Error::Failed(format!(
+                        "Profile '{}' not found in search directories",
+                        profile_or_path
+                    )));
+                };
+                LoadedSignedFile {
+                    path,
+                    bytes,
+                    context: ctx,
+                }
+            };
+
+            let target_sig = detached_sig_target(
+                &loaded.path,
+                &self.cfg.profiles_dir,
+                &self.cfg.signatures_dir,
+            );
             self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
-            let sig_path = sign_profile_to_sig_path_with_root(
-                &toml_path,
+            let sig_path = sign_loaded_file_with_key(
+                &loaded,
                 &priv_p,
                 &target_sig,
                 self.cfg.dry_run_root_opt(),
+                true,
             )
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             if !self.cfg.dry_run_mode {
@@ -743,10 +774,14 @@ impl SecureProfileService {
             self.tx_manager.read().await.audit_logger().append(
                 &actor,
                 "sign",
-                &profile_or_path,
+                &loaded.context.target_profile,
                 None,
                 "success",
-                Some(format!("Signed -> {}", sig_path.display())),
+                Some(format!(
+                    "Signed ({}) -> {}",
+                    loaded.context,
+                    sig_path.display()
+                )),
             );
             sig_path
         };
@@ -1010,12 +1045,21 @@ impl SecureProfileService {
                     &self.cfg.signatures_dir,
                 );
                 self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
-                let sig_path = match sign_profile_to_sig_path_with_root(
-                    &target_path,
-                    &priv_p,
-                    &target_sig,
-                    self.cfg.dry_run_root_opt(),
-                ) {
+                let loaded =
+                    SignatureContext::profile(&profile_name).map(|context| LoadedSignedFile {
+                        path: target_path.clone(),
+                        bytes: toml_content.as_bytes().to_vec(),
+                        context,
+                    });
+                let sig_path = match loaded.and_then(|l| {
+                    sign_loaded_file_with_key(
+                        &l,
+                        &priv_p,
+                        &target_sig,
+                        self.cfg.dry_run_root_opt(),
+                        true,
+                    )
+                }) {
                     Ok(p) => p,
                     Err(e) => {
                         let revert_err = match previous_content {
