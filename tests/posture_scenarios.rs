@@ -1,6 +1,7 @@
 mod fake_host_common;
 
 use fake_host_common::setup_host_env;
+use secure_profiled::backends::resolved::ResolvedBackend;
 use secure_profiled::backends::{AuditStatus, SubsystemBackend, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::posture::{evaluate_posture, evaluate_posture_report, PostureStatus};
@@ -726,4 +727,932 @@ fallback_dns = []
         && i.key == "DNS"
         && i.actual == "9.9.9.9#dns.quad9.net 1.1.1.1"
         && i.status == AuditStatus::Drift));
+}
+
+#[tokio::test]
+async fn resolved_rollback_recovers_failed_service_and_respects_previously_active() {
+    use secure_profiled::backends::resolved::ResolvedBackend;
+    use secure_profiled::backends::{SubsystemBackend, SystemPaths};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "res-tx06"
+description = "Resolved TX-06 rollback test"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("res-tx06.toml"), prof_toml).unwrap();
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, canon, sha) = build_loader(&cfg).load_resolved("res-tx06").unwrap();
+
+    // 1. Service was active before apply -> crashes to `failed` -> rollback runs reset-failed + restart
+    let tx1 = mgr
+        .begin_apply(&prof, &canon, sha.clone(), Some(30))
+        .await
+        .unwrap();
+    let snap1 = cfg.state_dir.join("snapshots").join(&tx1.transaction_id);
+    assert!(snap1.join("resolved-snapshot.json").exists());
+    assert!(snap1.join("resolved-snapshot.flag").exists());
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.remove("systemd-resolved.service");
+        st.unit_properties
+            .entry("systemd-resolved.service".to_string())
+            .or_default()
+            .insert("ActiveState".to_string(), "failed".to_string());
+        st.systemctl_calls.clear();
+    }
+
+    mgr.rollback(Some(&tx1.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(
+            st.active_units.contains("systemd-resolved.service"),
+            "rollback must bring previously active systemd-resolved back to active"
+        );
+        let reset_idx = st
+            .systemctl_calls
+            .iter()
+            .position(|c| c == &vec!["reset-failed", "systemd-resolved.service"])
+            .expect("rollback must call systemctl reset-failed");
+        let restart_idx = st
+            .systemctl_calls
+            .iter()
+            .position(|c| c == &vec!["restart", "systemd-resolved.service"])
+            .expect("rollback must call systemctl restart");
+        assert!(reset_idx < restart_idx);
+    }
+
+    // 2. Service was inactive before apply -> rollback must NOT start it
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.remove("systemd-resolved.service");
+        st.unit_properties.remove("systemd-resolved.service");
+        st.systemctl_calls.clear();
+    }
+    let tx2 = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    mgr.rollback(Some(&tx2.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(!st.active_units.contains("systemd-resolved.service"));
+        assert!(
+            !st.systemctl_calls
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some("restart")),
+            "rollback must not start previously inactive systemd-resolved: {:?}",
+            st.systemctl_calls
+        );
+    }
+
+    // 3. Legacy snapshot (flag only, no resolved-snapshot.json):
+    //    - inactive optional service -> succeeds without starting it
+    //    - failed service -> fails closed instead of guessing
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let legacy_snap = cfg.state_dir.join("snapshots/legacy-tx");
+    fs::create_dir_all(&legacy_snap).unwrap();
+    fs::write(legacy_snap.join("resolved-snapshot.flag"), "1\n").unwrap();
+    let run_pending = cfg
+        .run_root
+        .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+    fs::create_dir_all(run_pending.parent().unwrap()).unwrap();
+    fs::write(&run_pending, "[Resolve]\nDNSSEC=yes\n").unwrap();
+
+    // Legacy + inactive -> Ok without starting
+    host.inner.lock().unwrap().systemctl_calls.clear();
+    ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .unwrap();
+    assert!(!run_pending.exists());
+    assert!(!host
+        .inner
+        .lock()
+        .unwrap()
+        .active_units
+        .contains("systemd-resolved.service"));
+
+    // Legacy + failed -> Err (fail-closed)
+    fs::create_dir_all(run_pending.parent().unwrap()).unwrap();
+    fs::write(&run_pending, "[Resolve]\nDNSSEC=yes\n").unwrap();
+    host.inner
+        .lock()
+        .unwrap()
+        .unit_properties
+        .entry("systemd-resolved.service".to_string())
+        .or_default()
+        .insert("ActiveState".to_string(), "failed".to_string());
+    let legacy_err = ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect_err("legacy snapshot with failed resolved must fail closed");
+    assert!(legacy_err.to_string().contains("previously_active"));
+}
+
+#[tokio::test]
+async fn resolved_confirm_fails_closed_when_optional_service_stops_with_pending_dropin() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "res-tx15"
+description = "Resolved TX-15 orphan pending drop-in test"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("res-tx15.toml"), prof_toml).unwrap();
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, canon, sha) = build_loader(&cfg).load_resolved("res-tx15").unwrap();
+
+    // Apply while systemd-resolved is active -> creates run_pending
+    let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    let run_pending = cfg
+        .run_root
+        .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+    let etc_managed = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
+    assert!(run_pending.exists());
+    assert!(!etc_managed.exists());
+
+    // Stop systemd-resolved before confirm -> confirm must fail closed and rollback cleans run_pending
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .remove("systemd-resolved.service");
+    let err = mgr
+        .confirm(Some(&tx.transaction_id))
+        .await
+        .expect_err("confirm must fail closed when optional resolved stops with pending drop-in");
+    assert!(
+        err.to_string().contains("pending drop-in"),
+        "unexpected error: {}",
+        err
+    );
+    assert!(
+        !run_pending.exists(),
+        "failed confirm rollback must remove orphaned pending drop-in"
+    );
+    assert!(!etc_managed.exists());
+    assert!(mgr.load_state().unwrap().active_profile.is_none());
+}
+
+#[tokio::test]
+async fn optional_resolved_fails_closed_when_unit_state_probe_errors() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "res-probe-err"
+description = "Optional resolved must fail closed on unit-state probe error"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("res-probe-err.toml"), prof_toml).unwrap();
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let (prof, _, _) = build_loader(&cfg).load_resolved("res-probe-err").unwrap();
+    let snap_dir = cfg.state_dir.join("snapshots/res-probe-err");
+    fs::create_dir_all(&snap_dir).unwrap();
+
+    // 1. Probe failure during capture_snapshot must fail closed and NEVER write previously_active=false
+    host.inner.lock().unwrap().fail_unit_queries.insert(
+        "systemd-resolved.service".to_string(),
+        "Failed spawning systemctl show for 'systemd-resolved.service'".to_string(),
+    );
+    let snap_err = ResolvedBackend
+        .capture_snapshot(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("optional resolved capture_snapshot must fail closed on probe error");
+    assert!(
+        snap_err.to_string().contains("systemd-resolved.service"),
+        "unexpected error: {snap_err}"
+    );
+    assert!(
+        !snap_dir.join("resolved-snapshot.json").exists(),
+        "failed probe must not record a false previously_active=false snapshot"
+    );
+
+    // 2. Probe failure during persist_confirmed must also fail closed
+    let confirm_err = ResolvedBackend
+        .persist_confirmed(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("optional resolved persist_confirmed must fail closed on probe error");
+    assert!(
+        confirm_err.to_string().contains("systemd-resolved.service"),
+        "unexpected error: {confirm_err}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not_found() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+
+    // Flag-only legacy snapshot with NO run_pending, NO managed drop-in, NO dirty marker (no-op rollback)
+    let legacy_snap = cfg.state_dir.join("snapshots/legacy-noop");
+    fs::create_dir_all(&legacy_snap).unwrap();
+    fs::write(legacy_snap.join("resolved-snapshot.flag"), "1\n").unwrap();
+
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .remove("systemd-resolved.service");
+
+    // 1. No-op legacy + ActiveState=failed -> fail closed
+    host.inner
+        .lock()
+        .unwrap()
+        .unit_properties
+        .entry("systemd-resolved.service".to_string())
+        .or_default()
+        .insert("ActiveState".to_string(), "failed".to_string());
+    let failed_err = ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect_err("no-op legacy rollback must fail closed when resolved is failed");
+    assert!(failed_err.to_string().contains("previously_active"));
+
+    // 2. No-op legacy + LoadState=not-found & ActiveState=inactive -> fail closed (fresh dirty=false)
+    let clear_dirty_flag = |path: &std::path::Path| match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("failed clearing dirty flag {}: {}", path.display(), e),
+    };
+    let dirty_flag = cfg.state_dir.join("resolved-dirty.flag");
+    clear_dirty_flag(&dirty_flag);
+    assert!(!dirty_flag.exists());
+    {
+        let mut st = host.inner.lock().unwrap();
+        let entry = st
+            .unit_properties
+            .entry("systemd-resolved.service".to_string())
+            .or_default();
+        entry.insert("LoadState".to_string(), "not-found".to_string());
+        entry.insert("ActiveState".to_string(), "inactive".to_string());
+    }
+    let not_found_err = ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect_err("no-op legacy rollback must fail closed when LoadState=not-found");
+    assert!(not_found_err.to_string().contains("NotFound"));
+
+    // 3. No-op legacy + unreadable / query failure -> fail closed (fresh dirty=false)
+    clear_dirty_flag(&dirty_flag);
+    assert!(!dirty_flag.exists());
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.unit_properties.remove("systemd-resolved.service");
+        st.fail_unit_queries.insert(
+            "systemd-resolved.service".to_string(),
+            "Timed out querying properties for 'systemd-resolved.service'".to_string(),
+        );
+    }
+    let query_err = ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect_err("no-op legacy rollback must fail closed when unit state is unreadable");
+    assert!(query_err.to_string().contains("systemd-resolved.service"));
+
+    // 4. No-op legacy + LoadState=loaded & ActiveState=inactive -> succeeds without starting service
+    clear_dirty_flag(&dirty_flag);
+    assert!(!dirty_flag.exists());
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fail_unit_queries.remove("systemd-resolved.service");
+        st.systemctl_calls.clear();
+    }
+    ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect("no-op legacy rollback with loaded+inactive unit should succeed");
+    assert!(
+        host.inner.lock().unwrap().systemctl_calls.is_empty(),
+        "must not start an intentionally inactive service"
+    );
+
+    // 5. Modern snapshot with previously_active=true + LoadState=not-found -> fail closed without blind restart
+    clear_dirty_flag(&dirty_flag);
+    assert!(!dirty_flag.exists());
+    let modern_snap = cfg.state_dir.join("snapshots/modern-not-found");
+    fs::create_dir_all(&modern_snap).unwrap();
+    fs::write(
+        modern_snap.join("resolved-snapshot.json"),
+        r#"{"previously_active": true}"#,
+    )
+    .unwrap();
+    {
+        let mut st = host.inner.lock().unwrap();
+        let entry = st
+            .unit_properties
+            .entry("systemd-resolved.service".to_string())
+            .or_default();
+        entry.insert("LoadState".to_string(), "not-found".to_string());
+        entry.insert("ActiveState".to_string(), "inactive".to_string());
+        st.systemctl_calls.clear();
+    }
+    let modern_err = ResolvedBackend
+        .rollback(&paths, &modern_snap)
+        .await
+        .expect_err("previously_active=true with LoadState=not-found must fail closed");
+    assert!(modern_err.to_string().contains("not-found"));
+    assert!(
+        host.inner.lock().unwrap().systemctl_calls.is_empty(),
+        "must not blindly invoke systemctl restart when LoadState=not-found"
+    );
+}
+
+#[tokio::test]
+async fn optional_resolved_confirm_fails_closed_on_dangling_symlink_and_pending_metadata_error() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "res-tx15-meta"
+description = "Resolved TX-15 symlink and metadata error test"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("res-tx15-meta.toml"), prof_toml).unwrap();
+
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .remove("systemd-resolved.service");
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let (prof, _, _) = build_loader(&cfg).load_resolved("res-tx15-meta").unwrap();
+    let snap_dir = cfg.state_dir.join("snapshots/res-tx15-meta");
+    fs::create_dir_all(&snap_dir).unwrap();
+
+    let run_pending = cfg
+        .run_root
+        .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+    fs::create_dir_all(run_pending.parent().unwrap()).unwrap();
+
+    // 1. Dangling symlink at run_pending: Path::exists() returns false, but symlink_metadata catches it!
+    std::os::unix::fs::symlink("/nonexistent/dangling-target", &run_pending).unwrap();
+    assert!(!run_pending.exists());
+    let symlink_err = ResolvedBackend
+        .persist_confirmed(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("dangling symlink at run_pending must fail closed in TX-15");
+    assert!(symlink_err.to_string().contains("pending drop-in"));
+
+    // 2. Metadata error (ENOTDIR: resolved.conf.d is a regular file, works for both root and non-root)
+    fs::remove_file(&run_pending).unwrap();
+    let parent_dir = run_pending.parent().unwrap();
+    fs::remove_dir(parent_dir).unwrap();
+    fs::write(parent_dir, "not a directory").unwrap();
+    assert!(!run_pending.exists());
+    let meta_err = ResolvedBackend
+        .persist_confirmed(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("metadata error inspecting run_pending must fail closed in TX-15");
+    assert!(meta_err
+        .to_string()
+        .contains("Failed inspecting pending drop-in"));
+
+    // 3. No-settings confirm path must also fail closed on run_pending metadata error
+    let no_settings_toml = r#"
+[meta]
+name = "res-no-settings"
+description = "Profile without resolved settings"
+"#;
+    fs::write(
+        cfg.etc_profiles_dir.join("res-no-settings.toml"),
+        no_settings_toml,
+    )
+    .unwrap();
+    let (no_settings_prof, _, _) = build_loader(&cfg).load_resolved("res-no-settings").unwrap();
+    let no_settings_err = ResolvedBackend
+        .persist_confirmed(&no_settings_prof, &paths, &snap_dir)
+        .await
+        .expect_err("no-settings confirm must fail closed on run_pending metadata error");
+    assert!(no_settings_err
+        .to_string()
+        .contains("Failed inspecting pending drop-in"));
+}
+
+#[tokio::test]
+async fn resolved_rollback_fails_closed_on_pending_metadata_error_and_handles_dangling_symlink() {
+    use secure_profiled::transaction::{TransactionOutcome, TransactionPhase};
+
+    let prof_a_toml = r#"
+[meta]
+name = "res-r5-a"
+description = "Profile A with resolved DNSSEC allow-downgrade"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "allow-downgrade"
+"#;
+    let prof_b_toml = r#"
+[meta]
+name = "res-r5-b"
+description = "Profile B with resolved DNSSEC yes"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+
+    // 1. Metadata failure during rollback after apply B:
+    //    rollback must fail closed into RECOVERY_REQUIRED (never RolledBack) and keep snapshot.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        // Confirm profile A
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r5-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        // Apply profile B -> writes run_pending and clears dirty marker
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r5-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        assert!(run_pending.exists());
+
+        // Inject ENOTDIR metadata failure on run_pending path (works for both root and non-root)
+        let parent_dir = run_pending.parent().unwrap();
+        fs::remove_file(&run_pending).unwrap();
+        fs::remove_dir(parent_dir).unwrap();
+        fs::write(parent_dir, "not a directory").unwrap();
+        assert!(!run_pending.exists());
+
+        let rb_err = mgr
+            .rollback(Some(&tx_b.transaction_id))
+            .await
+            .expect_err("rollback must fail closed when run_pending metadata errors");
+        assert!(
+            rb_err.to_string().contains("RECOVERY_REQUIRED"),
+            "unexpected rollback error: {rb_err}"
+        );
+        assert!(
+            rb_err
+                .to_string()
+                .contains("Failed inspecting pending drop-in"),
+            "expected metadata error context: {rb_err}"
+        );
+
+        let state = mgr.load_state().unwrap();
+        assert!(state.recovery_required);
+        let pending = state
+            .pending_transaction
+            .expect("pending transaction must remain in RecoveryRequired");
+        assert_eq!(pending.transaction_id, tx_b.transaction_id);
+        assert_eq!(pending.phase, TransactionPhase::RecoveryRequired);
+        let last = state.last_transaction.expect("last_transaction recorded");
+        assert_eq!(last.transaction_id, tx_b.transaction_id);
+        assert_eq!(last.outcome, TransactionOutcome::RollbackFailed);
+        assert!(
+            cfg.state_dir
+                .join("snapshots")
+                .join(&tx_b.transaction_id)
+                .is_dir(),
+            "snapshot directory must be preserved for recovery"
+        );
+        // Live resolved is still running unconfirmed profile B before recovery retry
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes"),
+            "live resolved must still reflect profile B prior to recovery retry"
+        );
+
+        // Remove ENOTDIR fault (run_pending is absent and /etc already matches A) and retry the same tx_id:
+        // persisted dirty marker must force a live reload so live resolved returns to profile A.
+        fs::remove_file(parent_dir).unwrap();
+        host.inner.lock().unwrap().systemctl_calls.clear();
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "recovery retry must reload systemd-resolved even when run_pending is already absent: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("allow-downgrade"),
+            "recovery retry must restore live profile A configuration"
+        );
+        let recovered = mgr.load_state().unwrap();
+        assert!(!recovered.recovery_required);
+        assert!(recovered.pending_transaction.is_none());
+        assert_eq!(
+            recovered.last_transaction.unwrap().outcome,
+            TransactionOutcome::RolledBack
+        );
+    }
+
+    // 2. Rollback removes run_pending on attempt 1, then fails BEFORE reload (unit-state probe error):
+    //    attempt 1 enters RECOVERY_REQUIRED while live resolved still has B; retry must still reload back to A.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r5-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r5-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        assert!(run_pending.exists());
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Inject probe failure after run_pending removal and before reload
+        host.inner.lock().unwrap().fail_unit_queries.insert(
+            "systemd-resolved.service".to_string(),
+            "Timed out querying properties for 'systemd-resolved.service'".to_string(),
+        );
+        let rb_err = mgr
+            .rollback(Some(&tx_b.transaction_id))
+            .await
+            .expect_err("rollback must fail closed when unit-state probe fails before reload");
+        assert!(rb_err.to_string().contains("RECOVERY_REQUIRED"));
+        // run_pending was already removed on attempt 1, but live resolved still runs B!
+        assert!(!run_pending.exists());
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Clear probe failure and retry same tx_id: must reload live resolved back to profile A
+        {
+            let mut st = host.inner.lock().unwrap();
+            st.fail_unit_queries.remove("systemd-resolved.service");
+            st.systemctl_calls.clear();
+        }
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "recovery retry after post-unlink failure must reload systemd-resolved: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("allow-downgrade"),
+            "recovery retry must restore live profile A configuration"
+        );
+        let recovered = mgr.load_state().unwrap();
+        assert!(!recovered.recovery_required);
+        assert!(recovered.pending_transaction.is_none());
+        assert_eq!(
+            recovered.last_transaction.unwrap().outcome,
+            TransactionOutcome::RolledBack
+        );
+    }
+
+    // 3. Dangling symlink at run_pending during rollback after apply B:
+    //    Path::exists() is false, but symlink_metadata catches it, removes the symlink, and reloads.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r5-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r5-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        fs::remove_file(&run_pending).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/dangling-pending", &run_pending).unwrap();
+        assert!(!run_pending.exists());
+
+        host.inner.lock().unwrap().systemctl_calls.clear();
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+
+        assert!(
+            fs::symlink_metadata(&run_pending).is_err(),
+            "rollback must remove dangling symlink at run_pending"
+        );
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "rollback removing dangling run_pending must reload systemd-resolved: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_flag_only_recovery_with_clean_dirty_marker_still_reloads_live_state() {
+    use secure_profiled::transaction::{TransactionOutcome, TransactionPhase};
+
+    let prof_a_toml = r#"
+[meta]
+name = "res-r7-a"
+description = "Profile A with resolved DNSSEC allow-downgrade"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "allow-downgrade"
+"#;
+    let prof_b_toml = r#"
+[meta]
+name = "res-r7-b"
+description = "Profile B with resolved DNSSEC yes"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+
+    // 1. One-attempt flag-only legacy rollback with live B, run_pending absent, /etc == A + backup,
+    //    NO dirty marker, active systemd-resolved -> must still reload and restore live A.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r7-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r7-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r7-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r7-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+
+        // Simulate pre-upgrade legacy state: flag-only snapshot (no resolved-snapshot.json),
+        // run_pending already unlinked, /etc == A matches resolved-etc.conf, dirty marker absent,
+        // while live resolved is still running B (DNSSEC=yes).
+        let snap_dir = cfg.state_dir.join("snapshots").join(&tx_b.transaction_id);
+        fs::remove_file(snap_dir.join("resolved-snapshot.json")).unwrap();
+        assert!(snap_dir.join("resolved-snapshot.flag").exists());
+        assert!(snap_dir.join("resolved-etc.conf").exists());
+
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        fs::remove_file(&run_pending).unwrap();
+        assert!(!run_pending.exists());
+
+        let dirty_flag = cfg.state_dir.join("resolved-dirty.flag");
+        assert!(!dirty_flag.exists());
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        host.inner.lock().unwrap().systemctl_calls.clear();
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "one-attempt legacy rollback with dirty=false must still reload active systemd-resolved: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("allow-downgrade"),
+            "one-attempt legacy rollback must restore live profile A"
+        );
+        assert!(!dirty_flag.exists());
+        let state = mgr.load_state().unwrap();
+        assert!(!state.recovery_required);
+        assert!(state.pending_transaction.is_none());
+        assert_eq!(
+            state.last_transaction.unwrap().outcome,
+            TransactionOutcome::RolledBack
+        );
+    }
+
+    // 2. Simulated pre-upgrade base rollback failure -> RecoveryRequired with dirty=false ->
+    //    upgrade retry must reload active systemd-resolved and restore live A before RolledBack.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r7-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r7-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r7-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r7-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+
+        // Simulate base-version rollback failing after unlinking run_pending and before mark_dirty:
+        // flag-only snapshot + RecoveryRequired in state.json + dirty=false + live B.
+        let snap_dir = cfg.state_dir.join("snapshots").join(&tx_b.transaction_id);
+        fs::remove_file(snap_dir.join("resolved-snapshot.json")).unwrap();
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        fs::remove_file(&run_pending).unwrap();
+
+        let state_path = cfg.state_dir.join("state.json");
+        let mut st_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        st_json["recovery_required"] = serde_json::json!(true);
+        st_json["recovery_reason"] =
+            serde_json::json!("simulated base etc_bak read error before mark_dirty");
+        st_json["pending_transaction"]["phase"] = serde_json::json!("RecoveryRequired");
+        fs::write(&state_path, serde_json::to_string_pretty(&st_json).unwrap()).unwrap();
+
+        let pre_state = mgr.load_state().unwrap();
+        assert!(pre_state.recovery_required);
+        assert_eq!(
+            pre_state.pending_transaction.unwrap().phase,
+            TransactionPhase::RecoveryRequired
+        );
+        assert!(!cfg.state_dir.join("resolved-dirty.flag").exists());
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        host.inner.lock().unwrap().systemctl_calls.clear();
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "upgrade recovery retry must reload active systemd-resolved: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("allow-downgrade"),
+            "upgrade recovery retry must restore live profile A"
+        );
+        let post_state = mgr.load_state().unwrap();
+        assert!(!post_state.recovery_required);
+        assert!(post_state.pending_transaction.is_none());
+        assert_eq!(
+            post_state.last_transaction.unwrap().outcome,
+            TransactionOutcome::RolledBack
+        );
+    }
 }

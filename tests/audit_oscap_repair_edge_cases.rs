@@ -94,13 +94,22 @@ impl SystemOps for MockSystemOps {
     }
     async fn query_unit_properties(
         &self,
-        _unit: &str,
+        unit: &str,
         _props: &[&str],
     ) -> Result<HashMap<String, String>> {
-        if self.state.lock().unwrap().fail_unit_query {
+        let st = self.state.lock().unwrap();
+        if st.fail_unit_query {
             anyhow::bail!("simulated systemctl show failure");
         }
-        Ok(HashMap::new())
+        let mut out = HashMap::new();
+        out.insert("LoadState".to_string(), "loaded".to_string());
+        let active = if st.active_units.iter().any(|u| u == unit) {
+            "active"
+        } else {
+            "inactive"
+        };
+        out.insert("ActiveState".to_string(), active.to_string());
+        Ok(out)
     }
     async fn run_probe_command(&self, _cmd: &str) -> Result<()> {
         Ok(())

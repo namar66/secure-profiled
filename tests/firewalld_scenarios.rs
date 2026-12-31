@@ -1,7 +1,8 @@
 mod fake_host_common;
 
 use fake_host_common::{setup_host_env, FakeHost};
-use secure_profiled::backends::AuditStatus;
+use secure_profiled::backends::firewalld::FirewalldBackend;
+use secure_profiled::backends::{AuditStatus, SubsystemBackend, SystemPaths};
 use secure_profiled::{build_loader, build_tx_manager_with_ops};
 use std::fs;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ fn reload_firewalld(host: &FakeHost) {
     let mut state = host.inner.lock().unwrap();
     state.fw_default_zone = state.fw_permanent_default_zone.clone();
     state.fw_runtime_zones = state.fw_permanent_zones.clone();
+    state.fw_runtime_ports = state.fw_permanent_ports.clone();
 }
 
 #[tokio::test]
@@ -821,4 +823,376 @@ async fn rollback_does_not_retry_other_firewalld_errors() {
     assert!(error.to_string().contains("AuthFailed"));
     assert_eq!(host.inner.lock().unwrap().fw_default_zone_calls, 1);
     assert!(mgr.load_state().unwrap().recovery_required);
+}
+
+#[tokio::test]
+async fn optional_firewalld_starting_after_snapshot_fails_closed_without_zone_switch() {
+    let (_tmp, cfg, host) = setup_host_env();
+    // Optional firewalld profile targeting restrictive zone `drop`
+    let prof_toml = r#"
+[meta]
+name = "opt-fw-drop"
+description = "Optional firewalld profile for TX-01 test"
+inherits = "base"
+
+[network.firewall]
+required = false
+default_zone = "drop"
+open_services = []
+preserve_ssh = true
+preserve_cockpit = true
+"#;
+    fs::write(cfg.etc_profiles_dir.join("opt-fw-drop.toml"), prof_toml).unwrap();
+
+    // firewalld is inactive during apply -> no firewalld.json snapshot is captured
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .remove("firewalld.service");
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, canon, sha) = build_loader(&cfg).load_resolved("opt-fw-drop").unwrap();
+    let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    assert!(!cfg
+        .state_dir
+        .join("snapshots")
+        .join(&tx.transaction_id)
+        .join("firewalld.json")
+        .exists());
+
+    // firewalld starts between apply and confirm -> confirm MUST fail closed without switching zone
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .insert("firewalld.service".to_string());
+    let err = mgr
+        .confirm(Some(&tx.transaction_id))
+        .await
+        .expect_err("confirm must fail closed when firewalld snapshot is missing");
+    assert!(
+        err.to_string().contains("without transaction snapshot"),
+        "unexpected error: {}",
+        err
+    );
+    let st = host.inner.lock().unwrap();
+    assert_eq!(st.fw_default_zone, "FedoraWorkstation");
+    assert_eq!(st.fw_permanent_default_zone, "FedoraWorkstation");
+    assert!(!st.fw_events.iter().any(|e| e == "set_default_zone:drop"));
+}
+
+#[tokio::test]
+async fn optional_firewalld_stopping_between_apply_and_confirm_fails_closed() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "opt-fw-stop"
+description = "Optional firewalld stop race test"
+inherits = "base"
+
+[network.firewall]
+required = false
+default_zone = "drop"
+open_services = ["ssh"]
+"#;
+    fs::write(cfg.etc_profiles_dir.join("opt-fw-stop.toml"), prof_toml).unwrap();
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, canon, sha) = build_loader(&cfg).load_resolved("opt-fw-stop").unwrap();
+    let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    assert!(cfg
+        .state_dir
+        .join("snapshots")
+        .join(&tx.transaction_id)
+        .join("firewalld.json")
+        .exists());
+
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .remove("firewalld.service");
+    let err = mgr
+        .confirm(Some(&tx.transaction_id))
+        .await
+        .expect_err("confirm must fail closed when firewalld stops after snapshot");
+    assert!(
+        err.to_string().contains("became inactive"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[tokio::test]
+async fn confirm_recomputes_protected_services_and_resets_mismatched_zone_manifest() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "confirm-recompute"
+description = "Confirm recomputes effective services/ports and enforces managed_zone"
+inherits = "base"
+
+[network.firewall]
+required = false
+default_zone = "drop"
+open_services = []
+preserve_ssh = true
+preserve_cockpit = true
+"#;
+    fs::write(
+        cfg.etc_profiles_dir.join("confirm-recompute.toml"),
+        prof_toml,
+    )
+    .unwrap();
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, canon, sha) = build_loader(&cfg)
+        .load_resolved("confirm-recompute")
+        .unwrap();
+    let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+
+    // Between apply and confirm, sshd (on custom port 2222) and cockpit start, and manifest
+    // contains a stale managed_zone ("home") from another zone.
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.insert("sshd.service".to_string());
+        st.active_units.insert("cockpit.socket".to_string());
+        st.has_remote_ssh_session = true;
+        st.verified_ssh_ports.insert(2222);
+        st.listening_ports.insert(9090);
+        st.fw_events.clear();
+    }
+    fs::write(
+        cfg.state_dir.join("firewalld-owned.json"),
+        r#"{
+  "managed_zone": "home",
+  "owned_runtime_services": ["steam-streaming"],
+  "owned_permanent_services": ["steam-streaming"],
+  "managed_services": ["steam-streaming"]
+}"#,
+    )
+    .unwrap();
+
+    mgr.confirm(Some(&tx.transaction_id)).await.unwrap();
+
+    let st = host.inner.lock().unwrap();
+    assert_eq!(st.fw_default_zone, "drop");
+    assert!(st.fw_runtime_zones["drop"].contains("ssh"));
+    assert!(st.fw_permanent_zones["drop"].contains("ssh"));
+    assert!(st.fw_runtime_zones["drop"].contains("cockpit"));
+    assert!(st.fw_permanent_zones["drop"].contains("cockpit"));
+    assert!(st.fw_runtime_ports["drop"].contains("2222/tcp"));
+    assert!(st.fw_permanent_ports["drop"].contains("2222/tcp"));
+
+    let switch_idx = st
+        .fw_events
+        .iter()
+        .position(|e| e == "set_default_zone:drop")
+        .expect("set_default_zone:drop event");
+    let port_rt_idx = st
+        .fw_events
+        .iter()
+        .position(|e| e.starts_with("add_runtime_port:drop:2222/tcp:"))
+        .expect("runtime 2222/tcp added");
+    let port_perm_idx = st
+        .fw_events
+        .iter()
+        .position(|e| e == "add_perm_port:drop:2222/tcp")
+        .expect("permanent 2222/tcp added");
+    assert!(port_rt_idx < switch_idx);
+    assert!(port_perm_idx < switch_idx);
+
+    let manifest_raw = fs::read_to_string(cfg.state_dir.join("firewalld-owned.json")).unwrap();
+    let manifest_val: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest_val["managed_zone"], "drop");
+    assert!(
+        !manifest_raw.contains("steam-streaming"),
+        "stale ownership from another zone must be reset: {}",
+        manifest_raw
+    );
+}
+
+#[tokio::test]
+async fn nonstandard_verified_ssh_port_lifecycle_and_manifest_validation() {
+    use secure_profiled::backends::firewalld::FirewalldBackend;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.insert("sshd.service".to_string());
+        st.has_remote_ssh_session = true;
+        st.verified_ssh_ports.insert(2222);
+        st.fw_runtime_ports
+            .get_mut("drop")
+            .unwrap()
+            .insert("8443/tcp".to_string());
+        st.fw_permanent_ports
+            .get_mut("drop")
+            .unwrap()
+            .insert("8443/tcp".to_string());
+    }
+
+    let loader = build_loader(&cfg);
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (server, s_toml, s_sha) = loader.load_resolved("server-hardened").unwrap();
+
+    // 1. diff reports missing runtime & permanent 2222/tcp
+    let diff = mgr.diff(&server).await.unwrap();
+    assert!(diff
+        .iter()
+        .any(|d| d.subsystem == "firewalld" && d.key == "port:2222/tcp"));
+    assert!(diff
+        .iter()
+        .any(|d| d.subsystem == "firewalld" && d.key == "permanent-port:2222/tcp"));
+
+    // 2. apply opens runtime 2222/tcp without mutating permanent ports yet
+    let tx1 = mgr
+        .begin_apply(&server, &s_toml, s_sha.clone(), Some(60))
+        .await
+        .unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(st.fw_runtime_ports["drop"].contains("2222/tcp"));
+        assert!(!st.fw_permanent_ports["drop"].contains("2222/tcp"));
+    }
+
+    // 3. rollback cleans owned 2222/tcp from drop while preserving preexisting 8443/tcp
+    mgr.rollback(Some(&tx1.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(!st.fw_runtime_ports["drop"].contains("2222/tcp"));
+        assert!(st.fw_runtime_ports["drop"].contains("8443/tcp"));
+        assert!(st.fw_permanent_ports["drop"].contains("8443/tcp"));
+    }
+
+    // 4. apply + confirm persists 2222/tcp, passes audit, survives reload, and validates manifest
+    let tx2 = mgr
+        .begin_apply(&server, &s_toml, s_sha, Some(60))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx2.transaction_id)).await.unwrap();
+    reload_firewalld(&host);
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "drop");
+        assert!(st.fw_runtime_ports["drop"].contains("2222/tcp"));
+        assert!(st.fw_permanent_ports["drop"].contains("2222/tcp"));
+    }
+    let audit = mgr.audit(&server).await.unwrap();
+    assert!(audit.iter().any(|a| a.subsystem == "firewalld"
+        && a.key == "port:2222/tcp"
+        && a.status == AuditStatus::Pass));
+    assert!(audit.iter().any(|a| a.subsystem == "firewalld"
+        && a.key == "permanent-port:2222/tcp"
+        && a.status == AuditStatus::Pass));
+    let manifest_raw = fs::read_to_string(cfg.state_dir.join("firewalld-owned.json")).unwrap();
+    assert!(FirewalldBackend::validate_manifest_json(&manifest_raw)
+        .unwrap()
+        .is_empty());
+
+    // 5. Switch to desktop-gaming after sshd stops listening on 2222 -> removes stale 2222/tcp from drop
+    host.inner.lock().unwrap().verified_ssh_ports.clear();
+    let (gaming, g_toml, g_sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx3 = mgr
+        .begin_apply(&gaming, &g_toml, g_sha, Some(30))
+        .await
+        .unwrap();
+    mgr.confirm(Some(&tx3.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert_eq!(st.fw_default_zone, "home");
+        assert!(!st.fw_runtime_ports["drop"].contains("2222/tcp"));
+        assert!(!st.fw_permanent_ports["drop"].contains("2222/tcp"));
+        assert!(st.fw_permanent_ports["drop"].contains("8443/tcp"));
+    }
+
+    // 6. Same-zone rollback while remote SSH is active preserves runtime 2222/tcp (no lockout)
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.verified_ssh_ports.insert(2222);
+        st.has_remote_ssh_session = true;
+    }
+    let (gaming_same, gs_toml, gs_sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx4 = mgr
+        .begin_apply(&gaming_same, &gs_toml, gs_sha, Some(30))
+        .await
+        .unwrap();
+    assert!(host.inner.lock().unwrap().fw_runtime_ports["home"].contains("2222/tcp"));
+    mgr.rollback(Some(&tx4.transaction_id)).await.unwrap();
+    assert!(
+        host.inner.lock().unwrap().fw_runtime_ports["home"].contains("2222/tcp"),
+        "same-zone rollback with active SSH session must preserve runtime non-22 SSH port"
+    );
+
+    // 7. Manifest schema rejects invalid port specs and non-empty ports with empty managed_zone
+    for bad in [
+        r#"{"managed_zone":"drop","owned_runtime_services":[],"owned_runtime_ports":["0/tcp"]}"#,
+        r#"{"managed_zone":"drop","owned_runtime_services":[],"owned_runtime_ports":["02222/tcp"]}"#,
+        r#"{"managed_zone":"drop","owned_runtime_services":[],"owned_runtime_ports":["2222/icmp"]}"#,
+        r#"{"managed_zone":"","owned_runtime_services":[],"owned_runtime_ports":["2222/tcp"]}"#,
+    ] {
+        assert!(
+            FirewalldBackend::validate_manifest_json(bad).is_err(),
+            "expected invalid manifest to be rejected: {}",
+            bad
+        );
+    }
+}
+
+#[tokio::test]
+async fn optional_firewalld_fails_closed_when_unit_state_probe_errors() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "fw-probe-err"
+description = "Optional firewalld must fail closed on unit-state probe error"
+inherits = "base"
+
+[network.firewall]
+required = false
+default_zone = "drop"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("fw-probe-err.toml"), prof_toml).unwrap();
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let (prof, _, _) = build_loader(&cfg).load_resolved("fw-probe-err").unwrap();
+    let snap_dir = cfg.state_dir.join("snapshots/fw-probe-err");
+    fs::create_dir_all(&snap_dir).unwrap();
+
+    // 1. Property-query failure during capture_snapshot must NOT silently treat firewalld as inactive
+    host.inner.lock().unwrap().fail_unit_queries.insert(
+        "firewalld.service".to_string(),
+        "Timed out querying properties for 'firewalld.service'".to_string(),
+    );
+    let snap_err = FirewalldBackend
+        .capture_snapshot(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("optional firewalld capture_snapshot must fail closed on probe error");
+    assert!(
+        snap_err.to_string().contains("firewalld.service"),
+        "unexpected error: {snap_err}"
+    );
+    assert!(!snap_dir.join("firewalld.json").exists());
+
+    // 2. Property-query failure during persist_confirmed (even with no snapshot) must fail closed
+    let confirm_err = FirewalldBackend
+        .persist_confirmed(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("optional firewalld persist_confirmed must fail closed on probe error");
+    assert!(
+        confirm_err.to_string().contains("firewalld.service"),
+        "unexpected error: {confirm_err}"
+    );
+    assert_eq!(
+        host.inner.lock().unwrap().fw_default_zone,
+        "FedoraWorkstation"
+    );
 }
