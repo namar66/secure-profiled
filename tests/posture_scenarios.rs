@@ -1140,4 +1140,168 @@ dnssec = "yes"
     assert!(meta_err
         .to_string()
         .contains("Failed inspecting pending drop-in"));
+
+    // 3. No-settings confirm path must also fail closed on run_pending metadata error
+    let no_settings_toml = r#"
+[meta]
+name = "res-no-settings"
+description = "Profile without resolved settings"
+"#;
+    fs::write(
+        cfg.etc_profiles_dir.join("res-no-settings.toml"),
+        no_settings_toml,
+    )
+    .unwrap();
+    let (no_settings_prof, _, _) = build_loader(&cfg).load_resolved("res-no-settings").unwrap();
+    let no_settings_err = ResolvedBackend
+        .persist_confirmed(&no_settings_prof, &paths, &snap_dir)
+        .await
+        .expect_err("no-settings confirm must fail closed on run_pending metadata error");
+    assert!(no_settings_err
+        .to_string()
+        .contains("Failed inspecting pending drop-in"));
+}
+
+#[tokio::test]
+async fn resolved_rollback_fails_closed_on_pending_metadata_error_and_handles_dangling_symlink() {
+    use secure_profiled::transaction::{TransactionOutcome, TransactionPhase};
+
+    let prof_a_toml = r#"
+[meta]
+name = "res-r5-a"
+description = "Profile A with resolved DNSSEC allow-downgrade"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "allow-downgrade"
+"#;
+    let prof_b_toml = r#"
+[meta]
+name = "res-r5-b"
+description = "Profile B with resolved DNSSEC yes"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+
+    // 1. Metadata failure during rollback after apply B:
+    //    rollback must fail closed into RECOVERY_REQUIRED (never RolledBack) and keep snapshot.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        // Confirm profile A
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r5-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        // Apply profile B -> writes run_pending and clears dirty marker
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r5-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        assert!(run_pending.exists());
+
+        // Inject ENOTDIR metadata failure on run_pending path (works for both root and non-root)
+        let parent_dir = run_pending.parent().unwrap();
+        fs::remove_file(&run_pending).unwrap();
+        fs::remove_dir(parent_dir).unwrap();
+        fs::write(parent_dir, "not a directory").unwrap();
+        assert!(!run_pending.exists());
+
+        let rb_err = mgr
+            .rollback(Some(&tx_b.transaction_id))
+            .await
+            .expect_err("rollback must fail closed when run_pending metadata errors");
+        assert!(
+            rb_err.to_string().contains("RECOVERY_REQUIRED"),
+            "unexpected rollback error: {rb_err}"
+        );
+        assert!(
+            rb_err
+                .to_string()
+                .contains("Failed inspecting pending drop-in"),
+            "expected metadata error context: {rb_err}"
+        );
+
+        let state = mgr.load_state().unwrap();
+        assert!(state.recovery_required);
+        let pending = state
+            .pending_transaction
+            .expect("pending transaction must remain in RecoveryRequired");
+        assert_eq!(pending.transaction_id, tx_b.transaction_id);
+        assert_eq!(pending.phase, TransactionPhase::RecoveryRequired);
+        let last = state.last_transaction.expect("last_transaction recorded");
+        assert_eq!(last.transaction_id, tx_b.transaction_id);
+        assert_eq!(last.outcome, TransactionOutcome::RollbackFailed);
+        assert!(
+            cfg.state_dir
+                .join("snapshots")
+                .join(&tx_b.transaction_id)
+                .is_dir(),
+            "snapshot directory must be preserved for recovery"
+        );
+    }
+
+    // 2. Dangling symlink at run_pending during rollback after apply B:
+    //    Path::exists() is false, but symlink_metadata catches it, removes the symlink, and reloads.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r5-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r5-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        fs::remove_file(&run_pending).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/dangling-pending", &run_pending).unwrap();
+        assert!(!run_pending.exists());
+
+        host.inner.lock().unwrap().systemctl_calls.clear();
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+
+        assert!(
+            fs::symlink_metadata(&run_pending).is_err(),
+            "rollback must remove dangling symlink at run_pending"
+        );
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "rollback removing dangling run_pending must reload systemd-resolved: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+    }
 }
