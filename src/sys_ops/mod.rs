@@ -5,9 +5,10 @@ pub use crate::ports::ListeningPort;
 pub use firmware::{parse_lockdown_mode, parse_secure_boot_efivar_bytes};
 pub use proc_net::trusted_system_exe_basename;
 use proc_net::{
-    decode_proc_net_addr, is_ephemeral_udp_client_proc, is_ssh_server_exe_name,
-    map_socket_inodes_to_processes, read_ip_local_port_range, read_proc_tcp_table,
-    ssh_server_listen_ports, tcp_tables_unreadable, unknown_owner_listen_ports, ProcTcpTable,
+    decode_proc_net_addr, map_socket_inodes_to_processes, read_ip_local_port_range,
+    read_proc_tcp_table, should_suppress_ephemeral_udp, socket_owner_display, socket_owner_unknown,
+    ssh_server_listen_ports, tcp_tables_unreadable, unknown_owner_listen_ports,
+    verified_ssh_socket, ProcTcpTable,
 };
 
 use crate::system_command;
@@ -644,11 +645,12 @@ impl SystemOps for LiveSystemOps {
                 };
                 let local_port = u16::from_str_radix(local_port_hex, 16).ok();
                 let inode = cols.get(9).and_then(|v| v.parse::<u64>().ok());
-                let proc_info = inode.and_then(|ino| inode_procs.get(&ino));
-                let ssh_server_owned = proc_info
-                    .is_some_and(|(_, exe)| exe.as_deref().is_some_and(is_ssh_server_exe_name));
-                let owner_unknown =
-                    proc_info.is_none() || proc_info.and_then(|(_, exe)| exe.as_deref()).is_none();
+                let socket_uid = cols.get(7).and_then(|v| v.parse::<u32>().ok());
+                let proc_info = inode
+                    .and_then(|ino| inode_procs.get(&ino))
+                    .map(Vec::as_slice);
+                let ssh_server_owned = verified_ssh_socket(proc_info, socket_uid);
+                let owner_unknown = socket_owner_unknown(proc_info, socket_uid);
                 let server_port = local_port.is_some_and(|p| p == 22 || server_ports.contains(&p));
                 let Some((rem_ip_hex, _)) = cols[2].split_once(':') else {
                     return false;
@@ -716,15 +718,16 @@ impl SystemOps for LiveSystemOps {
                 }
                 let (bind_addr, is_loopback) = decode_proc_net_addr(addr_hex, is_v6);
                 let inode = cols[9].parse::<u64>().ok();
-                let proc_info = inode.and_then(|ino| inode_procs.get(&ino));
-                let process = proc_info.map(|(comm, _)| comm.clone());
-                let exe_name = proc_info.and_then(|(_, exe)| exe.as_deref());
-                // Skip ephemeral UDP client sockets owned by desktop browsers/clients (WebRTC/QUIC),
-                // matching the real executable basename from /proc/<pid>/exe (not spoofable comm).
+                let owners = inode
+                    .and_then(|ino| inode_procs.get(&ino))
+                    .map(Vec::as_slice);
+                // Do not present a spoofable comm as a verified owner. In particular,
+                // cross-namespace /app clients remain visible as unknown in GetPosture.
+                let process = Some(socket_owner_display(owners));
+                // Skip ephemeral UDP client sockets only when every owner has a verified
+                // trusted executable basename from /proc/<pid>/exe (not spoofable comm).
                 if proto == "udp"
-                    && port >= ephemeral_lo
-                    && port <= ephemeral_hi
-                    && exe_name.is_some_and(is_ephemeral_udp_client_proc)
+                    && should_suppress_ephemeral_udp(owners, port, (ephemeral_lo, ephemeral_hi))
                 {
                     continue;
                 }
