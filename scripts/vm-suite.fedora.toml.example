@@ -45,7 +45,7 @@ timeout_secs = 1800
 verify_cmd = "systemctl is-active --quiet secure-profiled.service && secureprofilectl --version"
 
 # Available command placeholders:
-#   {scripts}      -> /var/tmp/sp-scripts (extracted from exact git commit; or local working tree with --working-tree)
+#   {scripts}      -> /var/tmp/sp-scripts (guest mode) or extracted commit scripts dir (host mode)
 #   {work_dir}     -> /var/tmp/sp-job/evidence (does NOT exist before phase 1; ideal for --dir)
 #   {log_dir}      -> /var/tmp/sp-job/logs (pre-created; ideal for --log)
 #   {host_log_dir} -> host-side artifact directory for this job (useful for mode = "host")
@@ -142,4 +142,4 @@ timeout_secs = 600
 # and probes Cockpit on port 9090. Ensure the VM's verified host key is in ~/.ssh/known_hosts and Cockpit is enabled.
 # WARNING: `--cockpit-insecure` disables TLS certificate validation (it only tests Cockpit HTTPS reachability
 # with Cockpit's default self-signed certificate). Remove `--cockpit-insecure` if you provision a trusted CA cert.
-cmd = "./scripts/vm-firewalld-transaction-test.sh --vm-target {ssh_user}@{ssh_host} --cockpit-url https://{ssh_host}:9090 --cockpit-insecure --yes-disposable-vm --log {host_log_dir}/firewalld-f04.log"
+cmd = "{scripts}/vm-firewalld-transaction-test.sh --vm-target {ssh_user}@{ssh_host} --cockpit-url https://{ssh_host}:9090 --cockpit-insecure --yes-disposable-vm --log {host_log_dir}/firewalld-f04.log"

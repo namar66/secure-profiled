@@ -1100,6 +1100,60 @@ def sync_scripts_to_guest(
             raise InfraError(f"Failed to extract scripts inside VM: {res_ex.stderr.strip() or res_ex.stdout.strip()}")
 
 
+WORKING_TREE_EXCLUDED_DIRS = {".git", "target", "vm-test-runs", "__pycache__", ".pytest_cache"}
+
+
+def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(tar_path, "r:*") as tf:
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(path=dest_dir, filter="data")
+            return
+        for member in tf.getmembers():
+            if member.isdev() or member.isfifo() or member.issym() or member.islnk():
+                raise InfraError(f"Refusing unsafe archive member '{member.name}' in {tar_path}")
+            target = (dest_dir / member.name).resolve(strict=False)
+            if not is_within(target, dest_resolved):
+                raise InfraError(f"Refusing archive path traversal member '{member.name}' in {tar_path}")
+        tf.extractall(path=dest_dir)
+
+
+def materialize_host_commit_tree(repo_root: Path, dest_dir: Path, *, git_commit: str) -> None:
+    """Extract an exact git commit tree into a temporary host directory for host-mode jobs."""
+    with tempfile.TemporaryDirectory(prefix="sp-host-tar-") as tmp:
+        tar_path = Path(tmp) / "host-commit.tar.gz"
+        arch = run_cmd(
+            ["git", "archive", "--format=tar.gz", "-o", str(tar_path), git_commit],
+            cwd=repo_root,
+            timeout=120.0,
+        )
+        if arch.returncode != 0:
+            raise InfraError(f"git archive {git_commit} failed: {arch.stderr.strip()}")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        _safe_extract_tar(tar_path, dest_dir)
+
+
+def iter_working_tree_files(repo_root: Path) -> list[tuple[Path, Path]]:
+    files: list[tuple[Path, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in WORKING_TREE_EXCLUDED_DIRS)
+        for fname in sorted(filenames):
+            full = Path(dirpath) / fname
+            if full.is_symlink() or not full.is_file():
+                continue
+            files.append((full, full.relative_to(repo_root)))
+    return files
+
+
+def compute_working_tree_digest(repo_root: Path) -> str:
+    digest = hashlib.sha256()
+    for full, rel in iter_working_tree_files(repo_root):
+        digest.update(str(rel).encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(full.read_bytes())
+    return f"wt-{digest.hexdigest()[:12]}"
+
+
 def create_source_archive(
     repo_root: Path,
     dest_tar: Path,
@@ -1118,20 +1172,13 @@ def create_source_archive(
             raise InfraError(f"git archive {full_sha} failed: {arch.stderr.strip()}")
         return short_sha
 
-    excluded = {".git", "target", "vm-test-runs", "__pycache__", ".pytest_cache"}
     digest = hashlib.sha256()
     with tarfile.open(dest_tar, "w:gz") as tf:
-        for dirpath, dirnames, filenames in os.walk(repo_root):
-            dirnames[:] = sorted(d for d in dirnames if d not in excluded)
-            for fname in sorted(filenames):
-                full = Path(dirpath) / fname
-                rel = full.relative_to(repo_root)
-                if full.is_symlink() or not full.is_file():
-                    continue
-                tf.add(full, arcname=str(rel), recursive=False)
-                digest.update(str(rel).encode("utf-8"))
-                digest.update(b"\0")
-                digest.update(full.read_bytes())
+        for full, rel in iter_working_tree_files(repo_root):
+            tf.add(full, arcname=str(rel), recursive=False)
+            digest.update(str(rel).encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(full.read_bytes())
     return f"wt-{digest.hexdigest()[:12]}"
 
 
@@ -1483,6 +1530,7 @@ def write_reports(run_dir: Path, state: dict[str, Any]) -> None:
         "git_ref": state.get("git_ref"),
         "resolved_git_commit": state.get("resolved_git_commit"),
         "working_tree": bool(state.get("working_tree", False)),
+        "working_tree_digest": state.get("working_tree_digest"),
         "scripts_source": state.get("scripts_source"),
         "stage_key": state.get("stage_key"),
         "skip_hash_check": bool(state.get("skip_hash_check", False)),
@@ -1499,13 +1547,18 @@ def write_reports(run_dir: Path, state: dict[str, Any]) -> None:
     if summary_payload["working_tree"]:
         warnings.append("Run used local working-tree sources/scripts (`--working-tree`), not an exact git commit.")
 
+    commit_label = state.get("resolved_git_commit")
+    if not commit_label:
+        wt_digest = state.get("working_tree_digest")
+        commit_label = f"working-tree ({wt_digest})" if wt_digest else "working-tree"
+
     lines = [
         f"# VM Test Suite Report: {state['suite_name']}",
         "",
         f"- **Run ID:** `{state['run_id']}`",
         f"- **VM:** `{state['vm_name']}`",
         f"- **Stage:** `{state.get('stage_key') or 'os-golden'}`",
-        f"- **Commit:** `{state.get('resolved_git_commit') or 'working-tree'}`",
+        f"- **Commit:** `{commit_label}`",
         f"- **Scripts source:** `{state.get('scripts_source') or 'unknown'}`",
         f"- **Hash check verified:** `{'no (--skip-hash-check)' if summary_payload['skip_hash_check'] else 'yes'}`",
         f"- **Updated:** `{summary_payload['updated_at']}`",
@@ -1564,6 +1617,9 @@ def execute_job(
     avc_checkpoint_ready = False
     avc_checkpoint_error = ""
     cleanup_error = ""
+    host_snapshot_tmp: tempfile.TemporaryDirectory[str] | None = None
+    host_cwd = repo_root
+    scripts_placeholder = GUEST_SCRIPTS_DIR
     diag: dict[str, Any] = {
         "selinux_mode": None,
         "selinux_error": "",
@@ -1604,9 +1660,17 @@ def execute_job(
             )
             if prep.returncode != 0:
                 raise InfraError(f"Failed to prepare guest job directory: {prep.stderr.strip()}")
+        else:
+            if not working_tree and git_commit:
+                host_snapshot_tmp = tempfile.TemporaryDirectory(prefix="sp-host-commit-")
+                host_cwd = Path(host_snapshot_tmp.name)
+                materialize_host_commit_tree(repo_root, host_cwd, git_commit=git_commit)
+            else:
+                host_cwd = repo_root
+            scripts_placeholder = str(host_cwd / "scripts")
 
         placeholders = {
-            "scripts": GUEST_SCRIPTS_DIR,
+            "scripts": scripts_placeholder,
             "work_dir": GUEST_WORK_DIR,
             "evidence_dir": GUEST_WORK_DIR,
             "log_dir": GUEST_LOG_DIR,
@@ -1629,7 +1693,7 @@ def execute_job(
             if job.test.mode == "guest":
                 res = ssh.run(rendered_cmd, timeout=phase_timeout)
             else:
-                res = run_cmd(["bash", "-lc", rendered_cmd], timeout=phase_timeout, cwd=repo_root)
+                res = run_cmd(["bash", "-lc", rendered_cmd], timeout=phase_timeout, cwd=host_cwd)
 
             p_dur = round(time.monotonic() - p_start, 2)
             log_file = artifact_dir / f"phase-{idx:02d}-{phase.name}.log"
@@ -1758,6 +1822,8 @@ def execute_job(
             expect_workdir=False,
         )
     finally:
+        if host_snapshot_tmp is not None:
+            host_snapshot_tmp.cleanup()
         if vm_safety_verified:
             try:
                 libvirt.ensure_shut_off(graceful=False)
@@ -1871,8 +1937,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not state_path.is_file():
             raise ConfigError(f"Cannot resume: missing {state_path}")
         frozen_suite = run_dir / "suite.toml"
-        suite_path = Path(args.suite) if args.suite else frozen_suite
-        cfg = parse_suite_config(suite_path)
+        if not frozen_suite.is_file():
+            raise ConfigError(f"Cannot resume: missing frozen {frozen_suite}")
+        if args.suite:
+            req_suite = Path(args.suite).resolve()
+            if req_suite != frozen_suite.resolve():
+                if not req_suite.is_file() or req_suite.read_bytes() != frozen_suite.read_bytes():
+                    raise ConfigError(
+                        f"Cannot resume with a different --suite file than frozen {frozen_suite}; "
+                        "omit --suite when using --resume"
+                    )
+        cfg = parse_suite_config(frozen_suite)
     else:
         if not args.suite:
             raise ConfigError("--suite is required when starting a new run")
@@ -1932,15 +2007,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             if not pinned_base_layer_dir:
                 raise ConfigError(f"Corrupt state.json in {run_dir}: missing base_layer_dir")
 
-            if pinned_working_tree and pinned_stage_key:
-                with tempfile.TemporaryDirectory(prefix="sp-wt-check-") as tmp:
-                    cur_wt_key = create_source_archive(
-                        repo_root, Path(tmp) / "wt.tar.gz", git_ref="HEAD", working_tree=True
-                    )
-                if cur_wt_key != pinned_stage_key:
+            if pinned_working_tree:
+                expected_wt_digest = state.get("working_tree_digest") or pinned_stage_key
+                if not expected_wt_digest:
+                    raise ConfigError(f"Corrupt state.json in {run_dir}: missing working_tree_digest")
+                cur_wt_digest = compute_working_tree_digest(repo_root)
+                if cur_wt_digest != expected_wt_digest:
                     raise ConfigError(
-                        f"Working tree changed since run started (expected '{pinned_stage_key}', "
-                        f"current '{cur_wt_key}'); start a new run instead of resuming across changes"
+                        f"Working tree changed since run started (expected '{expected_wt_digest}', "
+                        f"current '{cur_wt_digest}'); start a new run instead of resuming across changes"
                     )
 
             base_layer = verify_layer_dir(
@@ -1956,9 +2031,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             effective_working_tree = bool(args.working_tree)
             if effective_working_tree:
                 effective_git_commit = None
-                scripts_source = "working-tree"
+                working_tree_digest = compute_working_tree_digest(repo_root)
+                scripts_source = f"working-tree:{working_tree_digest}"
             else:
                 effective_git_commit, short_sha = resolve_git_commit(repo_root, effective_git_ref)
+                working_tree_digest = None
                 scripts_source = f"git:{short_sha}"
 
             if cfg.stage.enabled and not args.skip_stage:
@@ -1971,6 +2048,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                     skip_hash_check=args.skip_hash_check,
                     stage_log_dir=run_dir / "stage",
                 )
+                if effective_working_tree:
+                    working_tree_digest = stage_key
+                    scripts_source = f"working-tree:{working_tree_digest}"
             else:
                 stage_key = None
                 base_layer = verify_layer_dir(cfg.vm.golden_dir, check_hashes=not args.skip_hash_check)
@@ -1984,6 +2064,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "git_ref": effective_git_ref,
                 "resolved_git_commit": effective_git_commit,
                 "working_tree": effective_working_tree,
+                "working_tree_digest": working_tree_digest,
                 "scripts_source": scripts_source,
                 "skip_stage": bool(args.skip_stage),
                 "skip_hash_check": bool(args.skip_hash_check),

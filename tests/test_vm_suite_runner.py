@@ -367,6 +367,10 @@ class FakeEnv:
                 with calls_file.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"bin": "scp", "args": args}) + "\\n")
                 beh = json.loads(behavior_file.read_text(encoding="utf-8"))
+                # Save uploaded scripts tarball when present so tests can inspect exact contents
+                if len(args) >= 2 and ":" not in args[-2] and args[-1].endswith(":/var/tmp/sp-scripts.tar.gz"):
+                    import shutil
+                    shutil.copyfile(args[-2], state_dir / "uploaded-scripts.tar.gz")
                 # If copying from remote to local directory, drop a sample evidence file
                 if len(args) >= 2 and ":" in args[-2] and ":" not in args[-1]:
                     if beh.get("scp_from_fail"):
@@ -754,6 +758,14 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
                 if c["bin"] == "git" and c["args"][0] == "archive" and c["args"][-1].endswith(":scripts")
             ]
             self.assertEqual(len(git_script_archives), 3)  # 3 guest jobs
+            # Verify host-mode job also materialized exact git commit tree via git archive <sha>
+            git_host_archives = [
+                c for c in fake.read_calls()
+                if c["bin"] == "git"
+                and c["args"][0] == "archive"
+                and c["args"][-1] == "c4d0721abc120000000000000000000000000000"
+            ]
+            self.assertGreaterEqual(len(git_host_archives), 1)
             # And status subcommand works
             res_status = self._run_runner(fake, ["status", "--run-dir", str(run_dir)])
             self.assertEqual(res_status.returncode, 0)
@@ -1430,6 +1442,238 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             self.assertIn("VM cleanup failed", j["failure_reason"])
             meta = json.loads((run_dir / "artifacts" / "t1__run01" / "meta.json").read_text(encoding="utf-8"))
             self.assertTrue(meta["cleanup_error"])
+
+    def test_dirty_working_tree_does_not_leak_into_exact_head_guest_or_host_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            # Use real git against a real temporary repository so git rev-parse / git archive are exercised end-to-end.
+            (fake.bin_dir / "git").unlink()
+
+            repo = fake.repo_dir
+            check_script = repo / "scripts" / "check.sh"
+            write_executable(check_script, "#!/usr/bin/env bash\necho FROM_COMMIT_V1\n")
+
+            git_env = os.environ.copy()
+            git_env.update(
+                {
+                    "GIT_AUTHOR_NAME": "Test",
+                    "GIT_AUTHOR_EMAIL": "test@example.com",
+                    "GIT_COMMITTER_NAME": "Test",
+                    "GIT_COMMITTER_EMAIL": "test@example.com",
+                }
+            )
+            for gcmd in (
+                ["git", "init", "-b", "main"],
+                ["git", "add", "."],
+                ["git", "commit", "-m", "v1"],
+            ):
+                r = subprocess.run(gcmd, cwd=repo, env=git_env, capture_output=True, text=True, check=False)
+                self.assertEqual(r.returncode, 0, msg=r.stderr)
+
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, env=git_env, capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            # Introduce an uncommitted dirty change in working tree
+            write_executable(check_script, "#!/usr/bin/env bash\necho FROM_DIRTY_WORKING_TREE\n")
+
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "dirty-tree-isolation"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "guest-exact"
+                mode = "guest"
+                cmd = "echo guest-ok"
+
+                [[tests]]
+                id = "host-exact-rel"
+                mode = "host"
+                cmd = "./scripts/check.sh > {{host_log_dir}}/rel.out && {{scripts}}/check.sh > {{host_log_dir}}/placeholder.out"
+                """,
+            )
+            run_dir = Path(tmp) / "run-exact"
+            res = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(repo),
+                ],
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            st = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["resolved_git_commit"], head_sha)
+            self.assertEqual(st["scripts_source"], f"git:{head_sha[:12]}")
+
+            # 1. Guest uploaded scripts tarball must contain committed v1, NOT dirty working tree!
+            import tarfile
+            uploaded_tar = fake.state_dir / "uploaded-scripts.tar.gz"
+            self.assertTrue(uploaded_tar.is_file())
+            with tarfile.open(uploaded_tar, "r:gz") as tf:
+                guest_check = tf.extractfile("check.sh").read().decode("utf-8")
+            self.assertIn("FROM_COMMIT_V1", guest_check)
+            self.assertNotIn("FROM_DIRTY_WORKING_TREE", guest_check)
+
+            # 2. Host-mode job (both ./scripts/... and {scripts}/...) must have run committed v1!
+            rel_out = (run_dir / "artifacts" / "host-exact-rel__run01" / "rel.out").read_text(encoding="utf-8")
+            ph_out = (run_dir / "artifacts" / "host-exact-rel__run01" / "placeholder.out").read_text(encoding="utf-8")
+            self.assertEqual(rel_out.strip(), "FROM_COMMIT_V1")
+            self.assertEqual(ph_out.strip(), "FROM_COMMIT_V1")
+
+            # 3. With explicit --working-tree, host-mode job DOES see the dirty working tree
+            run_wt = Path(tmp) / "run-wt"
+            res_wt = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--working-tree",
+                    "--only",
+                    "host-exact-rel*",
+                    "--run-dir",
+                    str(run_wt),
+                    "--repo-root",
+                    str(repo),
+                ],
+            )
+            self.assertEqual(res_wt.returncode, 0, msg=res_wt.stderr + res_wt.stdout)
+            wt_out = (run_wt / "artifacts" / "host-exact-rel__run01" / "rel.out").read_text(encoding="utf-8")
+            self.assertEqual(wt_out.strip(), "FROM_DIRTY_WORKING_TREE")
+
+    def test_resume_working_tree_without_stage_detects_drift_and_blocks_modified_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "wt-no-stage-resume"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "job-a"
+                cmd = "echo a"
+
+                [[tests]]
+                id = "job-b"
+                cmd = "echo b"
+                """,
+            )
+            run_dir = Path(tmp) / "run-wt-nostage"
+            res1 = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--working-tree",
+                    "--only",
+                    "job-a*",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr + res1.stdout)
+            st1 = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertIsNone(st1["stage_key"])
+            self.assertTrue(st1["working_tree"])
+            self.assertTrue(str(st1["working_tree_digest"]).startswith("wt-"))
+
+            # 1. Modify a file in repo_root/scripts -> resume MUST fail even without stage!
+            dummy = fake.repo_dir / "scripts" / "dummy.sh"
+            orig_dummy = dummy.read_text(encoding="utf-8")
+            dummy.write_text(orig_dummy + "# mutated\n", encoding="utf-8")
+            res_drift = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--resume",
+                    str(run_dir),
+                    "--yes-disposable-vm",
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res_drift.returncode, 2, msg=res_drift.stderr)
+            self.assertIn("Working tree changed since run started", res_drift.stderr)
+
+            # Restore dummy.sh
+            dummy.write_text(orig_dummy, encoding="utf-8")
+
+            # 2. Passing a modified --suite on --resume MUST fail
+            other_suite = fake.root / "suite-modified.toml"
+            other_suite.write_text(suite.read_text(encoding="utf-8") + "\n# modified\n", encoding="utf-8")
+            res_bad_suite = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--resume",
+                    str(run_dir),
+                    "--suite",
+                    str(other_suite),
+                    "--yes-disposable-vm",
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res_bad_suite.returncode, 2, msg=res_bad_suite.stderr)
+            self.assertIn("different --suite file", res_bad_suite.stderr)
+
+            # 3. Clean resume with restored working tree succeeds and finishes job-b
+            res_ok = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--resume",
+                    str(run_dir),
+                    "--yes-disposable-vm",
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr + res_ok.stdout)
+            st2 = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual([j["status"] for j in st2["jobs"]], ["passed", "passed"])
 
 
 if __name__ == "__main__":
