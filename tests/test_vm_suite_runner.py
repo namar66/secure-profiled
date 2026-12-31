@@ -2551,6 +2551,84 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             self.assertEqual(j3["status"], "failed")
             self.assertIn("Post-reboot (boot02)", j3["failure_reason"])
 
+    def test_r5_top_level_scripts_symlink_rejected_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_scripts = Path(tmp) / "external-scripts"
+            ext_scripts.mkdir()
+            (ext_scripts / "top.sh").write_text("#!/usr/bin/env bash\necho TOP_EXTERN\n", encoding="utf-8")
+
+            # 1. External top-level repo/scripts symlink -> SafetyError in create_scripts_tarball
+            repo_ext = Path(tmp) / "repo-ext"
+            repo_ext.mkdir()
+            (repo_ext / "scripts").symlink_to(ext_scripts)
+            with self.assertRaises(runner.SafetyError):
+                runner.create_scripts_tarball(repo_ext, Path(tmp) / "ext.tar.gz", working_tree=True)
+
+            # 2. Internal top-level repo/scripts -> real-scripts symlink -> SafetyError too
+            repo_int = Path(tmp) / "repo-int"
+            (repo_int / "real-scripts").mkdir(parents=True)
+            (repo_int / "real-scripts" / "ok.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            (repo_int / "scripts").symlink_to("real-scripts")
+            with self.assertRaises(runner.SafetyError):
+                runner.create_scripts_tarball(repo_int, Path(tmp) / "int.tar.gz", working_tree=True)
+
+            # 3. End-to-end cmd_run --working-tree rejects top-level scripts symlink before starting VM (guest & host)
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "r5-top-symlink"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "guest-job"
+                mode = "guest"
+                cmd = "echo guest"
+
+                [[tests]]
+                id = "host-job"
+                mode = "host"
+                cmd = "echo host"
+                """,
+            )
+            calls_before = len(fake.read_calls())
+            for only_pat in ("guest-job*", "host-job*"):
+                res = self._run_runner(
+                    fake,
+                    [
+                        "run",
+                        "--suite",
+                        str(suite),
+                        "--yes-disposable-vm",
+                        "--working-tree",
+                        "--only",
+                        only_pat,
+                        "--repo-root",
+                        str(repo_ext),
+                    ],
+                )
+                self.assertEqual(res.returncode, 2, msg=f"{only_pat}: {res.stderr}")
+                self.assertIn("top-level symlinked scripts directory", res.stderr)
+            started = [
+                c for c in fake.read_calls()[calls_before:]
+                if c["bin"] == "virsh" and "start" in c["args"]
+            ]
+            self.assertEqual(started, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

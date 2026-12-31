@@ -1223,6 +1223,18 @@ def resolve_git_commit(repo_root: Path, git_ref: str) -> tuple[str, str]:
     return full_sha, full_sha[:12]
 
 
+def ensure_working_tree_scripts_dir(repo_root: Path) -> Path:
+    """Validate that repo_root/scripts is a real directory (not a symlink) in working-tree mode."""
+    scripts_dir = repo_root / "scripts"
+    if scripts_dir.is_symlink():
+        raise SafetyError(
+            f"Refusing to follow top-level symlinked scripts directory in working-tree mode: {scripts_dir}"
+        )
+    if not scripts_dir.is_dir():
+        raise InfraError(f"Repository scripts directory not found: {scripts_dir}")
+    return scripts_dir
+
+
 def create_scripts_tarball(
     repo_root: Path,
     dest_tar: Path,
@@ -1245,9 +1257,7 @@ def create_scripts_tarball(
             raise InfraError(f"git archive {pinned_sha}:scripts failed: {arch.stderr.strip()}")
         return
 
-    scripts_dir = repo_root / "scripts"
-    if not scripts_dir.is_dir():
-        raise InfraError(f"Repository scripts directory not found: {scripts_dir}")
+    scripts_dir = ensure_working_tree_scripts_dir(repo_root)
     with tarfile.open(dest_tar, "w:gz") as tf:
         for full, rel, _kind in iter_working_tree_entries(scripts_dir):
             tf.add(full, arcname=str(rel), recursive=False)
@@ -1871,6 +1881,10 @@ def execute_job(
                 f"Refusing to execute exact-commit job without a pinned full hex git_commit (got {git_commit!r})"
             )
         git_commit = str(git_commit).strip().lower()
+    elif (repo_root / "scripts").is_symlink():
+        raise SafetyError(
+            f"Refusing to follow top-level symlinked scripts directory in working-tree mode: {repo_root / 'scripts'}"
+        )
 
     try:
         serial_log_path = libvirt.reset_work_from_layer(base_layer)
