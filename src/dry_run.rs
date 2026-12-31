@@ -79,6 +79,9 @@ fn is_not_found_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<rustix::io::Errno>()
         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn valid_absolute_path(path: &Path) -> bool {
@@ -940,6 +943,17 @@ pub fn remove_file_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Res
     }
 }
 
+pub(crate) fn remove_file_if_exists_with_root(
+    root: Option<&Path>,
+    path: impl AsRef<Path>,
+) -> Result<()> {
+    match remove_file_with_root(root, path) {
+        Ok(()) => Ok(()),
+        Err(error) if is_not_found_error(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn remove_dir_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     match root {
@@ -1130,6 +1144,25 @@ mod tests {
 
         assert!(fs::symlink_metadata(&link).is_err());
         assert_eq!(fs::read(&payload).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn remove_file_if_exists_ignores_only_not_found() {
+        for dry_run in [false, true] {
+            let temp = private_temp();
+            let root = dry_run.then_some(temp.path());
+            let target = temp.path().join("pending.conf");
+
+            remove_file_if_exists_with_root(root, &target).unwrap();
+            fs::write(&target, b"pending").unwrap();
+            remove_file_if_exists_with_root(root, &target).unwrap();
+            assert!(!target.exists());
+            remove_file_if_exists_with_root(root, &target).unwrap();
+
+            let directory = temp.path().join("pending-dir");
+            fs::create_dir(&directory).unwrap();
+            assert!(remove_file_if_exists_with_root(root, &directory).is_err());
+        }
     }
 
     #[test]
