@@ -4,10 +4,10 @@ use crate::backends::{relabel_if_selinux, SystemPaths};
 use crate::capabilities::SystemCapabilities;
 use crate::posture::evaluate_posture_report;
 use crate::profile::{
-    FirewallConfig, HealthChecksConfig, KernelConfig, MetaConfig, NetworkConfig, Profile,
-    ResolvedConfig, ServiceHardeningConfig, ServicesConfig, SysctlRule,
+    union_ordered_strings, Profile, SparseFirewallConfig, SparseHealthChecksConfig,
+    SparseKernelConfig, SparseMetaConfig, SparseNetworkConfig, SparseProfile, SparseResolvedConfig,
+    SparseServiceHardeningConfig, SparseServicesConfig, SysctlRule,
 };
-use crate::validation::validate_profile;
 use crate::{build_loader, AppConfig};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -48,9 +48,9 @@ pub async fn suggest_profile(
     role: AdvisorRole,
     inherits: &str,
 ) -> Result<ProfileSuggestionReport> {
-    suggest_profile_with_parent(cfg, paths, profile_name, role, inherits)
-        .await
-        .map(|(report, _)| report)
+    let (report, _, _, _) =
+        suggest_profile_with_parent(cfg, paths, profile_name, role, inherits).await?;
+    Ok(report)
 }
 
 async fn suggest_profile_with_parent(
@@ -59,7 +59,7 @@ async fn suggest_profile_with_parent(
     profile_name: &str,
     role: AdvisorRole,
     inherits: &str,
-) -> Result<(ProfileSuggestionReport, Option<Profile>)> {
+) -> Result<(ProfileSuggestionReport, SparseProfile, Vec<String>, Profile)> {
     let caps = SystemCapabilities::probe_with_ops(cfg, paths.ops.as_ref()).await;
     let posture = evaluate_posture_report(paths, None).await?;
 
@@ -201,97 +201,90 @@ async fn suggest_profile_with_parent(
         base_score_str, posture.summary.vulnerable
     ));
 
-    let parent_prof = Some(
-        build_loader(cfg)
-            .load_resolved(inherits)
-            .map(|(p, _, _)| p)
-            .with_context(|| format!("Failed to load parent profile '{}' for wizard", inherits))?,
-    );
+    let parent_prof = build_loader(cfg)
+        .load_resolved(inherits)
+        .map(|(p, _, _)| p)
+        .with_context(|| format!("Failed to load parent profile '{}' for wizard", inherits))?;
 
-    if let Some(ref parent) = parent_prof {
-        sysctl.retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
-        rationale.retain(|k, _| sysctl.contains_key(k));
+    // BUG-02: Host probes must NEVER silently downgrade inherited security booleans/requirements
+    // from the effective parent profile; emit actionable warnings instead and leave fields `None`.
+    if parent_prof.network.firewall.required && !caps.firewalld.available {
+        warnings.push(format!(
+            "Inherited profile '{}' sets firewall.required = true, but firewalld is not active on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
+            inherits
+        ));
+    }
+    if parent_prof.network.resolved.required && !caps.resolved.available {
+        warnings.push(format!(
+            "Inherited profile '{}' sets resolved.required = true, but systemd-resolved is not active on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
+            inherits
+        ));
+    }
+    if parent_prof.meta.check_selinux_enforcing && caps.selinux.status != "enforcing" {
+        warnings.push(format!(
+            "Inherited profile '{}' sets check_selinux_enforcing = true, but host SELinux status is '{}'; keeping inherited requirement (override explicitly in TOML if intentional).",
+            inherits, caps.selinux.status
+        ));
+    }
+    if parent_prof.meta.check_secure_boot && caps.boot.secure_boot != Some(true) {
+        warnings.push(format!(
+            "Inherited profile '{}' sets check_secure_boot = true, but Secure Boot is not enabled on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
+            inherits
+        ));
+    }
+    if parent_prof.checks.verify_dns_host.is_some() && !dns_works {
+        warnings.push(format!(
+            "Inherited profile '{}' sets checks.verify_dns_host, but DNS probe failed on this host; keeping inherited health check.",
+            inherits
+        ));
     }
 
-    let mut open_services: Vec<String> = detected_services.into_iter().collect();
-    if let Some(ref parent) = parent_prof {
-        if parent.network.firewall.default_zone.as_deref() == Some(default_zone.as_str()) {
-            open_services.retain(|s| !parent.network.firewall.open_services.contains(s));
-        }
-    }
-
-    let fw_zone_opt = if open_services.is_empty()
-        && parent_prof
-            .as_ref()
-            .and_then(|p| p.network.firewall.default_zone.as_deref())
-            == Some(default_zone.as_str())
-    {
-        None
+    let detected_list: Vec<String> = detected_services.into_iter().collect();
+    let same_zone =
+        parent_prof.network.firewall.default_zone.as_deref() == Some(default_zone.as_str());
+    let effective_open_services = if same_zone {
+        union_ordered_strings(&parent_prof.network.firewall.open_services, &detected_list)
     } else {
-        Some(default_zone)
+        detected_list.clone()
     };
 
-    let (res_dnssec, res_dot, res_llmnr, res_mdns) = if let Some(ref parent) = parent_prof {
-        (
-            if parent.network.resolved.dnssec == dnssec {
-                None
-            } else {
-                dnssec
-            },
-            if parent.network.resolved.dns_over_tls == dns_over_tls {
-                None
-            } else {
-                dns_over_tls
-            },
-            if parent.network.resolved.llmnr.as_deref() == Some("no") {
-                None
-            } else {
-                Some("no".to_string())
-            },
-            if parent.network.resolved.multicast_dns == multicast_dns {
-                None
-            } else {
-                multicast_dns
-            },
-        )
-    } else {
-        (dnssec, dns_over_tls, Some("no".to_string()), multicast_dns)
-    };
-
-    let profile = Profile {
-        meta: MetaConfig {
+    let sparse = SparseProfile {
+        meta: SparseMetaConfig {
             name: profile_name.to_string(),
-            description: format!("Generated {:?} profile tailored to host capabilities", role),
+            description: Some(format!(
+                "Generated {:?} profile tailored to host capabilities",
+                role
+            )),
             inherits: Some(inherits.to_string()),
-            rollback_timeout: if role == AdvisorRole::Server { 60 } else { 30 },
-            check_selinux_enforcing: caps.selinux.status == "enforcing",
-            check_secure_boot: role == AdvisorRole::Server && caps.boot.secure_boot == Some(true),
+            rollback_timeout: None,
+            check_selinux_enforcing: None,
+            check_secure_boot: None,
         },
-        network: NetworkConfig {
-            firewall: FirewallConfig {
-                required: caps.firewalld.available,
-                default_zone: fw_zone_opt,
-                open_services,
-                preserve_ssh: true,
-                preserve_cockpit: true,
+        network: SparseNetworkConfig {
+            firewall: SparseFirewallConfig {
+                required: None,
+                default_zone: Some(default_zone),
+                open_services: Some(effective_open_services),
+                preserve_ssh: None,
+                preserve_cockpit: None,
             },
-            resolved: ResolvedConfig {
-                required: caps.resolved.available,
-                dnssec: res_dnssec,
-                dns_over_tls: res_dot,
-                llmnr: res_llmnr,
-                multicast_dns: res_mdns,
-                ..ResolvedConfig::default()
+            resolved: SparseResolvedConfig {
+                required: None,
+                dnssec,
+                dns_over_tls,
+                llmnr: Some("no".to_string()),
+                multicast_dns,
+                ..SparseResolvedConfig::default()
             },
         },
-        kernel: KernelConfig { sysctl },
-        services: ServicesConfig {
-            hardening: ServiceHardeningConfig::default(),
+        kernel: SparseKernelConfig { sysctl },
+        services: SparseServicesConfig {
+            hardening: SparseServiceHardeningConfig::default(),
             overrides: BTreeMap::new(),
         },
-        checks: HealthChecksConfig {
-            verify_default_route: true,
-            verify_dns_host: if dns_works {
+        checks: SparseHealthChecksConfig {
+            verify_default_route: None,
+            verify_dns_host: if parent_prof.checks.verify_dns_host.is_none() && dns_works {
                 Some("fedoraproject.org".to_string())
             } else {
                 None
@@ -300,8 +293,17 @@ async fn suggest_profile_with_parent(
         rationale,
     };
 
-    validate_profile(&profile)?;
-    let rendered_profile_toml = toml::to_string_pretty(&profile)?;
+    let mut rendered_sparse = sparse.clone();
+    rendered_sparse.deduplicate_against(&parent_prof, false);
+    let rendered_profile_toml = rendered_sparse.to_toml_pretty()?;
+    build_loader(cfg)
+        .validate_candidate_profile(profile_name, &rendered_profile_toml)
+        .with_context(|| {
+            format!(
+                "Suggested profile '{}' failed validation against parent '{}'",
+                profile_name, inherits
+            )
+        })?;
 
     Ok((
         ProfileSuggestionReport {
@@ -312,6 +314,8 @@ async fn suggest_profile_with_parent(
             notes,
             rendered_profile_toml,
         },
+        sparse,
+        detected_list,
         parent_prof,
     ))
 }
@@ -404,9 +408,8 @@ pub async fn build_wizard_profile(
     spec: &WizardSpec,
 ) -> Result<WizardBuildReport> {
     crate::profile::ProfileLoader::validate_profile_name(&spec.name)?;
-    let (base_suggestion, parent_prof) =
+    let (base_suggestion, mut profile, detected_services, parent_prof) =
         suggest_profile_with_parent(cfg, paths, &spec.name, spec.role, &spec.inherits).await?;
-    let mut profile: Profile = toml::from_str(&base_suggestion.rendered_profile_toml)?;
 
     let mut warnings = base_suggestion.warnings;
     let mut notes = base_suggestion.notes;
@@ -414,21 +417,28 @@ pub async fn build_wizard_profile(
     if let Some(desc) = &spec.description {
         let trimmed = desc.trim();
         if !trimmed.is_empty() {
-            profile.meta.description = trimmed.to_string();
+            profile.meta.description = Some(trimmed.to_string());
         }
     }
 
+    let explicit_open_services = spec.open_services.is_some();
     if let Some(zone) = &spec.firewall_zone {
         let z = zone.trim();
         if !z.is_empty() {
-            if parent_prof
-                .as_ref()
-                .and_then(|p| p.network.firewall.default_zone.as_deref())
-                == Some(z)
-            {
-                profile.network.firewall.default_zone = None;
-            } else {
-                profile.network.firewall.default_zone = Some(z.to_string());
+            profile.network.firewall.default_zone = Some(z.to_string());
+            if !explicit_open_services {
+                // Recompute auto-derived open_services for the explicitly chosen zone so
+                // services from the parent's previous zone never leak across a zone switch.
+                let same_as_parent =
+                    parent_prof.network.firewall.default_zone.as_deref() == Some(z);
+                profile.network.firewall.open_services = Some(if same_as_parent {
+                    union_ordered_strings(
+                        &parent_prof.network.firewall.open_services,
+                        &detected_services,
+                    )
+                } else {
+                    detected_services.clone()
+                });
             }
         }
     }
@@ -441,23 +451,7 @@ pub async fn build_wizard_profile(
                 deduped.push(trimmed.to_string());
             }
         }
-        profile.network.firewall.open_services = deduped;
-    }
-
-    if !profile.network.firewall.open_services.is_empty()
-        && profile.network.firewall.default_zone.is_none()
-    {
-        profile.network.firewall.default_zone = spec
-            .firewall_zone
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                parent_prof
-                    .as_ref()
-                    .and_then(|p| p.network.firewall.default_zone.clone())
-            });
+        profile.network.firewall.open_services = Some(deduped);
     }
 
     if let Some(dnssec) = &spec.dnssec {
@@ -518,10 +512,7 @@ pub async fn build_wizard_profile(
     }
 
     for (k, v) in &spec.sysctl_overrides {
-        if let Some(parent_rule) = parent_prof
-            .as_ref()
-            .and_then(|parent| parent.kernel.sysctl.get(k))
-        {
+        if let Some(parent_rule) = parent_prof.kernel.sysctl.get(k) {
             if matches!(
                 parent_rule,
                 SysctlRule::OneOf { .. } | SysctlRule::Min { .. } | SysctlRule::Max { .. }
@@ -550,47 +541,27 @@ pub async fn build_wizard_profile(
             .insert(k.clone(), SysctlRule::ExactInt(*v));
     }
 
-    if let Some(sb) = spec.check_secure_boot {
-        profile.meta.check_secure_boot = sb;
+    let explicit_check_secure_boot = spec.check_secure_boot;
+    if let Some(sb) = explicit_check_secure_boot {
+        profile.meta.check_secure_boot = Some(sb);
     }
 
-    // Deduplicate sysctl and resolved fields against inherited parent profile
-    if let Some(ref parent) = parent_prof {
-        let filtered_overrides: Vec<String> = spec
-            .sysctl_overrides
-            .keys()
-            .filter(|key| {
-                parent.kernel.sysctl.contains_key(*key)
-                    && parent.kernel.sysctl.get(*key) == profile.kernel.sysctl.get(*key)
-            })
-            .cloned()
-            .collect();
-        profile
-            .kernel
-            .sysctl
-            .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
-        for key in filtered_overrides {
-            let value = spec.sysctl_overrides[&key];
-            notes.push(format!(
-                "Sysctl override '{key}'={value} was filtered out because it exactly matches the inherited rule from profile '{}'; no duplicate child override was written",
-                spec.inherits
-            ));
-        }
-        profile
-            .rationale
-            .retain(|k, _| !k.contains('.') || profile.kernel.sysctl.contains_key(k));
-        if profile.network.resolved.dnssec == parent.network.resolved.dnssec {
-            profile.network.resolved.dnssec = None;
-        }
-        if profile.network.resolved.dns_over_tls == parent.network.resolved.dns_over_tls {
-            profile.network.resolved.dns_over_tls = None;
-        }
-        if profile.network.resolved.llmnr == parent.network.resolved.llmnr {
-            profile.network.resolved.llmnr = None;
-        }
-        if profile.network.resolved.multicast_dns == parent.network.resolved.multicast_dns {
-            profile.network.resolved.multicast_dns = None;
-        }
+    // Record notes for explicit sysctl overrides that match the inherited parent rule before dedup.
+    let filtered_overrides: Vec<String> = spec
+        .sysctl_overrides
+        .keys()
+        .filter(|key| {
+            parent_prof.kernel.sysctl.contains_key(*key)
+                && parent_prof.kernel.sysctl.get(*key) == profile.kernel.sysctl.get(*key)
+        })
+        .cloned()
+        .collect();
+    for key in filtered_overrides {
+        let value = spec.sysctl_overrides[&key];
+        notes.push(format!(
+            "Sysctl override '{key}'={value} was filtered out because it exactly matches the inherited rule from profile '{}'; no duplicate child override was written",
+            spec.inherits
+        ));
     }
 
     let mut unit_reports = Vec::new();
@@ -638,13 +609,13 @@ pub async fn build_wizard_profile(
             }
         }
         if !accepted_directives.is_empty() {
-            if !profile
+            let targets = profile
                 .services
                 .hardening
                 .targets
-                .contains(&unit.to_string())
-            {
-                profile.services.hardening.targets.push(unit.to_string());
+                .get_or_insert_with(Vec::new);
+            if !targets.contains(&unit.to_string()) {
+                targets.push(unit.to_string());
             }
             profile
                 .services
@@ -665,8 +636,21 @@ pub async fn build_wizard_profile(
         unit_reports.push(u_rep);
     }
 
-    validate_profile(&profile)?;
-    let rendered_profile_toml = toml::to_string_pretty(&profile)?;
+    profile.deduplicate_against(&parent_prof, explicit_open_services);
+    if let Some(sb) = explicit_check_secure_boot {
+        if sb != parent_prof.meta.check_secure_boot {
+            profile.meta.check_secure_boot = Some(sb);
+        }
+    }
+    let rendered_profile_toml = profile.to_toml_pretty()?;
+    build_loader(cfg)
+        .validate_candidate_profile(&spec.name, &rendered_profile_toml)
+        .with_context(|| {
+            format!(
+                "Wizard candidate profile '{}' failed validation against parent '{}'",
+                spec.name, spec.inherits
+            )
+        })?;
 
     Ok(WizardBuildReport {
         name: spec.name.clone(),

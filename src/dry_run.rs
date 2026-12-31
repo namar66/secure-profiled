@@ -826,13 +826,14 @@ fn remove_directory_entry(directory: &File, name: &OsStr) -> Result<()> {
     Ok(())
 }
 
-fn resolve_group(group: &str) -> Result<Gid> {
+pub(crate) fn resolve_group(group: &str) -> Result<Gid> {
     for binary in ["/usr/bin/getent", "/bin/getent"] {
         if !Path::new(binary).exists() {
             continue;
         }
         let output = Command::new(binary)
             .arg("group")
+            .arg("--")
             .arg(group)
             .output()
             .with_context(|| format!("Failed resolving group '{}'", group))?;

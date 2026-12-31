@@ -7,7 +7,7 @@ use crate::backends::{
 use crate::profile::{Profile, ProfileLoader};
 use crate::signing::SignaturePolicy;
 use crate::transaction::{ActiveState, TransactionManager, TransactionPhase};
-use crate::{build_loader, AppConfig};
+use crate::AppConfig;
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -441,14 +441,37 @@ pub async fn run_repair(
         None
     };
 
-    let loader = build_loader(cfg);
     let actor = AuditActor::current_process_async("offline-cli").await;
     let mut actions_taken = Vec::new();
 
-    // Load current state (if readable) and inspect live rollback watchdog units before any mutation
+    // Load current state (if readable) and inspect live rollback watchdog units before any mutation.
+    // TX-08: explicitly verify state.json existence because `load_state()` maps ENOENT to
+    // `ActiveState::default()`, which would otherwise bypass the active-watchdog safety guard.
+    let state_path = cfg.state_dir.join("state.json");
+    let state_file_missing = match fs::symlink_metadata(&state_path) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
     let initial_state_res = tx_mgr.load_state();
+    let effective_initial_sig_policy = match initial_state_res
+        .as_ref()
+        .ok()
+        .and_then(|s| s.signature_policy)
+    {
+        Some(prev_pol) => stricter_signature_policy(prev_pol, cfg.signature_policy),
+        None => cfg.signature_policy,
+    };
+    let loader = crate::build_loader_with_policy(cfg, effective_initial_sig_policy);
     let all_watchdogs = find_orphaned_watchdogs(&cfg.run_root, None);
     if opts.has_mutations() {
+        if state_file_missing && !all_watchdogs.is_empty() {
+            bail!(
+                "Refusing mutating repair because {} is missing while rollback watchdog unit(s) ({}) exist in /run/systemd; wait for rollback or inspect manually",
+                state_path.display(),
+                all_watchdogs.join(", ")
+            );
+        }
         if let Ok(ref st) = initial_state_res {
             if let Some(ref pending) = st.pending_transaction {
                 let recovery_exit_only = opts.exit_recovery
@@ -698,7 +721,14 @@ pub async fn run_repair(
                 cfg.etc_root.display()
             )
         })?;
-        let (profile, _canonical, sha256) = loader
+        let existing = initial_state_res.as_ref().ok();
+        let effective_sig_policy = match existing.and_then(|s| s.signature_policy) {
+            Some(prev_pol) => stricter_signature_policy(prev_pol, cfg.signature_policy),
+            None => cfg.signature_policy,
+        };
+        // SEC-07: load and verify with the stricter of stored state.signature_policy and CLI cfg
+        let rebuild_loader = crate::build_loader_with_policy(cfg, effective_sig_policy);
+        let (profile, _canonical, sha256) = rebuild_loader
             .load_resolved(&detected_name)
             .with_context(|| {
                 format!(
@@ -734,11 +764,6 @@ pub async fn run_repair(
             (false, None)
         };
 
-        let existing = initial_state_res.as_ref().ok();
-        let effective_sig_policy = match existing.and_then(|s| s.signature_policy) {
-            Some(prev_pol) => stricter_signature_policy(prev_pol, cfg.signature_policy),
-            None => cfg.signature_policy,
-        };
         let rebuilt = ActiveState {
             active_profile: Some(detected_name.clone()),
             profile_sha256: Some(sha256),
@@ -763,10 +788,10 @@ pub async fn run_repair(
             &serde_json::to_string_pretty(&rebuilt)?,
             paths.dry_run_root_opt(),
         )?;
-        let sig_note = if cfg.signature_policy != SignaturePolicy::Enforce {
+        let sig_note = if effective_sig_policy != SignaturePolicy::Enforce {
             format!(
                 "; warning: signature_policy={} did not enforce signatures during rebuild",
-                cfg.signature_policy
+                effective_sig_policy
             )
         } else {
             String::new()
@@ -794,7 +819,12 @@ pub async fn run_repair(
         let Some(active_name) = state.active_profile.as_deref() else {
             bail!("Cannot rebuild firewalld manifest: no active profile is set");
         };
-        let (profile, _, _) = loader.load_resolved(active_name)?;
+        let effective_fw_sig_policy = match state.signature_policy {
+            Some(prev_pol) => stricter_signature_policy(prev_pol, cfg.signature_policy),
+            None => cfg.signature_policy,
+        };
+        let fw_loader = crate::build_loader_with_policy(cfg, effective_fw_sig_policy);
+        let (profile, _, _) = fw_loader.load_resolved(active_name)?;
         let zone = if let Some(ref z) = profile.network.firewall.default_zone {
             z.clone()
         } else if !paths.dry_run_mode {
@@ -903,7 +933,13 @@ pub async fn run_repair(
                 }
                 bail!("Cannot exit recovery: no active profile configured");
             };
-            let (profile, _, _) = loader.load_resolved(&active_name).with_context(|| {
+            // SEC-07: never weaken stored state.signature_policy when exiting recovery offline
+            let effective_sig_policy = match state.signature_policy {
+                Some(prev_pol) => stricter_signature_policy(prev_pol, cfg.signature_policy),
+                None => cfg.signature_policy,
+            };
+            let exit_loader = crate::build_loader_with_policy(cfg, effective_sig_policy);
+            let (profile, _, _) = exit_loader.load_resolved(&active_name).with_context(|| {
                 format!(
                     "Cannot exit recovery: active profile '{}' failed validation or signature check",
                     active_name
@@ -940,6 +976,7 @@ pub async fn run_repair(
             state.pending_transaction = None;
             state.recovery_required = false;
             state.recovery_reason = None;
+            state.signature_policy = Some(effective_sig_policy);
             atomic_write_synced_and_root(
                 &cfg.state_dir.join("state.json"),
                 &serde_json::to_string_pretty(&state)?,
@@ -1051,7 +1088,11 @@ async fn scan_repair_state(
     });
 
     // 3. Active profile & signature chain check
-    let loader = build_loader(cfg);
+    let effective_scan_sig_policy = match state_opt.as_ref().and_then(|s| s.signature_policy) {
+        Some(prev_pol) => stricter_signature_policy(prev_pol, cfg.signature_policy),
+        None => cfg.signature_policy,
+    };
+    let loader = crate::build_loader_with_policy(cfg, effective_scan_sig_policy);
     let active_name = state_opt
         .as_ref()
         .and_then(|s| s.active_profile.clone())
@@ -1061,7 +1102,7 @@ async fn scan_repair_state(
         match loader.load_resolved(name) {
             Ok((prof, _, _)) => {
                 let mut health = CheckHealth::Ok;
-                if cfg.signature_policy != SignaturePolicy::Off {
+                if effective_scan_sig_policy != SignaturePolicy::Off {
                     match loader.verify_profile_signatures(name) {
                         Ok(rep) => {
                             findings.push(RepairFinding {

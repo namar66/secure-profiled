@@ -96,6 +96,7 @@ pub struct TransactionManager {
     paths: SystemPaths,
     backends: Vec<Box<dyn SubsystemBackend>>,
     enable_watchdog: bool,
+    signature_policy: Option<crate::signing::SignaturePolicy>,
 }
 
 impl TransactionManager {
@@ -110,7 +111,13 @@ impl TransactionManager {
             paths,
             backends,
             enable_watchdog,
+            signature_policy: None,
         }
+    }
+
+    pub fn with_signature_policy(mut self, policy: crate::signing::SignaturePolicy) -> Self {
+        self.signature_policy = Some(policy);
+        self
     }
 
     fn ensure_state_dirs(&self) -> Result<()> {
@@ -621,6 +628,9 @@ impl TransactionManager {
             }
 
             state.pending_transaction = Some(pending.clone());
+            if let Some(policy) = self.signature_policy {
+                state.signature_policy = Some(policy);
+            }
             self.save_state(&state)?;
         }
 
@@ -862,6 +872,9 @@ impl TransactionManager {
 
             pending.phase = TransactionPhase::Confirming;
             state.pending_transaction = Some(pending.clone());
+            if let Some(policy) = self.signature_policy {
+                state.signature_policy = Some(policy);
+            }
             self.save_state(&state)?;
             (pending, frozen_profile, snap_dir)
         };
@@ -947,6 +960,9 @@ impl TransactionManager {
             state.pending_transaction = None;
             state.active_profile = Some(pending.target_profile.clone());
             state.profile_sha256 = Some(pending.target_sha256);
+            if let Some(policy) = self.signature_policy {
+                state.signature_policy = Some(policy);
+            }
             state.last_transaction = Some(LastTransactionRecord {
                 transaction_id: pending.transaction_id.clone(),
                 target_profile: pending.target_profile.clone(),

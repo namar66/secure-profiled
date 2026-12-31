@@ -78,6 +78,12 @@ pub fn parse_facts_mode(raw: &str) -> Result<u32> {
             mode
         );
     }
+    if mode & 0o133 != 0 {
+        bail!(
+            "Invalid facts file mode '{:04o}': execute bits and group/world write bits are not allowed",
+            mode
+        );
+    }
     Ok(mode)
 }
 
@@ -237,6 +243,13 @@ impl Default for AppConfig {
 }
 
 pub fn build_loader(cfg: &AppConfig) -> ProfileLoader {
+    build_loader_with_policy(cfg, cfg.signature_policy)
+}
+
+pub fn build_loader_with_policy(
+    cfg: &AppConfig,
+    signature_policy: SignaturePolicy,
+) -> ProfileLoader {
     ProfileLoader::with_signing_and_sig_dirs(
         vec![cfg.etc_profiles_dir.clone(), cfg.profiles_dir.clone()],
         vec![
@@ -244,8 +257,9 @@ pub fn build_loader(cfg: &AppConfig) -> ProfileLoader {
             cfg.vendor_trusted_keys_dir.clone(),
         ],
         vec![cfg.signatures_dir.clone()],
-        cfg.signature_policy,
+        signature_policy,
     )
+    .with_vendor_root(cfg.profiles_dir.clone())
 }
 
 pub fn build_tx_manager(cfg: &AppConfig) -> TransactionManager {
@@ -268,4 +282,5 @@ pub fn build_tx_manager_with_ops(cfg: &AppConfig, ops: Arc<dyn SystemOps>) -> Tr
         Box::new(SysctlBackend),
     ];
     TransactionManager::new(cfg.state_dir.clone(), paths, backends, cfg.enable_watchdog)
+        .with_signature_policy(cfg.signature_policy)
 }

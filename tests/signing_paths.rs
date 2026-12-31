@@ -138,3 +138,119 @@ fn local_signature_takes_precedence_over_stale_signatures_dir_entry() {
         fresh_local_sig
     );
 }
+
+#[test]
+fn vendor_signatures_dir_takes_precedence_over_bundled_vendor_sig_and_detects_dangling_symlink() {
+    use secure_profiled::signing::{
+        generate_keypair, resolve_detached_sig_file_with_vendor_root, sign_profile_file,
+        sign_profile_to_sig_path, SignaturePolicy,
+    };
+    use secure_profiled::{build_loader, AppConfig};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let vendor_real = root.join("usr-lib-profiles");
+    let vendor_link = root.join("lib-profiles");
+    let etc_profiles = root.join("etc-profiles");
+    let sigs = root.join("signatures");
+    let trusted_keys = root.join("trusted-keys.d");
+    let vendor_keys = root.join("vendor-trusted-keys.d");
+    let untrusted_keys = root.join("untrusted-keys");
+    for d in [
+        &vendor_real,
+        &etc_profiles,
+        &sigs,
+        &trusted_keys,
+        &vendor_keys,
+        &untrusted_keys,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    symlink(&vendor_real, &vendor_link).unwrap();
+
+    // Generate an untrusted "old upstream" key and an org-trusted internal key
+    let old_priv = untrusted_keys.join("upstream.key");
+    let old_pub = untrusted_keys.join("upstream.pub");
+    generate_keypair(&old_priv, &old_pub).unwrap();
+
+    let org_priv = untrusted_keys.join("org.key");
+    let org_pub = trusted_keys.join("org.pub");
+    generate_keypair(&org_priv, &org_pub).unwrap();
+
+    // Vendor base profile with bundled .toml.sig signed by untrusted upstream key
+    let vendor_base = vendor_real.join("base.toml");
+    fs::write(
+        &vendor_base,
+        "[meta]\nname = \"base\"\ndescription = \"Vendor base\"\n",
+    )
+    .unwrap();
+    sign_profile_file(&vendor_base, &old_priv).unwrap();
+    assert!(vendor_real.join("base.toml.sig").exists());
+
+    // Local child profile inheriting vendor base, signed next to itself with org key
+    let local_child = etc_profiles.join("child.toml");
+    fs::write(
+        &local_child,
+        "[meta]\nname = \"child\"\ndescription = \"Child\"\ninherits = \"base\"\n",
+    )
+    .unwrap();
+    sign_profile_file(&local_child, &org_priv).unwrap();
+
+    let cfg = AppConfig {
+        profiles_dir: vendor_link.clone(),
+        etc_profiles_dir: etc_profiles.clone(),
+        signatures_dir: sigs.clone(),
+        trusted_keys_dir: trusted_keys.clone(),
+        vendor_trusted_keys_dir: vendor_keys.clone(),
+        signature_policy: SignaturePolicy::Enforce,
+        ..AppConfig::default()
+    };
+
+    // Before local re-signing: fails against untrusted bundled vendor .toml.sig
+    let loader = build_loader(&cfg);
+    assert!(loader.load_resolved("base").is_err());
+    assert!(loader.load_resolved("child").is_err());
+
+    // Re-sign vendor base into /etc/secure-profiled/signatures/ with org key
+    let target_sig = detached_sig_target(&vendor_base, &vendor_link, &sigs);
+    assert!(target_sig.starts_with(&sigs));
+    sign_profile_to_sig_path(&vendor_base, &org_priv, &target_sig).unwrap();
+
+    // SEC-06: vendor profile prefers signatures_dir over bundled vendor .toml.sig (including symlinked vendor_root)
+    assert_eq!(
+        resolve_detached_sig_file_with_vendor_root(
+            &vendor_link.join("base.toml"),
+            std::slice::from_ref(&sigs),
+            Some(&vendor_link),
+        ),
+        target_sig
+    );
+    // Local /etc profile still prefers sidecar .toml.sig over stale signatures_dir entry
+    let stale_child_sig = sigs.join(located_sig_name(&local_child).unwrap());
+    fs::write(&stale_child_sig, "stale").unwrap();
+    assert_eq!(
+        resolve_detached_sig_file_with_vendor_root(
+            &local_child,
+            std::slice::from_ref(&sigs),
+            Some(&vendor_link),
+        ),
+        etc_profiles.join("child.toml.sig")
+    );
+
+    // End-to-end ProfileLoader under Enforce loads both base and child cleanly
+    assert!(loader.load_resolved("base").is_ok());
+    assert!(loader.load_resolved("child").is_ok());
+
+    // Dangling symlink in signatures_dir is detected via symlink_metadata().is_ok() (fail closed)
+    fs::remove_file(&target_sig).unwrap();
+    symlink("/nonexistent/dangling.sig", &target_sig).unwrap();
+    assert_eq!(
+        resolve_detached_sig_file_with_vendor_root(
+            &vendor_base,
+            std::slice::from_ref(&sigs),
+            Some(&vendor_real),
+        ),
+        target_sig
+    );
+    assert!(loader.load_resolved("base").is_err());
+}

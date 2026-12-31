@@ -183,61 +183,39 @@ pub fn atomic_write_synced_with_mode(
         .unwrap_or("file");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{}.tmp.{}.{}", fname, std::process::id(), seq));
-    let init_mode = mode.unwrap_or(0o644);
+    let final_mode = mode.unwrap_or(0o644);
 
+    // SEC-08: always create temp file restrictively (0600, O_NOFOLLOW) so neither world-read
+    // nor setgid-group-read races can occur before fchown/fchmod on the open file descriptor.
     let write_res = (|| -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(init_mode)
+            .mode(0o600)
             .open(&tmp)
             .with_context(|| format!("Failed creating temp file {}", tmp.display()))?;
         file.write_all(content.as_bytes())?;
         if let Some(grp) = group {
-            if let Some(chgrp_bin) = ["/usr/bin/chgrp", "/bin/chgrp"]
-                .into_iter()
-                .find(|p| Path::new(p).exists())
-            {
-                let out = std::process::Command::new(chgrp_bin)
-                    .arg("--")
-                    .arg(grp)
-                    .arg(&tmp)
-                    .output()
-                    .with_context(|| {
-                        format!(
-                            "Failed invoking {} for group '{}' on {}",
-                            chgrp_bin,
-                            grp,
-                            target.display()
-                        )
-                    })?;
-                if !out.status.success() {
-                    anyhow::bail!(
-                        "Failed setting group '{}' on {} via {}: {}",
-                        grp,
-                        target.display(),
-                        chgrp_bin,
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-            } else {
-                anyhow::bail!(
-                    "Cannot set group '{}' on {}: neither /usr/bin/chgrp nor /bin/chgrp was found",
+            let gid = crate::dry_run::resolve_group(grp).with_context(|| {
+                format!("Failed resolving group '{}' for {}", grp, target.display())
+            })?;
+            rx::fchown(&file, None, Some(gid)).with_context(|| {
+                format!(
+                    "Failed setting group '{}' (gid {}) on {}",
                     grp,
+                    gid.as_raw(),
                     target.display()
-                );
-            }
+                )
+            })?;
         }
-        if let Some(exact_mode) = mode {
-            file.set_permissions(fs::Permissions::from_mode(exact_mode))
-                .with_context(|| {
-                    format!(
-                        "Failed setting permissions {:04o} on {}",
-                        exact_mode,
-                        tmp.display()
-                    )
-                })?;
-        }
+        file.set_permissions(fs::Permissions::from_mode(final_mode))
+            .with_context(|| {
+                format!(
+                    "Failed setting permissions {:04o} on {}",
+                    final_mode,
+                    tmp.display()
+                )
+            })?;
         file.sync_all()?;
         Ok(())
     })();
@@ -565,6 +543,29 @@ impl SafeDirectFileTarget {
                     uid: meta.uid(),
                     gid: meta.gid(),
                 }))
+            }
+        }
+    }
+
+    pub fn atomic_write_with_group(
+        &self,
+        content: &[u8],
+        mode: u32,
+        group: Option<&str>,
+    ) -> Result<()> {
+        match &self.inner {
+            SafeTargetInner::DryRun { root, target_path } => {
+                root.atomic_write(target_path, content, Some(mode & 0o7777), group)
+            }
+            SafeTargetInner::Live { .. } => {
+                let restore_owner = match group {
+                    Some(grp) => {
+                        let gid = crate::dry_run::resolve_group(grp)?;
+                        Some((geteuid().as_raw(), gid.as_raw()))
+                    }
+                    None => None,
+                };
+                self.atomic_write(content, mode, restore_owner)
             }
         }
     }

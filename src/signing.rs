@@ -458,11 +458,7 @@ pub fn located_sig_name(toml_path: &Path) -> Option<std::ffi::OsString> {
     Some(name)
 }
 
-/// Where a signature for `toml_path` must be written: inside `signatures_dir` (named by
-/// location) for files located under `vendor_root`, next to the file for everything else.
-/// Both paths are canonicalized first so symlinked `/lib` -> `/usr/lib` cannot cause a
-/// vendor file to be mistaken for a local one.
-pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir: &Path) -> PathBuf {
+fn normalize_path_with_canonical_parent(toml_path: &Path) -> PathBuf {
     let real_parent = toml_path
         .parent()
         .and_then(|p| fs::canonicalize(p).ok())
@@ -472,10 +468,28 @@ pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir:
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf()
         });
-    let normalized = match toml_path.file_name() {
+    match toml_path.file_name() {
         Some(name) => real_parent.join(name),
         None => toml_path.to_path_buf(),
-    };
+    }
+}
+
+fn is_under_vendor_root(toml_path: &Path, vendor_root: &Path) -> bool {
+    let normalized = normalize_path_with_canonical_parent(toml_path);
+    let root = fs::canonicalize(vendor_root).unwrap_or_else(|_| vendor_root.to_path_buf());
+    normalized.starts_with(&root)
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Where a signature for `toml_path` must be written: inside `signatures_dir` (named by
+/// location) for files located under `vendor_root`, next to the file for everything else.
+/// Both paths are canonicalized first so symlinked `/lib` -> `/usr/lib` cannot cause a
+/// vendor file to be mistaken for a local one.
+pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir: &Path) -> PathBuf {
+    let normalized = normalize_path_with_canonical_parent(toml_path);
     let root = fs::canonicalize(vendor_root).unwrap_or_else(|_| vendor_root.to_path_buf());
     if normalized.starts_with(&root) {
         if let Some(name) = located_sig_name(&normalized) {
@@ -485,20 +499,55 @@ pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir:
     sig_path_for(toml_path)
 }
 
-pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> PathBuf {
+/// Resolves the detached `.sig` path for `toml_path`.
+///
+/// Precedence (SEC-06):
+/// - Files under `vendor_root`: prefer `sig_dirs` (e.g. `/etc/secure-profiled/signatures/`)
+///   over the bundled vendor `.toml.sig` so local re-signing of read-only vendor profiles works.
+/// - Local files outside `vendor_root` (or when `vendor_root` is `None`): prefer the sidecar
+///   `.toml.sig` next to the file so stale entries in `sig_dirs` cannot shadow a re-signed local
+///   profile.
+///
+/// Uses `symlink_metadata().is_ok()` rather than `Path::exists()` so symlink entries are never
+/// silently skipped as missing.
+pub fn resolve_detached_sig_file_with_vendor_root(
+    toml_path: &Path,
+    sig_dirs: &[PathBuf],
+    vendor_root: Option<&Path>,
+) -> PathBuf {
     let local = sig_path_for(toml_path);
-    if local.exists() {
-        return local;
-    }
-    if let Some(name) = located_sig_name(toml_path) {
+    let find_in_sig_dirs = || -> Option<PathBuf> {
+        let name = located_sig_name(toml_path)?;
         for dir in sig_dirs {
             let candidate = dir.join(&name);
-            if candidate.exists() {
-                return candidate;
+            if path_entry_exists(&candidate) {
+                return Some(candidate);
             }
         }
+        None
+    };
+
+    if vendor_root.is_some_and(|vr| is_under_vendor_root(toml_path, vr)) {
+        if let Some(sig_dir_match) = find_in_sig_dirs() {
+            return sig_dir_match;
+        }
+        if path_entry_exists(&local) {
+            return local;
+        }
+        return local;
+    }
+
+    if path_entry_exists(&local) {
+        return local;
+    }
+    if let Some(sig_dir_match) = find_in_sig_dirs() {
+        return sig_dir_match;
     }
     local
+}
+
+pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> PathBuf {
+    resolve_detached_sig_file_with_vendor_root(toml_path, sig_dirs, None)
 }
 
 pub fn verify_file_signature(toml_path: &Path, trusted_keys: &[TrustedKey]) -> Result<String> {
@@ -524,7 +573,23 @@ pub fn verify_payload_signature_with_dirs(
     trusted_keys: &[TrustedKey],
     sig_dirs: &[PathBuf],
 ) -> Result<String> {
-    let sig_file = resolve_detached_sig_file(toml_path, sig_dirs);
+    verify_payload_signature_with_dirs_and_vendor_root(
+        toml_path,
+        payload,
+        trusted_keys,
+        sig_dirs,
+        None,
+    )
+}
+
+pub fn verify_payload_signature_with_dirs_and_vendor_root(
+    toml_path: &Path,
+    payload: &[u8],
+    trusted_keys: &[TrustedKey],
+    sig_dirs: &[PathBuf],
+    vendor_root: Option<&Path>,
+) -> Result<String> {
+    let sig_file = resolve_detached_sig_file_with_vendor_root(toml_path, sig_dirs, vendor_root);
     if !sig_file.exists() {
         bail!("Missing detached signature file {}", sig_file.display());
     }
@@ -635,6 +700,24 @@ pub fn enforce_policy_on_loaded_with_sig_dirs(
     trusted_key_dirs: &[PathBuf],
     sig_dirs: &[PathBuf],
 ) -> Result<VerificationReport> {
+    enforce_policy_on_loaded_with_sig_dirs_and_vendor_root(
+        profile_name,
+        files,
+        policy,
+        trusted_key_dirs,
+        sig_dirs,
+        None,
+    )
+}
+
+pub fn enforce_policy_on_loaded_with_sig_dirs_and_vendor_root(
+    profile_name: &str,
+    files: &[(PathBuf, Vec<u8>)],
+    policy: SignaturePolicy,
+    trusted_key_dirs: &[PathBuf],
+    sig_dirs: &[PathBuf],
+    vendor_root: Option<&Path>,
+) -> Result<VerificationReport> {
     let mut report = VerificationReport {
         profile: profile_name.to_string(),
         verified: false,
@@ -657,7 +740,13 @@ pub fn enforce_policy_on_loaded_with_sig_dirs(
 
     let mut all_ok = true;
     for (file, bytes) in files {
-        match verify_payload_signature_with_dirs(file, bytes, &trusted_keys, sig_dirs) {
+        match verify_payload_signature_with_dirs_and_vendor_root(
+            file,
+            bytes,
+            &trusted_keys,
+            sig_dirs,
+            vendor_root,
+        ) {
             Ok(kid) => {
                 if !report.key_ids.contains(&kid) {
                     report.key_ids.push(kid);

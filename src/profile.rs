@@ -1,4 +1,6 @@
-use crate::signing::{enforce_policy_on_loaded_with_sig_dirs, SignaturePolicy, VerificationReport};
+use crate::signing::{
+    enforce_policy_on_loaded_with_sig_dirs_and_vendor_root, SignaturePolicy, VerificationReport,
+};
 use crate::validation::{validate_profile, validate_profile_for_load};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -229,10 +231,358 @@ pub struct HealthChecksConfig {
     pub verify_dns_host: Option<String>,
 }
 
+/// Sparse profile representation for generated child/standalone TOML (`BUG-02`).
+///
+/// Unlike [`Profile`], every inheritable scalar, boolean, and list field is `Option<T>` and
+/// omitted when `None` (and empty sub-tables are skipped), so generated child profiles do not
+/// silently clobber inherited parent `open_services` with `[]` or inherited booleans with `false`
+/// under `merge_toml_ast()`'s replace semantics.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseProfile {
+    pub meta: SparseMetaConfig,
+    #[serde(skip_serializing_if = "SparseNetworkConfig::is_empty")]
+    pub network: SparseNetworkConfig,
+    #[serde(skip_serializing_if = "SparseKernelConfig::is_empty")]
+    pub kernel: SparseKernelConfig,
+    #[serde(skip_serializing_if = "SparseServicesConfig::is_empty")]
+    pub services: SparseServicesConfig,
+    #[serde(skip_serializing_if = "SparseHealthChecksConfig::is_empty")]
+    pub checks: SparseHealthChecksConfig,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rationale: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseMetaConfig {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherits: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_timeout: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_selinux_enforcing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_secure_boot: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseNetworkConfig {
+    #[serde(skip_serializing_if = "SparseFirewallConfig::is_empty")]
+    pub firewall: SparseFirewallConfig,
+    #[serde(skip_serializing_if = "SparseResolvedConfig::is_empty")]
+    pub resolved: SparseResolvedConfig,
+}
+
+impl SparseNetworkConfig {
+    pub fn is_empty(&self) -> bool {
+        self.firewall.is_empty() && self.resolved.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseFirewallConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_zone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_services: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_ssh: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_cockpit: Option<bool>,
+}
+
+impl SparseFirewallConfig {
+    pub fn is_empty(&self) -> bool {
+        self.required.is_none()
+            && self.default_zone.is_none()
+            && self.open_services.is_none()
+            && self.preserve_ssh.is_none()
+            && self.preserve_cockpit.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseResolvedConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dnssec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_over_tls: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llmnr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multicast_dns: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_unicast_single_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_from_localhost: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_etc_hosts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_stub_listener: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_dns: Option<Vec<String>>,
+}
+
+impl SparseResolvedConfig {
+    pub fn is_empty(&self) -> bool {
+        self.required.is_none()
+            && self.dnssec.is_none()
+            && self.dns_over_tls.is_none()
+            && self.llmnr.is_none()
+            && self.multicast_dns.is_none()
+            && self.resolve_unicast_single_label.is_none()
+            && self.cache.is_none()
+            && self.cache_from_localhost.is_none()
+            && self.read_etc_hosts.is_none()
+            && self.dns_stub_listener.is_none()
+            && self.dns.is_none()
+            && self.fallback_dns.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseKernelConfig {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sysctl: BTreeMap<String, SysctlRule>,
+}
+
+impl SparseKernelConfig {
+    pub fn is_empty(&self) -> bool {
+        self.sysctl.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseServicesConfig {
+    #[serde(skip_serializing_if = "SparseServiceHardeningConfig::is_empty")]
+    pub hardening: SparseServiceHardeningConfig,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, BTreeMap<String, toml::Value>>,
+}
+
+impl SparseServicesConfig {
+    pub fn is_empty(&self) -> bool {
+        self.hardening.is_empty() && self.overrides.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseServiceHardeningConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets_remove: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optional_targets: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optional_targets_remove: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub directives: BTreeMap<String, toml::Value>,
+}
+
+impl SparseServiceHardeningConfig {
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_none()
+            && self.targets_remove.is_none()
+            && self.optional_targets.is_none()
+            && self.optional_targets_remove.is_none()
+            && self.directives.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SparseHealthChecksConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_default_route: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_dns_host: Option<String>,
+}
+
+impl SparseHealthChecksConfig {
+    pub fn is_empty(&self) -> bool {
+        self.verify_default_route.is_none() && self.verify_dns_host.is_none()
+    }
+}
+
+fn same_string_set(a: &[String], b: &[String]) -> bool {
+    let set_a: std::collections::BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: std::collections::BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    set_a == set_b
+}
+
+pub fn union_ordered_strings(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(base.len() + extra.len());
+    for item in base.iter().chain(extra.iter()) {
+        if !out.iter().any(|existing| existing == item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+impl SparseProfile {
+    pub fn to_toml_pretty(&self) -> Result<String> {
+        toml::to_string_pretty(self).map_err(Into::into)
+    }
+
+    /// Removes redundant fields that already match the effective resolved `parent` profile while
+    /// preserving replace semantics for `firewall.open_services`:
+    /// - Zone change: always keeps the new `default_zone` AND explicit `open_services` (even `[]`)
+    ///   so services from the parent's previous zone cannot leak into the new zone.
+    /// - Same zone + `preserve_explicit_open_services`: preserves an explicit user-supplied
+    ///   `open_services` list verbatim (including `Some(vec![])`), ensuring `default_zone` is set
+    ///   whenever a non-empty `open_services` list is emitted.
+    /// - Same zone + auto-derived `open_services`: omits both `open_services` and `default_zone`
+    ///   when the effective set matches `parent.network.firewall.open_services`, otherwise emits the
+    ///   complete target list (and `default_zone` if non-empty).
+    pub fn deduplicate_against(&mut self, parent: &Profile, preserve_explicit_open_services: bool) {
+        if self.meta.rollback_timeout == Some(parent.meta.rollback_timeout) {
+            self.meta.rollback_timeout = None;
+        }
+        if self.meta.check_selinux_enforcing == Some(parent.meta.check_selinux_enforcing) {
+            self.meta.check_selinux_enforcing = None;
+        }
+        if self.meta.check_secure_boot == Some(parent.meta.check_secure_boot) {
+            self.meta.check_secure_boot = None;
+        }
+
+        if self.network.firewall.required == Some(parent.network.firewall.required) {
+            self.network.firewall.required = None;
+        }
+        if self.network.firewall.preserve_ssh == Some(parent.network.firewall.preserve_ssh) {
+            self.network.firewall.preserve_ssh = None;
+        }
+        if self.network.firewall.preserve_cockpit == Some(parent.network.firewall.preserve_cockpit)
+        {
+            self.network.firewall.preserve_cockpit = None;
+        }
+
+        let effective_zone = self
+            .network
+            .firewall
+            .default_zone
+            .as_deref()
+            .or(parent.network.firewall.default_zone.as_deref())
+            .map(str::to_string);
+        let same_zone =
+            effective_zone.as_deref() == parent.network.firewall.default_zone.as_deref();
+
+        if !same_zone {
+            // Switching to a different zone than parent: keep the new zone AND an explicit
+            // open_services list (even if empty) so parent's old-zone services do not leak.
+            self.network.firewall.default_zone = effective_zone;
+            if self.network.firewall.open_services.is_none() {
+                self.network.firewall.open_services = Some(Vec::new());
+            }
+        } else if preserve_explicit_open_services {
+            if self
+                .network
+                .firewall
+                .open_services
+                .as_ref()
+                .is_some_and(|svcs| !svcs.is_empty())
+            {
+                self.network.firewall.default_zone = effective_zone;
+            } else {
+                self.network.firewall.default_zone = None;
+            }
+        } else if let Some(ref svcs) = self.network.firewall.open_services {
+            if same_string_set(svcs, &parent.network.firewall.open_services) {
+                self.network.firewall.open_services = None;
+                self.network.firewall.default_zone = None;
+            } else if !svcs.is_empty() {
+                self.network.firewall.default_zone = effective_zone;
+            } else {
+                self.network.firewall.default_zone = None;
+            }
+        } else {
+            self.network.firewall.default_zone = None;
+        }
+
+        if self.network.resolved.required == Some(parent.network.resolved.required) {
+            self.network.resolved.required = None;
+        }
+        if self.network.resolved.dnssec == parent.network.resolved.dnssec {
+            self.network.resolved.dnssec = None;
+        }
+        if self.network.resolved.dns_over_tls == parent.network.resolved.dns_over_tls {
+            self.network.resolved.dns_over_tls = None;
+        }
+        if self.network.resolved.llmnr == parent.network.resolved.llmnr {
+            self.network.resolved.llmnr = None;
+        }
+        if self.network.resolved.multicast_dns == parent.network.resolved.multicast_dns {
+            self.network.resolved.multicast_dns = None;
+        }
+        if self.network.resolved.resolve_unicast_single_label
+            == parent.network.resolved.resolve_unicast_single_label
+        {
+            self.network.resolved.resolve_unicast_single_label = None;
+        }
+        if self.network.resolved.cache == parent.network.resolved.cache {
+            self.network.resolved.cache = None;
+        }
+        if self.network.resolved.cache_from_localhost
+            == parent.network.resolved.cache_from_localhost
+        {
+            self.network.resolved.cache_from_localhost = None;
+        }
+        if self.network.resolved.read_etc_hosts == parent.network.resolved.read_etc_hosts {
+            self.network.resolved.read_etc_hosts = None;
+        }
+        if self.network.resolved.dns_stub_listener == parent.network.resolved.dns_stub_listener {
+            self.network.resolved.dns_stub_listener = None;
+        }
+        if self.network.resolved.dns == parent.network.resolved.dns {
+            self.network.resolved.dns = None;
+        }
+        if self.network.resolved.fallback_dns == parent.network.resolved.fallback_dns {
+            self.network.resolved.fallback_dns = None;
+        }
+
+        self.kernel
+            .sysctl
+            .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
+        self.rationale
+            .retain(|k, _| !k.contains('.') || self.kernel.sysctl.contains_key(k));
+
+        if let Some(ref mut targets) = self.services.hardening.targets {
+            targets.retain(|t| !parent.services.hardening.targets.contains(t));
+            if targets.is_empty() {
+                self.services.hardening.targets = None;
+            }
+        }
+        if let Some(ref mut opt_targets) = self.services.hardening.optional_targets {
+            opt_targets.retain(|t| !parent.services.hardening.optional_targets.contains(t));
+            if opt_targets.is_empty() {
+                self.services.hardening.optional_targets = None;
+            }
+        }
+
+        if self.checks.verify_default_route == Some(parent.checks.verify_default_route) {
+            self.checks.verify_default_route = None;
+        }
+        if self.checks.verify_dns_host == parent.checks.verify_dns_host {
+            self.checks.verify_dns_host = None;
+        }
+    }
+}
+
 pub struct ProfileLoader {
     search_dirs: Vec<PathBuf>,
     trusted_key_dirs: Vec<PathBuf>,
     signature_dirs: Vec<PathBuf>,
+    vendor_root: Option<PathBuf>,
     signature_policy: SignaturePolicy,
 }
 
@@ -242,6 +592,7 @@ impl ProfileLoader {
             search_dirs,
             trusted_key_dirs: Vec::new(),
             signature_dirs: Vec::new(),
+            vendor_root: None,
             signature_policy: SignaturePolicy::Off,
         }
     }
@@ -264,8 +615,14 @@ impl ProfileLoader {
             search_dirs,
             trusted_key_dirs,
             signature_dirs,
+            vendor_root: None,
             signature_policy,
         }
+    }
+
+    pub fn with_vendor_root(mut self, vendor_root: PathBuf) -> Self {
+        self.vendor_root = Some(vendor_root);
+        self
     }
 
     pub fn find_profile_file_public(&self, name: &str) -> Result<PathBuf> {
@@ -294,12 +651,13 @@ impl ProfileLoader {
                 }
             }
         }
-        enforce_policy_on_loaded_with_sig_dirs(
+        enforce_policy_on_loaded_with_sig_dirs_and_vendor_root(
             name,
             &loaded_files,
             SignaturePolicy::Enforce,
             &self.trusted_key_dirs,
             &self.signature_dirs,
+            self.vendor_root.as_deref(),
         )
     }
 
@@ -487,12 +845,13 @@ impl ProfileLoader {
             }
         }
 
-        enforce_policy_on_loaded_with_sig_dirs(
+        enforce_policy_on_loaded_with_sig_dirs_and_vendor_root(
             name,
             &loaded_files,
             self.signature_policy,
             &self.trusted_key_dirs,
             &self.signature_dirs,
+            self.vendor_root.as_deref(),
         )?;
 
         let mut profile: Profile = merged_value

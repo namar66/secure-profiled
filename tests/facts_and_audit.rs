@@ -1225,3 +1225,92 @@ mod recovery_required_tests {
         assert_eq!(report.pending_transaction_id, None);
     }
 }
+
+#[test]
+fn parse_facts_mode_rejects_execute_and_group_world_write_bits() {
+    for valid in ["0600", "0640", "0644", "0400", "0440", "0444", "640"] {
+        assert!(
+            secure_profiled::parse_facts_mode(valid).is_ok(),
+            "expected '{}' to be accepted",
+            valid
+        );
+    }
+    for invalid in [
+        "0666", "0777", "0660", "0642", "0750", "0700", "0620", "0602", "4640", "0000", "0200",
+    ] {
+        assert!(
+            secure_profiled::parse_facts_mode(invalid).is_err(),
+            "expected '{}' to be rejected",
+            invalid
+        );
+    }
+}
+
+#[tokio::test]
+async fn export_host_facts_refuses_symlinks_and_applies_mode_via_fd() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let (_tmp, mut cfg, host) = setup_host_env();
+    cfg.facts_mode = 0o640;
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host),
+    };
+
+    // 1. Refuse writing to an existing target symlink (and preserve its target untouched)
+    let victim = cfg.run_root.join("victim.txt");
+    fs::write(&victim, "untouched").unwrap();
+    let sym_target = cfg.run_root.join("facts-symlink.json");
+    symlink(&victim, &sym_target).unwrap();
+    let sym_err =
+        secure_profiled::facts::export_host_facts_file_with_paths(&cfg, &mgr, &paths, &sym_target)
+            .await
+            .expect_err("export-facts must refuse symlink output path");
+    assert!(
+        format!("{sym_err:#}").contains("symlink"),
+        "unexpected symlink error: {sym_err:#}"
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+
+    // 2. Refuse writing through a symlinked parent directory
+    let real_dir = cfg.run_root.join("real-facts-dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = cfg.run_root.join("link-facts-dir");
+    symlink(&real_dir, &link_dir).unwrap();
+    let via_link = link_dir.join("facts.json");
+    let parent_err =
+        secure_profiled::facts::export_host_facts_file_with_paths(&cfg, &mgr, &paths, &via_link)
+            .await
+            .expect_err("export-facts must refuse symlinked parent directory");
+    let parent_err_msg = format!("{parent_err:#}");
+    assert!(
+        parent_err_msg.contains("link-facts-dir")
+            && (parent_err_msg.contains("symlink") || parent_err_msg.contains("Not a directory")),
+        "unexpected symlinked parent error: {parent_err_msg}"
+    );
+    assert!(!real_dir.join("facts.json").exists());
+
+    // 3. Normal live write applies exact 0640 mode and optional group via fchown without chgrp
+    let gid = fs::metadata(&real_dir).unwrap().gid();
+    let group_name = std::process::Command::new("/usr/bin/getent")
+        .args(["group", &gid.to_string()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.split(':').next().map(str::to_string));
+    cfg.facts_group = group_name;
+    let ok_out = real_dir.join("facts.json");
+    secure_profiled::facts::export_host_facts_file_with_paths(&cfg, &mgr, &paths, &ok_out)
+        .await
+        .unwrap();
+    let meta = fs::symlink_metadata(&ok_out).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    assert_eq!(meta.gid(), gid);
+}

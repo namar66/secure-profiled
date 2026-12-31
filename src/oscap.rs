@@ -1,14 +1,13 @@
 use crate::profile::{
-    FirewallConfig, HealthChecksConfig, KernelConfig, MetaConfig, NetworkConfig, Profile,
-    ResolvedConfig, ServiceHardeningConfig, ServicesConfig, SysctlRule,
+    union_ordered_strings, SparseHealthChecksConfig, SparseMetaConfig, SparseProfile, SysctlRule,
 };
-use crate::validation::{validate_profile, ALLOWED_SYSCTL_EXACT};
+use crate::validation::ALLOWED_SYSCTL_EXACT;
 use crate::{build_loader, AppConfig};
 use anyhow::{bail, Context, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -476,19 +475,14 @@ fn map_sysctl_slug(slug: &str) -> Option<(String, SysctlRule)> {
     Some((key, rule))
 }
 
-fn enable_ssh_safe_hardening(profile: &mut Profile) {
-    if !profile
+fn enable_ssh_safe_hardening(profile: &mut SparseProfile) {
+    let targets = profile
         .services
         .hardening
         .targets
-        .iter()
-        .any(|t| t == "@ssh-server")
-    {
-        profile
-            .services
-            .hardening
-            .targets
-            .push("@ssh-server".to_string());
+        .get_or_insert_with(Vec::new);
+    if !targets.iter().any(|t| t == "@ssh-server") {
+        targets.push("@ssh-server".to_string());
     }
     let dirs = &mut profile.services.hardening.directives;
     dirs.insert(
@@ -637,31 +631,28 @@ pub fn import_oscap_arf_str(
     let mut seen_rule_ids = BTreeSet::new();
     let mut skipped_service_disable_rules = 0usize;
 
-    let mut profile = Profile {
-        meta: MetaConfig {
+    let mut profile = SparseProfile {
+        meta: SparseMetaConfig {
             name: opts.profile_name.clone(),
-            description: format!("Imported from OpenSCAP report ({})", source_label),
+            description: Some(format!("Imported from OpenSCAP report ({})", source_label)),
             inherits: opts.inherits.clone(),
-            rollback_timeout: 60,
-            check_selinux_enforcing: false,
-            check_secure_boot: false,
+            rollback_timeout: if opts.inherits.is_none() {
+                Some(60)
+            } else {
+                None
+            },
+            check_selinux_enforcing: None,
+            check_secure_boot: None,
         },
-        network: NetworkConfig {
-            firewall: FirewallConfig::default(),
-            resolved: ResolvedConfig::default(),
-        },
-        kernel: KernelConfig {
-            sysctl: BTreeMap::new(),
-        },
-        services: ServicesConfig {
-            hardening: ServiceHardeningConfig::default(),
-            overrides: BTreeMap::new(),
-        },
-        checks: HealthChecksConfig {
-            verify_default_route: false,
+        checks: SparseHealthChecksConfig {
+            verify_default_route: if opts.inherits.is_none() {
+                Some(false)
+            } else {
+                None
+            },
             verify_dns_host: None,
         },
-        rationale: BTreeMap::new(),
+        ..SparseProfile::default()
     };
 
     for item in all_results {
@@ -698,7 +689,7 @@ pub fn import_oscap_arf_str(
 
         match slug {
             "firewalld_activation" | "service_firewalld_enabled" => {
-                profile.network.firewall.required = true;
+                profile.network.firewall.required = Some(true);
                 mapped_controls.push(OscapMappedControl {
                     rule_id: item.rule_id,
                     oscap_result: item.result,
@@ -707,20 +698,15 @@ pub fn import_oscap_arf_str(
                 });
             }
             "set_firewalld_default_zone" | "firewalld_default_zone_drop" => {
-                profile.network.firewall.required = true;
+                profile.network.firewall.required = Some(true);
                 profile.network.firewall.default_zone = Some("drop".to_string());
-                if !profile
+                let open_services = profile
                     .network
                     .firewall
                     .open_services
-                    .iter()
-                    .any(|s| s == "ssh")
-                {
-                    profile
-                        .network
-                        .firewall
-                        .open_services
-                        .push("ssh".to_string());
+                    .get_or_insert_with(Vec::new);
+                if !open_services.iter().any(|s| s == "ssh") {
+                    open_services.push("ssh".to_string());
                 }
                 mapped_controls.push(OscapMappedControl {
                     rule_id: item.rule_id,
@@ -730,7 +716,7 @@ pub fn import_oscap_arf_str(
                 });
             }
             "service_systemd-resolved_enabled" => {
-                profile.network.resolved.required = true;
+                profile.network.resolved.required = Some(true);
                 mapped_controls.push(OscapMappedControl {
                     rule_id: item.rule_id,
                     oscap_result: item.result,
@@ -775,7 +761,7 @@ pub fn import_oscap_arf_str(
                 });
             }
             "selinux_state" | "selinux_policytype" | "grub2_enable_selinux" => {
-                profile.meta.check_selinux_enforcing = true;
+                profile.meta.check_selinux_enforcing = Some(true);
                 mapped_controls.push(OscapMappedControl {
                     rule_id: item.rule_id,
                     oscap_result: item.result,
@@ -784,7 +770,7 @@ pub fn import_oscap_arf_str(
                 });
             }
             "uefi_secure_boot_enabled" | "secure_boot_enabled" => {
-                profile.meta.check_secure_boot = true;
+                profile.meta.check_secure_boot = Some(true);
                 mapped_controls.push(OscapMappedControl {
                     rule_id: item.rule_id,
                     oscap_result: item.result,
@@ -828,34 +814,29 @@ pub fn import_oscap_arf_str(
         })
         .transpose()?;
 
-    if opts.deduplicate_inherited {
-        if let Some(ref parent) = parent_prof {
-            profile
-                .kernel
-                .sysctl
-                .retain(|k, rule| parent.kernel.sysctl.get(k) != Some(rule));
-            if profile.network.firewall.default_zone == parent.network.firewall.default_zone {
-                profile
-                    .network
-                    .firewall
-                    .open_services
-                    .retain(|s| !parent.network.firewall.open_services.contains(s));
-                if profile.network.firewall.open_services.is_empty() {
-                    profile.network.firewall.default_zone = None;
-                }
+    if let Some(ref parent) = parent_prof {
+        // BUG-02: Even when `deduplicate_inherited == false`, never emit a delta-only
+        // `open_services` list on the same zone because `merge_toml_ast()` replaces arrays.
+        let effective_zone = profile.network.firewall.default_zone.as_deref().or(parent
+            .network
+            .firewall
+            .default_zone
+            .as_deref());
+        let same_zone = effective_zone == parent.network.firewall.default_zone.as_deref();
+        if same_zone {
+            if let Some(ref oscap_svcs) = profile.network.firewall.open_services {
+                let merged =
+                    union_ordered_strings(&parent.network.firewall.open_services, oscap_svcs);
+                profile.network.firewall.open_services = Some(merged);
             }
-            if profile.network.resolved.dnssec == parent.network.resolved.dnssec {
-                profile.network.resolved.dnssec = None;
-            }
-            if profile.network.resolved.dns_over_tls == parent.network.resolved.dns_over_tls {
-                profile.network.resolved.dns_over_tls = None;
-            }
-            if profile.network.resolved.llmnr == parent.network.resolved.llmnr {
-                profile.network.resolved.llmnr = None;
-            }
-            if profile.network.resolved.multicast_dns == parent.network.resolved.multicast_dns {
-                profile.network.resolved.multicast_dns = None;
-            }
+        } else if profile.network.firewall.default_zone.is_some()
+            && profile.network.firewall.open_services.is_none()
+        {
+            profile.network.firewall.open_services = Some(Vec::new());
+        }
+
+        if opts.deduplicate_inherited {
+            profile.deduplicate_against(parent, false);
         }
     }
 
@@ -873,8 +854,7 @@ pub fn import_oscap_arf_str(
         ));
     }
 
-    validate_profile(&profile)?;
-    let rendered_profile_toml = toml::to_string_pretty(&profile)?;
+    let rendered_profile_toml = profile.to_toml_pretty()?;
     build_loader(cfg)
         .validate_candidate_profile(&opts.profile_name, &rendered_profile_toml)
         .with_context(|| {
