@@ -383,13 +383,15 @@ fn probe_sysctl(cfg: &AppConfig, ops: &dyn SystemOps) -> SysctlCapabilities {
 }
 
 fn is_currently_locked(key: &str, value: &str) -> bool {
-    matches!(
-        (key, value),
-        ("kernel.unprivileged_bpf_disabled", "1")
-            | ("kernel.kexec_load_disabled", "1")
-            | ("kernel.modules_disabled", "1")
-            | ("kernel.yama.ptrace_scope", "3")
-    )
+    let parsed = value.trim().parse::<i64>().ok();
+    match (key, parsed) {
+        ("kernel.unprivileged_bpf_disabled", Some(1))
+        | ("kernel.kexec_load_disabled", Some(1))
+        | ("kernel.modules_disabled", Some(1))
+        | ("kernel.yama.ptrace_scope", Some(3)) => true,
+        ("vm.memfd_noexec", Some(v)) if v >= 1 => true,
+        _ => false,
+    }
 }
 
 pub fn inspect_cmdline_security_flags(cmdline: &str) -> Vec<(&'static str, &'static str)> {
@@ -512,5 +514,22 @@ fn probe_boot_firmware(
         cmdline_warnings,
         cpu_vulnerabilities_total,
         vulnerable_cpu_mitigations,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_currently_locked;
+
+    #[test]
+    fn locked_sysctl_detection_handles_numeric_forms_and_memfd_noexec() {
+        assert!(is_currently_locked("kernel.kexec_load_disabled", "1"));
+        assert!(is_currently_locked("kernel.kexec_load_disabled", "01"));
+        assert!(is_currently_locked("kernel.yama.ptrace_scope", " 3 "));
+        assert!(is_currently_locked("vm.memfd_noexec", "1"));
+        assert!(is_currently_locked("vm.memfd_noexec", "2"));
+        assert!(is_currently_locked("vm.memfd_noexec", "02"));
+        assert!(!is_currently_locked("vm.memfd_noexec", "0"));
+        assert!(!is_currently_locked("kernel.yama.ptrace_scope", "2"));
     }
 }

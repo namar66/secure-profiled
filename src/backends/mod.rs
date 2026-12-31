@@ -5,13 +5,17 @@ pub mod units;
 
 use crate::profile::Profile;
 use crate::sys_ops::{LiveSystemOps, SystemOps};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use rustix::fs as rx;
+use rustix::io::Errno;
+use rustix::process::{getegid, geteuid, Gid, Uid};
 use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,4 +266,437 @@ pub async fn relabel_if_selinux(paths: &SystemPaths, target: &Path) {
         return;
     }
     paths.ops.restorecon(target).await;
+}
+
+const SAFE_DIR_FLAGS: rx::OFlags = rx::OFlags::RDONLY
+    .union(rx::OFlags::DIRECTORY)
+    .union(rx::OFlags::CLOEXEC)
+    .union(rx::OFlags::NOFOLLOW);
+
+const MAX_SAFE_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousFileSnapshot {
+    pub content: Vec<u8>,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+enum SafeTargetInner {
+    DryRun {
+        root: crate::dry_run::DryRunRoot,
+        target_path: PathBuf,
+    },
+    Live {
+        parent_dir: File,
+        file_name: OsString,
+        target_path: PathBuf,
+    },
+}
+
+/// Descriptor-pinned file target that refuses symlinked parent components and target symlinks
+/// across backup read, restrictive (`0600`) temp-file atomic write, and rollback.
+pub struct SafeDirectFileTarget {
+    inner: SafeTargetInner,
+}
+
+fn open_live_parent_dir_nofollow(parent: &Path, full_target: &Path) -> Result<File> {
+    let abs_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("Failed resolving current working directory for output path")?
+            .join(parent)
+    };
+
+    let mut components: Vec<OsString> = Vec::new();
+    for comp in abs_parent.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::CurDir => {}
+            Component::Normal(part) => components.push(part.to_os_string()),
+            Component::ParentDir => {
+                bail!(
+                    "Refusing output path '{}' containing parent directory traversal ('..')",
+                    full_target.display()
+                );
+            }
+            Component::Prefix(_) => {
+                bail!("Unsupported path prefix in '{}'", full_target.display());
+            }
+        }
+    }
+
+    let root_fd = rx::openat(
+        rx::CWD,
+        "/",
+        rx::OFlags::RDONLY | rx::OFlags::DIRECTORY | rx::OFlags::CLOEXEC,
+        rx::Mode::empty(),
+    )
+    .context("Failed opening root directory '/'")?;
+    let mut current = File::from(root_fd);
+    let resolve = rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS;
+
+    for component in &components {
+        let fd = match rx::openat2(
+            &current,
+            component,
+            SAFE_DIR_FLAGS,
+            rx::Mode::empty(),
+            resolve,
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                match rx::mkdirat(&current, component, rx::Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Failed creating directory component '{}' for '{}'",
+                                Path::new(component).display(),
+                                full_target.display()
+                            )
+                        });
+                    }
+                }
+                rx::openat2(
+                    &current,
+                    component,
+                    SAFE_DIR_FLAGS,
+                    rx::Mode::empty(),
+                    resolve,
+                )
+                .map_err(|err| map_dir_open_error(err, component, full_target))?
+            }
+            Err(err) => return Err(map_dir_open_error(err, component, full_target)),
+        };
+        current = File::from(fd);
+    }
+
+    Ok(current)
+}
+
+fn map_dir_open_error(err: Errno, component: &OsStr, full_target: &Path) -> anyhow::Error {
+    if matches!(err, Errno::LOOP | Errno::XDEV) {
+        anyhow::anyhow!(
+            "Refusing to traverse symlinked parent directory component '{}' for '{}'",
+            Path::new(component).display(),
+            full_target.display()
+        )
+    } else if err == Errno::NOSYS {
+        anyhow::anyhow!("openat2() is unavailable (ENOSYS); refusing weaker path resolution")
+    } else {
+        anyhow::Error::from(err).context(format!(
+            "Failed opening parent directory component '{}' for '{}'",
+            Path::new(component).display(),
+            full_target.display()
+        ))
+    }
+}
+
+fn ensure_target_not_symlink_or_special(
+    parent_dir: &File,
+    file_name: &OsStr,
+    target_path: &Path,
+) -> Result<()> {
+    match rx::statat(parent_dir, file_name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => match rx::FileType::from_raw_mode(st.st_mode) {
+            rx::FileType::RegularFile => Ok(()),
+            rx::FileType::Symlink => bail!(
+                "Refusing to read or overwrite symlink '{}'",
+                target_path.display()
+            ),
+            _ => bail!(
+                "Refusing to overwrite non-regular file '{}'",
+                target_path.display()
+            ),
+        },
+        Err(Errno::NOENT) => Ok(()),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "Failed inspecting target file '{}' safely",
+                target_path.display()
+            )
+        }),
+    }
+}
+
+impl SafeDirectFileTarget {
+    pub fn open(target_path: &Path, dry_run_root: Option<&Path>) -> Result<Self> {
+        if target_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!(
+                "Refusing target path '{}' containing '..'",
+                target_path.display()
+            );
+        }
+        let file_name = target_path
+            .file_name()
+            .filter(|n| !n.is_empty() && *n != OsStr::new(".") && *n != OsStr::new(".."))
+            .map(OsStr::to_os_string)
+            .with_context(|| {
+                format!(
+                    "Target path '{}' has no valid file name",
+                    target_path.display()
+                )
+            })?;
+
+        if let Some(root) = dry_run_root {
+            let dry_root = crate::dry_run::DryRunRoot::open(root)?;
+            return Ok(Self {
+                inner: SafeTargetInner::DryRun {
+                    root: dry_root,
+                    target_path: target_path.to_path_buf(),
+                },
+            });
+        }
+
+        let raw_parent = target_path.parent().unwrap_or_else(|| Path::new(""));
+        let parent = if raw_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            raw_parent
+        };
+        let parent_dir = open_live_parent_dir_nofollow(parent, target_path)?;
+        Ok(Self {
+            inner: SafeTargetInner::Live {
+                parent_dir,
+                file_name,
+                target_path: target_path.to_path_buf(),
+            },
+        })
+    }
+
+    pub fn read_existing(&self) -> Result<Option<PreviousFileSnapshot>> {
+        match &self.inner {
+            SafeTargetInner::DryRun { root, target_path } => match root.read_file(target_path) {
+                Ok((content, mode)) => Ok(Some(PreviousFileSnapshot {
+                    content,
+                    mode,
+                    uid: geteuid().as_raw(),
+                    gid: getegid().as_raw(),
+                })),
+                Err(error) => {
+                    let not_found = error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                            || cause
+                                .downcast_ref::<Errno>()
+                                .is_some_and(|io| *io == Errno::NOENT)
+                    });
+                    if not_found {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    }
+                }
+            },
+            SafeTargetInner::Live {
+                parent_dir,
+                file_name,
+                target_path,
+            } => {
+                let fd = match rx::openat2(
+                    parent_dir,
+                    file_name,
+                    rx::OFlags::RDONLY
+                        | rx::OFlags::CLOEXEC
+                        | rx::OFlags::NOFOLLOW
+                        | rx::OFlags::NONBLOCK,
+                    rx::Mode::empty(),
+                    rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS,
+                ) {
+                    Ok(fd) => fd,
+                    Err(Errno::NOENT) => return Ok(None),
+                    Err(Errno::LOOP | Errno::XDEV) => {
+                        bail!(
+                            "Refusing to read or overwrite symlink '{}'",
+                            target_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Failed opening existing file '{}' safely",
+                                target_path.display()
+                            )
+                        });
+                    }
+                };
+                let file = File::from(fd);
+                let meta = file.metadata().with_context(|| {
+                    format!("Failed inspecting metadata of '{}'", target_path.display())
+                })?;
+                if !meta.is_file() {
+                    bail!(
+                        "Refusing to read or overwrite non-regular file '{}'",
+                        target_path.display()
+                    );
+                }
+                if meta.len() > MAX_SAFE_BACKUP_BYTES {
+                    bail!(
+                        "Refusing to back up oversized existing file '{}' ({} bytes > {} bytes)",
+                        target_path.display(),
+                        meta.len(),
+                        MAX_SAFE_BACKUP_BYTES
+                    );
+                }
+                let mut content = Vec::new();
+                file.take(MAX_SAFE_BACKUP_BYTES + 1)
+                    .read_to_end(&mut content)
+                    .with_context(|| {
+                        format!("Failed reading existing file '{}'", target_path.display())
+                    })?;
+                if content.len() as u64 > MAX_SAFE_BACKUP_BYTES {
+                    bail!(
+                        "Refusing to back up oversized existing file '{}'",
+                        target_path.display()
+                    );
+                }
+                Ok(Some(PreviousFileSnapshot {
+                    content,
+                    mode: meta.permissions().mode() & 0o7777,
+                    uid: meta.uid(),
+                    gid: meta.gid(),
+                }))
+            }
+        }
+    }
+
+    pub fn atomic_write(
+        &self,
+        content: &[u8],
+        mode: u32,
+        restore_owner: Option<(u32, u32)>,
+    ) -> Result<()> {
+        match &self.inner {
+            SafeTargetInner::DryRun { root, target_path } => {
+                root.atomic_write(target_path, content, Some(mode & 0o777), None)
+            }
+            SafeTargetInner::Live {
+                parent_dir,
+                file_name,
+                target_path,
+            } => {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SAFE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+                ensure_target_not_symlink_or_special(parent_dir, file_name, target_path)?;
+
+                let seq = SAFE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let mut temp_name = OsString::from(".");
+                temp_name.push(file_name);
+                temp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+
+                // Create temp file restrictively (0600) inside the pinned parent directory FD.
+                let fd = rx::openat2(
+                    parent_dir,
+                    &temp_name,
+                    rx::OFlags::WRONLY
+                        | rx::OFlags::CREATE
+                        | rx::OFlags::EXCL
+                        | rx::OFlags::CLOEXEC
+                        | rx::OFlags::NOFOLLOW,
+                    rx::Mode::from_raw_mode(0o600),
+                    rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS,
+                )
+                .with_context(|| {
+                    format!(
+                        "Failed creating restrictive temp file for '{}'",
+                        target_path.display()
+                    )
+                })?;
+
+                let mut file = File::from(fd);
+                let write_res = (|| -> Result<()> {
+                    file.write_all(content)?;
+                    if let Some((uid, gid)) = restore_owner {
+                        let cur_uid = geteuid().as_raw();
+                        let cur_gid = getegid().as_raw();
+                        if uid != cur_uid || gid != cur_gid {
+                            rx::fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+                                .with_context(|| {
+                                format!(
+                                    "Failed restoring ownership {}:{} on '{}'",
+                                    uid,
+                                    gid,
+                                    target_path.display()
+                                )
+                            })?;
+                        }
+                    }
+                    file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+                        .with_context(|| {
+                            format!(
+                                "Failed setting permissions {:04o} on '{}'",
+                                mode & 0o7777,
+                                target_path.display()
+                            )
+                        })?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+
+                if let Err(err) = write_res {
+                    rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                    return Err(err);
+                }
+
+                if let Err(err) =
+                    ensure_target_not_symlink_or_special(parent_dir, file_name, target_path)
+                {
+                    rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                    return Err(err);
+                }
+
+                if let Err(err) = rx::renameat(parent_dir, &temp_name, parent_dir, file_name) {
+                    rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                    return Err(err).with_context(|| {
+                        format!("Failed renaming temp file into '{}'", target_path.display())
+                    });
+                }
+
+                parent_dir.sync_all().with_context(|| {
+                    format!(
+                        "Failed syncing parent directory of '{}'",
+                        target_path.display()
+                    )
+                })?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn rollback(&self, previous: Option<&PreviousFileSnapshot>) -> Result<()> {
+        match previous {
+            Some(prev) => self.atomic_write(&prev.content, prev.mode, Some((prev.uid, prev.gid))),
+            None => match &self.inner {
+                SafeTargetInner::DryRun { root, target_path } => root.remove_file(target_path),
+                SafeTargetInner::Live {
+                    parent_dir,
+                    file_name,
+                    target_path,
+                } => {
+                    ensure_target_not_symlink_or_special(parent_dir, file_name, target_path)?;
+                    match rx::unlinkat(parent_dir, file_name, rx::AtFlags::empty()) {
+                        Ok(()) | Err(Errno::NOENT) => {}
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "Failed removing '{}' during rollback",
+                                    target_path.display()
+                                )
+                            });
+                        }
+                    }
+                    parent_dir.sync_all().ok();
+                    Ok(())
+                }
+            },
+        }
+    }
 }

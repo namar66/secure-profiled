@@ -51,16 +51,15 @@ pub const ALLOWED_SYSCTL_EXACT: &[&str] = &[
 ];
 
 pub fn is_irreversible_sysctl(key: &str, previous_val: &str, target_val: &str) -> bool {
-    match key {
-        "kernel.kexec_load_disabled" => previous_val == "0" && target_val == "1",
-        "kernel.unprivileged_bpf_disabled" => target_val == "1" && previous_val != "1",
-        "kernel.modules_disabled" => previous_val == "0" && target_val == "1",
-        "kernel.yama.ptrace_scope" => target_val == "3" && previous_val != "3",
+    let prev = previous_val.trim().parse::<i64>().ok();
+    let target = target_val.trim().parse::<i64>().ok();
+    match (key, prev, target) {
+        ("kernel.kexec_load_disabled", Some(0), Some(1)) => true,
+        ("kernel.unprivileged_bpf_disabled", Some(p), Some(1)) if p != 1 => true,
+        ("kernel.modules_disabled", Some(0), Some(1)) => true,
+        ("kernel.yama.ptrace_scope", Some(p), Some(3)) if p != 3 => true,
         // Conservative guard: raising vm.memfd_noexec can be monotonic in PID namespaces.
-        "vm.memfd_noexec" => match (previous_val.parse::<u8>(), target_val.parse::<u8>()) {
-            (Ok(prev), Ok(target)) => target > prev,
-            _ => false,
-        },
+        ("vm.memfd_noexec", Some(p), Some(t)) if p >= 0 && t > p => true,
         _ => false,
     }
 }
@@ -562,7 +561,42 @@ fn rule_allows_numeric_value(rule: &SysctlRule, value: i64) -> bool {
     }
 }
 
+fn rule_allows_nonzero_numeric(rule: &SysctlRule) -> bool {
+    match rule {
+        SysctlRule::ExactInt(actual) => *actual != 0,
+        SysctlRule::ExactBool(actual) => *actual,
+        SysctlRule::ExactStr(actual) => match actual.trim().parse::<i64>() {
+            Ok(v) => v != 0,
+            Err(_) => true,
+        },
+        // Any unbounded range [min, +inf) or (-inf, max] includes non-zero integers.
+        SysctlRule::Min { .. } | SysctlRule::Max { .. } => true,
+        SysctlRule::OneOf { one_of } => one_of.iter().any(|v| *v != 0),
+    }
+}
+
+fn is_requires_zero_sysctl(key: &str) -> bool {
+    key == "net.ipv4.ip_forward"
+        || key.ends_with(".forwarding")
+        || key.ends_with(".accept_redirects")
+        || key.ends_with(".secure_redirects")
+        || key.ends_with(".accept_source_route")
+        || key.ends_with(".send_redirects")
+}
+
 pub(crate) fn finite_numeric_choices(key: &str) -> Option<&'static [i64]> {
+    if is_requires_zero_sysctl(key) {
+        return Some(&[0]);
+    }
+    if key.ends_with(".rp_filter") {
+        return Some(&[1, 2]);
+    }
+    if key.ends_with(".log_martians") {
+        return Some(&[0, 1]);
+    }
+    if key.ends_with(".accept_ra") {
+        return Some(&[0, 1, 2]);
+    }
     match key {
         "kernel.kptr_restrict" => Some(&[1, 2]),
         "kernel.dmesg_restrict" => Some(&[1]),
@@ -573,7 +607,7 @@ pub(crate) fn finite_numeric_choices(key: &str) -> Option<&'static [i64]> {
         "kernel.kexec_load_disabled" => Some(&[0, 1]),
         "kernel.modules_disabled" => Some(&[0, 1]),
         "kernel.sysrq" => Some(&[0, 176]),
-        "fs.suid_dumpable" => Some(&[0, 1]),
+        "fs.suid_dumpable" => Some(&[0]),
         "fs.protected_symlinks" => Some(&[1]),
         "fs.protected_hardlinks" => Some(&[1]),
         "fs.protected_fifos" => Some(&[1, 2]),
@@ -581,8 +615,10 @@ pub(crate) fn finite_numeric_choices(key: &str) -> Option<&'static [i64]> {
         "net.ipv4.tcp_syncookies" => Some(&[1]),
         "net.ipv4.tcp_rfc1337" => Some(&[1]),
         "net.ipv4.icmp_echo_ignore_broadcasts" => Some(&[1]),
+        "net.ipv4.icmp_ignore_bogus_error_responses" => Some(&[0, 1]),
         "net.core.bpf_jit_harden" => Some(&[1, 2]),
         "vm.unprivileged_userfaultfd" => Some(&[0, 1]),
+        "vm.memfd_noexec" => Some(&[0, 1, 2]),
         _ => None,
     }
 }
@@ -634,15 +670,25 @@ fn validate_sysctl_rule(
         bail!("Invalid value for sysctl key '{}'", key);
     }
 
-    let requires_zero = matches!(
-        key,
-        "net.ipv4.ip_forward" | "net.ipv6.conf.all.forwarding" | "net.ipv6.conf.default.forwarding"
-    ) || key.ends_with(".accept_redirects")
-        || key.ends_with(".secure_redirects")
-        || key.ends_with(".accept_source_route")
-        || key.ends_with(".send_redirects");
-    if requires_zero && rule_allows_numeric_value(rule, 1) {
-        bail!("Sysctl key '{}' must not enable insecure value '1'", key);
+    if let SysctlRule::ExactStr(s) = rule {
+        if let Ok(parsed) = s.trim().parse::<i64>() {
+            let canonical = parsed.to_string();
+            if *s != canonical {
+                bail!(
+                    "Sysctl key '{}' requires canonical integer string '{}', got '{}'",
+                    key,
+                    canonical,
+                    s
+                );
+            }
+        }
+    }
+
+    if is_requires_zero_sysctl(key) && rule_allows_nonzero_numeric(rule) {
+        bail!(
+            "Sysctl key '{}' must strictly be '0' (non-zero values enable insecure behavior)",
+            key
+        );
     }
     if key.ends_with(".rp_filter") && rule_allows_numeric_value(rule, 0) {
         bail!(
@@ -653,8 +699,10 @@ fn validate_sysctl_rule(
     if key == "kernel.randomize_va_space" && rule_allows_numeric_value(rule, 0) {
         bail!("Sysctl key 'kernel.randomize_va_space' must not disable ASLR (value '0')");
     }
-    if key == "fs.suid_dumpable" && rule_allows_numeric_value(rule, 2) {
-        bail!("Sysctl key 'fs.suid_dumpable' must not enable insecure value '2' (suidsafe)");
+    if key == "fs.suid_dumpable" && rule_allows_nonzero_numeric(rule) {
+        bail!(
+            "Sysctl key 'fs.suid_dumpable' must strictly be '0'; non-zero values (including 1=debug and 2=suidsafe) are rejected"
+        );
     }
     if key == "net.ipv4.tcp_syncookies" && rule_allows_numeric_value(rule, 0) {
         bail!("Sysctl key 'net.ipv4.tcp_syncookies' must not disable SYN cookies (value '0')");

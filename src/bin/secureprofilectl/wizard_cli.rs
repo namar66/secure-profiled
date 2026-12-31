@@ -629,20 +629,26 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                 "Refusing to save profile with --sign because signing key cannot be loaded"
             })?;
         }
-        let previous_content = match std::fs::read_to_string(&target_path) {
-            Ok(content) => Some(content),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("Failed reading existing profile {}", target_path.display())
-                });
-            }
-        };
-        if let Err(e) = secure_profiled::backends::atomic_write_synced_and_root(
+        let safe_target = secure_profiled::backends::SafeDirectFileTarget::open(
             &target_path,
-            &report.rendered_profile_toml,
             cfg.dry_run_root_opt(),
-        ) {
+        )
+        .with_context(|| {
+            format!(
+                "Failed preparing safe direct write target {}",
+                target_path.display()
+            )
+        })?;
+        let previous_snapshot = safe_target.read_existing().with_context(|| {
+            format!("Failed reading existing profile {}", target_path.display())
+        })?;
+        let write_mode = previous_snapshot
+            .as_ref()
+            .map(|prev| prev.mode & 0o777)
+            .unwrap_or(0o644);
+        if let Err(e) =
+            safe_target.atomic_write(report.rendered_profile_toml.as_bytes(), write_mode, None)
+        {
             return Err(e).with_context(|| {
                 format!(
                     "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
@@ -662,20 +668,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             {
                 Ok(p) => p,
                 Err(e) => {
-                    let revert_err = match previous_content {
-                        Some(prev) => secure_profiled::backends::atomic_write_synced_and_root(
-                            &target_path,
-                            &prev,
-                            cfg.dry_run_root_opt(),
-                        )
-                        .err(),
-                        None => secure_profiled::dry_run::remove_file_with_root(
-                            cfg.dry_run_root_opt(),
-                            &target_path,
-                        )
-                        .err(),
-                    };
-                    if let Some(re) = revert_err {
+                    if let Err(re) = safe_target.rollback(previous_snapshot.as_ref()) {
                         return Err(e).with_context(|| {
                             format!(
                                 "Signing failed and reverting {} also failed: {}",

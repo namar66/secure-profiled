@@ -23,6 +23,26 @@ def send_rules(policy):
     ]
 
 
+def receive_rules(policy):
+    return [
+        element
+        for element in policy.iter()
+        if element.tag in {"allow", "deny"}
+        and any(name.startswith("receive_") for name in element.attrib)
+    ]
+
+
+def matches_receive(rule, sender, interface, msg_type="signal"):
+    expected_sender = rule.get("receive_sender")
+    expected_interface = rule.get("receive_interface")
+    expected_type = rule.get("receive_type")
+    return (
+        (expected_sender is None or expected_sender == sender)
+        and (expected_interface is None or expected_interface == interface)
+        and (expected_type is None or expected_type == msg_type)
+    )
+
+
 def matches(rule, destination, interface):
     expected_destination = rule.get("send_destination")
     expected_interface = rule.get("send_interface")
@@ -90,6 +110,19 @@ class DBusPolicyTest(unittest.TestCase):
             )
         )
         self.assertEqual(decision(self.default_policy, SERVICE, PROPERTIES), "deny")
+
+    def test_default_policy_denies_receiving_properties_signals_only_for_secure_profiled(self):
+        rules = receive_rules(self.default_policy)
+        self.assertTrue(rules, "expected explicit receive deny rule for Properties signals")
+        for rule in rules:
+            with self.subTest(rule=ET.tostring(rule, encoding="unicode")):
+                self.assertEqual(rule.tag, "deny")
+                self.assertEqual(rule.get("receive_sender"), SERVICE)
+                self.assertEqual(rule.get("receive_interface"), PROPERTIES)
+                self.assertEqual(rule.get("receive_type"), "signal")
+                self.assertFalse(matches_receive(rule, OTHER_SERVICE, PROPERTIES, "signal"))
+                self.assertFalse(matches_receive(rule, SERVICE, MANAGER, "signal"))
+                self.assertTrue(matches_receive(rule, SERVICE, PROPERTIES, "signal"))
 
 
 class PolkitRulesTest(unittest.TestCase):

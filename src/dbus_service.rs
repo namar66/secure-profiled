@@ -204,18 +204,6 @@ impl SecureProfileService {
         }
     }
 
-    async fn emit_state_changed(&self) {
-        let Some(conn) = self.conn.get() else {
-            return;
-        };
-        if let Ok(iface_ref) = conn.object_server().interface::<_, Self>(OBJECT_PATH).await {
-            let emitter = iface_ref.signal_emitter();
-            let iface = iface_ref.get().await;
-            iface.active_profile_changed(emitter).await.ok();
-            iface.pending_transaction_id_changed(emitter).await.ok();
-        }
-    }
-
     async fn emit_tx_event(&self, event: &str) {
         let Some(conn) = self.conn.get() else {
             return;
@@ -451,7 +439,7 @@ impl SecureProfileService {
 
 #[interface(name = "io.github.namar66.SecureProfile1.Manager")]
 impl SecureProfileService {
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "false"))]
     async fn active_profile(&self) -> String {
         let mgr = self.tx_manager.read().await;
         mgr.load_state()
@@ -460,7 +448,7 @@ impl SecureProfileService {
             .unwrap_or_default()
     }
 
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "false"))]
     async fn pending_transaction_id(&self) -> String {
         let mgr = self.tx_manager.read().await;
         mgr.load_state()
@@ -1173,7 +1161,6 @@ impl SecureProfileService {
         };
 
         self.invalidate_read_caches().await;
-        self.emit_state_changed().await;
 
         let pending = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
         self.emit_tx_event("applied").await;
@@ -1207,7 +1194,6 @@ impl SecureProfileService {
         };
 
         self.invalidate_read_caches().await;
-        self.emit_state_changed().await;
         self.sync_facts_file().await;
 
         let active = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
@@ -1243,7 +1229,6 @@ impl SecureProfileService {
         };
 
         self.invalidate_read_caches().await;
-        self.emit_state_changed().await;
         self.sync_facts_file().await;
 
         let tx_id = result.map_err(|e| fdo::Error::Failed(e.to_string()))?;
