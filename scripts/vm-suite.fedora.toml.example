@@ -1,0 +1,145 @@
+# Example configuration for scripts/vm-suite-runner.py targeting a disposable
+# Fedora UEFI + SELinux Enforcing libvirt VM.
+#
+# Copy this file (e.g. cp scripts/vm-suite.fedora.toml.example scripts/vm-suite.local.toml),
+# adjust [vm] settings for your local machine, capture your Layer-0 golden image with:
+#   sudo ./scripts/vm-suite-capture.sh --vm fedora45-sp --storage-root /var/lib/libvirt/images/sp-suite --known-hosts /path/to/verified-known_hosts
+# point the VM at ephemeral work/ paths:
+#   ./scripts/vm-suite-runner.py configure-vm --suite scripts/vm-suite.local.toml --dry-run
+#   ./scripts/vm-suite-runner.py configure-vm --suite scripts/vm-suite.local.toml --init-work --yes-disposable-vm
+# and run:
+#   ./scripts/vm-suite-runner.py run --suite scripts/vm-suite.local.toml --yes-disposable-vm
+
+[suite]
+name = "secure-profiled-fedora-uefi"
+# Persistent host-side output directory (outside storage_root/work/).
+results_root = "./vm-test-runs"
+
+[vm]
+name = "fedora45-sp"
+# Use "qemu:///system" for system libvirt (default) or "qemu:///session" for user libvirt.
+libvirt_uri = "qemu:///system"
+# Static VM IP/hostname, or "auto" to resolve dynamically via `virsh domifaddr`.
+ssh_host = "192.168.122.45"
+ssh_port = 22
+ssh_user = "root"
+ssh_key = "~/.ssh/id_ed25519_sp_vm"
+# Optional explicit known_hosts path; defaults to <storage_root>/os-golden/<vm.name>/known_hosts
+# known_hosts = "/var/lib/libvirt/images/sp-suite/os-golden/fedora45-sp/known_hosts"
+storage_root = "/var/lib/libvirt/images/sp-suite"
+# "overlay" (qcow2 backing file, works everywhere) or "reflink" (cp --reflink=always on Btrfs/XFS).
+reset_mode = "overlay"
+boot_timeout_secs = 120
+reboot_timeout_secs = 180
+shutdown_timeout_secs = 90
+# Require SELinux Enforcing and zero unexpected AVC denials across all boots of every test.
+require_selinux_enforcing = true
+
+[stage]
+# Build and install the current commit once into staged/<git-sha>/ (read-only 0444),
+# then start every test from a fresh overlay on top of that staged image.
+enabled = true
+build_cmd = "sudo ./scripts/vm-build-test.sh --work-dir /var/tmp --min-free-gb 15 --package --install-package --yes-disposable-vm"
+timeout_secs = 1800
+# Optional sanity check run inside the VM right after build_cmd before clean shutdown.
+verify_cmd = "systemctl is-active --quiet secure-profiled.service && secureprofilectl --version"
+
+# Available command placeholders:
+#   {scripts}      -> /var/tmp/sp-scripts (guest mode) or extracted commit scripts dir (host mode)
+#   {work_dir}     -> /var/tmp/sp-job/evidence (does NOT exist before phase 1; ideal for --dir)
+#   {log_dir}      -> /var/tmp/sp-job/logs (pre-created; ideal for --log)
+#   {host_log_dir} -> host-side artifact directory for this job (useful for mode = "host")
+#   {ssh_host}     -> resolved VM IP / hostname
+#   {ssh_user}     -> configured VM SSH user
+#   {ssh_key}      -> expanded SSH private key path
+#   {known_hosts}  -> resolved known_hosts path
+#   {vm_name}      -> libvirt domain name
+#   {job_id}       -> unique expanded job ID
+#   {item}         -> matrix item (when matrix = [...] is set)
+#   {repeat_index} -> 1-based repetition index
+
+[[tests]]
+id = "systemd-least-privilege"
+mode = "guest"
+repeat = 2
+timeout_secs = 300
+cmd = "sudo {scripts}/vm-systemd-least-privilege-test.sh --yes-disposable-vm --log {log_dir}/test.log"
+
+[[tests]]
+id = "resolved-rollback"
+mode = "guest"
+repeat = 2
+timeout_secs = 300
+cmd = "sudo {scripts}/e2e-resolved-rollback.sh --yes-disposable-vm"
+
+[[tests]]
+id = "sysctl-rollback"
+mode = "guest"
+repeat = 2
+timeout_secs = 300
+phases = [
+  { name = "apply",  cmd = "sudo {scripts}/e2e-sysctl-rollback-apply.sh --dir {work_dir} --yes-disposable-vm" },
+  { name = "verify", cmd = "sudo {scripts}/e2e-sysctl-rollback-verify.sh --dir {work_dir} --yes-disposable-vm" },
+]
+
+[[tests]]
+id = "recovery-required"
+mode = "guest"
+repeat = 2
+timeout_secs = 300
+phases = [
+  { name = "baseline", cmd = "sudo secureprofilectl apply base --timeout 1800 && sudo secureprofilectl confirm" },
+  { name = "recovery", cmd = "sudo {scripts}/vm-recovery-required-test.sh --dir {work_dir} --yes-disposable-vm --acknowledge-resolved-reload-fault" },
+]
+
+[[tests]]
+id = "reboot-pending"
+mode = "guest"
+repeat = 2
+timeout_secs = 420
+phases = [
+  { name = "baseline", cmd = "sudo secureprofilectl apply base --timeout 1800 && sudo secureprofilectl confirm" },
+  # vm-reboot-pending-apply.sh triggers an immediate guest reboot itself; expect_self_reboot
+  # tolerates the expected SSH disconnect and waits for /proc/sys/kernel/random/boot_id to change.
+  { name = "apply",  cmd = "sudo {scripts}/vm-reboot-pending-apply.sh --dir {work_dir} --yes-disposable-vm --acknowledge-reboot --require-selinux-enforcing", expect_self_reboot = true },
+  { name = "verify", cmd = "sudo {scripts}/vm-reboot-pending-verify.sh --dir {work_dir} --yes-disposable-vm --require-selinux-enforcing" },
+]
+
+[[tests]]
+id = "profile-reboot-matrix"
+mode = "guest"
+matrix = [
+  "base",
+  "cis-workstation-l1",
+  "desktop-gaming",
+  "developer-workstation",
+  "laptop-mobile",
+  "container-host",
+  "cis-server-l1",
+  "cis-server-l2",
+  "server-hardened",
+]
+repeat = 1
+timeout_secs = 480
+phases = [
+  { name = "apply",  cmd = "sudo {scripts}/live-system-diff.sh capture-and-apply --profile {item} --dir {work_dir} --yes-disposable-vm --acknowledge-one-way", reboot_after = true },
+  { name = "verify", cmd = "sudo {scripts}/live-system-diff.sh post-reboot --dir {work_dir} && sudo {scripts}/live-boot-verify.sh --require-selinux-enforcing --log {log_dir}/boot-verify.log" },
+]
+
+[[tests]]
+id = "live-profile-matrix"
+mode = "guest"
+repeat = 1
+timeout_secs = 900
+cmd = "sudo {scripts}/live-profile-matrix-test.sh --yes-disposable-vm --acknowledge-one-way --require-selinux-enforcing --restore base --log {log_dir}/matrix.log"
+
+[[tests]]
+id = "firewalld-f04"
+mode = "host"
+repeat = 2
+timeout_secs = 600
+# Note: vm-firewalld-transaction-test.sh uses your default SSH client config (StrictHostKeyChecking=yes)
+# and probes Cockpit on port 9090. Ensure the VM's verified host key is in ~/.ssh/known_hosts and Cockpit is enabled.
+# WARNING: `--cockpit-insecure` disables TLS certificate validation (it only tests Cockpit HTTPS reachability
+# with Cockpit's default self-signed certificate). Remove `--cockpit-insecure` if you provision a trusted CA cert.
+cmd = "{scripts}/vm-firewalld-transaction-test.sh --vm-target {ssh_user}@{ssh_host} --cockpit-url https://{ssh_host}:9090 --cockpit-insecure --yes-disposable-vm --log {host_log_dir}/firewalld-f04.log"
