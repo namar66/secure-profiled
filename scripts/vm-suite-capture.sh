@@ -150,103 +150,38 @@ DOMAIN_XML_TMP="${TMP_STAGE}/${VM_NAME}-domain.xml"
 virsh -c "${LIBVIRT_URI}" dumpxml "${VM_NAME}" > "${DOMAIN_XML_TMP}" || \
     fail "Failed to dump domain XML for '${VM_NAME}'"
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RUNNER_PY="${SCRIPT_DIR}/vm-suite-runner.py"
+[[ -f "${RUNNER_PY}" ]] || fail "Required sibling runner script not found: ${RUNNER_PY}"
+
 XML_PARSE_OUT=""
-if ! XML_PARSE_OUT="$(python3 - "${DOMAIN_XML_TMP}" << 'PYEOF'
+if ! XML_PARSE_OUT="$(python3 - "${RUNNER_PY}" "${DOMAIN_XML_TMP}" "${VM_NAME}" "${STORAGE_ROOT}" << 'PYEOF'
+import importlib.util
 import sys
-import xml.etree.ElementTree as ET
+from pathlib import Path
 
-tree = ET.parse(sys.argv[1])
-root = tree.getroot()
-
-file_disks = []
-unsupported_disks = []
-for disk in root.findall("./devices/disk"):
-    device_type = disk.attrib.get("device", "")
-    disk_type = disk.attrib.get("type", "")
-    src = disk.find("source")
-    if device_type != "disk":
-        detail = f"device={device_type or 'unknown'}"
-        if src is not None and src.attrib:
-            detail += "(" + ",".join(f"{k}={v}" for k, v in sorted(src.attrib.items())) + ")"
-        unsupported_disks.append(detail)
-        continue
-    if disk_type == "file" and src is not None and src.attrib.get("file"):
-        file_disks.append(src.attrib["file"].strip())
-    else:
-        unsupported_disks.append(f"type={disk_type or 'unknown'}")
-
-if unsupported_disks:
-    print(
-        f"ERROR: Unsupported disk(s) in domain XML ({', '.join(unsupported_disks)}); "
-        "refusing incomplete golden capture",
-        file=sys.stderr,
-    )
+runner_path, xml_path, vm_name, storage_root = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("vm_suite_runner_shared", runner_path)
+if spec is None or spec.loader is None:
+    print(f"ERROR: Could not load shared XML validator from {runner_path}", file=sys.stderr)
     sys.exit(2)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["vm_suite_runner_shared"] = mod
+spec.loader.exec_module(mod)
 
-if len(file_disks) > 1:
-    print(
-        f"ERROR: Domain XML defines {len(file_disks)} disks ({', '.join(file_disks)}); "
-        "multi-disk VMs are not supported for atomic golden capture",
-        file=sys.stderr,
+try:
+    disk_path, nvram_path, has_nvram_template = mod.validate_domain_xml_for_capture(
+        Path(xml_path).read_text(encoding="utf-8"),
+        vm_name=vm_name,
+        storage_root=Path(storage_root),
     )
+except Exception as exc:
+    print(f"ERROR: {exc}", file=sys.stderr)
     sys.exit(2)
-
-disk_path = file_disks[0] if file_disks else ""
-
-nvram_elems = root.findall("./os/nvram")
-if len(nvram_elems) > 1:
-    print(
-        f"ERROR: Domain XML defines {len(nvram_elems)} <nvram> elements; refusing capture",
-        file=sys.stderr,
-    )
-    sys.exit(2)
-
-nvram_path = ""
-if nvram_elems:
-    nvram = nvram_elems[0]
-    nvram_type = nvram.attrib.get("type", "")
-    if nvram_type not in ("", "file"):
-        print(
-            f"ERROR: Unsupported non-file <nvram type='{nvram_type}'> in domain XML; refusing capture",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    src = nvram.find("source")
-    if src is not None:
-        extra_keys = [k for k in src.attrib if k != "file"]
-        if extra_keys or not src.attrib.get("file"):
-            print(
-                f"ERROR: Unsupported <nvram><source> attributes ({sorted(src.attrib.keys())}); refusing capture",
-                file=sys.stderr,
-            )
-            sys.exit(2)
-        nvram_path = src.attrib["file"].strip()
-    elif nvram.text and nvram.text.strip():
-        nvram_path = nvram.text.strip()
-    else:
-        print(
-            "ERROR: Domain XML <nvram> has no explicit file path (e.g. template-only auto NVRAM); "
-            "refusing capture",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-
-for tag in ("serial", "console"):
-    for elem in root.findall(f"./devices/{tag}"):
-        stype = elem.attrib.get("type", "")
-        src = elem.find("source")
-        if stype not in ("", "pty") or (
-            src is not None and any(k in src.attrib for k in ("path", "file", "dev", "host", "service"))
-        ):
-            print(
-                f"ERROR: Unsupported <{tag} type='{stype}'> or external <source> in domain XML; "
-                "refusing capture",
-                file=sys.stderr,
-            )
-            sys.exit(2)
 
 print(disk_path)
 print(nvram_path)
+print("1" if has_nvram_template else "0")
 PYEOF
 )"; then
     fail "Refusing to capture VM '${VM_NAME}' due to unsupported domain XML configuration"
@@ -255,6 +190,10 @@ mapfile -t XML_PATHS <<< "${XML_PARSE_OUT}"
 
 DETECTED_DISK="${XML_PATHS[0]:-}"
 DETECTED_NVRAM="${XML_PATHS[1]:-}"
+HAS_NVRAM_TEMPLATE="${XML_PATHS[2]:-0}"
+if [[ "${HAS_NVRAM_TEMPLATE}" == "1" ]]; then
+    printf '==> NOTE: Source domain XML carries UEFI <nvram template=...> alongside explicit path; run configure-vm to strip template attributes before run.\n'
+fi
 
 SOURCE_DISK="${DISK_OVERRIDE:-${DETECTED_DISK}}"
 SOURCE_NVRAM="${NVRAM_OVERRIDE:-${DETECTED_NVRAM}}"

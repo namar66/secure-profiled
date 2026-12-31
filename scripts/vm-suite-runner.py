@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+GIT_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 IPV4_CIDR_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})(?:/\d{1,2})?\b")
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
 
@@ -173,6 +174,14 @@ def validate_safe_name(value: str, label: str) -> str:
     if not isinstance(value, str) or not SAFE_NAME_RE.match(value):
         raise ConfigError(f"Invalid {label} '{value}': must match {SAFE_NAME_RE.pattern}")
     return value
+
+
+def validate_git_commit_sha(value: Any, label: str = "resolved_git_commit") -> str:
+    if not isinstance(value, str) or not GIT_COMMIT_SHA_RE.match(value.strip()):
+        raise ConfigError(
+            f"Invalid {label} '{value}': expected a full 40- or 64-character hex commit SHA"
+        )
+    return value.strip().lower()
 
 
 def sanitize_id(value: str) -> str:
@@ -669,6 +678,66 @@ def parse_domain_xml(xml_text: str) -> tuple[list[Path], list[str], Path | None,
     return parsed.file_disks, parsed.unsupported_disks, parsed.nvram_path, parsed.serial_logs
 
 
+def validate_domain_xml_for_capture(
+    xml_text: str,
+    *,
+    vm_name: str,
+    storage_root: Path,
+) -> tuple[str, str, bool]:
+    """Shared fail-closed XML validation for vm-suite-capture.sh using inspect_domain_xml().
+
+    Intentional capture-only exception vs runtime guard:
+    Standard libvirt/virt-manager UEFI VMs commonly include `template=` / `templateFormat=`
+    on `<os><nvram>` alongside an explicit NVRAM file path. Because capture only reads the
+    shut-off VM's VARS file into immutable `os-golden/` and never boots the VM, capture
+    permits `template`/`templateFormat` ONLY when an explicit NVRAM file path is present
+    (template-only auto-NVRAM is still rejected). `configure-vm` then strips `template`
+    attributes, and runtime `verify_domain_xml_text_safety()` strictly rejects them.
+    """
+    parsed = inspect_domain_xml(xml_text)
+
+    if parsed.unsupported_disks:
+        raise SafetyError(
+            f"Unsupported disk(s) in domain XML ({', '.join(parsed.unsupported_disks)}); "
+            "refusing incomplete golden capture"
+        )
+    if len(parsed.file_disks) > 1:
+        raise SafetyError(
+            f"Domain XML defines {len(parsed.file_disks)} disks "
+            f"({', '.join(str(d) for d in parsed.file_disks)}); "
+            "multi-disk VMs are not supported for atomic golden capture"
+        )
+
+    has_nvram_template = False
+    fatal_nvram_issues: list[str] = []
+    for issue in parsed.nvram_issues:
+        if issue.startswith("forbidden NVRAM attribute template") and parsed.nvram_path is not None:
+            has_nvram_template = True
+        else:
+            fatal_nvram_issues.append(issue)
+    if fatal_nvram_issues:
+        raise SafetyError(
+            f"Unsupported <nvram> in domain XML ({'; '.join(fatal_nvram_issues)}); refusing capture"
+        )
+
+    if parsed.serial_issues:
+        raise SafetyError(
+            f"Unsupported serial/console device in domain XML ({'; '.join(parsed.serial_issues)}); refusing capture"
+        )
+
+    expected_work_serial = (storage_root / "work" / f"{vm_name}-serial.log").resolve(strict=False)
+    for slog in parsed.serial_logs:
+        if slog.resolve(strict=False) != expected_work_serial:
+            raise SafetyError(
+                f"External serial/console <log file='{slog}'> is not confined to '{expected_work_serial}'; "
+                "refusing capture"
+            )
+
+    disk_str = str(parsed.file_disks[0]) if parsed.file_disks else ""
+    nvram_str = str(parsed.nvram_path) if parsed.nvram_path is not None else ""
+    return disk_str, nvram_str, has_nvram_template
+
+
 def verify_domain_xml_text_safety(vm: VmConfig, xml_text: str, *, expect_nvram: bool) -> Path:
     """Strictly require every disk, NVRAM, and serial/console element to stay confined to work/."""
     parsed = inspect_domain_xml(xml_text)
@@ -1146,16 +1215,11 @@ GUEST_AVC_CHECKPOINT = "/var/tmp/sp-ausearch.ckpt"
 
 
 def resolve_git_commit(repo_root: Path, git_ref: str) -> tuple[str, str]:
-    """Return (full_sha, short12_sha) for a git ref."""
+    """Return (full_sha, short12_sha) for a git ref, requiring a full hex commit SHA."""
     full_res = run_cmd(["git", "rev-parse", "--verify", f"{git_ref}^{{commit}}"], cwd=repo_root, timeout=30.0)
     if full_res.returncode != 0:
-        # Fallback for minimal git mocks that only implement --short=12
-        short_res = run_cmd(["git", "rev-parse", "--short=12", git_ref], cwd=repo_root, timeout=30.0)
-        if short_res.returncode != 0:
-            raise InfraError(f"git rev-parse {git_ref} failed: {full_res.stderr.strip() or short_res.stderr.strip()}")
-        short_sha = validate_safe_name(short_res.stdout.strip(), "git_sha")
-        return short_sha, short_sha
-    full_sha = validate_safe_name(full_res.stdout.strip(), "git_sha")
+        raise InfraError(f"git rev-parse {git_ref} failed: {full_res.stderr.strip() or full_res.stdout.strip()}")
+    full_sha = validate_git_commit_sha(full_res.stdout.strip(), f"git_ref({git_ref})")
     return full_sha, full_sha[:12]
 
 
@@ -1167,17 +1231,18 @@ def create_scripts_tarball(
     working_tree: bool = False,
 ) -> None:
     if not working_tree:
-        if not git_commit:
+        if not git_commit or not GIT_COMMIT_SHA_RE.match(str(git_commit).strip()):
             raise SafetyError(
-                "Refusing to fall back to working-tree scripts when working_tree=False and git_commit is missing"
+                f"Refusing to pack scripts without a pinned full hex git_commit (got {git_commit!r})"
             )
+        pinned_sha = str(git_commit).strip().lower()
         arch = run_cmd(
-            ["git", "archive", "--format=tar.gz", "-o", str(dest_tar), f"{git_commit}:scripts"],
+            ["git", "archive", "--format=tar.gz", "-o", str(dest_tar), f"{pinned_sha}:scripts"],
             cwd=repo_root,
             timeout=120.0,
         )
         if arch.returncode != 0:
-            raise InfraError(f"git archive {git_commit}:scripts failed: {arch.stderr.strip()}")
+            raise InfraError(f"git archive {pinned_sha}:scripts failed: {arch.stderr.strip()}")
         return
 
     scripts_dir = repo_root / "scripts"
@@ -1254,10 +1319,20 @@ def materialize_host_commit_tree(repo_root: Path, dest_dir: Path, *, git_commit:
 
 
 def iter_working_tree_entries(root_dir: Path) -> list[tuple[Path, Path, str]]:
-    """Return deterministic (full_path, rel_path, kind) for regular files and symlinks."""
+    """Return deterministic (full_path, rel_path, kind) for regular files and all symlinks (file or dir)."""
     entries: list[tuple[Path, Path, str]] = []
-    for dirpath, dirnames, filenames in os.walk(root_dir):
-        dirnames[:] = sorted(d for d in dirnames if d not in WORKING_TREE_EXCLUDED_NAMES)
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        real_subdirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in WORKING_TREE_EXCLUDED_NAMES:
+                continue
+            full_d = Path(dirpath) / d
+            if full_d.is_symlink():
+                entries.append((full_d, full_d.relative_to(root_dir), "symlink"))
+            else:
+                real_subdirs.append(d)
+        dirnames[:] = real_subdirs
+
         for fname in sorted(filenames):
             if fname in WORKING_TREE_EXCLUDED_NAMES:
                 continue
@@ -1267,6 +1342,7 @@ def iter_working_tree_entries(root_dir: Path) -> list[tuple[Path, Path, str]]:
                 entries.append((full, rel, "symlink"))
             elif full.is_file():
                 entries.append((full, rel, "file"))
+    entries.sort(key=lambda item: str(item[1]))
     return entries
 
 
@@ -1353,21 +1429,30 @@ def parse_ausearch_result(res: CmdResult) -> tuple[int | None, str]:
     return None, f"ausearch failed ({res.returncode}): {detail}"
 
 
-def init_avc_checkpoint(ssh: SshClient) -> tuple[bool, str]:
-    """Initialize a persistent ausearch checkpoint in /var/tmp so AVCs are captured across reboots."""
+def init_avc_checkpoint(
+    ssh: SshClient,
+    out_file: Path | None = None,
+) -> tuple[bool, int | None, str]:
+    """Initialize a persistent ausearch checkpoint in /var/tmp and return (ok, initial_avc_count, err)."""
     cmd = (
         f"sudo rm -f {shlex.quote(GUEST_AVC_CHECKPOINT)} && "
         f"sudo ausearch --checkpoint {shlex.quote(GUEST_AVC_CHECKPOINT)} -m AVC,USER_AVC"
     )
     res = ssh.run(cmd, timeout=20.0)
+    if out_file is not None:
+        out_file.write_text(
+            f"# cmd={cmd}\n# exit_code={res.returncode} timed_out={res.timed_out}\n"
+            f"=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n",
+            encoding="utf-8",
+        )
     count, err = parse_ausearch_result(res)
     if count is None:
-        return False, f"Failed to initialize ausearch checkpoint: {err}"
+        return False, None, f"Failed to initialize ausearch checkpoint: {err}"
     chk = ssh.run(f"sudo test -r {shlex.quote(GUEST_AVC_CHECKPOINT)}", timeout=15.0)
     if chk.timed_out or chk.returncode != 0:
         detail = chk.stderr.strip() or chk.stdout.strip() or f"exit code {chk.returncode}"
-        return False, f"ausearch checkpoint file missing or unreadable after init: {detail}"
-    return True, ""
+        return False, None, f"ausearch checkpoint file missing or unreadable after init: {detail}"
+    return True, count, ""
 
 
 def probe_selinux_enforcing(ssh: SshClient, out_file: Path) -> tuple[str | None, str]:
@@ -1757,6 +1842,7 @@ def execute_job(
     serial_log_path: Path | None = None
     vm_safety_verified = False
     avc_checkpoint_ready = False
+    initial_avc_count: int | None = None
     avc_checkpoint_error = ""
     cleanup_error = ""
     host_snapshot_tmp: tempfile.TemporaryDirectory[str] | None = None
@@ -1779,8 +1865,12 @@ def execute_job(
         else cfg.vm.require_selinux_enforcing
     )
 
-    if not working_tree and not git_commit:
-        raise SafetyError("Refusing to execute exact-commit job without a pinned git_commit")
+    if not working_tree:
+        if not git_commit or not GIT_COMMIT_SHA_RE.match(str(git_commit).strip()):
+            raise SafetyError(
+                f"Refusing to execute exact-commit job without a pinned full hex git_commit (got {git_commit!r})"
+            )
+        git_commit = str(git_commit).strip().lower()
 
     try:
         serial_log_path = libvirt.reset_work_from_layer(base_layer)
@@ -1798,7 +1888,9 @@ def execute_job(
                     f"Initial boot (boot01) SELinux mode is '{init_mode}' "
                     f"({init_mode_err or 'expected Enforcing'})"
                 )
-            avc_checkpoint_ready, avc_checkpoint_error = init_avc_checkpoint(ssh)
+            avc_checkpoint_ready, initial_avc_count, avc_checkpoint_error = init_avc_checkpoint(
+                ssh, collected_dir / "selinux-avc-init.log"
+            )
 
         if job.test.mode == "guest":
             sync_scripts_to_guest(
@@ -1905,6 +1997,16 @@ def execute_job(
                         previous_boot_id=prev_boot_id,
                     )
                     boot_ids.append(new_boot_id)
+                    if effective_require_selinux:
+                        boot_tag = f"boot{len(boot_ids):02d}"
+                        post_mode, post_mode_err = probe_selinux_enforcing(
+                            ssh, collected_dir / f"getenforce-{boot_tag}-after-reboot.txt"
+                        )
+                        if post_mode != "Enforcing":
+                            pre_reboot_selinux_failures.append(
+                                f"Post-reboot ({boot_tag}) SELinux mode is '{post_mode}' "
+                                f"({post_mode_err or 'expected Enforcing'})"
+                            )
                 except InfraError as exc:
                     status = "timed_out"
                     failure_reason = str(exc)
@@ -1934,6 +2036,16 @@ def execute_job(
                             previous_boot_id=prev_boot_id,
                         )
                         boot_ids.append(new_boot_id)
+                        if effective_require_selinux:
+                            boot_tag = f"boot{len(boot_ids):02d}"
+                            post_mode, post_mode_err = probe_selinux_enforcing(
+                                ssh, collected_dir / f"getenforce-{boot_tag}-after-reboot.txt"
+                            )
+                            if post_mode != "Enforcing":
+                                pre_reboot_selinux_failures.append(
+                                    f"Post-reboot ({boot_tag}) SELinux mode is '{post_mode}' "
+                                    f"({post_mode_err or 'expected Enforcing'})"
+                                )
                     except InfraError as exc:
                         status = "timed_out"
                         failure_reason = str(exc)
@@ -1946,6 +2058,11 @@ def execute_job(
             use_avc_checkpoint=avc_checkpoint_ready,
             expect_workdir=(job.test.mode == "guest"),
         )
+        post_checkpoint_avc_count = diag.get("avc_count")
+        if avc_checkpoint_ready and initial_avc_count is not None and post_checkpoint_avc_count is not None:
+            diag["initial_avc_count"] = initial_avc_count
+            diag["post_checkpoint_avc_count"] = post_checkpoint_avc_count
+            diag["avc_count"] = initial_avc_count + post_checkpoint_avc_count
 
         if status == "passed" and effective_require_selinux:
             selinux_mode = diag.get("selinux_mode")
@@ -2024,6 +2141,8 @@ def execute_job(
         "boot_ids": boot_ids,
         "selinux_mode": diag.get("selinux_mode"),
         "avc_count": diag.get("avc_count"),
+        "initial_avc_count": diag.get("initial_avc_count", initial_avc_count),
+        "post_checkpoint_avc_count": diag.get("post_checkpoint_avc_count"),
         "avc_error": diag.get("avc_error", ""),
         "workdir_collected": diag.get("workdir_collected", False),
         "serial_captured": diag.get("serial_captured", False),
@@ -2135,10 +2254,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "omit --suite when using --resume"
                     )
         saved_base_dir = pre_state.get("base_dir")
-        cfg = parse_suite_config(
-            frozen_suite,
-            base_dir=Path(saved_base_dir) if isinstance(saved_base_dir, str) and saved_base_dir else None,
-        )
+        if not isinstance(saved_base_dir, str) or not saved_base_dir.strip() or not Path(saved_base_dir).is_absolute():
+            raise ConfigError(
+                f"Corrupt state.json in {run_dir}: missing or relative base_dir ({saved_base_dir!r})"
+            )
+        cfg = parse_suite_config(frozen_suite, base_dir=Path(saved_base_dir))
     else:
         if not args.suite:
             raise ConfigError("--suite is required when starting a new run")
@@ -2188,11 +2308,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "Cannot resume a staged run with --skip-stage (would mix os-golden and staged evidence)"
                 )
             if not pinned_working_tree:
-                if not isinstance(pinned_git_commit, str) or not pinned_git_commit.strip():
+                pinned_git_commit = validate_git_commit_sha(pinned_git_commit, "resolved_git_commit")
+                verified_commit, _ = resolve_git_commit(repo_root, pinned_git_commit)
+                if verified_commit != pinned_git_commit:
                     raise ConfigError(
-                        f"Corrupt state.json in {run_dir}: missing resolved_git_commit for exact-commit run"
+                        f"Pinned commit '{pinned_git_commit}' resolved unexpectedly to '{verified_commit}'"
                     )
-                pinned_git_commit = validate_safe_name(pinned_git_commit.strip(), "resolved_git_commit")
             if args.git_ref is not None:
                 if pinned_working_tree:
                     raise ConfigError("Cannot override --git-ref when resuming a --working-tree run")

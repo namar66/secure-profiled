@@ -301,6 +301,10 @@ class FakeEnv:
                     if is_init:
                         if beh.get("ausearch_init_empty_rc0"):
                             sys.exit(0)
+                        if beh.get("ausearch_init_with_avc"):
+                            print("time->Thu Dec 31 11:00:00 2026")
+                            print("type=AVC msg=audit(1:1): avc:  denied  { read } for pid=42 comm=boot-init")
+                            sys.exit(0)
                         # Checkpoint init always succeeds with exit 1 + <no matches> on clean boot
                         print("<no matches>", file=sys.stderr)
                         sys.exit(1)
@@ -1907,7 +1911,8 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
                 ],
             )
             self.assertEqual(res_bad.returncode, 2, msg=res_bad.stderr)
-            self.assertIn("missing resolved_git_commit", res_bad.stderr)
+            self.assertIn("resolved_git_commit", res_bad.stderr)
+            self.assertIn("hex commit SHA", res_bad.stderr)
 
     def test_b4_host_snapshot_cleanup_failure_still_shuts_down_vm_and_writes_meta(self):
         from unittest import mock
@@ -2230,6 +2235,321 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             j4 = json.loads((run4 / "state.json").read_text())["jobs"][0]
             self.assertEqual(j4["status"], "failed")
             self.assertIn("missing or unreadable", j4["failure_reason"])
+
+    def test_r1_capture_shared_validator_rejects_external_serial_log_and_strips_uefi_template_via_configure_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            golden_dir = fake.storage_root / "os-golden" / fake.vm_name
+
+            # 1. Capture MUST reject external <serial><log file='/tmp/external-serial.log'/>
+            fake.set_domain_xml(
+                disk_path=fake.source_disk,
+                nvram_path=fake.source_nvram,
+                serial_path=Path("/tmp/external-serial.log"),
+            )
+            res_ext = self._capture_golden(fake)
+            self.assertNotEqual(res_ext.returncode, 0, msg=res_ext.stdout + res_ext.stderr)
+            self.assertIn("External serial/console", res_ext.stderr)
+            self.assertFalse(golden_dir.exists())
+
+            # 2. Standard virt-manager UEFI XML (<nvram template='...'>explicit_path</nvram>):
+            #    capture intentionally accepts it with NOTE, runtime guard rejects it,
+            #    and configure-vm strips template= so runtime guard passes.
+            work_serial = fake.storage_root / "work" / f"{fake.vm_name}-serial.log"
+            uefi_xml = textwrap.dedent(
+                f"""\
+                <domain type='kvm'>
+                  <name>{fake.vm_name}</name>
+                  <os>
+                    <type arch='x86_64' machine='q35'>hvm</type>
+                    <nvram template='/usr/share/edk2/ovmf/OVMF_VARS.fd'>{fake.source_nvram}</nvram>
+                  </os>
+                  <devices>
+                    <disk type='file' device='disk'>
+                      <driver name='qemu' type='qcow2'/>
+                      <source file='{fake.source_disk}'/>
+                      <target dev='vda' bus='virtio'/>
+                    </disk>
+                    <serial type='pty'>
+                      <log file='{work_serial}' append='off'/>
+                      <target port='0'/>
+                    </serial>
+                  </devices>
+                </domain>
+                """
+            )
+            fake.xml_file.write_text(uefi_xml, encoding="utf-8")
+            res_cap = self._capture_golden(fake)
+            self.assertEqual(res_cap.returncode, 0, msg=res_cap.stderr + res_cap.stdout)
+            self.assertIn("strip template attributes", res_cap.stdout)
+
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "r1-uefi-transition"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "t1"
+                cmd = "echo ok"
+                """,
+            )
+            cfg = runner.parse_suite_config(suite)
+            # Runtime guard still rejects XML prior to configure-vm
+            with self.assertRaises(runner.SafetyError):
+                runner.verify_domain_xml_text_safety(cfg.vm, fake.xml_file.read_text(encoding="utf-8"), expect_nvram=True)
+
+            # configure-vm rewrites disk/nvram/serial and strips template=
+            res_cfg = self._run_runner(
+                fake, ["configure-vm", "--suite", str(suite), "--init-work", "--yes-disposable-vm"]
+            )
+            self.assertEqual(res_cfg.returncode, 0, msg=res_cfg.stderr + res_cfg.stdout)
+            final_xml = fake.xml_file.read_text(encoding="utf-8")
+            self.assertNotIn("template=", final_xml)
+            runner.verify_domain_xml_text_safety(cfg.vm, final_xml, expect_nvram=True)
+
+    def test_r2_resume_rejects_mutable_head_short_sha_and_missing_or_relative_base_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+
+            # Direct unit guard: mutable ref 'HEAD' and short SHA rejected in create_scripts_tarball
+            for bad_sha in ("HEAD", "main", "c4d0721abc12"):
+                with self.assertRaises(runner.SafetyError, msg=f"Should reject {bad_sha}"):
+                    runner.create_scripts_tarball(
+                        fake.repo_dir,
+                        Path(tmp) / "out.tar.gz",
+                        git_commit=bad_sha,
+                        working_tree=False,
+                    )
+
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "r2-state"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "job-a"
+                cmd = "echo a"
+
+                [[tests]]
+                id = "job-b"
+                cmd = "echo b"
+                """,
+            )
+            run_dir = Path(tmp) / "run-r2"
+            res1 = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--only",
+                    "job-a*",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr)
+            state_path = run_dir / "state.json"
+            orig_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+            for label, mutator, expected_err in (
+                ("HEAD", lambda s: s.__setitem__("resolved_git_commit", "HEAD"), "hex commit SHA"),
+                ("short-sha", lambda s: s.__setitem__("resolved_git_commit", "c4d0721abc12"), "hex commit SHA"),
+                ("missing-base-dir", lambda s: s.pop("base_dir", None), "missing or relative base_dir"),
+                ("relative-base-dir", lambda s: s.__setitem__("base_dir", "./relative"), "missing or relative base_dir"),
+            ):
+                mutated = json.loads(json.dumps(orig_state))
+                mutator(mutated)
+                state_path.write_text(json.dumps(mutated, indent=2), encoding="utf-8")
+                res_bad = self._run_runner(
+                    fake,
+                    ["run", "--resume", str(run_dir), "--yes-disposable-vm", "--repo-root", str(fake.repo_dir)],
+                )
+                self.assertEqual(res_bad.returncode, 2, msg=f"{label}: expected exit 2, got {res_bad.stderr}")
+                self.assertIn(expected_err, res_bad.stderr, msg=label)
+
+    def test_r3_directory_symlinks_included_in_digest_and_archives_without_following(self):
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = Path(tmp) / "external-target"
+            ext_dir.mkdir()
+            (ext_dir / "outside-secret.txt").write_text("DO_NOT_COPY\n", encoding="utf-8")
+
+            repo = Path(tmp) / "repo"
+            (repo / "scripts" / "sub").mkdir(parents=True)
+            (repo / "scripts" / "sub" / "helper.sh").write_text("echo hi\n", encoding="utf-8")
+
+            d0 = runner.compute_working_tree_digest(repo)
+
+            # 1. External directory symlink MUST change digest
+            ext_link = repo / "scripts" / "ext-dir-link"
+            ext_link.symlink_to(ext_dir)
+            d1 = runner.compute_working_tree_digest(repo)
+            self.assertNotEqual(d1, d0)
+
+            # 2. Internal directory symlink MUST also change digest
+            int_link = repo / "scripts" / "int-dir-link"
+            int_link.symlink_to("sub")
+            d2 = runner.compute_working_tree_digest(repo)
+            self.assertNotEqual(d2, d1)
+
+            # 3. create_source_archive matches digest AND stores dir symlinks as links without following external target
+            src_tar = Path(tmp) / "src.tar.gz"
+            arch_digest = runner.create_source_archive(repo, src_tar, git_ref="HEAD", working_tree=True)
+            self.assertEqual(arch_digest, d2)
+            with tarfile.open(src_tar, "r:gz") as tf:
+                names = tf.getnames()
+                self.assertIn("scripts/ext-dir-link", names)
+                self.assertIn("scripts/int-dir-link", names)
+                self.assertNotIn("scripts/ext-dir-link/outside-secret.txt", names)
+                self.assertTrue(tf.getmember("scripts/ext-dir-link").issym())
+                self.assertEqual(tf.getmember("scripts/ext-dir-link").linkname, str(ext_dir))
+
+            # 4. create_scripts_tarball in working_tree mode also stores dir symlinks without following
+            scripts_tar = Path(tmp) / "scripts.tar.gz"
+            runner.create_scripts_tarball(repo, scripts_tar, working_tree=True)
+            with tarfile.open(scripts_tar, "r:gz") as tf:
+                names = tf.getnames()
+                self.assertIn("ext-dir-link", names)
+                self.assertNotIn("ext-dir-link/outside-secret.txt", names)
+                self.assertTrue(tf.getmember("ext-dir-link").issym())
+
+    def test_r4_initial_boot_avc_and_post_reboot_permissive_fail_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+
+            suite_self = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "r4-selinux-self"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                require_selinux_enforcing = true
+                boot_timeout_secs = 10
+                reboot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "self-reboot-r4"
+                phases = [
+                  {{ name = "apply", cmd = "SELF_REBOOT_CMD", expect_self_reboot = true }},
+                  {{ name = "verify", cmd = "echo verify-restores-enforcing" }},
+                ]
+                """,
+            )
+
+            # 1. R4a: AVC present at checkpoint init (post-checkpoint clean) MUST fail job with avc_count=1
+            fake.set_behavior({"ausearch_init_with_avc": True})
+            run_init_avc = Path(tmp) / "run-r4a"
+            r1 = self._run_runner(
+                fake,
+                ["run", "--suite", str(suite_self), "--yes-disposable-vm", "--run-dir", str(run_init_avc), "--repo-root", str(fake.repo_dir)],
+            )
+            self.assertEqual(r1.returncode, 1)
+            j1 = json.loads((run_init_avc / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j1["status"], "failed")
+            self.assertEqual(j1["avc_count"], 1)
+            self.assertIn("AVC", j1["failure_reason"])
+            m1 = json.loads((run_init_avc / "artifacts" / "self-reboot-r4__run01" / "meta.json").read_text())
+            self.assertEqual(m1["initial_avc_count"], 1)
+            self.assertEqual(m1["post_checkpoint_avc_count"], 0)
+
+            # 2. R4b (expect_self_reboot): boot1 Enforcing -> pre-self Enforcing -> boot2 Permissive -> final Enforcing -> MUST FAIL
+            (fake.state_dir / "getenforce_idx.txt").unlink(missing_ok=True)
+            fake.set_behavior({"selinux_mode_sequence": ["Enforcing", "Enforcing", "Permissive", "Enforcing"]})
+            run_self_post = Path(tmp) / "run-r4b-self"
+            r2 = self._run_runner(
+                fake,
+                ["run", "--suite", str(suite_self), "--yes-disposable-vm", "--run-dir", str(run_self_post), "--repo-root", str(fake.repo_dir)],
+            )
+            self.assertEqual(r2.returncode, 1)
+            j2 = json.loads((run_self_post / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j2["status"], "failed")
+            self.assertIn("Post-reboot (boot02)", j2["failure_reason"])
+
+            # 3. R4b (reboot_after): boot1 Enforcing -> pre-reboot Enforcing -> boot2 Permissive -> final Enforcing -> MUST FAIL
+            suite_host_rb = fake.root / "suite-r4-rb.toml"
+            suite_host_rb.write_text(
+                f"""
+                [suite]
+                name = "r4-selinux-rb"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                require_selinux_enforcing = true
+                boot_timeout_secs = 10
+                reboot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "host-reboot-r4"
+                phases = [
+                  {{ name = "apply", cmd = "echo apply", reboot_after = true }},
+                  {{ name = "verify", cmd = "echo verify-restores-enforcing" }},
+                ]
+                """,
+                encoding="utf-8",
+            )
+            (fake.state_dir / "getenforce_idx.txt").unlink(missing_ok=True)
+            fake.set_behavior({"selinux_mode_sequence": ["Enforcing", "Enforcing", "Permissive", "Enforcing"]})
+            run_rb_post = Path(tmp) / "run-r4b-rb"
+            r3 = self._run_runner(
+                fake,
+                ["run", "--suite", str(suite_host_rb), "--yes-disposable-vm", "--run-dir", str(run_rb_post), "--repo-root", str(fake.repo_dir)],
+            )
+            self.assertEqual(r3.returncode, 1)
+            j3 = json.loads((run_rb_post / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j3["status"], "failed")
+            self.assertIn("Post-reboot (boot02)", j3["failure_reason"])
 
 
 if __name__ == "__main__":
