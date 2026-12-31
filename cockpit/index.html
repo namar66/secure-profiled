@@ -144,8 +144,12 @@
           Allow Podman / Flatpak / Steam user namespaces
         </label>
         <label class="checkbox-row" style="margin-left:1rem;">
-          <input id="wiz-secure-boot" type="checkbox">
-          Audit UEFI Secure Boot (<code>check_secure_boot</code>)
+          Audit UEFI Secure Boot (<code>check_secure_boot</code>):
+          <select id="wiz-secure-boot" style="width:auto;margin-left:0.4rem;">
+            <option value="inherit" selected>Inherit from parent</option>
+            <option value="true">Require enabled (true)</option>
+            <option value="false">Do not require (false)</option>
+          </select>
         </label>
         <label class="checkbox-row" style="margin-left:1rem;">
           <input id="wiz-sign" type="checkbox">

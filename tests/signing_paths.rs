@@ -94,11 +94,11 @@ fn vendor_files_sign_into_signatures_dir_and_local_files_next_to_themselves() {
     fs::create_dir_all(&sigs).unwrap();
     fs::write(&tv, "{}").unwrap();
     assert_eq!(
-        resolve_detached_sig_file(&v, std::slice::from_ref(&sigs)),
+        resolve_detached_sig_file(&v, std::slice::from_ref(&sigs)).unwrap(),
         tv
     );
     assert_eq!(
-        resolve_detached_sig_file(&e, std::slice::from_ref(&sigs)),
+        resolve_detached_sig_file(&e, std::slice::from_ref(&sigs)).unwrap(),
         etc.join("p.toml.sig")
     );
 }
@@ -134,7 +134,7 @@ fn local_signature_takes_precedence_over_stale_signatures_dir_entry() {
     fs::write(&fresh_local_sig, "fresh").unwrap();
 
     assert_eq!(
-        resolve_detached_sig_file(&local_toml, std::slice::from_ref(&sigs)),
+        resolve_detached_sig_file(&local_toml, std::slice::from_ref(&sigs)).unwrap(),
         fresh_local_sig
     );
 }
@@ -222,7 +222,8 @@ fn vendor_signatures_dir_takes_precedence_over_bundled_vendor_sig_and_detects_da
             &vendor_link.join("base.toml"),
             std::slice::from_ref(&sigs),
             Some(&vendor_link),
-        ),
+        )
+        .unwrap(),
         target_sig
     );
     // Local /etc profile still prefers sidecar .toml.sig over stale signatures_dir entry
@@ -233,7 +234,8 @@ fn vendor_signatures_dir_takes_precedence_over_bundled_vendor_sig_and_detects_da
             &local_child,
             std::slice::from_ref(&sigs),
             Some(&vendor_link),
-        ),
+        )
+        .unwrap(),
         etc_profiles.join("child.toml.sig")
     );
 
@@ -241,7 +243,7 @@ fn vendor_signatures_dir_takes_precedence_over_bundled_vendor_sig_and_detects_da
     assert!(loader.load_resolved("base").is_ok());
     assert!(loader.load_resolved("child").is_ok());
 
-    // Dangling symlink in signatures_dir is detected via symlink_metadata().is_ok() (fail closed)
+    // Dangling symlink in signatures_dir is detected via symlink_metadata() (fail closed)
     fs::remove_file(&target_sig).unwrap();
     symlink("/nonexistent/dangling.sig", &target_sig).unwrap();
     assert_eq!(
@@ -249,8 +251,116 @@ fn vendor_signatures_dir_takes_precedence_over_bundled_vendor_sig_and_detects_da
             &vendor_base,
             std::slice::from_ref(&sigs),
             Some(&vendor_real),
-        ),
+        )
+        .unwrap(),
         target_sig
     );
     assert!(loader.load_resolved("base").is_err());
+}
+
+#[test]
+fn resolve_detached_sig_file_propagates_eacces_without_lower_priority_fallback() {
+    use secure_profiled::signing::{
+        generate_keypair, resolve_detached_sig_file_with_vendor_root, sign_profile_file,
+        sign_profile_to_sig_path, SignaturePolicy,
+    };
+    use secure_profiled::{build_loader, AppConfig};
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let vendor = root.join("usr-lib-profiles");
+    let etc_profiles = root.join("etc-profiles");
+    let sigs = root.join("signatures");
+    let trusted_keys = root.join("trusted-keys.d");
+    let vendor_keys = root.join("vendor-trusted-keys.d");
+    let priv_dir = root.join("priv");
+    for d in [
+        &vendor,
+        &etc_profiles,
+        &sigs,
+        &trusted_keys,
+        &vendor_keys,
+        &priv_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let key_priv = priv_dir.join("k.key");
+    let key_pub = trusted_keys.join("k.pub");
+    generate_keypair(&key_priv, &key_pub).unwrap();
+
+    // 1. Vendor profile has a valid bundled .toml.sig; making sigs dir unreadable (EACCES)
+    //    must fail closed rather than falling back to the lower-priority bundled vendor .toml.sig.
+    let vendor_base = vendor.join("base.toml");
+    fs::write(
+        &vendor_base,
+        "[meta]\nname = \"base\"\ndescription = \"Vendor\"\n",
+    )
+    .unwrap();
+    sign_profile_file(&vendor_base, &key_priv).unwrap();
+
+    let cfg = AppConfig {
+        profiles_dir: vendor.clone(),
+        etc_profiles_dir: etc_profiles.clone(),
+        signatures_dir: sigs.clone(),
+        trusted_keys_dir: trusted_keys.clone(),
+        vendor_trusted_keys_dir: vendor_keys.clone(),
+        signature_policy: SignaturePolicy::Enforce,
+        ..AppConfig::default()
+    };
+    let loader = build_loader(&cfg);
+    assert!(loader.load_resolved("base").is_ok());
+
+    fs::set_permissions(&sigs, fs::Permissions::from_mode(0o000)).unwrap();
+    let vendor_res = resolve_detached_sig_file_with_vendor_root(
+        &vendor_base,
+        std::slice::from_ref(&sigs),
+        Some(&vendor),
+    );
+    let load_res = loader.load_resolved("base");
+    fs::set_permissions(&sigs, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = vendor_res.expect_err("EACCES on higher-priority sig_dir must fail closed");
+    assert!(
+        format!("{err:#}")
+            .to_ascii_lowercase()
+            .contains("permission")
+            || format!("{err:#}").contains("Failed inspecting detached signature candidate"),
+        "unexpected EACCES error: {err:#}"
+    );
+    assert!(
+        load_res.is_err(),
+        "ProfileLoader must not fall back to bundled vendor .toml.sig on sig_dir EACCES"
+    );
+
+    // 2. Local /etc profile has a valid sig_dir entry; EACCES on higher-priority local sidecar
+    //    directory must fail closed rather than falling back to sig_dirs.
+    let local_dir = etc_profiles.join("locked");
+    fs::create_dir_all(&local_dir).unwrap();
+    let local_prof = local_dir.join("local.toml");
+    fs::write(
+        &local_prof,
+        "[meta]\nname = \"local\"\ndescription = \"Local\"\n",
+    )
+    .unwrap();
+    let fallback_sig = sigs.join(located_sig_name(&local_prof).unwrap());
+    sign_profile_to_sig_path(&local_prof, &key_priv, &fallback_sig).unwrap();
+
+    fs::set_permissions(&local_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let local_res = resolve_detached_sig_file_with_vendor_root(
+        &local_prof,
+        std::slice::from_ref(&sigs),
+        Some(&vendor),
+    );
+    fs::set_permissions(&local_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(
+        local_res.is_err(),
+        "EACCES inspecting higher-priority local sidecar must not fall back to sig_dirs"
+    );
 }

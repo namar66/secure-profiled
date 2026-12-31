@@ -88,7 +88,7 @@ fn signature_policy_rank(policy: SignaturePolicy) -> u8 {
     }
 }
 
-fn stricter_signature_policy(a: SignaturePolicy, b: SignaturePolicy) -> SignaturePolicy {
+pub(crate) fn stricter_signature_policy(a: SignaturePolicy, b: SignaturePolicy) -> SignaturePolicy {
     if signature_policy_rank(a) >= signature_policy_rank(b) {
         a
     } else {
@@ -217,14 +217,67 @@ fn find_stale_tmp_files(state_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn find_orphaned_watchdogs(run_root: &Path, active_tx_id: Option<&str>) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StateFileStatus {
+    Regular,
+    Missing,
+    Invalid(String),
+}
+
+fn inspect_state_file(state_path: &Path) -> StateFileStatus {
+    match fs::symlink_metadata(state_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                StateFileStatus::Invalid(format!(
+                    "{} is a symlink (refusing symlinked or dangling state file)",
+                    state_path.display()
+                ))
+            } else if !meta.file_type().is_file() {
+                StateFileStatus::Invalid(format!("{} is not a regular file", state_path.display()))
+            } else {
+                StateFileStatus::Regular
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => StateFileStatus::Missing,
+        Err(e) => {
+            StateFileStatus::Invalid(format!("failed inspecting {}: {}", state_path.display(), e))
+        }
+    }
+}
+
+fn load_state_checked(
+    state_path: &Path,
+    tx_mgr: &TransactionManager,
+) -> (StateFileStatus, Result<ActiveState>) {
+    let status = inspect_state_file(state_path);
+    let res = match &status {
+        StateFileStatus::Regular => tx_mgr.load_state(),
+        StateFileStatus::Missing => Ok(ActiveState::default()),
+        StateFileStatus::Invalid(reason) => Err(anyhow::anyhow!("{}", reason)),
+    };
+    (status, res)
+}
+
+fn find_orphaned_watchdogs(run_root: &Path, active_tx_id: Option<&str>) -> Result<Vec<String>> {
     let mut units = Vec::new();
     for sub in ["systemd/system", "systemd/transient"] {
         let dir = run_root.join(sub);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed inspecting watchdog directory {}", dir.display())
+                });
+            }
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = entry_res.with_context(|| {
+                format!(
+                    "Failed reading watchdog directory entry in {}",
+                    dir.display()
+                )
+            })?;
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
@@ -246,7 +299,67 @@ fn find_orphaned_watchdogs(run_root: &Path, active_tx_id: Option<&str>) -> Vec<S
         }
     }
     units.sort();
-    units
+    Ok(units)
+}
+
+fn preflight_mutating_repair(
+    cfg: &AppConfig,
+    tx_mgr: &TransactionManager,
+    opts: &RepairOptions,
+) -> Result<(StateFileStatus, Result<ActiveState>)> {
+    let state_path = cfg.state_dir.join("state.json");
+    let (state_status, initial_state_res) = load_state_checked(&state_path, tx_mgr);
+    let all_watchdogs = find_orphaned_watchdogs(&cfg.run_root, None).with_context(|| {
+        "Refusing mutating repair because rollback watchdog units in /run/systemd could not be inspected"
+    })?;
+
+    if let StateFileStatus::Invalid(ref reason) = state_status {
+        bail!(
+            "Refusing mutating repair because {}; resolve manually before repairing",
+            reason
+        );
+    }
+
+    if state_status == StateFileStatus::Missing && !all_watchdogs.is_empty() {
+        bail!(
+            "Refusing mutating repair because {} is missing while rollback watchdog unit(s) ({}) exist in /run/systemd; wait for rollback or inspect manually",
+            state_path.display(),
+            all_watchdogs.join(", ")
+        );
+    }
+
+    if let Ok(ref st) = initial_state_res {
+        if let Some(ref pending) = st.pending_transaction {
+            let recovery_exit_only = opts.exit_recovery
+                && !opts.fix_safe
+                && !opts.rebuild_state
+                && !opts.rebuild_firewalld_manifest
+                && !opts.force
+                && st.recovery_required
+                && pending.phase == TransactionPhase::RecoveryRequired;
+            if !recovery_exit_only {
+                if pending.phase == TransactionPhase::RecoveryRequired {
+                    bail!(
+                        "Refusing mutating repair while transaction '{}' (target '{}') is RecoveryRequired; run 'secureprofilectl rollback' first, or use only '--exit-recovery'",
+                        pending.transaction_id,
+                        pending.target_profile
+                    );
+                }
+                bail!(
+                    "Refusing mutating repair while transaction '{}' (target '{}') is active; run 'secureprofilectl confirm' or 'secureprofilectl rollback' first",
+                    pending.transaction_id,
+                    pending.target_profile
+                );
+            }
+        }
+    } else if !all_watchdogs.is_empty() {
+        bail!(
+            "Refusing mutating repair because state.json is unreadable while rollback watchdog unit(s) ({}) exist in /run/systemd; wait for rollback or inspect manually",
+            all_watchdogs.join(", ")
+        );
+    }
+
+    Ok((state_status, initial_state_res))
 }
 
 fn cleanup_stale_pending_dropins(run_root: &Path, dry_run_root: Option<&Path>) -> Result<usize> {
@@ -432,28 +545,20 @@ pub async fn run_repair(
     paths: &SystemPaths,
     opts: &RepairOptions,
 ) -> Result<RepairReport> {
-    if opts.has_mutations() {
-        paths.validate_dry_run_roots()?;
+    if !opts.has_mutations() {
+        return scan_repair_state(cfg, tx_mgr, paths, Vec::new()).await;
     }
-    let _lock = if opts.has_mutations() {
-        Some(acquire_state_lock(&cfg.state_dir, cfg.dry_run_root_opt())?)
-    } else {
-        None
-    };
+
+    paths.validate_dry_run_roots()?;
+    // TX-08: preflight before acquiring state.lock so refused mutating repair never creates
+    // state_dir or state.lock on disk, then re-verify under the exclusive lock against races.
+    let (_pre_status, _pre_state_res) = preflight_mutating_repair(cfg, tx_mgr, opts)?;
+    let _lock = acquire_state_lock(&cfg.state_dir, cfg.dry_run_root_opt())?;
+    let (state_status, initial_state_res) = preflight_mutating_repair(cfg, tx_mgr, opts)?;
 
     let actor = AuditActor::current_process_async("offline-cli").await;
     let mut actions_taken = Vec::new();
 
-    // Load current state (if readable) and inspect live rollback watchdog units before any mutation.
-    // TX-08: explicitly verify state.json existence because `load_state()` maps ENOENT to
-    // `ActiveState::default()`, which would otherwise bypass the active-watchdog safety guard.
-    let state_path = cfg.state_dir.join("state.json");
-    let state_file_missing = match fs::symlink_metadata(&state_path) {
-        Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    };
-    let initial_state_res = tx_mgr.load_state();
     let effective_initial_sig_policy = match initial_state_res
         .as_ref()
         .ok()
@@ -463,46 +568,6 @@ pub async fn run_repair(
         None => cfg.signature_policy,
     };
     let loader = crate::build_loader_with_policy(cfg, effective_initial_sig_policy);
-    let all_watchdogs = find_orphaned_watchdogs(&cfg.run_root, None);
-    if opts.has_mutations() {
-        if state_file_missing && !all_watchdogs.is_empty() {
-            bail!(
-                "Refusing mutating repair because {} is missing while rollback watchdog unit(s) ({}) exist in /run/systemd; wait for rollback or inspect manually",
-                state_path.display(),
-                all_watchdogs.join(", ")
-            );
-        }
-        if let Ok(ref st) = initial_state_res {
-            if let Some(ref pending) = st.pending_transaction {
-                let recovery_exit_only = opts.exit_recovery
-                    && !opts.fix_safe
-                    && !opts.rebuild_state
-                    && !opts.rebuild_firewalld_manifest
-                    && !opts.force
-                    && st.recovery_required
-                    && pending.phase == TransactionPhase::RecoveryRequired;
-                if !recovery_exit_only {
-                    if pending.phase == TransactionPhase::RecoveryRequired {
-                        bail!(
-                            "Refusing mutating repair while transaction '{}' (target '{}') is RecoveryRequired; run 'secureprofilectl rollback' first, or use only '--exit-recovery'",
-                            pending.transaction_id,
-                            pending.target_profile
-                        );
-                    }
-                    bail!(
-                        "Refusing mutating repair while transaction '{}' (target '{}') is active; run 'secureprofilectl confirm' or 'secureprofilectl rollback' first",
-                        pending.transaction_id,
-                        pending.target_profile
-                    );
-                }
-            }
-        } else if !all_watchdogs.is_empty() {
-            bail!(
-                "Refusing mutating repair because state.json is unreadable while rollback watchdog unit(s) ({}) exist in /run/systemd; wait for rollback or inspect manually",
-                all_watchdogs.join(", ")
-            );
-        }
-    }
 
     // 1. `--fix-safe`: remove harmless leftovers without altering system security policy
     if opts.fix_safe {
@@ -531,7 +596,7 @@ pub async fn run_repair(
                 .as_ref()
                 .map(|p| p.transaction_id.as_str());
             let mut removed_watchdogs = 0usize;
-            for unit in find_orphaned_watchdogs(&cfg.run_root, active_tx) {
+            for unit in find_orphaned_watchdogs(&cfg.run_root, active_tx)? {
                 if paths.dry_run_mode {
                     actions_taken.push(format!(
                         "Dry-run: skipped removing orphaned watchdog unit {}",
@@ -709,7 +774,10 @@ pub async fn run_repair(
     // 2. `--rebuild-state`: reconstruct state.json from /etc managed drop-ins and verify signatures
     if opts.rebuild_state {
         let state_path = cfg.state_dir.join("state.json");
-        if state_path.exists() && initial_state_res.is_ok() && !opts.force {
+        if matches!(state_status, StateFileStatus::Regular)
+            && initial_state_res.is_ok()
+            && !opts.force
+        {
             bail!(
                 "Refusing to overwrite valid existing {} without --force",
                 state_path.display()
@@ -1023,7 +1091,9 @@ async fn scan_repair_state(
     };
 
     // 1. state.json check
-    let (state_health, state_opt) = match tx_mgr.load_state() {
+    let state_path = cfg.state_dir.join("state.json");
+    let (_state_status, state_res) = load_state_checked(&state_path, tx_mgr);
+    let (state_health, state_opt) = match state_res {
         Ok(st) => {
             if st.recovery_required {
                 findings.push(RepairFinding {
@@ -1247,19 +1317,33 @@ async fn scan_repair_state(
     }
 
     // 8. Orphaned watchdog timers/services
-    let orphaned_watchdogs = find_orphaned_watchdogs(&cfg.run_root, pending_tx_id.as_deref());
-    if !orphaned_watchdogs.is_empty() {
-        findings.push(RepairFinding {
-            component: "watchdogs".to_string(),
-            status: CheckHealth::Warn,
-            message: format!(
-                "orphaned watchdog unit(s): {}",
-                orphaned_watchdogs.join(", ")
-            ),
-            suggested_action: Some("sudo secureprofilectl --offline repair --fix-safe".to_string()),
-        });
-        add_suggestion("sudo secureprofilectl --offline repair --fix-safe");
-    }
+    let orphaned_watchdogs = match find_orphaned_watchdogs(&cfg.run_root, pending_tx_id.as_deref())
+    {
+        Ok(units) => {
+            if !units.is_empty() {
+                findings.push(RepairFinding {
+                    component: "watchdogs".to_string(),
+                    status: CheckHealth::Warn,
+                    message: format!("orphaned watchdog unit(s): {}", units.join(", ")),
+                    suggested_action: Some(
+                        "sudo secureprofilectl --offline repair --fix-safe".to_string(),
+                    ),
+                });
+                add_suggestion("sudo secureprofilectl --offline repair --fix-safe");
+            }
+            units
+        }
+        Err(e) => {
+            findings.push(RepairFinding {
+                component: "watchdogs".to_string(),
+                status: CheckHealth::Error,
+                message: format!("failed inspecting watchdog unit directories: {}", e),
+                suggested_action: Some("sudo secureprofilectl repair".to_string()),
+            });
+            add_suggestion("sudo secureprofilectl repair");
+            Vec::new()
+        }
+    };
 
     let repairable = !suggested_actions.is_empty();
 

@@ -1314,3 +1314,162 @@ async fn export_host_facts_refuses_symlinks_and_applies_mode_via_fd() {
     assert_eq!(meta.permissions().mode() & 0o777, 0o640);
     assert_eq!(meta.gid(), gid);
 }
+
+#[test]
+fn atomic_write_respects_umask_parity_and_setgid_parent_group() {
+    use rustix::fs::{chown, Gid};
+    use rustix::process::{getegid, getgroups};
+    use secure_profiled::backends::{atomic_write_synced_with_mode, SafeDirectFileTarget};
+    use secure_profiled::dry_run::DryRunRoot;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. R5: live `atomic_write_synced_with_mode(..., None, None)` matches DryRunRoot::atomic_write
+    //    default `0644 & !umask` permissions (never widens past restrictive umask).
+    let live_file = tmp.path().join("live-default.txt");
+    atomic_write_synced_with_mode(&live_file, "live", None, None).unwrap();
+    let dry_tmp = TempDir::new().unwrap();
+    fs::set_permissions(dry_tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let dry_root = DryRunRoot::create(dry_tmp.path()).unwrap();
+    let dry_file = dry_tmp.path().join("dry-default.txt");
+    dry_root
+        .atomic_write(&dry_file, b"dry", None, None)
+        .unwrap();
+    let live_mode = fs::symlink_metadata(&live_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let dry_mode = fs::symlink_metadata(&dry_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        live_mode, dry_mode,
+        "live and dry-run default mode must match under process umask"
+    );
+
+    // Subprocess check under restrictive `umask 077` using the real CLI binary writing state.json
+    // via `atomic_write_synced_and_root(..., None, None)`: mode must be 0600, NOT 0644!
+    let umask_dir = tmp.path().join("umask077");
+    let etc_dir = umask_dir.join("etc");
+    let state_dir = umask_dir.join("state");
+    let run_dir = umask_dir.join("run");
+    let etc_prof_dir = umask_dir.join("etc-profiles");
+    let vendor_prof_dir = umask_dir.join("vendor-profiles");
+    let sigs_dir = umask_dir.join("signatures");
+    let keys_dir = umask_dir.join("keys");
+    for d in [
+        &etc_dir.join("sysctl.d"),
+        &state_dir,
+        &run_dir,
+        &etc_prof_dir,
+        &vendor_prof_dir,
+        &sigs_dir,
+        &keys_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        etc_prof_dir.join("umask-prof.toml"),
+        "[meta]\nname = \"umask-prof\"\ndescription = \"Umask test\"\n",
+    )
+    .unwrap();
+    fs::write(
+        etc_dir.join("sysctl.d/80-secure-profiled-managed.conf"),
+        "# Managed by secure-profiled (profile: umask-prof)\n",
+    )
+    .unwrap();
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("umask 077 && exec \"$@\"")
+        .arg("sh")
+        .arg(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            vendor_prof_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            etc_prof_dir.to_str().unwrap(),
+            "--signatures-dir",
+            sigs_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            keys_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--run-root",
+            run_dir.to_str().unwrap(),
+            "--etc-root",
+            etc_dir.to_str().unwrap(),
+            "repair",
+            "--rebuild-state",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "repair --rebuild-state under umask 077 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rebuilt_state = state_dir.join("state.json");
+    let rebuilt_mode = fs::symlink_metadata(&rebuilt_state)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        rebuilt_mode, 0o600,
+        "atomic_write_synced_with_mode(..., None, None) under umask 077 must produce 0600, got {:04o}",
+        rebuilt_mode
+    );
+
+    // 2. R4: setgid parent directory owned by a different group A must NOT cause fchown to be
+    //    skipped when the requested facts_group matches the process EGID B.
+    let egid = getegid();
+    let egid_group_name = std::process::Command::new("/usr/bin/getent")
+        .args(["group", &egid.as_raw().to_string()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.split(':').next().map(str::to_string));
+    if let Some(ref grp_name) = egid_group_name {
+        let setgid_dir = tmp.path().join("setgid-parent");
+        fs::create_dir_all(&setgid_dir).unwrap();
+        for other_gid in getgroups()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| *g != egid)
+        {
+            if chown(&setgid_dir, None, Some(Gid::from_raw(other_gid.as_raw()))).is_ok() {
+                break;
+            }
+        }
+        fs::set_permissions(&setgid_dir, fs::Permissions::from_mode(0o2755)).unwrap();
+
+        let target_path = setgid_dir.join("facts.json");
+        let target = SafeDirectFileTarget::open(&target_path, None).unwrap();
+        target
+            .atomic_write_with_group(b"{\"ok\":true}\n", 0o640, Some(grp_name))
+            .unwrap();
+        let meta = fs::symlink_metadata(&target_path).unwrap();
+        assert_eq!(
+            meta.gid(),
+            egid.as_raw(),
+            "published file in setgid parent must have requested group GID {} (not inherited parent GID)",
+            egid.as_raw()
+        );
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    }
+}

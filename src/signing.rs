@@ -480,8 +480,17 @@ fn is_under_vendor_root(toml_path: &Path, vendor_root: &Path) -> bool {
     normalized.starts_with(&root)
 }
 
-fn path_entry_exists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
+fn path_entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "Failed inspecting detached signature candidate {}",
+                path.display()
+            )
+        }),
+    }
 }
 
 /// Where a signature for `toml_path` must be written: inside `signatures_dir` (named by
@@ -508,45 +517,46 @@ pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir:
 ///   `.toml.sig` next to the file so stale entries in `sig_dirs` cannot shadow a re-signed local
 ///   profile.
 ///
-/// Uses `symlink_metadata().is_ok()` rather than `Path::exists()` so symlink entries are never
-/// silently skipped as missing.
+/// Uses `symlink_metadata()` rather than `Path::exists()` so symlink entries are never
+/// silently skipped as missing, and propagates non-`NotFound` metadata errors (e.g. `EACCES`)
+/// fail-closed instead of falling back to a lower-priority signature location.
 pub fn resolve_detached_sig_file_with_vendor_root(
     toml_path: &Path,
     sig_dirs: &[PathBuf],
     vendor_root: Option<&Path>,
-) -> PathBuf {
+) -> Result<PathBuf> {
     let local = sig_path_for(toml_path);
-    let find_in_sig_dirs = || -> Option<PathBuf> {
-        let name = located_sig_name(toml_path)?;
+    let find_in_sig_dirs = || -> Result<Option<PathBuf>> {
+        let Some(name) = located_sig_name(toml_path) else {
+            return Ok(None);
+        };
         for dir in sig_dirs {
             let candidate = dir.join(&name);
-            if path_entry_exists(&candidate) {
-                return Some(candidate);
+            if path_entry_exists(&candidate)? {
+                return Ok(Some(candidate));
             }
         }
-        None
+        Ok(None)
     };
 
     if vendor_root.is_some_and(|vr| is_under_vendor_root(toml_path, vr)) {
-        if let Some(sig_dir_match) = find_in_sig_dirs() {
-            return sig_dir_match;
+        if let Some(sig_dir_match) = find_in_sig_dirs()? {
+            return Ok(sig_dir_match);
         }
-        if path_entry_exists(&local) {
-            return local;
-        }
-        return local;
+        path_entry_exists(&local)?;
+        return Ok(local);
     }
 
-    if path_entry_exists(&local) {
-        return local;
+    if path_entry_exists(&local)? {
+        return Ok(local);
     }
-    if let Some(sig_dir_match) = find_in_sig_dirs() {
-        return sig_dir_match;
+    if let Some(sig_dir_match) = find_in_sig_dirs()? {
+        return Ok(sig_dir_match);
     }
-    local
+    Ok(local)
 }
 
-pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> PathBuf {
+pub fn resolve_detached_sig_file(toml_path: &Path, sig_dirs: &[PathBuf]) -> Result<PathBuf> {
     resolve_detached_sig_file_with_vendor_root(toml_path, sig_dirs, None)
 }
 
@@ -589,8 +599,8 @@ pub fn verify_payload_signature_with_dirs_and_vendor_root(
     sig_dirs: &[PathBuf],
     vendor_root: Option<&Path>,
 ) -> Result<String> {
-    let sig_file = resolve_detached_sig_file_with_vendor_root(toml_path, sig_dirs, vendor_root);
-    if !sig_file.exists() {
+    let sig_file = resolve_detached_sig_file_with_vendor_root(toml_path, sig_dirs, vendor_root)?;
+    if !path_entry_exists(&sig_file)? {
         bail!("Missing detached signature file {}", sig_file.display());
     }
     let (file, sig_meta) = open_regular_nofollow(&sig_file, "detached signature")?;

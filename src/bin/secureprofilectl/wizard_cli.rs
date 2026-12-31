@@ -214,57 +214,64 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         args.description
     };
 
-    // Baseline host suggestion for zone & open_services defaults
-    let baseline = suggest_profile(cfg, &paths, &profile_name, role, &inherits).await?;
-    let baseline_prof: secure_profiled::profile::Profile =
-        toml::from_str(&baseline.rendered_profile_toml)?;
+    // Baseline host suggestion for zone & open_services defaults (interactive prompts only).
+    // Resolve the sparse suggestion through ProfileLoader so inherited fields are visible in
+    // interactive prompts, while non-interactive CLI calls without `--services` pass `None`
+    // directly instead of turning omitted sparse services into an explicit empty list (P1).
+    let baseline_prof = if interactive && (args.zone.is_none() || args.services.is_none()) {
+        let baseline = suggest_profile(cfg, &paths, &profile_name, role, &inherits).await?;
+        Some(
+            secure_profiled::build_loader(cfg)
+                .resolve_candidate_profile(&profile_name, &baseline.rendered_profile_toml)?,
+        )
+    } else {
+        None
+    };
 
-    let default_zone = args.zone.clone().unwrap_or_else(|| {
-        baseline_prof
-            .network
-            .firewall
-            .default_zone
-            .clone()
+    let firewall_zone = if interactive && args.zone.is_none() {
+        let default_zone = baseline_prof
+            .as_ref()
+            .and_then(|p| p.network.firewall.default_zone.clone())
             .unwrap_or_else(|| {
                 if role == AdvisorRole::Server {
                     "drop".to_string()
                 } else {
                     "public".to_string()
                 }
-            })
-    });
-    let firewall_zone = if interactive && args.zone.is_none() {
+            });
         Some(prompt_line("5. Default firewalld zone", &default_zone)?)
     } else {
         args.zone
     };
 
-    let default_svcs_csv = args
-        .services
-        .clone()
-        .unwrap_or_else(|| baseline_prof.network.firewall.open_services.join(","));
-    let services_csv = if interactive && args.services.is_none() {
-        prompt_line(
+    let open_services: Option<Vec<String>> = if interactive && args.services.is_none() {
+        let default_svcs_csv = baseline_prof
+            .as_ref()
+            .map(|p| p.network.firewall.open_services.join(","))
+            .unwrap_or_default();
+        let services_csv = prompt_line(
             "6. Open firewalld services (comma-separated, empty for inherited)",
             &default_svcs_csv,
-        )?
-    } else {
-        default_svcs_csv
-    };
-    let open_services: Option<Vec<String>> = if services_csv.trim().is_empty() {
-        if interactive && args.services.is_none() {
+        )?;
+        if services_csv.trim().is_empty() {
             None
         } else {
-            Some(Vec::new())
+            Some(
+                services_csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            )
         }
     } else {
-        Some(
+        args.services.map(|services_csv| {
             services_csv
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .collect(),
-        )
+                .collect()
+        })
     };
 
     let default_containers = args.containers.unwrap_or(role == AdvisorRole::Workstation);

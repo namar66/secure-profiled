@@ -798,13 +798,14 @@ pub fn import_oscap_arf_str(
         }
     }
 
+    // BUG-02 (R3): Load the exact inherited parent view (without overrides.d/<parent>.d/) that
+    // `load_resolved(child)` and `validate_candidate_profile(child)` actually inherit.
     let parent_prof = opts
         .inherits
         .as_deref()
         .map(|parent_name| {
             build_loader(cfg)
-                .load_resolved(parent_name)
-                .map(|(parent, _, _)| parent)
+                .load_inherited_base(parent_name)
                 .with_context(|| {
                     format!(
                         "Failed to load parent profile '{}' for OpenSCAP import",

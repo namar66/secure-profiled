@@ -41,6 +41,45 @@ fn map_port_to_fw_service(protocol: &str, port: u16) -> Option<&'static str> {
     }
 }
 
+fn append_inherited_host_divergence_warnings(
+    inherits: &str,
+    parent_prof: &Profile,
+    caps: &SystemCapabilities,
+    dns_works: bool,
+    warnings: &mut Vec<String>,
+) {
+    if parent_prof.network.firewall.required && !caps.firewalld.available {
+        warnings.push(format!(
+            "Inherited profile '{}' sets firewall.required = true, but firewalld is not active on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
+            inherits
+        ));
+    }
+    if parent_prof.network.resolved.required && !caps.resolved.available {
+        warnings.push(format!(
+            "Inherited profile '{}' sets resolved.required = true, but systemd-resolved is not active on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
+            inherits
+        ));
+    }
+    if parent_prof.meta.check_selinux_enforcing && caps.selinux.status != "enforcing" {
+        warnings.push(format!(
+            "Inherited profile '{}' sets check_selinux_enforcing = true, but host SELinux status is '{}'; keeping inherited requirement (override explicitly in TOML if intentional).",
+            inherits, caps.selinux.status
+        ));
+    }
+    if parent_prof.meta.check_secure_boot && caps.boot.secure_boot != Some(true) {
+        warnings.push(format!(
+            "Inherited profile '{}' sets check_secure_boot = true, but Secure Boot is not enabled on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
+            inherits
+        ));
+    }
+    if parent_prof.checks.verify_dns_host.is_some() && !dns_works {
+        warnings.push(format!(
+            "Inherited profile '{}' sets checks.verify_dns_host, but DNS probe failed on this host; keeping inherited health check.",
+            inherits
+        ));
+    }
+}
+
 pub async fn suggest_profile(
     cfg: &AppConfig,
     paths: &SystemPaths,
@@ -201,43 +240,21 @@ async fn suggest_profile_with_parent(
         base_score_str, posture.summary.vulnerable
     ));
 
+    // BUG-02 (R3): Load the exact inherited parent view (without overrides.d/<parent>.d/) that
+    // `load_resolved(child)` and `validate_candidate_profile(child)` actually inherit.
     let parent_prof = build_loader(cfg)
-        .load_resolved(inherits)
-        .map(|(p, _, _)| p)
+        .load_inherited_base(inherits)
         .with_context(|| format!("Failed to load parent profile '{}' for wizard", inherits))?;
 
     // BUG-02: Host probes must NEVER silently downgrade inherited security booleans/requirements
     // from the effective parent profile; emit actionable warnings instead and leave fields `None`.
-    if parent_prof.network.firewall.required && !caps.firewalld.available {
-        warnings.push(format!(
-            "Inherited profile '{}' sets firewall.required = true, but firewalld is not active on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
-            inherits
-        ));
-    }
-    if parent_prof.network.resolved.required && !caps.resolved.available {
-        warnings.push(format!(
-            "Inherited profile '{}' sets resolved.required = true, but systemd-resolved is not active on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
-            inherits
-        ));
-    }
-    if parent_prof.meta.check_selinux_enforcing && caps.selinux.status != "enforcing" {
-        warnings.push(format!(
-            "Inherited profile '{}' sets check_selinux_enforcing = true, but host SELinux status is '{}'; keeping inherited requirement (override explicitly in TOML if intentional).",
-            inherits, caps.selinux.status
-        ));
-    }
-    if parent_prof.meta.check_secure_boot && caps.boot.secure_boot != Some(true) {
-        warnings.push(format!(
-            "Inherited profile '{}' sets check_secure_boot = true, but Secure Boot is not enabled on this host; keeping inherited requirement (override explicitly in TOML if intentional).",
-            inherits
-        ));
-    }
-    if parent_prof.checks.verify_dns_host.is_some() && !dns_works {
-        warnings.push(format!(
-            "Inherited profile '{}' sets checks.verify_dns_host, but DNS probe failed on this host; keeping inherited health check.",
-            inherits
-        ));
-    }
+    append_inherited_host_divergence_warnings(
+        inherits,
+        &parent_prof,
+        &caps,
+        dns_works,
+        &mut warnings,
+    );
 
     let detected_list: Vec<String> = detected_services.into_iter().collect();
     let same_zone =
@@ -661,4 +678,87 @@ pub async fn build_wizard_profile(
         unit_reports,
         rendered_profile_toml,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capabilities::{
+        BootFirmwareCapabilities, SelinuxCapability, ServiceCapability, SysctlCapabilities,
+    };
+
+    #[test]
+    fn inherited_host_divergence_warnings_cover_all_requirements_deterministically() {
+        let mut parent = Profile::default();
+        parent.meta.name = "strict-parent".to_string();
+        parent.meta.check_selinux_enforcing = true;
+        parent.meta.check_secure_boot = true;
+        parent.network.firewall.required = true;
+        parent.network.resolved.required = true;
+        parent.checks.verify_dns_host = Some("fedoraproject.org".to_string());
+
+        let unavailable = |unit: &str| ServiceCapability {
+            service_unit: unit.to_string(),
+            available: false,
+            active_state: "inactive".to_string(),
+            default_zone: None,
+            detail: "inactive".to_string(),
+        };
+        let caps = SystemCapabilities {
+            kernel_release: "test".to_string(),
+            dry_run_mode: false,
+            boot: BootFirmwareCapabilities {
+                uefi: true,
+                secure_boot: Some(false),
+                tpm_present: false,
+                tpm_version: None,
+                lockdown_mode: None,
+                iommu_enabled: None,
+                iommu_passthrough: false,
+                cmdline: None,
+                cmdline_warnings: Vec::new(),
+                cpu_vulnerabilities_total: 0,
+                vulnerable_cpu_mitigations: Vec::new(),
+            },
+            selinux: SelinuxCapability {
+                status: "permissive".to_string(),
+                restorecon_available: false,
+            },
+            polkit: unavailable("polkit.service"),
+            firewalld: unavailable("firewalld.service"),
+            resolved: unavailable("systemd-resolved.service"),
+            sysctl: SysctlCapabilities {
+                proc_sys_writable: false,
+                supported_keys: Vec::new(),
+                unsupported_keys: Vec::new(),
+                locked_keys: Vec::new(),
+            },
+            warnings: Vec::new(),
+        };
+
+        let mut warnings = Vec::new();
+        append_inherited_host_divergence_warnings(
+            "strict-parent",
+            &parent,
+            &caps,
+            false,
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 5, "warnings: {:?}", warnings);
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("firewall.required = true")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("resolved.required = true")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("check_selinux_enforcing = true")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("check_secure_boot = true")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("checks.verify_dns_host")));
+    }
 }

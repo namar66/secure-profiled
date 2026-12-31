@@ -120,6 +120,18 @@ impl TransactionManager {
         self
     }
 
+    fn effective_signature_policy_for_state(
+        &self,
+        stored: Option<crate::signing::SignaturePolicy>,
+    ) -> Option<crate::signing::SignaturePolicy> {
+        match (stored, self.signature_policy) {
+            (Some(prev), Some(curr)) => Some(crate::repair::stricter_signature_policy(prev, curr)),
+            (Some(prev), None) => Some(prev),
+            (None, Some(curr)) => Some(curr),
+            (None, None) => None,
+        }
+    }
+
     fn ensure_state_dirs(&self) -> Result<()> {
         crate::dry_run::create_dir_all_with_root(
             self.paths.dry_run_root_opt(),
@@ -586,7 +598,7 @@ impl TransactionManager {
             started_epoch_secs: Self::now_epoch_secs(),
         };
 
-        {
+        let prev_signature_policy = {
             let _lock = self.acquire_lock().await?;
             let mut state = self.load_and_reconcile_locked()?;
 
@@ -627,12 +639,13 @@ impl TransactionManager {
                 }
             }
 
+            let prev_policy = state.signature_policy;
             state.pending_transaction = Some(pending.clone());
-            if let Some(policy) = self.signature_policy {
-                state.signature_policy = Some(policy);
-            }
+            // SEC-07: never downgrade a stricter stored signature_policy with a weaker CLI cfg.
+            state.signature_policy = self.effective_signature_policy_for_state(prev_policy);
             self.save_state(&state)?;
-        }
+            prev_policy
+        };
 
         if let Err(e) = self.arm_external_watchdog(&tx_id, timeout).await {
             let _lock = self.acquire_lock().await?;
@@ -645,6 +658,7 @@ impl TransactionManager {
                 == Some(tx_id.as_str())
             {
                 state.pending_transaction = None;
+                state.signature_policy = prev_signature_policy;
                 if let Err(save_err) = self.save_state(&state) {
                     state_cleared = false;
                     warn!(
@@ -872,9 +886,6 @@ impl TransactionManager {
 
             pending.phase = TransactionPhase::Confirming;
             state.pending_transaction = Some(pending.clone());
-            if let Some(policy) = self.signature_policy {
-                state.signature_policy = Some(policy);
-            }
             self.save_state(&state)?;
             (pending, frozen_profile, snap_dir)
         };
@@ -960,9 +971,9 @@ impl TransactionManager {
             state.pending_transaction = None;
             state.active_profile = Some(pending.target_profile.clone());
             state.profile_sha256 = Some(pending.target_sha256);
-            if let Some(policy) = self.signature_policy {
-                state.signature_policy = Some(policy);
-            }
+            // SEC-07: persist only the stricter of stored and current policy once confirmed.
+            state.signature_policy =
+                self.effective_signature_policy_for_state(state.signature_policy);
             state.last_transaction = Some(LastTransactionRecord {
                 transaction_id: pending.transaction_id.clone(),
                 target_profile: pending.target_profile.clone(),

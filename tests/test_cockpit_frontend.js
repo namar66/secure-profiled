@@ -73,6 +73,8 @@ assert.ok(!applyBody.includes("parseInt("));
 
 const html = fs.readFileSync(path.join(root, "cockpit", "index.html"), "utf8");
 assert.ok(html.includes('id="wiz-one-way-warning"'));
+assert.ok(html.includes('<select id="wiz-secure-boot"'));
+assert.ok(html.includes('<option value="inherit" selected>'));
 
 async function testManualTomlOneWaySave() {
   const elements = new Map();
@@ -184,7 +186,83 @@ async function testManualTomlOneWaySave() {
   assert.match(confirmations[0], /Apply this profile anyway\?/);
 }
 
-testManualTomlOneWaySave().then(() => {
+async function testWizardSecureBootTriState() {
+  const elements = new Map();
+  function element(id) {
+    if (!elements.has(id)) {
+      const listeners = {};
+      elements.set(id, {
+        id,
+        value: id === "wiz-secure-boot" ? "inherit" : id === "wiz-role" ? "server" : id === "wiz-inherits" ? "base" : "",
+        checked: id === "wiz-containers",
+        disabled: false,
+        textContent: "",
+        innerHTML: "",
+        listeners,
+        classList: { add() {}, remove() {}, toggle() {} },
+        addEventListener(type, callback) {
+          (listeners[type] ||= []).push(callback);
+        },
+        append() {},
+        appendChild() {},
+      });
+    }
+    return elements.get(id);
+  }
+
+  const submittedSpecs = [];
+  const manager = {
+    async wait() {},
+    addEventListener() {},
+    ListProfiles() {},
+    async SuggestWizardProfile(specJson) {
+      submittedSpecs.push(JSON.parse(specJson));
+      return JSON.stringify({
+        name: "sb-child",
+        rendered_profile_toml: '[meta]\nname = "sb-child"\ninherits = "base"\n',
+        warnings: [],
+        notes: [],
+      });
+    },
+    async ReviewCustomProfile() {
+      return "[]";
+    },
+  };
+  const context = {
+    console,
+    document: {
+      getElementById: element,
+      createElement: () => element(`created-${elements.size}`),
+    },
+    window: { confirm: () => true },
+    cockpit: {
+      permission: () => ({ allowed: null }),
+      dbus: () => ({ proxy: () => manager, close() {} }),
+    },
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(source, context, { filename: "cockpit/secure-profiled.js" });
+
+  element("wiz-name").value = "sb-child";
+  // 1. Default untouched "inherit" sends null (must not overwrite inherited true)
+  await element("btn-wiz-preview").listeners.click[0]();
+  assert.equal(submittedSpecs[0].check_secure_boot, null);
+
+  // 2. Explicit "true" sends true
+  element("wiz-secure-boot").value = "true";
+  await element("btn-wiz-preview").listeners.click[0]();
+  assert.equal(submittedSpecs[1].check_secure_boot, true);
+
+  // 3. Explicit "false" sends false
+  element("wiz-secure-boot").value = "false";
+  await element("btn-wiz-preview").listeners.click[0]();
+  assert.equal(submittedSpecs[2].check_secure_boot, false);
+}
+
+Promise.all([testManualTomlOneWaySave(), testWizardSecureBootTriState()]).then(() => {
   console.log("Cockpit frontend tests passed");
 }).catch(error => {
   console.error(error);

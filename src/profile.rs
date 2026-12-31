@@ -662,6 +662,10 @@ impl ProfileLoader {
     }
 
     pub fn validate_candidate_profile(&self, name: &str, raw_toml: &str) -> Result<()> {
+        self.resolve_candidate_profile(name, raw_toml).map(|_| ())
+    }
+
+    pub fn resolve_candidate_profile(&self, name: &str, raw_toml: &str) -> Result<Profile> {
         Self::validate_profile_name(name)?;
         let child_val: toml::Value = toml::from_str(raw_toml)
             .with_context(|| format!("Failed to parse TOML for candidate profile '{}'", name))?;
@@ -731,7 +735,8 @@ impl ProfileLoader {
             .try_into()
             .with_context(|| format!("Failed to deserialize merged profile '{}'", name))?;
         apply_target_removals(&mut profile.services.hardening);
-        validate_profile(&profile)
+        validate_profile(&profile)?;
+        Ok(profile)
     }
 
     /// Best-effort list of `name` followed by every profile it inherits from, resolved
@@ -796,6 +801,37 @@ impl ProfileLoader {
         }
         names.sort();
         Ok(names)
+    }
+
+    /// Loads the exact inherited parent view that a child profile with `inherits = "<name>"`
+    /// receives during `load_resolved(child)` and `validate_candidate_profile(child)`:
+    /// recursively merges `name` and all of its ancestors (enforcing signature policy on the
+    /// loaded profile files), WITHOUT applying `overrides.d/<name>.d/*.toml` drop-ins.
+    ///
+    /// BUG-02 (R3): Sparse generators (`wizard`, `oscap`) must compute `open_services` unions
+    /// and deduplicate against this exact inherited view so they never strip settings that
+    /// `load_resolved(child)` will not actually inherit.
+    pub fn load_inherited_base(&self, name: &str) -> Result<Profile> {
+        Self::validate_profile_name(name)?;
+        let mut visited = Vec::new();
+        let mut loaded_files = Vec::new();
+        let merged_value = self.load_ast_recursive(name, &mut visited, &mut loaded_files)?;
+
+        enforce_policy_on_loaded_with_sig_dirs_and_vendor_root(
+            name,
+            &loaded_files,
+            self.signature_policy,
+            &self.trusted_key_dirs,
+            &self.signature_dirs,
+            self.vendor_root.as_deref(),
+        )?;
+
+        let mut profile: Profile = merged_value
+            .try_into()
+            .with_context(|| format!("Failed to deserialize inherited base profile '{}'", name))?;
+        apply_target_removals(&mut profile.services.hardening);
+        validate_profile(&profile)?;
+        Ok(profile)
     }
 
     pub fn load_resolved(&self, name: &str) -> Result<(Profile, String, String)> {
