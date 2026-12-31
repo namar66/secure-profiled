@@ -1255,9 +1255,148 @@ dnssec = "yes"
                 .is_dir(),
             "snapshot directory must be preserved for recovery"
         );
+        // Live resolved is still running unconfirmed profile B before recovery retry
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes"),
+            "live resolved must still reflect profile B prior to recovery retry"
+        );
+
+        // Remove ENOTDIR fault (run_pending is absent and /etc already matches A) and retry the same tx_id:
+        // persisted dirty marker must force a live reload so live resolved returns to profile A.
+        fs::remove_file(parent_dir).unwrap();
+        host.inner.lock().unwrap().systemctl_calls.clear();
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "recovery retry must reload systemd-resolved even when run_pending is already absent: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("allow-downgrade"),
+            "recovery retry must restore live profile A configuration"
+        );
+        let recovered = mgr.load_state().unwrap();
+        assert!(!recovered.recovery_required);
+        assert!(recovered.pending_transaction.is_none());
+        assert_eq!(
+            recovered.last_transaction.unwrap().outcome,
+            TransactionOutcome::RolledBack
+        );
     }
 
-    // 2. Dangling symlink at run_pending during rollback after apply B:
+    // 2. Rollback removes run_pending on attempt 1, then fails BEFORE reload (unit-state probe error):
+    //    attempt 1 enters RECOVERY_REQUIRED while live resolved still has B; retry must still reload back to A.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r5-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r5-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r5-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        assert!(run_pending.exists());
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Inject probe failure after run_pending removal and before reload
+        host.inner.lock().unwrap().fail_unit_queries.insert(
+            "systemd-resolved.service".to_string(),
+            "Timed out querying properties for 'systemd-resolved.service'".to_string(),
+        );
+        let rb_err = mgr
+            .rollback(Some(&tx_b.transaction_id))
+            .await
+            .expect_err("rollback must fail closed when unit-state probe fails before reload");
+        assert!(rb_err.to_string().contains("RECOVERY_REQUIRED"));
+        // run_pending was already removed on attempt 1, but live resolved still runs B!
+        assert!(!run_pending.exists());
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Clear probe failure and retry same tx_id: must reload live resolved back to profile A
+        {
+            let mut st = host.inner.lock().unwrap();
+            st.fail_unit_queries.remove("systemd-resolved.service");
+            st.systemctl_calls.clear();
+        }
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "recovery retry after post-unlink failure must reload systemd-resolved: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("allow-downgrade"),
+            "recovery retry must restore live profile A configuration"
+        );
+        let recovered = mgr.load_state().unwrap();
+        assert!(!recovered.recovery_required);
+        assert!(recovered.pending_transaction.is_none());
+        assert_eq!(
+            recovered.last_transaction.unwrap().outcome,
+            TransactionOutcome::RolledBack
+        );
+    }
+
+    // 3. Dangling symlink at run_pending during rollback after apply B:
     //    Path::exists() is false, but symlink_metadata catches it, removes the symlink, and reloads.
     {
         let (_tmp, cfg, host) = setup_host_env();

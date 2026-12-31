@@ -839,6 +839,13 @@ impl SubsystemBackend for ResolvedBackend {
             return Ok(BackendOutcome::default());
         }
 
+        // Persist the dirty/reload-needed marker BEFORE any fallible rollback step so any error
+        // (metadata read, pending inspection/removal, unit-state probe, or reload/restart failure)
+        // leaves the marker on disk and guarantees a subsequent recovery retry reloads live state
+        // before clearing the marker and reporting success.
+        let mut changed = Self::is_dirty(paths);
+        Self::mark_dirty(paths)?;
+
         let previously_active: Option<bool> = if snap_meta.exists() {
             let raw = fs::read_to_string(&snap_meta).with_context(|| {
                 format!(
@@ -857,7 +864,6 @@ impl SubsystemBackend for ResolvedBackend {
             None
         };
 
-        let mut changed = Self::is_dirty(paths);
         let run_pending = paths.run_root.join(PENDING_REL);
         if Self::pending_dropin_exists_checked(&run_pending)? {
             crate::dry_run::remove_file_if_exists_with_root(
@@ -891,7 +897,6 @@ impl SubsystemBackend for ResolvedBackend {
             match (unit_state, previously_active) {
                 (ResolvedUnitState::Active, _) => {
                     if changed {
-                        Self::mark_dirty(paths)?;
                         Self::reload_resolved(paths).await?;
                     }
                 }
@@ -901,7 +906,6 @@ impl SubsystemBackend for ResolvedBackend {
                     );
                 }
                 (state, Some(true)) => {
-                    Self::mark_dirty(paths)?;
                     if state == ResolvedUnitState::Failed {
                         paths
                             .ops
