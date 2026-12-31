@@ -679,54 +679,77 @@ impl ProfileLoader {
         bail!("Profile '{}' not found in search directories", name);
     }
 
+    pub(crate) fn load_override_dropins_for_root_filenames(
+        name: &str,
+        root: &OpenedProfileRoot,
+        filenames: &[String],
+        expected_inherits: Option<&str>,
+        mut merged_value: Option<&mut toml::Value>,
+        loaded_files: &mut Vec<LoadedSignedFile>,
+    ) -> Result<()> {
+        for filename in filenames {
+            let ctx = SignatureContext::override_layer(name, filename, root.origin)?;
+            let rel = PathBuf::from("overrides.d")
+                .join(format!("{}.d", name))
+                .join(filename);
+            let Some((dropin_path, bytes)) = open_and_read_beneath_opened_root(root, &rel)? else {
+                bail!(
+                    "Listed override drop-in '{}' for profile '{}' disappeared before open",
+                    root.logical_path.join(&rel).display(),
+                    name
+                );
+            };
+            if let Some(ref mut target_val) = merged_value {
+                let raw = std::str::from_utf8(&bytes).with_context(|| {
+                    format!("Override {} is not valid UTF-8", dropin_path.display())
+                })?;
+                let dropin_val: toml::Value = toml::from_str(raw).with_context(|| {
+                    format!("Failed parsing override {}", dropin_path.display())
+                })?;
+                if let Some(ov_inh) = dropin_val
+                    .get("meta")
+                    .and_then(|m| m.get("inherits"))
+                    .and_then(|i| i.as_str())
+                {
+                    if expected_inherits != Some(ov_inh) {
+                        bail!(
+                            "Override {} cannot alter meta.inherits (got '{}', profile declares {:?})",
+                            dropin_path.display(),
+                            ov_inh,
+                            expected_inherits
+                        );
+                    }
+                }
+                merge_toml_ast(target_val, dropin_val);
+            }
+            loaded_files.push(LoadedSignedFile::from_opened_root(
+                root,
+                rel,
+                dropin_path,
+                bytes,
+                ctx,
+            ));
+        }
+        Ok(())
+    }
+
     fn load_override_dropins(
         name: &str,
         opened_roots: &[OpenedProfileRoot],
         expected_inherits: Option<&str>,
-        merged_value: Option<&mut toml::Value>,
+        mut merged_value: Option<&mut toml::Value>,
         loaded_files: &mut Vec<LoadedSignedFile>,
     ) -> Result<()> {
-        let mut merged_opt = merged_value;
         for root in opened_roots.iter().rev() {
             let filenames = list_override_filenames_beneath_root(root, name)?;
-            for filename in filenames {
-                let ctx = SignatureContext::override_layer(name, &filename, root.origin)?;
-                let rel = PathBuf::from("overrides.d")
-                    .join(format!("{}.d", name))
-                    .join(&filename);
-                let Some((dropin_path, bytes)) = open_and_read_beneath_opened_root(root, &rel)?
-                else {
-                    continue;
-                };
-                if let Some(ref mut target_val) = merged_opt {
-                    let raw = std::str::from_utf8(&bytes).with_context(|| {
-                        format!("Override {} is not valid UTF-8", dropin_path.display())
-                    })?;
-                    let dropin_val: toml::Value = toml::from_str(raw).with_context(|| {
-                        format!("Failed parsing override {}", dropin_path.display())
-                    })?;
-                    if let Some(ov_inh) = dropin_val
-                        .get("meta")
-                        .and_then(|m| m.get("inherits"))
-                        .and_then(|i| i.as_str())
-                    {
-                        if expected_inherits != Some(ov_inh) {
-                            bail!(
-                                "Override {} cannot alter meta.inherits (got '{}', profile declares {:?})",
-                                dropin_path.display(),
-                                ov_inh,
-                                expected_inherits
-                            );
-                        }
-                    }
-                    merge_toml_ast(target_val, dropin_val);
-                }
-                loaded_files.push(LoadedSignedFile {
-                    path: dropin_path,
-                    bytes,
-                    context: ctx,
-                });
-            }
+            Self::load_override_dropins_for_root_filenames(
+                name,
+                root,
+                &filenames,
+                expected_inherits,
+                merged_value.as_deref_mut(),
+                loaded_files,
+            )?;
         }
         Ok(())
     }
@@ -828,13 +851,62 @@ impl ProfileLoader {
         Ok(profile)
     }
 
+    /// Fail-closed inheritance chain resolution used by active/pending overwrite protection (R6).
+    ///
+    /// Unlike best-effort `inheritance_chain()`, any root validation/open failure (such as
+    /// `EACCES` on a vendor or `/etc` root), unreadable profile file, or malformed TOML returns
+    /// an error instead of truncating or emptying the protected profile list.
+    pub fn inheritance_chain_checked(&self, name: &str) -> Result<Vec<String>> {
+        Self::validate_profile_name(name)?;
+        let opened_roots = open_and_validate_profile_roots(&self.search_roots)?;
+        let mut chain: Vec<String> = Vec::new();
+        let mut current = Some(name.to_string());
+        while let Some(n) = current.take() {
+            if chain.contains(&n) {
+                break;
+            }
+            Self::validate_profile_name(&n)?;
+            chain.push(n.clone());
+            let rel = PathBuf::from(format!("{}.toml", n));
+            let mut found: Option<(PathBuf, Vec<u8>)> = None;
+            for root in &opened_roots {
+                if let Some(entry) = open_and_read_beneath_opened_root(root, &rel)? {
+                    found = Some(entry);
+                    break;
+                }
+            }
+            let Some((path, bytes)) = found else {
+                break;
+            };
+            let raw = std::str::from_utf8(&bytes)
+                .with_context(|| format!("Profile {} is not valid UTF-8", path.display()))?;
+            let val: toml::Value = toml::from_str(raw)
+                .with_context(|| format!("Failed parsing TOML in {}", path.display()))?;
+            current = val
+                .get("meta")
+                .and_then(|m| m.get("inherits"))
+                .and_then(|i| i.as_str())
+                .map(|s| s.to_string());
+        }
+        Ok(chain)
+    }
+
     /// Best-effort list of `name` followed by every profile it inherits from, resolved
     /// through the search directories. Never fails: unreadable or missing layers simply
     /// end the chain, and cycles are cut at the first repeated name.
     pub fn inheritance_chain(&self, name: &str) -> Vec<String> {
         let mut chain: Vec<String> = Vec::new();
-        let Ok(opened_roots) = open_and_validate_profile_roots(&self.search_roots) else {
-            return chain;
+        let opened_roots = match open_and_validate_profile_roots(&self.search_roots) {
+            Ok(roots) => roots,
+            Err(_) => self
+                .search_roots
+                .iter()
+                .filter_map(|root| {
+                    open_and_validate_profile_roots(std::slice::from_ref(root))
+                        .ok()
+                        .and_then(|mut v| v.pop())
+                })
+                .collect(),
         };
         let mut current = Some(name.to_string());
         while let Some(n) = current.take() {
@@ -991,14 +1063,14 @@ impl ProfileLoader {
         visited.push(name.to_string());
 
         let rel = PathBuf::from(format!("{}.toml", name));
-        let mut found: Option<(PathBuf, Vec<u8>)> = None;
+        let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
         for root in opened_roots {
-            if let Some(entry) = open_and_read_beneath_opened_root(root, &rel)? {
-                found = Some(entry);
+            if let Some((path, bytes)) = open_and_read_beneath_opened_root(root, &rel)? {
+                found = Some((root, path, bytes));
                 break;
             }
         }
-        let Some((path, bytes)) = found else {
+        let Some((found_root, path, bytes)) = found else {
             bail!("Profile '{}' not found in search directories", name);
         };
 
@@ -1019,11 +1091,13 @@ impl ProfileLoader {
                 name
             );
         }
-        loaded_files.push(LoadedSignedFile {
+        loaded_files.push(LoadedSignedFile::from_opened_root(
+            found_root,
+            rel,
             path,
             bytes,
-            context: SignatureContext::profile(name)?,
-        });
+            SignatureContext::profile(name)?,
+        ));
 
         let parent_name = child_val
             .get("meta")
@@ -1137,4 +1211,47 @@ pub fn resolve_installed_units(
         .into_iter()
         .filter(|u| unit_file_exists(u, etc_root))
         .collect()
+}
+
+#[cfg(test)]
+mod sec10_r7_tests {
+    use super::*;
+    use crate::signing::{
+        list_override_filenames_beneath_root, open_and_validate_profile_roots, ProfileSearchRoot,
+    };
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn listed_override_disappearance_before_open_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        let etc_dir = tmp.path().join("etc-profiles");
+        let ov_dir = etc_dir.join("overrides.d/foo.d");
+        fs::create_dir_all(&ov_dir).unwrap();
+        let dropin = ov_dir.join("10-vanish.toml");
+        fs::write(&dropin, "[kernel.sysctl]\n\"kernel.kptr_restrict\" = 2\n").unwrap();
+
+        let opened = open_and_validate_profile_roots(&[ProfileSearchRoot::etc(&etc_dir)]).unwrap();
+        let listed = list_override_filenames_beneath_root(&opened[0], "foo").unwrap();
+        assert_eq!(listed, vec!["10-vanish.toml".to_string()]);
+
+        // Simulate deterministic listed-then-removed race (R7) before opening the drop-in.
+        fs::remove_file(&dropin).unwrap();
+
+        let mut loaded = Vec::new();
+        let err = ProfileLoader::load_override_dropins_for_root_filenames(
+            "foo",
+            &opened[0],
+            &listed,
+            None,
+            None,
+            &mut loaded,
+        )
+        .expect_err("listed override drop-in that disappears before open must fail closed");
+        assert!(
+            format!("{err:#}").contains("disappeared before open"),
+            "unexpected error: {err:#}"
+        );
+        assert!(loaded.is_empty());
+    }
 }

@@ -299,53 +299,68 @@ Distributions shipping their own signed profiles inside an RPM or OSTree image c
 2. Ship their public signing key in `/usr/share/secure-profiled/trusted-keys.d/<vendor>.pub`.
 3. Install signed detached v2 signatures alongside `/usr/lib/secure-profiled/profiles/*.toml` as `/usr/lib/secure-profiled/profiles/*.toml.sig` (while local administrators can still sign custom profiles in `/etc/secure-profiled/profiles/` using their own key in `/etc/secure-profiled/trusted-keys.d/`).
 
-Reproducible Phase 2 re-signing and machine verification for the 9 bundled vendor profiles:
+Reproducible Phase 2 re-signing and machine verification for the 9 bundled vendor profiles (fail-fast subshell with isolated temporary state so host `/var/lib/secure-profiled` audit logs are untouched):
 
 ```bash
-REPO="/abs/path/to/secure-profiled"
-PRIV_KEY="/abs/path/to/namar66-2026.key"
-EMPTY_ETC="$(mktemp -d)"
-EMPTY_SIGS="$(mktemp -d)"
-trap 'rm -rf "$EMPTY_ETC" "$EMPTY_SIGS"' EXIT
+(
+  set -euo pipefail
+  REPO="/abs/path/to/secure-profiled"
+  PRIV_KEY="/abs/path/to/namar66-2026.key"
+  EMPTY_ETC="$(mktemp -d)"
+  EMPTY_SIGS="$(mktemp -d)"
+  EMPTY_STATE="$(mktemp -d)"
+  trap 'rm -rf "$EMPTY_ETC" "$EMPTY_SIGS" "$EMPTY_STATE"' EXIT
 
-count=0
-for f in "$REPO"/profiles/*.toml; do
-  name="$(basename "$f" .toml)"
-  secureprofilectl --offline sign "$f" \
-    --private-key "$PRIV_KEY" \
-    --profile-name "$name" \
-    --sig-out "${f}.sig"
-  count=$((count + 1))
-done
-test "$count" -eq 9
+  signed_count=0
+  for f in "$REPO"/profiles/*.toml; do
+    name="$(basename "$f" .toml)"
+    secureprofilectl --offline \
+      --state-dir "$EMPTY_STATE" \
+      sign "$f" \
+      --private-key "$PRIV_KEY" \
+      --profile-name "$name" \
+      --sig-out "${f}.sig"
+    test -f "${f}.sig"
+    signed_count=$((signed_count + 1))
+  done
+  test "$signed_count" -eq 9
 
-for f in "$REPO"/profiles/*.toml; do
-  name="$(basename "$f" .toml)"
-  test -f "${f}.sig"
-  python3 -c '
+  sig_count="$(find "$REPO/profiles" -maxdepth 1 -type f -name '*.toml.sig' | wc -l)"
+  test "$sig_count" -eq 9
+
+  verified_count=0
+  for f in "$REPO"/profiles/*.toml; do
+    name="$(basename "$f" .toml)"
+    test -f "${f}.sig"
+    python3 -c '
 import json, sys
-sig = json.load(open(sys.argv[1]))
+with open(sys.argv[1], encoding="utf-8") as fh:
+    sig = json.load(fh)
 assert sig["version"] == 2, sig
-assert sig.get("role") == "profile", sig
-assert sig.get("origin") is None, sig
-assert sig.get("target_profile") == sys.argv[2], sig
-assert sig.get("relative_layer") == sys.argv[2] + ".toml", sig
+assert sig["role"] == "profile", sig
+assert "origin" not in sig, sig
+assert sig["target_profile"] == sys.argv[2], sig
+assert sig["relative_layer"] == sys.argv[2] + ".toml", sig
 ' "${f}.sig" "$name"
-  verify_json="$(secureprofilectl --offline \
-    --profiles-dir "$REPO/profiles" \
-    --etc-profiles-dir "$EMPTY_ETC" \
-    --signatures-dir "$EMPTY_SIGS" \
-    --trusted-keys-dir "$REPO/keys" \
-    --vendor-trusted-keys-dir "$REPO/keys" \
-    --signature-policy enforce \
-    verify "$name" --json)"
-  python3 -c '
+    verify_json="$(secureprofilectl --offline \
+      --state-dir "$EMPTY_STATE" \
+      --profiles-dir "$REPO/profiles" \
+      --etc-profiles-dir "$EMPTY_ETC" \
+      --signatures-dir "$EMPTY_SIGS" \
+      --trusted-keys-dir "$REPO/keys" \
+      --vendor-trusted-keys-dir "$REPO/keys" \
+      --signature-policy enforce \
+      verify "$name" --json)"
+    python3 -c '
 import json, sys
 rep = json.loads(sys.argv[1])
 assert rep["verified"] is True, rep
-assert rep.get("legacy_v1_files", []) == [], rep
+assert "legacy_v1_files" in rep and rep["legacy_v1_files"] == [], rep
 ' "$verify_json"
-done
+    verified_count=$((verified_count + 1))
+  done
+  test "$verified_count" -eq 9
+)
 ```
 
 ---

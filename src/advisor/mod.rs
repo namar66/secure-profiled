@@ -2,8 +2,9 @@ mod probe;
 mod wizard;
 
 pub use wizard::{
-    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile, suggest_profile,
-    validate_wizard_sign_output_path, ProfileSuggestionReport, WizardBuildReport, WizardSpec,
+    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile,
+    sign_wizard_profile_verified, suggest_profile, validate_wizard_sign_output_path,
+    ProfileSuggestionReport, WizardBuildReport, WizardSpec,
 };
 
 use probe::{apply_and_test_probe_set, cleanup_probe_dropin, PROBE_DROPIN_NAME};

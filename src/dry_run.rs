@@ -610,17 +610,40 @@ impl DryRunRoot {
         mode: Option<u32>,
         owner: Option<(u32, u32)>,
     ) -> Result<()> {
+        self.atomic_write_with_owner_and_create(path, content, mode, owner, true)
+    }
+
+    pub fn atomic_write_with_owner_and_create(
+        &self,
+        path: &Path,
+        content: &[u8],
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+        create_parents: bool,
+    ) -> Result<()> {
         self.validate_path(path)?;
         let (parent_components, name) = self.target_parts(path)?;
-        let parent = self.open_dir(&parent_components, true)?;
-        Self::ensure_regular_or_missing(&parent, &name, path)?;
+        let parent = self.open_dir(&parent_components, create_parents)?;
+        self.atomic_write_in_dir(&parent, &name, path, content, mode, owner)
+    }
+
+    pub(crate) fn atomic_write_in_dir(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+        content: &[u8],
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<()> {
+        Self::ensure_regular_or_missing(parent, name, path)?;
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut temp_name = OsString::from(".");
-        temp_name.push(&name);
+        temp_name.push(name);
         temp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
         let fd = openat2(
-            &parent,
+            parent,
             &temp_name,
             rx::OFlags::WRONLY
                 | rx::OFlags::CREATE
@@ -647,15 +670,15 @@ impl DryRunRoot {
             Ok(())
         })();
         if let Err(error) = write_result {
-            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
+            rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
             return Err(error);
         }
-        if let Err(error) = Self::ensure_regular_or_missing(&parent, &name, path) {
-            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
+        if let Err(error) = Self::ensure_regular_or_missing(parent, name, path) {
+            rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
             return Err(error);
         }
-        if let Err(error) = rx::renameat(&parent, &temp_name, &parent, &name) {
-            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
+        if let Err(error) = rx::renameat(parent, &temp_name, parent, name) {
+            rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
             return Err(error.into());
         }
         parent.sync_all()?;
@@ -666,8 +689,17 @@ impl DryRunRoot {
         self.validate_path(path)?;
         let (parent_components, name) = self.target_parts(path)?;
         let parent = self.open_dir(&parent_components, false)?;
-        Self::ensure_regular_or_missing(&parent, &name, path)?;
-        match rx::unlinkat(&parent, &name, rx::AtFlags::empty()) {
+        self.remove_regular_file_in_dir(&parent, &name, path)
+    }
+
+    pub(crate) fn remove_regular_file_in_dir(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+    ) -> Result<()> {
+        Self::ensure_regular_or_missing(parent, name, path)?;
+        match rx::unlinkat(parent, name, rx::AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => {}
             Err(error) => return Err(error.into()),
         }

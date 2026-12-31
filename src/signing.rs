@@ -343,13 +343,59 @@ pub struct VerifiedSignature {
     pub version: u32,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedRootLocation {
+    pub(crate) root_dir_fd: std::sync::Arc<fs::File>,
+    pub(crate) root_canonical_path: PathBuf,
+    pub(crate) root_logical_path: PathBuf,
+    pub(crate) root_origin: SignatureOrigin,
+    pub(crate) rel_path: PathBuf,
+}
+
 /// Exact bytes of a single-read profile or override file paired with its logical verification
 /// context so parsing and signature verification operate on the exact same descriptor read.
+///
+/// When loaded beneath an `OpenedProfileRoot`, `pinned` retains the opened root directory FD and
+/// canonical root path captured at payload-read time so detached signature selection and sidecar
+/// reads cannot be redirected by a post-read directory rename or symlink swap (C1).
 #[derive(Debug, Clone)]
 pub struct LoadedSignedFile {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub context: SignatureContext,
+    pub(crate) pinned: Option<PinnedRootLocation>,
+}
+
+impl LoadedSignedFile {
+    pub fn new(path: PathBuf, bytes: Vec<u8>, context: SignatureContext) -> Self {
+        Self {
+            path,
+            bytes,
+            context,
+            pinned: None,
+        }
+    }
+
+    pub(crate) fn from_opened_root(
+        root: &OpenedProfileRoot,
+        rel_path: PathBuf,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        context: SignatureContext,
+    ) -> Self {
+        Self {
+            path,
+            bytes,
+            context,
+            pinned: Some(PinnedRootLocation {
+                root_dir_fd: std::sync::Arc::clone(&root.dir_fd),
+                root_canonical_path: root.canonical_path.clone(),
+                root_logical_path: root.logical_path.clone(),
+                root_origin: root.origin,
+                rel_path,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -760,9 +806,32 @@ pub struct OpenedProfileRoot {
     pub logical_path: PathBuf,
     pub canonical_path: PathBuf,
     pub origin: SignatureOrigin,
-    pub dir_fd: fs::File,
+    pub dir_fd: std::sync::Arc<fs::File>,
     pub dev: u64,
     pub ino: u64,
+}
+
+fn normalize_logical_abs_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("Failed resolving current working directory for profile path")?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                bail!("Refusing path '{}' containing '..'", path.display());
+            }
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+        }
+    }
+    Ok(normalized)
 }
 
 fn normalize_nonexistent_root_path(path: &Path) -> Result<PathBuf> {
@@ -817,6 +886,7 @@ pub fn open_and_validate_profile_roots(
     roots: &[ProfileSearchRoot],
 ) -> Result<Vec<OpenedProfileRoot>> {
     struct RootCanonEntry {
+        logical_abs: PathBuf,
         canonical_path: PathBuf,
         origin: SignatureOrigin,
         dev_ino: Option<(u64, u64)>,
@@ -836,16 +906,7 @@ pub fn open_and_validate_profile_roots(
         }
         seen_origins.push(root.origin);
 
-        if root
-            .path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            bail!(
-                "Refusing profile search root '{}' containing '..'",
-                root.path.display()
-            );
-        }
+        let logical_abs = normalize_logical_abs_path(&root.path)?;
 
         // Open root directory FD first (distro-level symlink of the root itself such as
         // /lib -> /usr/lib is resolved once here; every component beneath is strictly NO_SYMLINKS).
@@ -876,6 +937,7 @@ pub fn open_and_validate_profile_roots(
                 let dev = meta.dev();
                 let ino = meta.ino();
                 all_canon_paths.push(RootCanonEntry {
+                    logical_abs,
                     canonical_path: canonical_path.clone(),
                     origin: root.origin,
                     dev_ino: Some((dev, ino)),
@@ -884,7 +946,7 @@ pub fn open_and_validate_profile_roots(
                     logical_path: root.path.clone(),
                     canonical_path,
                     origin: root.origin,
-                    dir_fd,
+                    dir_fd: std::sync::Arc::new(dir_fd),
                     dev,
                     ino,
                 });
@@ -892,6 +954,7 @@ pub fn open_and_validate_profile_roots(
             Err(Errno::NOENT) => {
                 let norm = normalize_nonexistent_root_path(&root.path)?;
                 all_canon_paths.push(RootCanonEntry {
+                    logical_abs,
                     canonical_path: norm,
                     origin: root.origin,
                     dev_ino: None,
@@ -908,7 +971,8 @@ pub fn open_and_validate_profile_roots(
         }
     }
 
-    // Fail closed if any two roots resolve to the same directory or are nested inside each other.
+    // Fail closed if any two roots resolve to the same directory or are nested inside each other
+    // either canonically or logically (e.g. a symlink inside one root pointing elsewhere).
     for i in 0..all_canon_paths.len() {
         for j in (i + 1)..all_canon_paths.len() {
             let a = &all_canon_paths[i];
@@ -931,6 +995,18 @@ pub fn open_and_validate_profile_roots(
                     a.canonical_path.display(),
                     a.origin,
                     b.canonical_path.display(),
+                    b.origin
+                );
+            }
+            if a.logical_abs == b.logical_abs
+                || a.logical_abs.starts_with(&b.logical_abs)
+                || b.logical_abs.starts_with(&a.logical_abs)
+            {
+                bail!(
+                    "Ambiguous logically nested or identical profile roots: '{}' ({}) and '{}' ({})",
+                    a.logical_abs.display(),
+                    a.origin,
+                    b.logical_abs.display(),
                     b.origin
                 );
             }
@@ -976,7 +1052,7 @@ pub fn open_and_read_beneath_opened_root(
     validate_relative_subpath(rel_path)?;
     let full_path = root.logical_path.join(rel_path);
     let fd = match rx::openat2(
-        &root.dir_fd,
+        &*root.dir_fd,
         rel_path,
         rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW | rx::OFlags::NONBLOCK,
         rx::Mode::empty(),
@@ -1040,7 +1116,7 @@ pub fn list_override_filenames_beneath_root(
     crate::profile::ProfileLoader::validate_profile_name(profile_name)?;
     let rel_dir = PathBuf::from("overrides.d").join(format!("{}.d", profile_name));
     let dir_fd = match rx::openat2(
-        &root.dir_fd,
+        &*root.dir_fd,
         &rel_dir,
         rx::OFlags::RDONLY | rx::OFlags::DIRECTORY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
         rx::Mode::empty(),
@@ -1109,7 +1185,7 @@ pub fn list_override_filenames_beneath_root(
 /// Lists sorted valid profile names (`*.toml` directly inside an already-opened root FD).
 pub fn list_profile_names_beneath_root(root: &OpenedProfileRoot) -> Result<Vec<String>> {
     let mut names = Vec::new();
-    let dir = rx::Dir::read_from(&root.dir_fd).with_context(|| {
+    let dir = rx::Dir::read_from(&*root.dir_fd).with_context(|| {
         format!(
             "Failed reading profile directory '{}'",
             root.logical_path.display()
@@ -1139,33 +1215,23 @@ pub fn list_profile_names_beneath_root(root: &OpenedProfileRoot) -> Result<Vec<S
     Ok(names)
 }
 
-/// Opens and reads a managed profile or override `.toml` file in a single root-pinned descriptor
-/// operation, returning `(LoadedSignedFile, matched_root_canonical_path)` (C1, V2-1, V2-2).
-pub fn open_managed_toml_with_context(
+/// Opens and reads a managed profile or override `.toml` file strictly beneath one of the
+/// already-opened, validated `opened_roots` in a single root-pinned descriptor operation
+/// (C1, V2-1, V2-2).
+pub fn open_managed_toml_from_opened_roots(
     path: &Path,
-    etc_profiles_dir: &Path,
-    vendor_profiles_dir: &Path,
+    opened_roots: &[OpenedProfileRoot],
 ) -> Result<LoadedSignedFile> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         bail!("Refusing profile path '{}' containing '..'", path.display());
     }
-    let abs_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .context("Failed resolving current working directory for profile path")?
-            .join(path)
-    };
-
-    let opened_roots = open_and_validate_profile_roots(&[
-        ProfileSearchRoot::etc(etc_profiles_dir),
-        ProfileSearchRoot::vendor(vendor_profiles_dir),
-    ])?;
+    let abs_path = normalize_logical_abs_path(path)?;
 
     let mut matched: Option<(&OpenedProfileRoot, PathBuf)> = None;
-    for root in &opened_roots {
+    for root in opened_roots {
+        let root_logical_abs = normalize_logical_abs_path(&root.logical_path)?;
         let rel_opt = abs_path
-            .strip_prefix(&root.logical_path)
+            .strip_prefix(&root_logical_abs)
             .ok()
             .or_else(|| abs_path.strip_prefix(&root.canonical_path).ok());
         if let Some(rel) = rel_opt {
@@ -1181,10 +1247,8 @@ pub fn open_managed_toml_with_context(
 
     let (root, rel) = matched.ok_or_else(|| {
         anyhow::anyhow!(
-            "Profile path '{}' does not reside directly inside managed profile directories ('{}', '{}')",
-            path.display(),
-            etc_profiles_dir.display(),
-            vendor_profiles_dir.display()
+            "Profile path '{}' does not reside directly inside managed profile directories",
+            path.display()
         )
     })?;
 
@@ -1229,23 +1293,36 @@ pub fn open_managed_toml_with_context(
         bail!("Profile or override '{}' does not exist", path.display());
     };
 
-    Ok(LoadedSignedFile {
-        path: full_path,
-        bytes,
-        context,
-    })
+    Ok(LoadedSignedFile::from_opened_root(
+        root, rel, full_path, bytes, context,
+    ))
 }
 
-/// Opens and reads an out-of-root `.toml` file using a pinned existing parent directory FD
-/// (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`) so parent-swap races cannot occur (C1).
-pub fn open_out_of_root_toml_single_read(path: &Path) -> Result<Vec<u8>> {
+/// Opens and reads a managed profile or override `.toml` file in a single root-pinned descriptor
+/// operation (C1, V2-1, V2-2).
+pub fn open_managed_toml_with_context(
+    path: &Path,
+    etc_profiles_dir: &Path,
+    vendor_profiles_dir: &Path,
+) -> Result<LoadedSignedFile> {
+    let opened_roots = open_and_validate_profile_roots(&[
+        ProfileSearchRoot::etc(etc_profiles_dir),
+        ProfileSearchRoot::vendor(vendor_profiles_dir),
+    ])?;
+    open_managed_toml_from_opened_roots(path, &opened_roots)
+}
+
+/// Opens and pins the existing parent directory FD of an out-of-root `.toml` file using
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` without creating directories (C1).
+pub fn open_out_of_root_parent_dir(path: &Path) -> Result<(fs::File, std::ffi::OsString)> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         bail!("Refusing path '{}' containing '..'", path.display());
     }
     let file_name = path
         .file_name()
         .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .ok_or_else(|| anyhow::anyhow!("Path '{}' has no valid file name", path.display()))?;
+        .ok_or_else(|| anyhow::anyhow!("Path '{}' has no valid file name", path.display()))?
+        .to_os_string();
     let raw_parent = path.parent().unwrap_or_else(|| Path::new(""));
     let parent = if raw_parent.as_os_str().is_empty() {
         Path::new(".")
@@ -1253,8 +1330,18 @@ pub fn open_out_of_root_toml_single_read(path: &Path) -> Result<Vec<u8>> {
         raw_parent
     };
     let parent_fd = crate::backends::open_existing_parent_dir_nofollow(parent, path)?;
+    Ok((parent_fd, file_name))
+}
+
+/// Reads a regular `.toml` file strictly beneath an already-pinned out-of-root parent directory FD
+/// using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` + `fstat` + single bounded read (C1).
+pub fn read_out_of_root_toml_from_parent(
+    parent_fd: &fs::File,
+    file_name: &std::ffi::OsStr,
+    display_path: &Path,
+) -> Result<Vec<u8>> {
     let fd = rx::openat2(
-        &parent_fd,
+        parent_fd,
         file_name,
         rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW | rx::OFlags::NONBLOCK,
         rx::Mode::empty(),
@@ -1262,28 +1349,43 @@ pub fn open_out_of_root_toml_single_read(path: &Path) -> Result<Vec<u8>> {
     )
     .map_err(|err| {
         if matches!(err, Errno::LOOP | Errno::XDEV) {
-            anyhow::anyhow!("Refusing symlinked input file '{}'", path.display())
+            anyhow::anyhow!("Refusing symlinked input file '{}'", display_path.display())
         } else if err == Errno::NOSYS {
             anyhow::anyhow!("openat2() is unavailable (ENOSYS); refusing weaker file open")
         } else {
-            anyhow::Error::from(err).context(format!("Failed opening '{}'", path.display()))
+            anyhow::Error::from(err).context(format!("Failed opening '{}'", display_path.display()))
         }
     })?;
     let file = fs::File::from(fd);
     let meta = file
         .metadata()
-        .with_context(|| format!("Failed stating '{}'", path.display()))?;
+        .with_context(|| format!("Failed stating '{}'", display_path.display()))?;
     if !meta.file_type().is_file() {
-        bail!("Refusing non-regular input file '{}'", path.display());
+        bail!(
+            "Refusing non-regular input file '{}'",
+            display_path.display()
+        );
     }
     if meta.len() > MAX_SIGNED_PAYLOAD_BYTES {
         bail!(
             "Input file '{}' exceeds maximum allowed size ({} bytes)",
-            path.display(),
+            display_path.display(),
             MAX_SIGNED_PAYLOAD_BYTES
         );
     }
-    read_bounded_bytes(file, MAX_SIGNED_PAYLOAD_BYTES, path, "profile/override")
+    read_bounded_bytes(
+        file,
+        MAX_SIGNED_PAYLOAD_BYTES,
+        display_path,
+        "profile/override",
+    )
+}
+
+/// Opens and reads an out-of-root `.toml` file using a pinned existing parent directory FD
+/// (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`) so parent-swap races cannot occur (C1).
+pub fn open_out_of_root_toml_single_read(path: &Path) -> Result<Vec<u8>> {
+    let (parent_fd, file_name) = open_out_of_root_parent_dir(path)?;
+    read_out_of_root_toml_from_parent(&parent_fd, &file_name, path)
 }
 
 /// Validates exact single-read TOML bytes against `ctx` before signing (D3, V2-2).
@@ -1346,8 +1448,24 @@ pub fn sign_payload_with_context(
     })
 }
 
-/// Atomically writes a detached `.sig` file via `SafeDirectFileTarget` (C2: when
-/// `create_parents == false`, parent directory must already exist and no `mkdirat` is called).
+/// Returns `true` only when `target_sig` is placed directly inside `signatures_dir` (e.g.
+/// `/etc/secure-profiled/signatures/`, which may not yet exist on first local re-sign of a
+/// vendor profile). Sidecar `.toml.sig` files next to an existing `.toml` file always return
+/// `false` so `SafeDirectFileTarget::open_existing_parent` never calls `mkdirat` (C2).
+pub fn should_create_sig_parents(target_sig: &Path, signatures_dir: &Path) -> bool {
+    target_sig.parent() == Some(signatures_dir)
+}
+
+/// Atomically writes a detached `.sig` file via `SafeDirectFileTarget` (C2):
+/// - When `create_parents == false` (all sidecars next to existing `.toml` files and explicit
+///   `--sig-out` targets): opens a descriptor-pinned existing parent directory via
+///   `SafeDirectFileTarget::open_existing_parent` and NEVER calls `mkdirat` in either live or
+///   dry-run mode.
+/// - When `create_parents == true` (used strictly for the managed `signatures_dir` such as
+///   `/etc/secure-profiled/signatures/` when re-signing read-only vendor files): creates missing
+///   components via `SafeDirectFileTarget::open`, which walks component-by-component with
+///   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (never following symlinks, restrictive
+///   `0600` temp file, `fsync`, atomic `renameat`).
 pub fn write_detached_signature_safe(
     sig_file: &Path,
     detached: &DetachedSignature,
@@ -1399,11 +1517,7 @@ pub fn sign_file_with_context(
 ) -> Result<PathBuf> {
     ctx.validate()?;
     let bytes = open_out_of_root_toml_single_read(toml_path)?;
-    let loaded = LoadedSignedFile {
-        path: toml_path.to_path_buf(),
-        bytes,
-        context: ctx.clone(),
-    };
+    let loaded = LoadedSignedFile::new(toml_path.to_path_buf(), bytes, ctx.clone());
     sign_loaded_file_with_key(
         &loaded,
         priv_key_path,
@@ -1457,22 +1571,25 @@ pub fn sign_profile_to_sig_path_with_root(
     dry_run_root: Option<&Path>,
 ) -> Result<PathBuf> {
     let ctx = derive_profile_only_context_for_compat(toml_path)?;
-    sign_file_with_context(toml_path, &ctx, priv_key_path, sig_file, dry_run_root, true)
+    let create_parents = sig_file.parent() != toml_path.parent();
+    sign_file_with_context(
+        toml_path,
+        &ctx,
+        priv_key_path,
+        sig_file,
+        dry_run_root,
+        create_parents,
+    )
 }
 
-/// File name under which a detached signature for `toml_path` is stored in a signatures
-/// directory: `<16 hex of sha256(canonical parent dir)>-<file name>.sig`.
-///
-/// A bare `<file name>.sig` is ambiguous: a local copy of a vendor profile, or two override
-/// drop-ins with the same name in different `overrides.d/<profile>.d/` directories, would share
-/// (and overwrite) one signature. Deriving the name from the file's location keeps every file's
-/// signature separate.
-pub fn located_sig_name(toml_path: &Path) -> Option<std::ffi::OsString> {
-    let fname = toml_path.file_name()?;
-    let parent = toml_path.parent()?;
-    let canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+fn located_sig_name_for_canonical_parent(
+    canon_parent: &Path,
+    fname: &std::ffi::OsStr,
+) -> std::ffi::OsString {
     let mut hasher = Sha256::new();
-    hasher.update(std::os::unix::ffi::OsStrExt::as_bytes(canon.as_os_str()));
+    hasher.update(std::os::unix::ffi::OsStrExt::as_bytes(
+        canon_parent.as_os_str(),
+    ));
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for b in digest.iter().take(8) {
@@ -1481,29 +1598,71 @@ pub fn located_sig_name(toml_path: &Path) -> Option<std::ffi::OsString> {
     let mut name = std::ffi::OsString::from(format!("{}-", hex));
     name.push(fname);
     name.push(".sig");
-    Some(name)
+    name
 }
 
-fn normalize_path_with_canonical_parent(toml_path: &Path) -> PathBuf {
-    let real_parent = toml_path
-        .parent()
-        .and_then(|p| fs::canonicalize(p).ok())
-        .unwrap_or_else(|| {
-            toml_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf()
-        });
-    match toml_path.file_name() {
-        Some(name) => real_parent.join(name),
-        None => toml_path.to_path_buf(),
+fn normalize_parent_dir_strict(toml_path: &Path) -> Result<PathBuf> {
+    let raw_parent = toml_path.parent().unwrap_or_else(|| Path::new(""));
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    match fs::canonicalize(parent) {
+        Ok(canon) => Ok(canon),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            normalize_nonexistent_root_path(parent)
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "Failed canonicalizing parent directory of '{}'",
+                toml_path.display()
+            )
+        }),
     }
 }
 
-fn is_under_vendor_root(toml_path: &Path, vendor_root: &Path) -> bool {
-    let normalized = normalize_path_with_canonical_parent(toml_path);
-    let root = fs::canonicalize(vendor_root).unwrap_or_else(|_| vendor_root.to_path_buf());
-    normalized.starts_with(&root)
+fn normalize_vendor_root_strict(vendor_root: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(vendor_root) {
+        Ok(canon) => Ok(canon),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            normalize_nonexistent_root_path(vendor_root)
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "Failed canonicalizing vendor root '{}'",
+                vendor_root.display()
+            )
+        }),
+    }
+}
+
+/// File name under which a detached signature for `toml_path` is stored in a signatures
+/// directory: `<16 hex of sha256(canonical parent dir)>-<file name>.sig`.
+///
+/// A bare `<file name>.sig` is ambiguous: a local copy of a vendor profile, or two override
+/// drop-ins with the same name in different `overrides.d/<profile>.d/` directories, would share
+/// (and overwrite) one signature. Deriving the name from the file's location keeps every file's
+/// signature separate. Bare relative paths (e.g. `p.toml`) normalize their empty parent against
+/// the current working directory so they match absolute paths to the same file.
+pub fn located_sig_name(toml_path: &Path) -> Option<std::ffi::OsString> {
+    let fname = toml_path.file_name()?;
+    let canon = normalize_parent_dir_strict(toml_path).ok()?;
+    Some(located_sig_name_for_canonical_parent(&canon, fname))
+}
+
+fn normalize_path_with_canonical_parent_strict(toml_path: &Path) -> Result<PathBuf> {
+    let real_parent = normalize_parent_dir_strict(toml_path)?;
+    match toml_path.file_name() {
+        Some(name) => Ok(real_parent.join(name)),
+        None => Ok(toml_path.to_path_buf()),
+    }
+}
+
+fn is_under_vendor_root_strict(toml_path: &Path, vendor_root: &Path) -> Result<bool> {
+    let normalized = normalize_path_with_canonical_parent_strict(toml_path)?;
+    let root = normalize_vendor_root_strict(vendor_root)?;
+    Ok(normalized.starts_with(&root))
 }
 
 fn path_entry_exists(path: &Path) -> Result<bool> {
@@ -1521,14 +1680,17 @@ fn path_entry_exists(path: &Path) -> Result<bool> {
 
 /// Where a signature for `toml_path` must be written: inside `signatures_dir` (named by
 /// location) for files located under `vendor_root`, next to the file for everything else.
-/// Both paths are canonicalized first so symlinked `/lib` -> `/usr/lib` cannot cause a
-/// vendor file to be mistaken for a local one.
+/// Both paths are canonicalized first (including bare relative paths against CWD) so symlinked
+/// `/lib` -> `/usr/lib` or relative paths cannot cause a vendor file to be mistaken for a local one.
 pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir: &Path) -> PathBuf {
-    let normalized = normalize_path_with_canonical_parent(toml_path);
-    let root = fs::canonicalize(vendor_root).unwrap_or_else(|_| vendor_root.to_path_buf());
-    if normalized.starts_with(&root) {
-        if let Some(name) = located_sig_name(&normalized) {
-            return signatures_dir.join(name);
+    if let (Ok(normalized), Ok(root)) = (
+        normalize_path_with_canonical_parent_strict(toml_path),
+        normalize_vendor_root_strict(vendor_root),
+    ) {
+        if normalized.starts_with(&root) {
+            if let Some(name) = located_sig_name(&normalized) {
+                return signatures_dir.join(name);
+            }
         }
     }
     sig_path_for(toml_path)
@@ -1544,20 +1706,25 @@ pub fn detached_sig_target(toml_path: &Path, vendor_root: &Path, signatures_dir:
 ///   profile.
 ///
 /// Uses `symlink_metadata()` rather than `Path::exists()` so symlink entries are never
-/// silently skipped as missing, and propagates non-`NotFound` metadata errors (e.g. `EACCES`)
-/// fail-closed instead of falling back to a lower-priority signature location.
+/// silently skipped as missing, normalizes bare relative paths against CWD, and propagates
+/// non-`NotFound` canonicalization/metadata errors (e.g. `EACCES`) fail-closed instead of
+/// falling back to a lower-priority signature location.
 pub fn resolve_detached_sig_file_with_vendor_root(
     toml_path: &Path,
     sig_dirs: &[PathBuf],
     vendor_root: Option<&Path>,
 ) -> Result<PathBuf> {
     let local = sig_path_for(toml_path);
+    let canon_parent = normalize_parent_dir_strict(toml_path)?;
+    let located_name = toml_path
+        .file_name()
+        .map(|fname| located_sig_name_for_canonical_parent(&canon_parent, fname));
     let find_in_sig_dirs = || -> Result<Option<PathBuf>> {
-        let Some(name) = located_sig_name(toml_path) else {
+        let Some(ref name) = located_name else {
             return Ok(None);
         };
         for dir in sig_dirs {
-            let candidate = dir.join(&name);
+            let candidate = dir.join(name);
             if path_entry_exists(&candidate)? {
                 return Ok(Some(candidate));
             }
@@ -1565,7 +1732,12 @@ pub fn resolve_detached_sig_file_with_vendor_root(
         Ok(None)
     };
 
-    if vendor_root.is_some_and(|vr| is_under_vendor_root(toml_path, vr)) {
+    let is_vendor = match vendor_root {
+        Some(vr) => is_under_vendor_root_strict(toml_path, vr)?,
+        None => false,
+    };
+
+    if is_vendor {
         if let Some(sig_dir_match) = find_in_sig_dirs()? {
             return Ok(sig_dir_match);
         }
@@ -1616,7 +1788,38 @@ pub fn verify_detached_signature_for_context(
         );
     }
     let raw_sig = read_bounded_string(file, MAX_SIG_BYTES, sig_file, "Detached signature")?;
-    let detached: DetachedSignature = serde_json::from_str(&raw_sig)
+    verify_detached_signature_json_for_context(
+        expected_ctx,
+        toml_path,
+        payload,
+        sig_file,
+        &raw_sig,
+        trusted_keys,
+    )
+}
+
+fn verify_detached_signature_json_for_context(
+    expected_ctx: &SignatureContext,
+    toml_path: &Path,
+    payload: &[u8],
+    sig_file: &Path,
+    raw_sig: &str,
+    trusted_keys: &[TrustedKey],
+) -> Result<VerifiedSignature> {
+    expected_ctx.validate()?;
+    if payload.len() as u64 > MAX_SIGNED_PAYLOAD_BYTES {
+        bail!(
+            "Signed payload '{}' exceeds maximum allowed size ({} bytes)",
+            toml_path.display(),
+            MAX_SIGNED_PAYLOAD_BYTES
+        );
+    }
+    let raw_val: serde_json::Value = serde_json::from_str(raw_sig)
+        .with_context(|| format!("Malformed JSON in signature {}", sig_file.display()))?;
+    let Some(raw_obj) = raw_val.as_object() else {
+        bail!("Malformed JSON object in signature {}", sig_file.display());
+    };
+    let detached: DetachedSignature = serde_json::from_str(raw_sig)
         .with_context(|| format!("Malformed JSON in signature {}", sig_file.display()))?;
 
     if detached.algorithm != "ed25519" {
@@ -1669,7 +1872,9 @@ pub fn verify_detached_signature_for_context(
                 );
             };
             match sig_role {
-                SignatureRole::Profile if detached.origin.is_some() => {
+                SignatureRole::Profile
+                    if detached.origin.is_some() || raw_obj.contains_key("origin") =>
+                {
                     bail!(
                         "v2 profile signature {} must not include 'origin'",
                         sig_file.display()
@@ -1751,6 +1956,9 @@ pub fn verify_detached_signature_for_context(
                 || detached.target_profile.is_some()
                 || detached.relative_layer.is_some()
                 || detached.origin.is_some()
+                || ["role", "target_profile", "relative_layer", "origin"]
+                    .iter()
+                    .any(|key| raw_obj.contains_key(*key))
             {
                 bail!(
                     "Malformed legacy v1 signature {} contains v2 context fields",
@@ -1766,6 +1974,25 @@ pub fn verify_detached_signature_for_context(
                     toml_path.display()
                 );
             }
+            // R1: prevent v2 -> v1 transcript replay (`payload = build_v2_transcript(ctx, P)`)
+            // by rejecting the v2 domain separator / NUL bytes AND requiring valid UTF-8 TOML
+            // matching `expected_ctx` (meta.name == target_profile) before accepting legacy v1.
+            if payload.starts_with(SIG_V2_DOMAIN) || payload.contains(&0) {
+                bail!(
+                    "Refusing legacy v1 verification of v2 domain-separated transcript or NUL-containing payload '{}' (signature {})",
+                    toml_path.display(),
+                    sig_file.display()
+                );
+            }
+            validate_toml_bytes_for_context(expected_ctx, payload, toml_path).with_context(
+                || {
+                    format!(
+                        "Refusing legacy v1 signature {} for non-TOML or context-mismatched payload '{}'",
+                        sig_file.display(),
+                        toml_path.display()
+                    )
+                },
+            )?;
             for tk in trusted_keys {
                 if tk.verifying_key.verify_strict(payload, &sig).is_ok() {
                     let expected_pk_hex = encode_hex(tk.verifying_key.as_bytes());
@@ -1808,6 +2035,208 @@ pub fn verify_detached_signature_for_context(
             );
         }
     }
+}
+
+fn read_sig_beneath_dir_fd(
+    dir_fd: &fs::File,
+    rel_sig: &Path,
+    display_path: &Path,
+) -> Result<Option<String>> {
+    validate_relative_subpath(rel_sig)?;
+    let fd = match rx::openat2(
+        dir_fd,
+        rel_sig,
+        rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW | rx::OFlags::NONBLOCK,
+        rx::Mode::empty(),
+        rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP | Errno::XDEV) => {
+            bail!(
+                "Refusing symlinked detached signature {}",
+                display_path.display()
+            );
+        }
+        Err(Errno::NOSYS) => {
+            bail!("openat2() is unavailable (ENOSYS); refusing weaker signature file open");
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed opening detached signature {}",
+                    display_path.display()
+                )
+            });
+        }
+    };
+    let file = fs::File::from(fd);
+    let meta = file.metadata().with_context(|| {
+        format!(
+            "Failed inspecting detached signature {}",
+            display_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "Refusing to load detached signature {} (not a regular file)",
+            display_path.display()
+        );
+    }
+    if meta.len() > MAX_SIG_BYTES {
+        bail!(
+            "Detached signature {} exceeds maximum allowed size ({} bytes)",
+            display_path.display(),
+            MAX_SIG_BYTES
+        );
+    }
+    let raw_sig = read_bounded_string(file, MAX_SIG_BYTES, display_path, "Detached signature")?;
+    Ok(Some(raw_sig))
+}
+
+fn read_sig_from_sig_dirs_pinned(
+    canon_parent: &Path,
+    fname: &std::ffi::OsStr,
+    sig_dirs: &[PathBuf],
+) -> Result<Option<(PathBuf, String)>> {
+    let located = located_sig_name_for_canonical_parent(canon_parent, fname);
+    for dir in sig_dirs {
+        let candidate = dir.join(&located);
+        let dir_fd = match crate::backends::open_existing_parent_dir_nofollow(dir, &candidate) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let is_not_found = err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<Errno>()
+                        .is_some_and(|e| *e == Errno::NOENT)
+                        || cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                });
+                if is_not_found {
+                    continue;
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed inspecting detached signature candidate {}",
+                        candidate.display()
+                    )
+                });
+            }
+        };
+        if let Some(raw_sig) = read_sig_beneath_dir_fd(&dir_fd, Path::new(&located), &candidate)? {
+            return Ok(Some((candidate, raw_sig)));
+        }
+    }
+    Ok(None)
+}
+
+fn verify_loaded_file_signature(
+    loaded: &LoadedSignedFile,
+    trusted_keys: &[TrustedKey],
+    sig_dirs: &[PathBuf],
+    vendor_root: Option<&Path>,
+) -> Result<VerifiedSignature> {
+    if let Some(ref pinned) = loaded.pinned {
+        let rel_parent = pinned.rel_path.parent().unwrap_or_else(|| Path::new(""));
+        let pinned_canon_parent = if rel_parent.as_os_str().is_empty() {
+            pinned.root_canonical_path.clone()
+        } else {
+            pinned.root_canonical_path.join(rel_parent)
+        };
+        let fname = pinned.rel_path.file_name().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Pinned profile path '{}' has no filename",
+                loaded.path.display()
+            )
+        })?;
+        let mut rel_sig_os = pinned.rel_path.as_os_str().to_os_string();
+        rel_sig_os.push(".sig");
+        let rel_sig = PathBuf::from(rel_sig_os);
+        let local_sig_display = sig_path_for(&loaded.path);
+
+        let is_vendor = match vendor_root {
+            Some(vr) => {
+                pinned.root_origin == SignatureOrigin::Vendor
+                    || pinned.root_logical_path == vr
+                    || pinned.root_canonical_path == vr
+                    || is_under_vendor_root_strict(
+                        &pinned.root_canonical_path.join(&pinned.rel_path),
+                        vr,
+                    )?
+            }
+            None => false,
+        };
+
+        if is_vendor {
+            if let Some((sig_path, raw_sig)) =
+                read_sig_from_sig_dirs_pinned(&pinned_canon_parent, fname, sig_dirs)?
+            {
+                return verify_detached_signature_json_for_context(
+                    &loaded.context,
+                    &loaded.path,
+                    &loaded.bytes,
+                    &sig_path,
+                    &raw_sig,
+                    trusted_keys,
+                );
+            }
+            if let Some(raw_sig) =
+                read_sig_beneath_dir_fd(&pinned.root_dir_fd, &rel_sig, &local_sig_display)?
+            {
+                return verify_detached_signature_json_for_context(
+                    &loaded.context,
+                    &loaded.path,
+                    &loaded.bytes,
+                    &local_sig_display,
+                    &raw_sig,
+                    trusted_keys,
+                );
+            }
+            bail!(
+                "Missing detached signature file {}",
+                local_sig_display.display()
+            );
+        }
+
+        if let Some(raw_sig) =
+            read_sig_beneath_dir_fd(&pinned.root_dir_fd, &rel_sig, &local_sig_display)?
+        {
+            return verify_detached_signature_json_for_context(
+                &loaded.context,
+                &loaded.path,
+                &loaded.bytes,
+                &local_sig_display,
+                &raw_sig,
+                trusted_keys,
+            );
+        }
+        if let Some((sig_path, raw_sig)) =
+            read_sig_from_sig_dirs_pinned(&pinned_canon_parent, fname, sig_dirs)?
+        {
+            return verify_detached_signature_json_for_context(
+                &loaded.context,
+                &loaded.path,
+                &loaded.bytes,
+                &sig_path,
+                &raw_sig,
+                trusted_keys,
+            );
+        }
+        bail!(
+            "Missing detached signature file {}",
+            local_sig_display.display()
+        );
+    }
+
+    verify_payload_signature_for_context(
+        &loaded.context,
+        &loaded.path,
+        &loaded.bytes,
+        trusted_keys,
+        sig_dirs,
+        vendor_root,
+    )
 }
 
 pub fn verify_payload_signature_for_context(
@@ -1855,14 +2284,7 @@ pub fn enforce_policy_on_loaded_contexts(
 
     let mut all_ok = true;
     for loaded in files {
-        match verify_payload_signature_for_context(
-            &loaded.context,
-            &loaded.path,
-            &loaded.bytes,
-            &trusted_keys,
-            sig_dirs,
-            vendor_root,
-        ) {
+        match verify_loaded_file_signature(loaded, &trusted_keys, sig_dirs, vendor_root) {
             Ok(verified) => {
                 if !report.key_ids.contains(&verified.key_id) {
                     report.key_ids.push(verified.key_id);
@@ -2014,11 +2436,7 @@ pub fn enforce_policy_on_loaded_with_sig_dirs_and_vendor_root(
         .iter()
         .map(|(path, bytes)| {
             let context = derive_profile_only_context_for_compat(path)?;
-            Ok(LoadedSignedFile {
-                path: path.clone(),
-                bytes: bytes.clone(),
-                context,
-            })
+            Ok(LoadedSignedFile::new(path.clone(), bytes.clone(), context))
         })
         .collect::<Result<Vec<_>>>()?;
     enforce_policy_on_loaded_contexts(

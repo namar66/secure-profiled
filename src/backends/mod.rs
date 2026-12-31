@@ -284,6 +284,7 @@ enum SafeTargetInner {
     DryRun {
         root: crate::dry_run::DryRunRoot,
         target_path: PathBuf,
+        pinned_parent: Option<(File, OsString)>,
     },
     Live {
         parent_dir: File,
@@ -472,19 +473,23 @@ impl SafeDirectFileTarget {
 
         if let Some(root) = dry_run_root {
             let dry_root = crate::dry_run::DryRunRoot::open(root)?;
-            if !create_parents && parent != root {
-                dry_root.open_directory(parent).with_context(|| {
+            let pinned_parent = if !create_parents {
+                let parent_dir = dry_root.open_directory(parent).with_context(|| {
                     format!(
                         "Refusing to create missing parent directory '{}' for '{}'",
                         parent.display(),
                         target_path.display()
                     )
                 })?;
-            }
+                Some((parent_dir, file_name))
+            } else {
+                None
+            };
             return Ok(Self {
                 inner: SafeTargetInner::DryRun {
                     root: dry_root,
                     target_path: target_path.to_path_buf(),
+                    pinned_parent,
                 },
             });
         }
@@ -506,31 +511,33 @@ impl SafeDirectFileTarget {
 
     pub fn read_existing(&self) -> Result<Option<PreviousFileSnapshot>> {
         match &self.inner {
-            SafeTargetInner::DryRun { root, target_path } => {
-                match root.read_file_with_metadata(target_path, Some(MAX_SAFE_BACKUP_BYTES)) {
-                    Ok((content, mode, uid, gid)) => Ok(Some(PreviousFileSnapshot {
-                        content,
-                        mode,
-                        uid,
-                        gid,
-                    })),
-                    Err(error) => {
-                        let not_found = error.chain().any(|cause| {
-                            cause
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                                || cause
-                                    .downcast_ref::<Errno>()
-                                    .is_some_and(|io| *io == Errno::NOENT)
-                        });
-                        if not_found {
-                            Ok(None)
-                        } else {
-                            Err(error)
-                        }
+            SafeTargetInner::DryRun {
+                root,
+                target_path,
+                pinned_parent: _,
+            } => match root.read_file_with_metadata(target_path, Some(MAX_SAFE_BACKUP_BYTES)) {
+                Ok((content, mode, uid, gid)) => Ok(Some(PreviousFileSnapshot {
+                    content,
+                    mode,
+                    uid,
+                    gid,
+                })),
+                Err(error) => {
+                    let not_found = error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                            || cause
+                                .downcast_ref::<Errno>()
+                                .is_some_and(|io| *io == Errno::NOENT)
+                    });
+                    if not_found {
+                        Ok(None)
+                    } else {
+                        Err(error)
                     }
                 }
-            }
+            },
             SafeTargetInner::Live {
                 parent_dir,
                 file_name,
@@ -610,9 +617,32 @@ impl SafeDirectFileTarget {
         group: Option<&str>,
     ) -> Result<()> {
         match &self.inner {
-            SafeTargetInner::DryRun { root, target_path } => {
-                root.atomic_write(target_path, content, Some(mode & 0o7777), group)
+            SafeTargetInner::DryRun {
+                root,
+                target_path,
+                pinned_parent: Some((parent_dir, file_name)),
+            } => {
+                let restore_owner = match group {
+                    Some(grp) => {
+                        let gid = crate::dry_run::resolve_group(grp)?;
+                        Some((geteuid().as_raw(), gid.as_raw()))
+                    }
+                    None => None,
+                };
+                root.atomic_write_in_dir(
+                    parent_dir,
+                    file_name,
+                    target_path,
+                    content,
+                    Some(mode & 0o7777),
+                    restore_owner,
+                )
             }
+            SafeTargetInner::DryRun {
+                root,
+                target_path,
+                pinned_parent: None,
+            } => root.atomic_write(target_path, content, Some(mode & 0o7777), group),
             SafeTargetInner::Live { .. } => {
                 let restore_owner = match group {
                     Some(grp) => {
@@ -633,7 +663,23 @@ impl SafeDirectFileTarget {
         restore_owner: Option<(u32, u32)>,
     ) -> Result<()> {
         match &self.inner {
-            SafeTargetInner::DryRun { root, target_path } => root.atomic_write_with_owner(
+            SafeTargetInner::DryRun {
+                root,
+                target_path,
+                pinned_parent: Some((parent_dir, file_name)),
+            } => root.atomic_write_in_dir(
+                parent_dir,
+                file_name,
+                target_path,
+                content,
+                Some(mode & 0o7777),
+                restore_owner,
+            ),
+            SafeTargetInner::DryRun {
+                root,
+                target_path,
+                pinned_parent: None,
+            } => root.atomic_write_with_owner(
                 target_path,
                 content,
                 Some(mode & 0o7777),
@@ -745,9 +791,16 @@ impl SafeDirectFileTarget {
         match previous {
             Some(prev) => self.atomic_write(&prev.content, prev.mode, Some((prev.uid, prev.gid))),
             None => match &self.inner {
-                SafeTargetInner::DryRun { root, target_path } => {
-                    root.remove_regular_file(target_path)
-                }
+                SafeTargetInner::DryRun {
+                    root,
+                    target_path,
+                    pinned_parent: Some((parent_dir, file_name)),
+                } => root.remove_regular_file_in_dir(parent_dir, file_name, target_path),
+                SafeTargetInner::DryRun {
+                    root,
+                    target_path,
+                    pinned_parent: None,
+                } => root.remove_regular_file(target_path),
                 SafeTargetInner::Live {
                     parent_dir,
                     file_name,

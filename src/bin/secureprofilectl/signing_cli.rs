@@ -6,9 +6,9 @@ use crate::SecureProfileManagerProxy;
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::signing::{
     detached_sig_target, generate_keypair_with_root, open_and_read_beneath_opened_root,
-    open_and_validate_profile_roots, open_managed_toml_with_context, sig_path_for,
-    sign_file_with_context, sign_loaded_file_with_key, LoadedSignedFile, ProfileSearchRoot,
-    SignatureContext, SignatureOrigin,
+    open_and_validate_profile_roots, open_managed_toml_from_opened_roots,
+    should_create_sig_parents, sig_path_for, sign_file_with_context, sign_loaded_file_with_key,
+    LoadedSignedFile, ProfileSearchRoot, SignatureContext, SignatureOrigin,
 };
 use secure_profiled::{build_loader, AppConfig};
 
@@ -127,11 +127,7 @@ pub(crate) async fn run_sign(
             });
 
             if inside_managed {
-                let loaded = open_managed_toml_with_context(
-                    &candidate,
-                    &cfg.etc_profiles_dir,
-                    &cfg.profiles_dir,
-                )?;
+                let loaded = open_managed_toml_from_opened_roots(&candidate, &opened_roots)?;
                 if let Some(ref req_ctx) = explicit_ctx {
                     if req_ctx != &loaded.context {
                         bail!(
@@ -144,10 +140,15 @@ pub(crate) async fn run_sign(
                 }
                 let (target_sig, create_parents) = match args.sig_out {
                     Some(out) => (out.to_path_buf(), false),
-                    None => (
-                        detached_sig_target(&loaded.path, &cfg.profiles_dir, &cfg.signatures_dir),
-                        true,
-                    ),
+                    None => {
+                        let sig = detached_sig_target(
+                            &loaded.path,
+                            &cfg.profiles_dir,
+                            &cfg.signatures_dir,
+                        );
+                        let create = should_create_sig_parents(&sig, &cfg.signatures_dir);
+                        (sig, create)
+                    }
                 };
                 if cfg.dry_run_mode {
                     cfg.validate_dry_run_output_path(&target_sig)?;
@@ -212,17 +213,14 @@ pub(crate) async fn run_sign(
             let Some((path, bytes)) = found else {
                 bail!("Profile '{}' not found in search directories", args.profile);
             };
-            let loaded = LoadedSignedFile {
-                path: path.clone(),
-                bytes,
-                context: ctx.clone(),
-            };
+            let loaded = LoadedSignedFile::new(path.clone(), bytes, ctx.clone());
             let (target_sig, create_parents) = match args.sig_out {
                 Some(out) => (out.to_path_buf(), false),
-                None => (
-                    detached_sig_target(&path, &cfg.profiles_dir, &cfg.signatures_dir),
-                    true,
-                ),
+                None => {
+                    let sig = detached_sig_target(&path, &cfg.profiles_dir, &cfg.signatures_dir);
+                    let create = should_create_sig_parents(&sig, &cfg.signatures_dir);
+                    (sig, create)
+                }
             };
             if cfg.dry_run_mode {
                 cfg.validate_dry_run_output_path(&target_sig)?;

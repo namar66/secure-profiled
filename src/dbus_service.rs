@@ -1,7 +1,6 @@
 use crate::advisor::{build_wizard_profile, WizardSpec};
 use crate::audit_log::AuditActor;
-use crate::backends::atomic_write_synced_and_root;
-use crate::backends::{AuditStatus, SystemPaths};
+use crate::backends::{AuditStatus, SafeDirectFileTarget, SystemPaths};
 use crate::capabilities::SystemCapabilities;
 use crate::facts::{default_facts_path, export_host_facts_file, remove_stale_facts_file_with_root};
 use crate::polkit::{check_bus_caller_authorized, resolve_bus_caller_actor};
@@ -14,8 +13,8 @@ use crate::profile_review::{
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
     detached_sig_target, generate_keypair_with_root, open_and_read_beneath_opened_root,
-    open_and_validate_profile_roots, open_managed_toml_with_context, sig_path_for,
-    sign_loaded_file_with_key, LoadedSignedFile, ProfileSearchRoot, SignatureContext,
+    open_and_validate_profile_roots, open_managed_toml_with_context, should_create_sig_parents,
+    sig_path_for, sign_loaded_file_with_key, LoadedSignedFile, ProfileSearchRoot, SignatureContext,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -747,11 +746,7 @@ impl SecureProfileService {
                         profile_or_path
                     )));
                 };
-                LoadedSignedFile {
-                    path,
-                    bytes,
-                    context: ctx,
-                }
+                LoadedSignedFile::new(path, bytes, ctx)
             };
 
             let target_sig = detached_sig_target(
@@ -759,13 +754,15 @@ impl SecureProfileService {
                 &self.cfg.profiles_dir,
                 &self.cfg.signatures_dir,
             );
+            let create_sig_parents =
+                should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
             self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
             let sig_path = sign_loaded_file_with_key(
                 &loaded,
                 &priv_p,
                 &target_sig,
                 self.cfg.dry_run_root_opt(),
-                true,
+                create_sig_parents,
             )
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             if !self.cfg.dry_run_mode {
@@ -988,12 +985,28 @@ impl SecureProfileService {
             })?;
             // Overwriting any layer of the active or pending profile's inheritance chain
             // would change what is currently enforced, not just a stored file.
+            // R6: fail closed if any configured root or chain layer cannot be verified.
             let mut protected: Vec<String> = Vec::new();
             if let Some(active) = state.active_profile.as_deref() {
-                protected.extend(self.loader.inheritance_chain(active));
+                let chain = self.loader.inheritance_chain_checked(active).map_err(|e| {
+                    fdo::Error::Failed(format!(
+                        "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified: {}",
+                        profile_name, active, e
+                    ))
+                })?;
+                protected.extend(chain);
             }
             if let Some(pending) = state.pending_transaction.as_ref() {
-                protected.extend(self.loader.inheritance_chain(&pending.target_profile));
+                let chain = self
+                    .loader
+                    .inheritance_chain_checked(&pending.target_profile)
+                    .map_err(|e| {
+                        fdo::Error::Failed(format!(
+                            "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified: {}",
+                            profile_name, pending.target_profile, e
+                        ))
+                    })?;
+                protected.extend(chain);
             }
             if protected.iter().any(|n| n == &profile_name) {
                 return Err(fdo::Error::Failed(format!(
@@ -1020,18 +1033,28 @@ impl SecureProfileService {
                 })?;
             }
 
-            let previous_content = match std::fs::read_to_string(&target_path) {
-                Ok(content) => Some(content),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => {
-                    return Err(fdo::Error::Failed(format!(
-                        "Failed reading existing profile '{}': {}",
+            // R9: use descriptor-pinned, 4 MiB-bounded backup read and atomic write/rollback.
+            let safe_target = SafeDirectFileTarget::open(&target_path, self.cfg.dry_run_root_opt())
+                .map_err(|e| {
+                    fdo::Error::Failed(format!(
+                        "Failed preparing safe write target '{}': {}",
                         target_path.display(),
                         e
-                    )));
-                }
-            };
-            atomic_write_synced_and_root(&target_path, &toml_content, self.cfg.dry_run_root_opt())
+                    ))
+                })?;
+            let previous_snapshot = safe_target.read_existing().map_err(|e| {
+                fdo::Error::Failed(format!(
+                    "Failed reading existing profile '{}': {}",
+                    target_path.display(),
+                    e
+                ))
+            })?;
+            let write_mode = previous_snapshot
+                .as_ref()
+                .map(|prev| prev.mode & 0o777)
+                .unwrap_or(0o644);
+            safe_target
+                .atomic_write(toml_content.as_bytes(), write_mode, None)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
 
             if !self.cfg.dry_run_mode {
@@ -1044,37 +1067,42 @@ impl SecureProfileService {
                     &self.cfg.profiles_dir,
                     &self.cfg.signatures_dir,
                 );
+                let create_sig_parents =
+                    should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
                 self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
-                let loaded =
-                    SignatureContext::profile(&profile_name).map(|context| LoadedSignedFile {
-                        path: target_path.clone(),
-                        bytes: toml_content.as_bytes().to_vec(),
-                        context,
-                    });
+                let loaded = safe_target.read_existing().and_then(|snap_opt| {
+                    let Some(snap) = snap_opt else {
+                        anyhow::bail!(
+                            "Written profile '{}' disappeared before signing",
+                            target_path.display()
+                        );
+                    };
+                    if snap.content != toml_content.as_bytes() {
+                        anyhow::bail!(
+                            "On-disk content at '{}' changed before signing",
+                            target_path.display()
+                        );
+                    }
+                    SignatureContext::profile(&profile_name).map(|context| {
+                        LoadedSignedFile::new(
+                            target_path.clone(),
+                            toml_content.as_bytes().to_vec(),
+                            context,
+                        )
+                    })
+                });
                 let sig_path = match loaded.and_then(|l| {
                     sign_loaded_file_with_key(
                         &l,
                         &priv_p,
                         &target_sig,
                         self.cfg.dry_run_root_opt(),
-                        true,
+                        create_sig_parents,
                     )
                 }) {
                     Ok(p) => p,
                     Err(e) => {
-                        let revert_err = match previous_content {
-                            Some(prev) => atomic_write_synced_and_root(
-                                &target_path,
-                                &prev,
-                                self.cfg.dry_run_root_opt(),
-                            )
-                            .err(),
-                            None => crate::dry_run::remove_file_with_root(
-                                self.cfg.dry_run_root_opt(),
-                                &target_path,
-                            )
-                            .err(),
-                        };
+                        let revert_err = safe_target.rollback(previous_snapshot.as_ref()).err();
                         let (audit_detail, err_msg) = match revert_err {
                             None => (
                                 format!("Signing failed after save (reverted): {}", e),

@@ -5,14 +5,14 @@ use zbus::Connection;
 
 use crate::SecureProfileManagerProxy;
 use secure_profiled::advisor::{
-    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile, suggest_profile,
-    AdvisorRole, AdvisorStrictness, WizardSpec,
+    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile_verified,
+    suggest_profile, AdvisorRole, AdvisorStrictness, WizardSpec,
 };
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::profile_review::one_way_sysctl_selections;
-use secure_profiled::signing::detached_sig_target;
+use secure_profiled::signing::{detached_sig_target, should_create_sig_parents};
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
 use super::is_dbus_unreachable_error;
@@ -447,6 +447,17 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         }
     }
 
+    let canonical_etc_target = cfg.etc_profiles_dir.join(format!("{}.toml", profile_name));
+    let target_path = args.out.unwrap_or_else(|| canonical_etc_target.clone());
+    // R8: enforce `--sign` output-path guard as a true preflight BEFORE `build_wizard_profile`
+    // (avoiding live `--probe` side effects) and BEFORE both online D-Bus and direct writes.
+    if args.sign {
+        secure_profiled::advisor::validate_wizard_sign_output_path(&profile_name, &target_path)?;
+    }
+    if cfg.dry_run_mode {
+        cfg.validate_dry_run_output_path(&target_path)?;
+    }
+
     let spec = WizardSpec {
         name: profile_name.clone(),
         description,
@@ -484,6 +495,9 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     } else {
         false
     };
+    if should_sign {
+        secure_profiled::advisor::validate_wizard_sign_output_path(&profile_name, &target_path)?;
+    }
 
     let one_way_selections = one_way_sysctl_selections(&report.rendered_profile_toml)?;
     let one_way_acknowledged = if one_way_selections.is_empty() {
@@ -513,23 +527,16 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         }
     };
 
-    let target_path = args
-        .out
-        .unwrap_or_else(|| cfg.etc_profiles_dir.join(format!("{}.toml", profile_name)));
-    if cfg.dry_run_mode {
-        cfg.validate_dry_run_output_path(&target_path)?;
-        if should_sign {
-            let target_sig = secure_profiled::signing::detached_sig_target(
-                &target_path,
-                &cfg.profiles_dir,
-                &cfg.signatures_dir,
-            );
-            cfg.validate_dry_run_output_path(&target_sig)?;
-        }
+    if cfg.dry_run_mode && should_sign {
+        let target_sig = secure_profiled::signing::detached_sig_target(
+            &target_path,
+            &cfg.profiles_dir,
+            &cfg.signatures_dir,
+        );
+        cfg.validate_dry_run_output_path(&target_sig)?;
     }
 
-    let saved_via_dbus = if !offline && target_path.parent() == Some(cfg.etc_profiles_dir.as_path())
-    {
+    let saved_via_dbus = if !offline && target_path == canonical_etc_target {
         let conn = if cfg.dry_run_mode {
             Connection::session().await
         } else {
@@ -608,10 +615,24 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             })?;
             let mut protected = Vec::new();
             if let Some(active) = state.active_profile.as_deref() {
-                protected.extend(loader.inheritance_chain(active));
+                protected.extend(loader.inheritance_chain_checked(active).with_context(|| {
+                    format!(
+                        "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified",
+                        profile_name, active
+                    )
+                })?);
             }
             if let Some(pending) = state.pending_transaction.as_ref() {
-                protected.extend(loader.inheritance_chain(&pending.target_profile));
+                protected.extend(
+                    loader
+                        .inheritance_chain_checked(&pending.target_profile)
+                        .with_context(|| {
+                            format!(
+                                "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified",
+                                profile_name, pending.target_profile
+                            )
+                        })?,
+                );
             }
             if protected.iter().any(|name| name == &profile_name) {
                 bail!(
@@ -674,12 +695,16 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         if should_sign {
             let target_sig =
                 detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
-            let sig_p = match sign_wizard_profile(
+            let create_sig_parents = should_create_sig_parents(&target_sig, &cfg.signatures_dir);
+            let sig_p = match sign_wizard_profile_verified(
                 &paths,
                 &profile_name,
                 &target_path,
+                report.rendered_profile_toml.as_bytes(),
+                &safe_target,
                 &priv_key_path,
                 &target_sig,
+                create_sig_parents,
             )
             .await
             {
