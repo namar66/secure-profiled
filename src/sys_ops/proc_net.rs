@@ -117,7 +117,10 @@ pub(crate) type SocketProcessMap = HashMap<u64, Vec<ProcessInfo>>;
 /// True only when the socket UID and every piece of SSH identity evidence are verified.
 /// Unknown/unreadable data therefore never becomes evidence for opening a specific
 /// nonstandard port (the later TX-02 consumer relies on this distinction).
-pub(crate) fn verified_ssh_socket(owners: Option<&[ProcessInfo]>, socket_uid: Option<u32>) -> bool {
+pub(crate) fn verified_ssh_listen_socket(
+    owners: Option<&[ProcessInfo]>,
+    socket_uid: Option<u32>,
+) -> bool {
     if socket_uid != Some(0) {
         return false;
     }
@@ -127,8 +130,33 @@ pub(crate) fn verified_ssh_socket(owners: Option<&[ProcessInfo]>, socket_uid: Op
     })
 }
 
+/// Verified evidence for an already established SSH session, not for opening a listener port.
+/// OpenSSH post-auth privilege separation permanently drops the session child's process UID,
+/// while the accepted socket retains the root UID from the root listener/accept. Therefore this
+/// path deliberately does not require process UID 0. The root socket UID, host user namespace
+/// and verified host executable are still required for every owner, and at least one owner must
+/// be an SSH server executable. This function must not be used for TX-02 verified listen ports.
+pub(crate) fn verified_ssh_session_socket(
+    owners: Option<&[ProcessInfo]>,
+    socket_uid: Option<u32>,
+) -> bool {
+    if socket_uid != Some(0) {
+        return false;
+    }
+    owners.is_some_and(|owners| {
+        owners.iter().any(|owner| {
+            owner.host_user_ns == Some(true)
+                && owner
+                    .verified_exe_name()
+                    .is_some_and(is_ssh_server_exe_name)
+        }) && owners
+            .iter()
+            .all(|owner| owner.host_user_ns == Some(true) && owner.verified_exe_name().is_some())
+    })
+}
+
 /// Whether an owner is unknown for the fail-safe preserve path. This is intentionally
-/// separate from `verified_ssh_socket`: preserve may err on the side of availability, but the
+/// separate from `verified_ssh_listen_socket`: preserve may err on the side of availability, but the
 /// verified-port set above may not.
 pub(crate) fn socket_owner_unknown(
     owners: Option<&[ProcessInfo]>,
@@ -157,7 +185,7 @@ pub(crate) fn socket_owner_unknown(
         // A verified process with an unreadable/non-root socket UID is not verified socket
         // evidence, but preserve may still err on the side of availability. A known non-root
         // process never reaches this branch and therefore cannot spoof preserve.
-        return socket_uid != Some(0) || !verified_ssh_socket(Some(owners), socket_uid);
+        return socket_uid != Some(0) || !verified_ssh_listen_socket(Some(owners), socket_uid);
     }
 
     // All owners are affirmatively known not to be verified host-root SSH.
@@ -189,7 +217,7 @@ fn ssh_server_listen_ports_from_tables(
                 .inode
                 .and_then(|ino| inode_procs.get(&ino))
                 .map(Vec::as_slice);
-            if verified_ssh_socket(owners, entry.uid) {
+            if verified_ssh_listen_socket(owners, entry.uid) {
                 ports.insert(entry.port);
             }
         }
@@ -699,8 +727,8 @@ mod identity_tests {
     use super::{
         ensure_safe_host_file, insert_process_owner, parse_host_root,
         should_suppress_ephemeral_udp, socket_owner_display, socket_owner_unknown,
-        ssh_server_listen_ports_from_tables, verified_ssh_socket, ExeIdentity, FileIdentity,
-        ProcessInfo, SocketProcessMap,
+        ssh_server_listen_ports_from_tables, verified_ssh_listen_socket,
+        verified_ssh_session_socket, ExeIdentity, FileIdentity, ProcessInfo, SocketProcessMap,
     };
     use std::collections::HashMap;
 
@@ -757,19 +785,19 @@ mod identity_tests {
     #[test]
     fn verified_ssh_requires_root_process_socket_and_host_user_namespace() {
         let owners = vec![root_ssh(10)];
-        assert!(verified_ssh_socket(Some(&owners), Some(0)));
-        assert!(!verified_ssh_socket(Some(&owners), Some(1000)));
-        assert!(!verified_ssh_socket(Some(&owners), None));
+        assert!(verified_ssh_listen_socket(Some(&owners), Some(0)));
+        assert!(!verified_ssh_listen_socket(Some(&owners), Some(1000)));
+        assert!(!verified_ssh_listen_socket(Some(&owners), None));
 
         let non_root = vec![owner(11, "sshd", Some(false), Some(true))];
-        assert!(!verified_ssh_socket(Some(&non_root), Some(0)));
+        assert!(!verified_ssh_listen_socket(Some(&non_root), Some(0)));
         assert!(!socket_owner_unknown(Some(&non_root), Some(0)));
         assert!(!socket_owner_unknown(Some(&non_root), Some(1000)));
         let wrong_ns = vec![owner(12, "sshd", Some(true), Some(false))];
-        assert!(!verified_ssh_socket(Some(&wrong_ns), Some(0)));
+        assert!(!verified_ssh_listen_socket(Some(&wrong_ns), Some(0)));
         assert!(!socket_owner_unknown(Some(&wrong_ns), Some(0)));
         let unknown = vec![owner(13, "sshd", None, None)];
-        assert!(!verified_ssh_socket(Some(&unknown), Some(0)));
+        assert!(!verified_ssh_listen_socket(Some(&unknown), Some(0)));
         assert!(socket_owner_unknown(Some(&unknown), Some(0)));
         let unreadable_exe = vec![ProcessInfo {
             pid: 14,
@@ -780,15 +808,72 @@ mod identity_tests {
             host_mnt_ns: Some(true),
             is_app: false,
         }];
-        assert!(!verified_ssh_socket(Some(&unreadable_exe), Some(0)));
+        assert!(!verified_ssh_listen_socket(Some(&unreadable_exe), Some(0)));
         assert!(socket_owner_unknown(Some(&unreadable_exe), Some(0)));
+    }
+
+    #[test]
+    fn established_session_accepts_openssh_privsep_without_weakening_listen_checks() {
+        let user_child = owner(20, "sshd-session", Some(false), Some(true));
+        assert!(verified_ssh_session_socket(
+            Some(std::slice::from_ref(&user_child)),
+            Some(0)
+        ));
+        assert!(!verified_ssh_listen_socket(
+            Some(std::slice::from_ref(&user_child)),
+            Some(0)
+        ));
+        assert!(!verified_ssh_session_socket(
+            Some(std::slice::from_ref(&user_child)),
+            Some(1000)
+        ));
+
+        let wrong_ns = owner(21, "sshd-session", Some(false), Some(false));
+        assert!(!verified_ssh_session_socket(
+            Some(std::slice::from_ref(&wrong_ns)),
+            Some(0)
+        ));
+
+        // OpenSSH may share the accepted FD between the root monitor and the
+        // permanently-set-UID session child.
+        let shared = vec![
+            root_ssh(22),
+            owner(23, "sshd-session", Some(false), Some(true)),
+        ];
+        assert!(verified_ssh_session_socket(Some(&shared), Some(0)));
+        assert!(!verified_ssh_listen_socket(Some(&shared), Some(0)));
+
+        // With socket activation the LISTEN owner can be systemd while the
+        // ESTABLISHED socket belongs to the privsep session child.
+        let socket_activated = vec![
+            owner(24, "systemd", Some(true), Some(true)),
+            owner(25, "sshd-session", Some(false), Some(true)),
+        ];
+        assert!(verified_ssh_session_socket(
+            Some(&socket_activated),
+            Some(0)
+        ));
+
+        let with_unknown = vec![
+            root_ssh(26),
+            ProcessInfo {
+                pid: 27,
+                comm: "mystery".to_string(),
+                exe: ExeIdentity::Unknown,
+                host_root: None,
+                host_user_ns: None,
+                host_mnt_ns: None,
+                is_app: false,
+            },
+        ];
+        assert!(!verified_ssh_session_socket(Some(&with_unknown), Some(0)));
     }
 
     #[test]
     fn private_tmp_mount_namespace_does_not_reject_verified_root_ssh() {
         let mut private_tmp = root_ssh(15);
         private_tmp.host_mnt_ns = Some(false);
-        assert!(verified_ssh_socket(Some(&[private_tmp]), Some(0)));
+        assert!(verified_ssh_listen_socket(Some(&[private_tmp]), Some(0)));
     }
 
     #[test]
@@ -848,7 +933,7 @@ mod identity_tests {
         insert_process_owner(&mut map, 42, owner(1, "firefox", Some(false), Some(true)));
         let owners = map.get(&42).map(Vec::as_slice);
         assert_eq!(owners.map(|owners| owners.len()), Some(1));
-        assert!(!verified_ssh_socket(owners, Some(0)));
+        assert!(!verified_ssh_listen_socket(owners, Some(0)));
         assert!(socket_owner_unknown(owners, Some(0)));
         assert_eq!(socket_owner_display(owners), "unknown");
     }
@@ -867,7 +952,7 @@ mod identity_tests {
     fn cross_namespace_app_and_shared_unknown_owners_are_not_suppressed() {
         let firefox = owner(1, "firefox", Some(false), Some(true));
         assert!(should_suppress_ephemeral_udp(
-            Some(&[firefox.clone()]),
+            Some(std::slice::from_ref(&firefox)),
             40000,
             (32768, 60999)
         ));
@@ -881,11 +966,14 @@ mod identity_tests {
             is_app: true,
         };
         assert!(!should_suppress_ephemeral_udp(
-            Some(&[cross_app.clone()]),
+            Some(std::slice::from_ref(&cross_app)),
             40000,
             (32768, 60999)
         ));
-        assert_eq!(socket_owner_display(Some(&[cross_app.clone()])), "unknown");
+        assert_eq!(
+            socket_owner_display(Some(std::slice::from_ref(&cross_app))),
+            "unknown"
+        );
         assert!(!should_suppress_ephemeral_udp(
             Some(&[firefox.clone(), cross_app.clone()]),
             40000,
@@ -910,7 +998,7 @@ mod identity_tests {
             is_app: true,
         };
         assert!(should_suppress_ephemeral_udp(
-            Some(&[host_app.clone()]),
+            Some(std::slice::from_ref(&host_app)),
             40000,
             (32768, 60999)
         ));

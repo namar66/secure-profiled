@@ -8,7 +8,7 @@ use proc_net::{
     decode_proc_net_addr, map_socket_inodes_to_processes, read_ip_local_port_range,
     read_proc_tcp_table, should_suppress_ephemeral_udp, socket_owner_display, socket_owner_unknown,
     ssh_server_listen_ports, tcp_tables_unreadable, unknown_owner_listen_ports,
-    verified_ssh_socket, ProcTcpTable,
+    verified_ssh_session_socket, ProcTcpTable,
 };
 
 use crate::system_command;
@@ -649,7 +649,11 @@ impl SystemOps for LiveSystemOps {
                 let proc_info = inode
                     .and_then(|ino| inode_procs.get(&ino))
                     .map(Vec::as_slice);
-                let ssh_server_owned = verified_ssh_socket(proc_info, socket_uid);
+                // ESTABLISHED sockets may belong to OpenSSH's post-auth privsep child,
+                // whose process UID is intentionally non-root. Do not use the strict LISTEN
+                // check here; the session check still requires a root socket UID and verified
+                // host executables in the host user namespace.
+                let ssh_session_owned = verified_ssh_session_socket(proc_info, socket_uid);
                 let owner_unknown = socket_owner_unknown(proc_info, socket_uid);
                 let server_port = local_port.is_some_and(|p| p == 22 || server_ports.contains(&p));
                 let Some((rem_ip_hex, _)) = cols[2].split_once(':') else {
@@ -663,7 +667,7 @@ impl SystemOps for LiveSystemOps {
                 // local port is a non-loopback listener we could not attribute either.
                 let unknown_inbound =
                     owner_unknown && local_port.is_some_and(|p| unknown_ports.contains(&p));
-                server_port || ssh_server_owned || unknown_inbound
+                server_port || ssh_session_owned || unknown_inbound
             })
         };
         check_proc_tcp("/proc/net/tcp", false) || check_proc_tcp("/proc/net/tcp6", true)
