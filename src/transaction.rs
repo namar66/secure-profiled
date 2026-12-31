@@ -37,6 +37,7 @@ trait SystemdWatchdogManager {
 pub enum TransactionPhase {
     Snapshotted,
     RuntimeApplied,
+    Confirming,
     RecoveryRequired,
 }
 
@@ -661,7 +662,7 @@ impl TransactionManager {
             if !self.tx_is_pending(&tx_id).await? {
                 let _lock = self.acquire_lock().await?;
                 return Err(self
-                    .revert_after_concurrent_rollback_unlocked(&tx_id, &profile.meta.name, actor)
+                    .revert_after_concurrent_rollback_unlocked(&pending, actor)
                     .await);
             }
             match backend.apply_runtime(profile, &self.paths, timeout).await {
@@ -687,11 +688,7 @@ impl TransactionManager {
                         .unwrap_or(false);
                     if !still_pending {
                         let reverted = self
-                            .revert_after_concurrent_rollback_unlocked(
-                                &tx_id,
-                                &profile.meta.name,
-                                actor,
-                            )
+                            .revert_after_concurrent_rollback_unlocked(&pending, actor)
                             .await;
                         return Err(reverted.context(format!(
                             "Backend '{}' failed during apply: {}",
@@ -741,11 +738,7 @@ impl TransactionManager {
                     .unwrap_or(false);
                 if !still_pending {
                     let reverted = self
-                        .revert_after_concurrent_rollback_unlocked(
-                            &tx_id,
-                            &profile.meta.name,
-                            actor,
-                        )
+                        .revert_after_concurrent_rollback_unlocked(&pending, actor)
                         .await;
                     return Err(reverted.context(format!("Health check failed: {}", hc_err)));
                 }
@@ -781,7 +774,7 @@ impl TransactionManager {
                 }) != Some(true)
             {
                 return Err(self
-                    .revert_after_concurrent_rollback_unlocked(&tx_id, &profile.meta.name, actor)
+                    .revert_after_concurrent_rollback_unlocked(&pending, actor)
                     .await);
             }
             pending.phase = TransactionPhase::RuntimeApplied;
@@ -829,21 +822,21 @@ impl TransactionManager {
         actor: &AuditActor,
     ) -> Result<String> {
         self.paths.validate_dry_run_roots()?;
-        let pending = {
+        let (pending, frozen_profile, snap_dir) = {
             let _lock = self.acquire_lock().await?;
-            let state = self.load_and_reconcile_locked()?;
+            let mut state = self.load_and_reconcile_locked()?;
 
             if state.recovery_required {
                 bail!("System is in RECOVERY_REQUIRED state; cannot confirm transaction");
             }
 
-            let Some(pending) = state.pending_transaction.clone() else {
+            let Some(mut pending) = state.pending_transaction.clone() else {
                 bail!("No pending transaction to confirm");
             };
 
             if pending.phase != TransactionPhase::RuntimeApplied {
                 bail!(
-                    "Cannot confirm transaction '{}' while in phase {:?} (wait for apply to finish)",
+                    "Cannot confirm transaction '{}' while in phase {:?} (wait for apply or another confirm to finish)",
                     pending.transaction_id,
                     pending.phase
                 );
@@ -858,26 +851,26 @@ impl TransactionManager {
                     );
                 }
             }
-            pending
-        };
 
-        let snap_dir = self
-            .state_dir
-            .join("snapshots")
-            .join(&pending.transaction_id);
-        let frozen_raw = fs::read_to_string(snap_dir.join("resolved-profile.toml"))
-            .with_context(|| "Missing frozen profile snapshot for pending transaction")?;
-        let frozen_profile: Profile = toml::from_str(&frozen_raw)?;
+            let snap_dir = self
+                .state_dir
+                .join("snapshots")
+                .join(&pending.transaction_id);
+            let frozen_raw = fs::read_to_string(snap_dir.join("resolved-profile.toml"))
+                .with_context(|| "Missing frozen profile snapshot for pending transaction")?;
+            let frozen_profile: Profile = toml::from_str(&frozen_raw)?;
+
+            pending.phase = TransactionPhase::Confirming;
+            state.pending_transaction = Some(pending.clone());
+            self.save_state(&state)?;
+            (pending, frozen_profile, snap_dir)
+        };
 
         for backend in &self.backends {
             if !self.tx_is_pending(&pending.transaction_id).await? {
                 let _lock = self.acquire_lock().await?;
                 return Err(self
-                    .revert_after_concurrent_rollback_unlocked(
-                        &pending.transaction_id,
-                        &pending.target_profile,
-                        actor,
-                    )
+                    .revert_after_concurrent_rollback_unlocked(&pending, actor)
                     .await);
             }
             if let Err(e) = backend
@@ -897,15 +890,11 @@ impl TransactionManager {
                     .and_then(|s| s.pending_transaction)
                     .is_some_and(|p| {
                         p.transaction_id == pending.transaction_id
-                            && p.phase == TransactionPhase::RuntimeApplied
+                            && p.phase == TransactionPhase::Confirming
                     });
                 if !still_pending {
                     let reverted = self
-                        .revert_after_concurrent_rollback_unlocked(
-                            &pending.transaction_id,
-                            &pending.target_profile,
-                            actor,
-                        )
+                        .revert_after_concurrent_rollback_unlocked(&pending, actor)
                         .await;
                     return Err(reverted.context(format!(
                         "Backend '{}' failed during confirm: {}",
@@ -947,15 +936,11 @@ impl TransactionManager {
             if state.recovery_required
                 || state.pending_transaction.as_ref().map(|p| {
                     p.transaction_id == pending.transaction_id
-                        && p.phase == TransactionPhase::RuntimeApplied
+                        && p.phase == TransactionPhase::Confirming
                 }) != Some(true)
             {
                 return Err(self
-                    .revert_after_concurrent_rollback_unlocked(
-                        &pending.transaction_id,
-                        &pending.target_profile,
-                        actor,
-                    )
+                    .revert_after_concurrent_rollback_unlocked(&pending, actor)
                     .await);
             }
 
@@ -1048,10 +1033,11 @@ impl TransactionManager {
 
     async fn revert_after_concurrent_rollback_unlocked(
         &self,
-        tx_id: &str,
-        target_profile: &str,
+        pending: &PendingTransaction,
         actor: &AuditActor,
     ) -> anyhow::Error {
+        let tx_id = pending.transaction_id.as_str();
+        let target_profile = pending.target_profile.as_str();
         let mut state = match self.load_and_reconcile_locked() {
             Ok(st)
                 if st
@@ -1073,6 +1059,18 @@ impl TransactionManager {
             {
                 return anyhow::anyhow!(
                     "Transaction '{}' was already confirmed concurrently; not reverting",
+                    tx_id
+                );
+            }
+            Ok(st)
+                if st.pending_transaction.is_none()
+                    && !st.last_transaction.as_ref().is_some_and(|last| {
+                        last.transaction_id == tx_id
+                            && last.outcome != TransactionOutcome::Confirmed
+                    }) =>
+            {
+                return anyhow::anyhow!(
+                    "Transaction '{}' is no longer current; not reverting over newer transaction state",
                     tx_id
                 );
             }
@@ -1110,7 +1108,11 @@ impl TransactionManager {
             let reason = failures.join("; ");
             state.recovery_required = true;
             state.recovery_reason = Some(reason.clone());
-            if let Some(ref mut p) = state.pending_transaction {
+            if state.pending_transaction.is_none() {
+                let mut recovery_pending = pending.clone();
+                recovery_pending.phase = TransactionPhase::RecoveryRequired;
+                state.pending_transaction = Some(recovery_pending);
+            } else if let Some(ref mut p) = state.pending_transaction {
                 if p.transaction_id == tx_id {
                     p.phase = TransactionPhase::RecoveryRequired;
                 }

@@ -529,7 +529,7 @@ impl SubsystemBackend for SysctlBackend {
 
         let run_pending = paths.run_root.join(PENDING_REL);
         if run_pending.exists() {
-            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), run_pending).ok();
+            crate::dry_run::remove_file_if_exists_with_root(paths.dry_run_root_opt(), run_pending)?;
         }
         Ok(BackendOutcome::default())
     }
@@ -538,7 +538,7 @@ impl SubsystemBackend for SysctlBackend {
         let mut outcome = BackendOutcome::default();
         let run_pending = paths.run_root.join(PENDING_REL);
         if run_pending.exists() {
-            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), run_pending)?;
+            crate::dry_run::remove_file_if_exists_with_root(paths.dry_run_root_opt(), run_pending)?;
         }
 
         let etc_file = paths.etc_root.join(MANAGED_REL);

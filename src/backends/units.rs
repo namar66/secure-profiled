@@ -541,10 +541,13 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 .run_root
                 .join(format!("systemd/system/{}.d/{}", unit, PENDING_NAME));
             if run_dropin.exists() {
-                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_dropin)
-                    .with_context(|| {
-                        format!("Failed removing pending drop-in {}", run_dropin.display())
-                    })?;
+                crate::dry_run::remove_file_if_exists_with_root(
+                    paths.dry_run_root_opt(),
+                    &run_dropin,
+                )
+                .with_context(|| {
+                    format!("Failed removing pending drop-in {}", run_dropin.display())
+                })?;
                 if let Some(parent) = run_dropin.parent() {
                     crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
@@ -600,7 +603,10 @@ impl SubsystemBackend for SystemdUnitsBackend {
                 .run_root
                 .join(format!("systemd/system/{}.d/{}", unit, PENDING_NAME));
             if run_dropin.exists() {
-                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_dropin)?;
+                crate::dry_run::remove_file_if_exists_with_root(
+                    paths.dry_run_root_opt(),
+                    &run_dropin,
+                )?;
                 if let Some(parent) = run_dropin.parent() {
                     crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }

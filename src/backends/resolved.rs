@@ -577,10 +577,13 @@ impl SubsystemBackend for ResolvedBackend {
             let mut changed = false;
             if run_pending.exists() {
                 Self::mark_dirty(paths)?;
-                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_pending)
-                    .with_context(|| {
-                        format!("Failed removing pending drop-in {}", run_pending.display())
-                    })?;
+                crate::dry_run::remove_file_if_exists_with_root(
+                    paths.dry_run_root_opt(),
+                    &run_pending,
+                )
+                .with_context(|| {
+                    format!("Failed removing pending drop-in {}", run_pending.display())
+                })?;
                 if let Some(parent) = run_pending.parent() {
                     crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
@@ -647,10 +650,13 @@ impl SubsystemBackend for ResolvedBackend {
             let mut changed = false;
             if run_pending.exists() {
                 Self::mark_dirty(paths)?;
-                crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_pending)
-                    .with_context(|| {
-                        format!("Failed removing pending drop-in {}", run_pending.display())
-                    })?;
+                crate::dry_run::remove_file_if_exists_with_root(
+                    paths.dry_run_root_opt(),
+                    &run_pending,
+                )
+                .with_context(|| {
+                    format!("Failed removing pending drop-in {}", run_pending.display())
+                })?;
                 if let Some(parent) = run_pending.parent() {
                     crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
                 }
@@ -693,7 +699,7 @@ impl SubsystemBackend for ResolvedBackend {
         relabel_if_selinux(paths, &etc_file).await;
 
         if run_pending.exists() {
-            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_pending)
+            crate::dry_run::remove_file_if_exists_with_root(paths.dry_run_root_opt(), &run_pending)
                 .with_context(|| {
                     format!("Failed removing pending drop-in {}", run_pending.display())
                 })?;
@@ -716,7 +722,10 @@ impl SubsystemBackend for ResolvedBackend {
         let mut changed = Self::is_dirty(paths);
         let run_pending = paths.run_root.join(PENDING_REL);
         if run_pending.exists() {
-            crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &run_pending)?;
+            crate::dry_run::remove_file_if_exists_with_root(
+                paths.dry_run_root_opt(),
+                &run_pending,
+            )?;
             if let Some(parent) = run_pending.parent() {
                 crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
             }
