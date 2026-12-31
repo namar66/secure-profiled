@@ -68,6 +68,9 @@ trait FirewallDZone {
     #[zbus(name = "removePort")]
     fn remove_port(&self, zone: &str, port: &str, protocol: &str) -> zbus::Result<String>;
 
+    /// Runtime `org.fedoraproject.FirewallD1.zone.getPorts(s)` returns `aas`
+    /// (array of `[port, protocol]` string arrays) per `firewalld.dbus(5)` and
+    /// `firewall/server/firewalld.py`, unlike permanent `config.zone.getPorts()` (`a(ss)`).
     #[zbus(name = "getPorts")]
     fn get_ports(&self, zone: &str) -> zbus::Result<Vec<Vec<String>>>;
 }
@@ -102,6 +105,9 @@ trait FirewallDConfigZone {
     #[zbus(name = "removePort")]
     fn remove_port(&self, port: &str, protocol: &str) -> zbus::Result<()>;
 
+    /// Permanent `org.fedoraproject.FirewallD1.config.zone.getPorts()` returns `a(ss)`
+    /// (array of `(port, protocol)` structs) per `firewalld.dbus(5)` and
+    /// `firewall/server/config_zone.py`.
     #[zbus(name = "getPorts")]
     fn get_ports(&self) -> zbus::Result<Vec<(String, String)>>;
 }
@@ -550,32 +556,13 @@ impl SystemOps for LiveSystemOps {
         props: &[&str],
     ) -> Result<HashMap<String, String>> {
         let binary = self.systemctl()?;
-        let mut cmd = Command::new(binary);
-        cmd.arg("show");
-        for p in props {
-            cmd.arg("-p").arg(p);
-        }
-        cmd.arg(unit).kill_on_drop(true);
-
-        let output =
-            tokio::time::timeout(Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS), cmd.output())
-                .await
-                .with_context(|| format!("Timed out querying properties for '{}'", unit))?
-                .with_context(|| format!("Failed spawning systemctl show for '{}'", unit))?;
-        if !output.status.success() {
-            bail!(
-                "systemctl show {} exited with status {}",
-                unit,
-                output.status
-            );
-        }
-        let mut map = HashMap::new();
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                map.insert(k.trim().to_string(), v.trim().to_string());
-            }
-        }
-        Ok(map)
+        run_systemctl_show(
+            &binary,
+            Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
+            unit,
+            props,
+        )
+        .await
     }
 
     async fn run_probe_command(&self, cmd: &str) -> Result<()> {
@@ -1131,5 +1118,120 @@ mod ipv4_interface_sysctl_path_tests {
         assert!(ipv4_interface_sysctl_path("../eth0", "log_martians").is_err());
         assert!(ipv4_interface_sysctl_path("eth0", "../log_martians").is_err());
         assert!(ipv4_interface_sysctl_path("eth0/other", "log_martians").is_err());
+    }
+}
+
+async fn run_systemctl_show(
+    binary: &Path,
+    timeout: Duration,
+    unit: &str,
+    props: &[&str],
+) -> Result<HashMap<String, String>> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("show");
+    for p in props {
+        cmd.arg("-p").arg(p);
+    }
+    cmd.arg(unit).kill_on_drop(true);
+
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .with_context(|| format!("Timed out querying properties for '{}'", unit))?
+        .with_context(|| format!("Failed spawning systemctl show for '{}'", unit))?;
+    if !output.status.success() {
+        bail!(
+            "systemctl show {} exited with status {}",
+            unit,
+            output.status
+        );
+    }
+    let mut map = HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    Ok(map)
+}
+
+#[cfg(test)]
+mod firewalld_and_systemctl_probe_tests {
+    use super::run_systemctl_show;
+    use std::path::Path;
+    use std::time::Duration;
+    use zbus::wire::{serialized::Context, to_bytes, Endian};
+    use zbus::zvariant::Type;
+
+    #[test]
+    fn firewalld_port_dbus_signatures_match_firewalld_dbus_spec() {
+        // firewalld.dbus(5):
+        //   org.fedoraproject.FirewallD1.zone.getPorts(s: zone) -> aas
+        //   org.fedoraproject.FirewallD1.config.zone.getPorts() -> a(ss)
+        assert_eq!(<Vec<Vec<String>> as Type>::SIGNATURE, "aas");
+        assert_eq!(<Vec<(String, String)> as Type>::SIGNATURE, "a(ss)");
+
+        let ctxt = Context::new(Endian::Little, 0);
+
+        let runtime_wire = vec![vec!["2222".to_string(), "tcp".to_string()]];
+        let encoded_runtime = to_bytes(ctxt, &runtime_wire).unwrap();
+        let (decoded_runtime, _): (Vec<Vec<String>>, _) = encoded_runtime.deserialize().unwrap();
+        assert_eq!(decoded_runtime, runtime_wire);
+
+        let permanent_wire = vec![("2222".to_string(), "tcp".to_string())];
+        let encoded_permanent = to_bytes(ctxt, &permanent_wire).unwrap();
+        let (decoded_permanent, _): (Vec<(String, String)>, _) =
+            encoded_permanent.deserialize().unwrap();
+        assert_eq!(decoded_permanent, permanent_wire);
+    }
+
+    #[tokio::test]
+    async fn run_systemctl_show_fails_closed_on_spawn_nonzero_and_timeout() {
+        let missing_err = run_systemctl_show(
+            Path::new("/nonexistent/secure-profiled-systemctl-missing"),
+            Duration::from_secs(1),
+            "firewalld.service",
+            &["LoadState", "ActiveState"],
+        )
+        .await
+        .expect_err("missing systemctl binary must fail closed");
+        assert!(missing_err.to_string().contains("Failed spawning"));
+
+        let nonzero_err = run_systemctl_show(
+            Path::new("/bin/false"),
+            Duration::from_secs(1),
+            "firewalld.service",
+            &["LoadState", "ActiveState"],
+        )
+        .await
+        .expect_err("non-zero systemctl show must fail closed");
+        assert!(nonzero_err.to_string().contains("exited with status"));
+
+        let timeout_err = run_systemctl_show(
+            Path::new("/bin/sh"),
+            Duration::from_millis(50),
+            "firewalld.service",
+            &["-c", "sleep 5"],
+        )
+        .await;
+        // `/bin/sh show -p ...` exits non-zero immediately; use a real sleeping script for timeout.
+        assert!(timeout_err.is_err());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let slow_bin = tmp.path().join("slow-systemctl.sh");
+        std::fs::write(&slow_bin, "#!/bin/sh\nsleep 5\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let timed_out = run_systemctl_show(
+            &slow_bin,
+            Duration::from_millis(100),
+            "firewalld.service",
+            &["LoadState", "ActiveState"],
+        )
+        .await
+        .expect_err("timed-out systemctl show must fail closed");
+        assert!(timed_out.to_string().contains("Timed out"));
     }
 }

@@ -1,7 +1,8 @@
 mod fake_host_common;
 
 use fake_host_common::{setup_host_env, FakeHost};
-use secure_profiled::backends::AuditStatus;
+use secure_profiled::backends::firewalld::FirewalldBackend;
+use secure_profiled::backends::{AuditStatus, SubsystemBackend, SystemPaths};
 use secure_profiled::{build_loader, build_tx_manager_with_ops};
 use std::fs;
 use std::sync::Arc;
@@ -1137,4 +1138,61 @@ async fn nonstandard_verified_ssh_port_lifecycle_and_manifest_validation() {
             bad
         );
     }
+}
+
+#[tokio::test]
+async fn optional_firewalld_fails_closed_when_unit_state_probe_errors() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "fw-probe-err"
+description = "Optional firewalld must fail closed on unit-state probe error"
+inherits = "base"
+
+[network.firewall]
+required = false
+default_zone = "drop"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("fw-probe-err.toml"), prof_toml).unwrap();
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let (prof, _, _) = build_loader(&cfg).load_resolved("fw-probe-err").unwrap();
+    let snap_dir = cfg.state_dir.join("snapshots/fw-probe-err");
+    fs::create_dir_all(&snap_dir).unwrap();
+
+    // 1. Property-query failure during capture_snapshot must NOT silently treat firewalld as inactive
+    host.inner.lock().unwrap().fail_unit_queries.insert(
+        "firewalld.service".to_string(),
+        "Timed out querying properties for 'firewalld.service'".to_string(),
+    );
+    let snap_err = FirewalldBackend
+        .capture_snapshot(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("optional firewalld capture_snapshot must fail closed on probe error");
+    assert!(
+        snap_err.to_string().contains("firewalld.service"),
+        "unexpected error: {snap_err}"
+    );
+    assert!(!snap_dir.join("firewalld.json").exists());
+
+    // 2. Property-query failure during persist_confirmed (even with no snapshot) must fail closed
+    let confirm_err = FirewalldBackend
+        .persist_confirmed(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("optional firewalld persist_confirmed must fail closed on probe error");
+    assert!(
+        confirm_err.to_string().contains("firewalld.service"),
+        "unexpected error: {confirm_err}"
+    );
+    assert_eq!(
+        host.inner.lock().unwrap().fw_default_zone,
+        "FedoraWorkstation"
+    );
 }

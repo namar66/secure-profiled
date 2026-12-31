@@ -21,13 +21,24 @@ const SNAPSHOT_META_FILE: &str = "resolved-snapshot.json";
 ///
 /// Backward-compatibility contract for legacy snapshots that only contain `resolved-snapshot.flag`
 /// (without `resolved-snapshot.json` / `previously_active`):
-/// - Currently `active`: reload `systemd-resolved.service` cleanly.
-/// - Currently `inactive`: leave it stopped (never start a previously disabled optional service).
-/// - Currently `failed` (or state unreadable): fail closed rather than guessing whether it was
-///   previously running or falsely reporting a healthy rollback.
+/// - Currently `active` (or `reloading`): reload `systemd-resolved.service` cleanly if changed.
+/// - Currently `inactive` with a present unit (`LoadState` in `loaded`/`masked`/`static`/`disabled`):
+///   leave it stopped (never start a previously disabled optional service).
+/// - Currently `failed`, `LoadState=not-found`, other unexpected state, or state query error:
+///   fail closed rather than guessing whether it was previously running or falsely reporting a
+///   healthy rollback (even on no-op rollbacks).
 #[derive(Debug, Serialize, Deserialize)]
 struct ResolvedSnapshotMeta {
     previously_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedUnitState {
+    Active,
+    Inactive,
+    Failed,
+    NotFound,
+    Other(String),
 }
 
 impl ResolvedBackend {
@@ -226,6 +237,71 @@ impl ResolvedBackend {
             return true;
         }
         paths.ops.is_unit_active("systemd-resolved.service").await
+    }
+
+    /// Fallible unit-state probe for transactional paths (TX-06 / TX-15): never collapses
+    /// `systemctl` spawn/timeout/query errors into `inactive`, and distinguishes `LoadState=not-found`
+    /// from an intentionally stopped existing unit.
+    async fn probe_unit_state(paths: &SystemPaths) -> Result<ResolvedUnitState> {
+        if paths.dry_run_mode {
+            return Ok(ResolvedUnitState::Active);
+        }
+        let props = paths
+            .ops
+            .query_unit_properties("systemd-resolved.service", &["LoadState", "ActiveState"])
+            .await
+            .with_context(|| "Failed querying systemd-resolved.service state")?;
+        let load_state = props
+            .get("LoadState")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Incomplete systemctl show output for systemd-resolved.service (missing LoadState)"
+                )
+            })?;
+        let active_state = props
+            .get("ActiveState")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Incomplete systemctl show output for systemd-resolved.service (missing ActiveState)"
+                )
+            })?;
+
+        if load_state == "not-found" {
+            Ok(ResolvedUnitState::NotFound)
+        } else if matches!(active_state, "active" | "reloading") {
+            Ok(ResolvedUnitState::Active)
+        } else if active_state == "failed" {
+            Ok(ResolvedUnitState::Failed)
+        } else if active_state == "inactive"
+            && matches!(load_state, "loaded" | "masked" | "static" | "disabled")
+        {
+            Ok(ResolvedUnitState::Inactive)
+        } else {
+            Ok(ResolvedUnitState::Other(format!(
+                "LoadState={}, ActiveState={}",
+                load_state, active_state
+            )))
+        }
+    }
+
+    /// Fail-closed existence check for `run_pending` (TX-15): uses `symlink_metadata` so dangling
+    /// symlinks are treated as present and metadata errors (`EACCES`, `ELOOP`, `ENOTDIR`, `EIO`)
+    /// are propagated instead of being collapsed to `false`.
+    fn pending_dropin_exists_checked(run_pending: &Path) -> Result<bool> {
+        match fs::symlink_metadata(run_pending) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "Failed inspecting pending drop-in {}",
+                    run_pending.display()
+                )
+            }),
+        }
     }
 
     /// Writes a `systemd-resolved` drop-in with explicit `0644` file permissions and ensures
@@ -551,7 +627,18 @@ impl SubsystemBackend for ResolvedBackend {
         paths: &SystemPaths,
         snap_dir: &Path,
     ) -> Result<()> {
-        let previously_active = Self::is_available(paths).await;
+        let etc_file = paths.etc_root.join(MANAGED_REL);
+        let run_pending = paths.run_root.join(PENDING_REL);
+        let has_existing_state = etc_file.exists()
+            || Self::pending_dropin_exists_checked(&run_pending)?
+            || Self::is_dirty(paths);
+        if !Self::has_any_setting(profile)
+            && !profile.network.resolved.required
+            && !has_existing_state
+        {
+            return Ok(());
+        }
+        let previously_active = Self::probe_unit_state(paths).await? == ResolvedUnitState::Active;
         if profile.network.resolved.required && !previously_active {
             bail!(
                 "Profile '{}' requires systemd-resolved.service, which is not active",
@@ -559,7 +646,6 @@ impl SubsystemBackend for ResolvedBackend {
             );
         }
         // Always snapshot existing `/etc` drop-in and write metadata + legacy flag so rollback is idempotent
-        let etc_file = paths.etc_root.join(MANAGED_REL);
         if etc_file.exists() {
             crate::dry_run::copy_with_root(
                 paths.dry_run_root_opt(),
@@ -590,7 +676,9 @@ impl SubsystemBackend for ResolvedBackend {
         let run_pending = paths.run_root.join(PENDING_REL);
         let etc_file = paths.etc_root.join(MANAGED_REL);
         if !Self::has_any_setting(profile) {
-            if profile.network.resolved.required && !Self::is_available(paths).await {
+            if profile.network.resolved.required
+                && Self::probe_unit_state(paths).await? != ResolvedUnitState::Active
+            {
                 bail!(
                     "Profile '{}' requires systemd-resolved.service, which is not active",
                     profile.meta.name
@@ -626,14 +714,14 @@ impl SubsystemBackend for ResolvedBackend {
                 changed = true;
             }
             if changed {
-                if Self::is_available(paths).await {
+                if Self::probe_unit_state(paths).await? == ResolvedUnitState::Active {
                     Self::reload_resolved(paths).await?;
                 }
                 Self::clear_dirty(paths);
             }
             return Ok(BackendOutcome::default());
         }
-        if !Self::is_available(paths).await {
+        if Self::probe_unit_state(paths).await? != ResolvedUnitState::Active {
             if profile.network.resolved.required {
                 bail!(
                     "Profile '{}' requires systemd-resolved.service, which is not active",
@@ -663,7 +751,9 @@ impl SubsystemBackend for ResolvedBackend {
         let run_pending = paths.run_root.join(PENDING_REL);
 
         if !Self::has_any_setting(profile) {
-            if profile.network.resolved.required && !Self::is_available(paths).await {
+            if profile.network.resolved.required
+                && Self::probe_unit_state(paths).await? != ResolvedUnitState::Active
+            {
                 bail!(
                     "Profile '{}' requires systemd-resolved.service, which is not active",
                     profile.meta.name
@@ -699,7 +789,7 @@ impl SubsystemBackend for ResolvedBackend {
                 changed = true;
             }
             if changed {
-                if Self::is_available(paths).await {
+                if Self::probe_unit_state(paths).await? == ResolvedUnitState::Active {
                     Self::reload_resolved(paths).await?;
                 }
                 Self::clear_dirty(paths);
@@ -707,14 +797,14 @@ impl SubsystemBackend for ResolvedBackend {
             return Ok(BackendOutcome::default());
         }
 
-        if !Self::is_available(paths).await {
+        if Self::probe_unit_state(paths).await? != ResolvedUnitState::Active {
             if profile.network.resolved.required {
                 bail!(
                     "Profile '{}' requires systemd-resolved.service, which is not active",
                     profile.meta.name
                 );
             }
-            if run_pending.exists() {
+            if Self::pending_dropin_exists_checked(&run_pending)? {
                 bail!(
                     "Cannot confirm profile '{}': systemd-resolved.service became inactive while pending drop-in {} exists; rollback or restart systemd-resolved.service before confirming",
                     profile.meta.name,
@@ -796,64 +886,56 @@ impl SubsystemBackend for ResolvedBackend {
             changed = true;
         }
 
-        if !paths.dry_run_mode
-            && (changed || (previously_active == Some(true) && !Self::is_available(paths).await))
-        {
-            Self::mark_dirty(paths)?;
-            if Self::is_available(paths).await {
-                if changed {
-                    Self::reload_resolved(paths).await?;
+        if !paths.dry_run_mode && (changed || previously_active != Some(false)) {
+            let unit_state = Self::probe_unit_state(paths).await?;
+            match (unit_state, previously_active) {
+                (ResolvedUnitState::Active, _) => {
+                    if changed {
+                        Self::mark_dirty(paths)?;
+                        Self::reload_resolved(paths).await?;
+                    }
                 }
-            } else {
-                match previously_active {
-                    Some(true) => {
-                        let active_state = paths
-                            .ops
-                            .query_unit_properties("systemd-resolved.service", &["ActiveState"])
-                            .await
-                            .ok()
-                            .and_then(|props| props.get("ActiveState").cloned());
-                        if active_state.as_deref() == Some("failed") {
-                            paths
-                                .ops
-                                .run_systemctl(&["reset-failed", "systemd-resolved.service"])
-                                .await
-                                .with_context(|| {
-                                    "Failed resetting failed state of systemd-resolved.service during rollback"
-                                })?;
-                        }
+                (ResolvedUnitState::NotFound, Some(true)) => {
+                    bail!(
+                        "systemd-resolved.service was active before the transaction but now reports LoadState=not-found; refusing blind restart during rollback"
+                    );
+                }
+                (state, Some(true)) => {
+                    Self::mark_dirty(paths)?;
+                    if state == ResolvedUnitState::Failed {
                         paths
                             .ops
-                            .run_systemctl(&["restart", "systemd-resolved.service"])
+                            .run_systemctl(&["reset-failed", "systemd-resolved.service"])
                             .await
                             .with_context(|| {
-                                "Failed restarting systemd-resolved.service during rollback"
+                                "Failed resetting failed state of systemd-resolved.service during rollback"
                             })?;
-                        if !Self::is_available(paths).await {
-                            bail!(
-                                "systemd-resolved.service did not become active after rollback restart"
-                            );
-                        }
                     }
-                    Some(false) => {
-                        // Service was inactive before the transaction; do not start it.
+                    paths
+                        .ops
+                        .run_systemctl(&["restart", "systemd-resolved.service"])
+                        .await
+                        .with_context(|| {
+                            "Failed restarting systemd-resolved.service during rollback"
+                        })?;
+                    if Self::probe_unit_state(paths).await? != ResolvedUnitState::Active {
+                        bail!(
+                            "systemd-resolved.service did not become active after rollback restart"
+                        );
                     }
-                    None => {
-                        // Legacy snapshot without `previously_active`: never start an inactive
-                        // optional service, and fail closed if the unit is failed or unreadable.
-                        let active_state = paths
-                            .ops
-                            .query_unit_properties("systemd-resolved.service", &["ActiveState"])
-                            .await
-                            .ok()
-                            .and_then(|props| props.get("ActiveState").cloned());
-                        if active_state.as_deref() != Some("inactive") {
-                            bail!(
-                                "Legacy resolved snapshot lacks previously_active metadata while systemd-resolved.service is in state '{}'; refusing to guess whether to restart it",
-                                active_state.as_deref().unwrap_or("<unknown>")
-                            );
-                        }
-                    }
+                }
+                (_, Some(false)) => {
+                    // Service was inactive before the transaction; do not start it.
+                }
+                (ResolvedUnitState::Inactive, None) => {
+                    // Legacy snapshot without `previously_active` and unit is loaded/masked and
+                    // cleanly inactive: leave it stopped.
+                }
+                (state, None) => {
+                    bail!(
+                        "Legacy resolved snapshot lacks previously_active metadata while systemd-resolved.service is in state {:?}; refusing to guess whether to restart it",
+                        state
+                    );
                 }
             }
         }

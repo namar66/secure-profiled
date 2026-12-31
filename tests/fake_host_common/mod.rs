@@ -72,6 +72,8 @@ pub(crate) struct FakeHostState {
     pub(crate) unit_security_json: BTreeMap<String, String>,
     /// Simulated `systemctl show` properties per unit.
     pub(crate) unit_properties: BTreeMap<String, BTreeMap<String, String>>,
+    /// If set for a unit, `query_unit_properties(unit, ..)` returns this simulated error.
+    pub(crate) fail_unit_queries: BTreeMap<String, String>,
     /// If set, simulated unit fails to start when `ProtectSystem=strict` is present in its drop-in.
     pub(crate) fail_unit_on_strict_protect_system: BTreeSet<String>,
     /// If set, `run_systemctl` fails when `args[0]` matches this subcommand.
@@ -354,8 +356,11 @@ impl SystemOps for FakeHost {
         _props: &[&str],
     ) -> Result<std::collections::HashMap<String, String>> {
         let st = self.inner.lock().unwrap();
+        if let Some(msg) = st.fail_unit_queries.get(unit) {
+            bail!("{}", msg);
+        }
         let mut out = std::collections::HashMap::new();
-        let default_active = if unit == "systemd-resolved.service" {
+        let default_active = if unit == "systemd-resolved.service" || unit == "firewalld.service" {
             if st.active_units.contains(unit) {
                 "active"
             } else {
@@ -364,6 +369,7 @@ impl SystemOps for FakeHost {
         } else {
             "active"
         };
+        out.insert("LoadState".to_string(), "loaded".to_string());
         out.insert("ActiveState".to_string(), default_active.to_string());
         out.insert(
             "SubState".to_string(),

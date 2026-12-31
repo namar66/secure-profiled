@@ -1,6 +1,7 @@
 mod fake_host_common;
 
 use fake_host_common::setup_host_env;
+use secure_profiled::backends::resolved::ResolvedBackend;
 use secure_profiled::backends::{AuditStatus, SubsystemBackend, SystemPaths};
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::posture::{evaluate_posture, evaluate_posture_report, PostureStatus};
@@ -909,4 +910,234 @@ dnssec = "yes"
     );
     assert!(!etc_managed.exists());
     assert!(mgr.load_state().unwrap().active_profile.is_none());
+}
+
+#[tokio::test]
+async fn optional_resolved_fails_closed_when_unit_state_probe_errors() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "res-probe-err"
+description = "Optional resolved must fail closed on unit-state probe error"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("res-probe-err.toml"), prof_toml).unwrap();
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let (prof, _, _) = build_loader(&cfg).load_resolved("res-probe-err").unwrap();
+    let snap_dir = cfg.state_dir.join("snapshots/res-probe-err");
+    fs::create_dir_all(&snap_dir).unwrap();
+
+    // 1. Probe failure during capture_snapshot must fail closed and NEVER write previously_active=false
+    host.inner.lock().unwrap().fail_unit_queries.insert(
+        "systemd-resolved.service".to_string(),
+        "Failed spawning systemctl show for 'systemd-resolved.service'".to_string(),
+    );
+    let snap_err = ResolvedBackend
+        .capture_snapshot(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("optional resolved capture_snapshot must fail closed on probe error");
+    assert!(
+        snap_err.to_string().contains("systemd-resolved.service"),
+        "unexpected error: {snap_err}"
+    );
+    assert!(
+        !snap_dir.join("resolved-snapshot.json").exists(),
+        "failed probe must not record a false previously_active=false snapshot"
+    );
+
+    // 2. Probe failure during persist_confirmed must also fail closed
+    let confirm_err = ResolvedBackend
+        .persist_confirmed(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("optional resolved persist_confirmed must fail closed on probe error");
+    assert!(
+        confirm_err.to_string().contains("systemd-resolved.service"),
+        "unexpected error: {confirm_err}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not_found() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+
+    // Flag-only legacy snapshot with NO run_pending, NO managed drop-in, NO dirty marker (no-op rollback)
+    let legacy_snap = cfg.state_dir.join("snapshots/legacy-noop");
+    fs::create_dir_all(&legacy_snap).unwrap();
+    fs::write(legacy_snap.join("resolved-snapshot.flag"), "1\n").unwrap();
+
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .remove("systemd-resolved.service");
+
+    // 1. No-op legacy + ActiveState=failed -> fail closed
+    host.inner
+        .lock()
+        .unwrap()
+        .unit_properties
+        .entry("systemd-resolved.service".to_string())
+        .or_default()
+        .insert("ActiveState".to_string(), "failed".to_string());
+    let failed_err = ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect_err("no-op legacy rollback must fail closed when resolved is failed");
+    assert!(failed_err.to_string().contains("previously_active"));
+
+    // 2. No-op legacy + LoadState=not-found & ActiveState=inactive -> fail closed
+    {
+        let mut st = host.inner.lock().unwrap();
+        let entry = st
+            .unit_properties
+            .entry("systemd-resolved.service".to_string())
+            .or_default();
+        entry.insert("LoadState".to_string(), "not-found".to_string());
+        entry.insert("ActiveState".to_string(), "inactive".to_string());
+    }
+    let not_found_err = ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect_err("no-op legacy rollback must fail closed when LoadState=not-found");
+    assert!(not_found_err.to_string().contains("NotFound"));
+
+    // 3. No-op legacy + unreadable / query failure -> fail closed
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.unit_properties.remove("systemd-resolved.service");
+        st.fail_unit_queries.insert(
+            "systemd-resolved.service".to_string(),
+            "Timed out querying properties for 'systemd-resolved.service'".to_string(),
+        );
+    }
+    let query_err = ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect_err("no-op legacy rollback must fail closed when unit state is unreadable");
+    assert!(query_err.to_string().contains("systemd-resolved.service"));
+
+    // 4. No-op legacy + LoadState=loaded & ActiveState=inactive -> succeeds without starting service
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.fail_unit_queries.remove("systemd-resolved.service");
+        st.systemctl_calls.clear();
+    }
+    ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect("no-op legacy rollback with loaded+inactive unit should succeed");
+    assert!(
+        host.inner.lock().unwrap().systemctl_calls.is_empty(),
+        "must not start an intentionally inactive service"
+    );
+
+    // 5. Modern snapshot with previously_active=true + LoadState=not-found -> fail closed without blind restart
+    let modern_snap = cfg.state_dir.join("snapshots/modern-not-found");
+    fs::create_dir_all(&modern_snap).unwrap();
+    fs::write(
+        modern_snap.join("resolved-snapshot.json"),
+        r#"{"previously_active": true}"#,
+    )
+    .unwrap();
+    {
+        let mut st = host.inner.lock().unwrap();
+        let entry = st
+            .unit_properties
+            .entry("systemd-resolved.service".to_string())
+            .or_default();
+        entry.insert("LoadState".to_string(), "not-found".to_string());
+        entry.insert("ActiveState".to_string(), "inactive".to_string());
+        st.systemctl_calls.clear();
+    }
+    let modern_err = ResolvedBackend
+        .rollback(&paths, &modern_snap)
+        .await
+        .expect_err("previously_active=true with LoadState=not-found must fail closed");
+    assert!(modern_err.to_string().contains("not-found"));
+    assert!(
+        host.inner.lock().unwrap().systemctl_calls.is_empty(),
+        "must not blindly invoke systemctl restart when LoadState=not-found"
+    );
+}
+
+#[tokio::test]
+async fn optional_resolved_confirm_fails_closed_on_dangling_symlink_and_pending_metadata_error() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "res-tx15-meta"
+description = "Resolved TX-15 symlink and metadata error test"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("res-tx15-meta.toml"), prof_toml).unwrap();
+
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .remove("systemd-resolved.service");
+
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let (prof, _, _) = build_loader(&cfg).load_resolved("res-tx15-meta").unwrap();
+    let snap_dir = cfg.state_dir.join("snapshots/res-tx15-meta");
+    fs::create_dir_all(&snap_dir).unwrap();
+
+    let run_pending = cfg
+        .run_root
+        .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+    fs::create_dir_all(run_pending.parent().unwrap()).unwrap();
+
+    // 1. Dangling symlink at run_pending: Path::exists() returns false, but symlink_metadata catches it!
+    std::os::unix::fs::symlink("/nonexistent/dangling-target", &run_pending).unwrap();
+    assert!(!run_pending.exists());
+    let symlink_err = ResolvedBackend
+        .persist_confirmed(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("dangling symlink at run_pending must fail closed in TX-15");
+    assert!(symlink_err.to_string().contains("pending drop-in"));
+
+    // 2. Metadata error (ENOTDIR: resolved.conf.d is a regular file, works for both root and non-root)
+    fs::remove_file(&run_pending).unwrap();
+    let parent_dir = run_pending.parent().unwrap();
+    fs::remove_dir(parent_dir).unwrap();
+    fs::write(parent_dir, "not a directory").unwrap();
+    assert!(!run_pending.exists());
+    let meta_err = ResolvedBackend
+        .persist_confirmed(&prof, &paths, &snap_dir)
+        .await
+        .expect_err("metadata error inspecting run_pending must fail closed in TX-15");
+    assert!(meta_err
+        .to_string()
+        .contains("Failed inspecting pending drop-in"));
 }

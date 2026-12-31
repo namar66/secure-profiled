@@ -63,7 +63,11 @@ async fn required_network_services_fail_fast_when_inactive() {
 
     let bin = TempDir::new().unwrap();
     let fake_systemctl = bin.path().join("systemctl");
-    fs::write(&fake_systemctl, "#!/bin/sh\nexit 3\n").unwrap();
+    fs::write(
+        &fake_systemctl,
+        "#!/bin/sh\nif [ \"$1\" = \"show\" ]; then\n  printf 'LoadState=loaded\\nActiveState=inactive\\n'\n  exit 0\nfi\nexit 3\n",
+    )
+    .unwrap();
     fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
     let loader = build_loader(&cfg);
@@ -97,4 +101,69 @@ async fn required_network_services_fail_fast_when_inactive() {
     assert!(!gaming.network.resolved.required);
     assert!(fw.apply_runtime(&gaming, &paths, 30).await.is_ok());
     assert!(res.apply_runtime(&gaming, &paths, 30).await.is_ok());
+}
+
+#[tokio::test]
+async fn optional_network_services_fail_closed_on_live_systemctl_spawn_and_query_errors() {
+    let (_tmp, cfg) = setup_env(false);
+    let loader = build_loader(&cfg);
+    let (gaming, _, _) = loader.load_resolved("desktop-gaming").unwrap();
+    assert!(!gaming.network.firewall.required);
+    assert!(!gaming.network.resolved.required);
+
+    let bin = TempDir::new().unwrap();
+    let failing_systemctl = bin.path().join("systemctl-fail");
+    fs::write(&failing_systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&failing_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let missing_systemctl = bin.path().join("systemctl-missing");
+
+    for (label, binary) in [
+        ("missing binary (spawn failure)", missing_systemctl),
+        ("non-zero systemctl show", failing_systemctl),
+    ] {
+        let mut paths = SystemPaths::live(
+            cfg.state_dir.clone(),
+            cfg.run_root.clone(),
+            cfg.etc_root.clone(),
+            cfg.dry_run_root.clone(),
+            false,
+        );
+        paths.ops = Arc::new(LiveSystemOps::with_systemctl_binary(binary));
+        let snap_dir = cfg
+            .state_dir
+            .join(format!("snap-{}", label.replace(' ', "_")));
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        let fw = FirewalldBackend;
+        assert!(
+            fw.capture_snapshot(&gaming, &paths, &snap_dir)
+                .await
+                .is_err(),
+            "optional firewalld capture_snapshot must fail closed on {label}"
+        );
+        assert!(
+            fw.persist_confirmed(&gaming, &paths, &snap_dir)
+                .await
+                .is_err(),
+            "optional firewalld persist_confirmed must fail closed on {label}"
+        );
+
+        let res = ResolvedBackend;
+        assert!(
+            res.capture_snapshot(&gaming, &paths, &snap_dir)
+                .await
+                .is_err(),
+            "optional resolved capture_snapshot must fail closed on {label}"
+        );
+        assert!(
+            !snap_dir.join("resolved-snapshot.json").exists(),
+            "failed probe ({label}) must not write previously_active=false"
+        );
+        assert!(
+            res.persist_confirmed(&gaming, &paths, &snap_dir)
+                .await
+                .is_err(),
+            "optional resolved persist_confirmed must fail closed on {label}"
+        );
+    }
 }

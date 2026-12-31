@@ -223,6 +223,29 @@ impl FirewalldBackend {
         paths.ops.is_unit_active("firewalld.service").await
     }
 
+    /// Fallible unit-state probe for transactional paths (TX-01): distinguishes an actually
+    /// inactive/not-found `firewalld.service` from a `systemctl` spawn/timeout/query failure.
+    async fn is_available_checked(paths: &SystemPaths) -> Result<bool> {
+        if paths.dry_run_mode {
+            return Ok(true);
+        }
+        let props = paths
+            .ops
+            .query_unit_properties("firewalld.service", &["LoadState", "ActiveState"])
+            .await
+            .with_context(|| "Failed querying firewalld.service state")?;
+        let active_state = props
+            .get("ActiveState")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Incomplete systemctl show output for firewalld.service (missing ActiveState)"
+                )
+            })?;
+        Ok(matches!(active_state, "active" | "reloading"))
+    }
+
     async fn default_zone_for_rollback(paths: &SystemPaths) -> Result<String> {
         for attempt in 1..=FIREWALLD_DBUS_READY_ATTEMPTS {
             match paths.ops.firewalld_default_zone().await {
@@ -718,7 +741,16 @@ impl SubsystemBackend for FirewalldBackend {
             return Ok(());
         }
         let Some(target_zone) = &profile.network.firewall.default_zone else {
-            if !Self::is_available(paths).await {
+            let previous_manifest = Self::load_manifest(paths)?;
+            let has_previous_managed = !previous_manifest.managed_zone.is_empty()
+                && (!previous_manifest.owned_runtime_services.is_empty()
+                    || !previous_manifest.owned_permanent_services.is_empty()
+                    || !previous_manifest.owned_runtime_ports.is_empty()
+                    || !previous_manifest.owned_permanent_ports.is_empty());
+            if !profile.network.firewall.required && !has_previous_managed {
+                return Ok(());
+            }
+            if !Self::is_available_checked(paths).await? {
                 if profile.network.firewall.required {
                     bail!(
                         "Profile '{}' requires firewalld.service, which is not active",
@@ -727,42 +759,32 @@ impl SubsystemBackend for FirewalldBackend {
                 }
                 return Ok(());
             }
-            {
-                let previous_manifest = Self::load_manifest(paths)?;
-                if !previous_manifest.managed_zone.is_empty()
-                    && (!previous_manifest.owned_runtime_services.is_empty()
-                        || !previous_manifest.owned_permanent_services.is_empty()
-                        || !previous_manifest.owned_runtime_ports.is_empty()
-                        || !previous_manifest.owned_permanent_ports.is_empty())
-                {
-                    let previous_zone = paths
-                        .ops
-                        .firewalld_default_zone()
-                        .await
-                        .with_context(|| {
-                            "Failed reading current default firewalld zone for snapshot"
-                        })?
-                        .trim()
-                        .to_string();
-                    let snap = FirewallSnapshot {
-                        previous_zone,
-                        previous_manifest,
-                        target_zone: String::new(),
-                        target_zone_preexisting_services: Vec::new(),
-                        target_zone_preexisting_permanent_services: Vec::new(),
-                        target_zone_preexisting_ports: Vec::new(),
-                        target_zone_preexisting_permanent_ports: Vec::new(),
-                    };
-                    atomic_write_synced_and_root(
-                        &snap_dir.join("firewalld.json"),
-                        &serde_json::to_string_pretty(&snap)?,
-                        paths.dry_run_root_opt(),
-                    )?;
-                }
+            if has_previous_managed {
+                let previous_zone = paths
+                    .ops
+                    .firewalld_default_zone()
+                    .await
+                    .with_context(|| "Failed reading current default firewalld zone for snapshot")?
+                    .trim()
+                    .to_string();
+                let snap = FirewallSnapshot {
+                    previous_zone,
+                    previous_manifest,
+                    target_zone: String::new(),
+                    target_zone_preexisting_services: Vec::new(),
+                    target_zone_preexisting_permanent_services: Vec::new(),
+                    target_zone_preexisting_ports: Vec::new(),
+                    target_zone_preexisting_permanent_ports: Vec::new(),
+                };
+                atomic_write_synced_and_root(
+                    &snap_dir.join("firewalld.json"),
+                    &serde_json::to_string_pretty(&snap)?,
+                    paths.dry_run_root_opt(),
+                )?;
             }
             return Ok(());
         };
-        if !Self::is_available(paths).await {
+        if !Self::is_available_checked(paths).await? {
             if profile.network.firewall.required {
                 bail!(
                     "Profile '{}' requires firewalld.service, which is not active",
@@ -847,7 +869,14 @@ impl SubsystemBackend for FirewalldBackend {
             return Ok(BackendOutcome::default());
         }
         let Some(zone) = &profile.network.firewall.default_zone else {
-            if !Self::is_available(paths).await {
+            let mut prev_manifest = Self::load_manifest(paths)?;
+            let has_owned_runtime = !prev_manifest.managed_zone.is_empty()
+                && (!prev_manifest.owned_runtime_services.is_empty()
+                    || !prev_manifest.owned_runtime_ports.is_empty());
+            if !profile.network.firewall.required && !has_owned_runtime {
+                return Ok(BackendOutcome::default());
+            }
+            if !Self::is_available_checked(paths).await? {
                 if profile.network.firewall.required {
                     bail!(
                         "Profile '{}' requires firewalld.service, which is not active",
@@ -857,11 +886,7 @@ impl SubsystemBackend for FirewalldBackend {
                 return Ok(BackendOutcome::default());
             }
             {
-                let mut prev_manifest = Self::load_manifest(paths)?;
-                if !prev_manifest.managed_zone.is_empty()
-                    && (!prev_manifest.owned_runtime_services.is_empty()
-                        || !prev_manifest.owned_runtime_ports.is_empty())
-                {
+                if has_owned_runtime {
                     let protected =
                         Self::detect_protected_management_services(profile, paths).await;
                     let protected_ports = Self::detect_protected_ssh_ports(profile, paths).await;
@@ -942,7 +967,7 @@ impl SubsystemBackend for FirewalldBackend {
             }
             return Ok(BackendOutcome::default());
         };
-        if !Self::is_available(paths).await {
+        if !Self::is_available_checked(paths).await? {
             if profile.network.firewall.required {
                 bail!(
                     "Profile '{}' requires firewalld.service, which is not active",
@@ -1278,7 +1303,14 @@ impl SubsystemBackend for FirewalldBackend {
         }
         let snap_file = snap_dir.join("firewalld.json");
         let Some(zone) = &profile.network.firewall.default_zone else {
-            if !Self::is_available(paths).await {
+            let mut manifest = Self::load_manifest(paths)?;
+            if !profile.network.firewall.required
+                && !snap_file.exists()
+                && manifest.managed_zone.is_empty()
+            {
+                return Ok(BackendOutcome::default());
+            }
+            if !Self::is_available_checked(paths).await? {
                 if profile.network.firewall.required {
                     bail!(
                         "Profile '{}' requires firewalld.service, which is not active",
@@ -1294,7 +1326,6 @@ impl SubsystemBackend for FirewalldBackend {
                 return Ok(BackendOutcome::default());
             }
             {
-                let mut manifest = Self::load_manifest(paths)?;
                 if !manifest.managed_zone.is_empty() {
                     let has_owned_perm = !manifest.owned_permanent_services.is_empty()
                         || !manifest.owned_permanent_ports.is_empty();
@@ -1393,7 +1424,7 @@ impl SubsystemBackend for FirewalldBackend {
             }
             return Ok(BackendOutcome::default());
         };
-        if !Self::is_available(paths).await {
+        if !Self::is_available_checked(paths).await? {
             if profile.network.firewall.required {
                 bail!(
                     "Profile '{}' requires firewalld.service, which is not active",
