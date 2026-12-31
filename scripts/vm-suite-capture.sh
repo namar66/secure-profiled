@@ -157,14 +157,35 @@ import xml.etree.ElementTree as ET
 tree = ET.parse(sys.argv[1])
 root = tree.getroot()
 
-disk_path = ""
+file_disks = []
+non_file_disks = []
 for disk in root.findall("./devices/disk"):
     if disk.attrib.get("device") != "disk":
         continue
     src = disk.find("source")
-    if src is not None and src.attrib.get("file"):
-        disk_path = src.attrib["file"].strip()
-        break
+    disk_type = disk.attrib.get("type", "")
+    if disk_type == "file" and src is not None and src.attrib.get("file"):
+        file_disks.append(src.attrib["file"].strip())
+    else:
+        non_file_disks.append(disk_type or "unknown")
+
+if non_file_disks:
+    print(
+        f"ERROR: Unsupported non-file disk(s) in domain XML ({', '.join(non_file_disks)}); "
+        "refusing incomplete golden capture",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if len(file_disks) > 1:
+    print(
+        f"ERROR: Domain XML defines {len(file_disks)} disks ({', '.join(file_disks)}); "
+        "multi-disk VMs are not supported for atomic golden capture",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+disk_path = file_disks[0] if file_disks else ""
 
 nvram_path = ""
 nvram = root.find("./os/nvram")
@@ -179,7 +200,7 @@ if nvram is not None:
 print(disk_path)
 print(nvram_path)
 PYEOF
-)
+) || fail "Refusing to capture VM '${VM_NAME}' due to unsupported disk configuration"
 
 DETECTED_DISK="${XML_PATHS[0]:-}"
 DETECTED_NVRAM="${XML_PATHS[1]:-}"
@@ -254,6 +275,9 @@ HASH_TARGETS=("${DISK_BASENAME}" "${XML_BASENAME}" "manifest.json")
 if [[ "${HAS_NVRAM}" -eq 1 ]]; then
     HASH_TARGETS+=("${NVRAM_BASENAME}")
 fi
+if [[ -f "${TMP_STAGE}/known_hosts" ]]; then
+    HASH_TARGETS+=("known_hosts")
+fi
 (
     cd -- "${TMP_STAGE}"
     sha256sum -- "${HASH_TARGETS[@]}" > SHA256SUMS
@@ -266,7 +290,7 @@ if [[ "${HAS_NVRAM}" -eq 1 ]]; then
     chmod 0444 -- "${TMP_STAGE}/${NVRAM_BASENAME}"
 fi
 if [[ -f "${TMP_STAGE}/known_hosts" ]]; then
-    chmod 0644 -- "${TMP_STAGE}/known_hosts"
+    chmod 0444 -- "${TMP_STAGE}/known_hosts"
 fi
 
 OLD_BACKUP=""
@@ -300,6 +324,7 @@ if [[ -n "${BACKUP_DIR}" ]]; then
     fi
     if [[ -f "${GOLDEN_DIR}/known_hosts" ]]; then
         cp -- "${GOLDEN_DIR}/known_hosts" "${BACKUP_TARGET}/known_hosts"
+        BACKUP_HASH_TARGETS+=("known_hosts")
     fi
     (
         cd -- "${BACKUP_TARGET}"
@@ -311,6 +336,9 @@ if [[ -n "${BACKUP_DIR}" ]]; then
         "${BACKUP_TARGET}/SHA256SUMS"
     if [[ "${HAS_NVRAM}" -eq 1 ]]; then
         chmod 0444 -- "${BACKUP_TARGET}/${NVRAM_BASENAME}"
+    fi
+    if [[ -f "${BACKUP_TARGET}/known_hosts" ]]; then
+        chmod 0444 -- "${BACKUP_TARGET}/known_hosts"
     fi
 fi
 
@@ -327,11 +355,13 @@ $(if [[ -n "${BACKUP_TARGET}" ]]; then printf '  Backup dir : %s\n' "${BACKUP_TA
 Next steps before running scripts/vm-suite-runner.py:
   1. Point libvirt domain '${VM_NAME}' at the ephemeral work paths (never at os-golden!):
        ./scripts/vm-suite-runner.py configure-vm --suite <your-suite.toml> --dry-run
-       ./scripts/vm-suite-runner.py configure-vm --suite <your-suite.toml> --init-work
+       ./scripts/vm-suite-runner.py configure-vm --suite <your-suite.toml> --init-work --yes-disposable-vm
      (Or manually configure Disk -> ${STORAGE_ROOT}/work/${VM_NAME}-run.qcow2,
       NVRAM -> ${STORAGE_ROOT}/work/${VM_NAME}-run-VARS.fd,
       Serial -> <log file='${STORAGE_ROOT}/work/${VM_NAME}-serial.log' append='off'/>)
-  2. Save the VM's SSH host key to ${GOLDEN_DIR}/known_hosts (e.g. ssh-keyscan -H <ip> > ${GOLDEN_DIR}/known_hosts).
+  2. Pin the VM's verified SSH host public key into a known_hosts file (read /etc/ssh/ssh_host_ed25519_key.pub
+     directly over local virsh console or virt-manager before passing --known-hosts during capture,
+     rather than trusting an unverified network ssh-keyscan).
   3. On SELinux hosts (Fedora), verify labels on ${STORAGE_ROOT}:
        sudo restorecon -Rv ${STORAGE_ROOT}
 EOF

@@ -3,9 +3,12 @@
 #
 # Copy this file (e.g. cp scripts/vm-suite.fedora.toml.example scripts/vm-suite.local.toml),
 # adjust [vm] settings for your local machine, capture your Layer-0 golden image with:
-#   sudo ./scripts/vm-suite-capture.sh --vm fedora45-sp --storage-root /var/lib/libvirt/images/sp-suite
+#   sudo ./scripts/vm-suite-capture.sh --vm fedora45-sp --storage-root /var/lib/libvirt/images/sp-suite --known-hosts /path/to/verified-known_hosts
+# point the VM at ephemeral work/ paths:
+#   ./scripts/vm-suite-runner.py configure-vm --suite scripts/vm-suite.local.toml --dry-run
+#   ./scripts/vm-suite-runner.py configure-vm --suite scripts/vm-suite.local.toml --init-work --yes-disposable-vm
 # and run:
-#   ./scripts/vm-suite-runner.py run --suite scripts/vm-suite.local.toml
+#   ./scripts/vm-suite-runner.py run --suite scripts/vm-suite.local.toml --yes-disposable-vm
 
 [suite]
 name = "secure-profiled-fedora-uefi"
@@ -29,7 +32,7 @@ reset_mode = "overlay"
 boot_timeout_secs = 120
 reboot_timeout_secs = 180
 shutdown_timeout_secs = 90
-# Require SELinux Enforcing and zero unexpected AVC denials after every test.
+# Require SELinux Enforcing and zero unexpected AVC denials across all boots of every test.
 require_selinux_enforcing = true
 
 [stage]
@@ -42,7 +45,7 @@ timeout_secs = 1800
 verify_cmd = "systemctl is-active --quiet secure-profiled.service && secureprofilectl --version"
 
 # Available command placeholders:
-#   {scripts}      -> /var/tmp/sp-scripts (always synced from current host repo scripts/)
+#   {scripts}      -> /var/tmp/sp-scripts (extracted from exact git commit; or local working tree with --working-tree)
 #   {work_dir}     -> /var/tmp/sp-job/evidence (does NOT exist before phase 1; ideal for --dir)
 #   {log_dir}      -> /var/tmp/sp-job/logs (pre-created; ideal for --log)
 #   {host_log_dir} -> host-side artifact directory for this job (useful for mode = "host")
@@ -136,5 +139,7 @@ mode = "host"
 repeat = 2
 timeout_secs = 600
 # Note: vm-firewalld-transaction-test.sh uses your default SSH client config (StrictHostKeyChecking=yes)
-# and verifies Cockpit on port 9090. Ensure the VM's host key is in ~/.ssh/known_hosts and Cockpit is enabled.
+# and probes Cockpit on port 9090. Ensure the VM's verified host key is in ~/.ssh/known_hosts and Cockpit is enabled.
+# WARNING: `--cockpit-insecure` disables TLS certificate validation (it only tests Cockpit HTTPS reachability
+# with Cockpit's default self-signed certificate). Remove `--cockpit-insecure` if you provision a trusted CA cert.
 cmd = "./scripts/vm-firewalld-transaction-test.sh --vm-target {ssh_user}@{ssh_host} --cockpit-url https://{ssh_host}:9090 --cockpit-insecure --yes-disposable-vm --log {host_log_dir}/firewalld-f04.log"

@@ -178,7 +178,14 @@ class FakeEnv:
                     st["boot_counter"] = int(st.get("boot_counter", 0)) + 1
                     vm_state_file.write_text(json.dumps(st), encoding="utf-8")
                     sys.exit(0)
-                elif sub in ("shutdown", "destroy"):
+                elif sub == "shutdown":
+                    st["state"] = "shut off"
+                    vm_state_file.write_text(json.dumps(st), encoding="utf-8")
+                    sys.exit(0)
+                elif sub == "destroy":
+                    if beh.get("destroy_fail"):
+                        print("error: failed to destroy domain", file=sys.stderr)
+                        sys.exit(1)
                     st["state"] = "shut off"
                     vm_state_file.write_text(json.dumps(st), encoding="utf-8")
                     sys.exit(0)
@@ -244,7 +251,7 @@ class FakeEnv:
             textwrap.dedent(
                 """\
                 #!/usr/bin/env python3
-                import json, os, sys, time
+                import json, os, subprocess, sys, time
                 from pathlib import Path
 
                 state_dir = Path(os.environ["FAKE_STATE_DIR"])
@@ -264,15 +271,30 @@ class FakeEnv:
                     print(f"boot-uuid-{st.get('boot_counter', 0)}")
                     sys.exit(0)
                 if remote_cmd.startswith("getenforce"):
+                    if beh.get("getenforce_fail"):
+                        print("getenforce: command not found", file=sys.stderr)
+                        sys.exit(127)
                     print(beh.get("selinux_mode", "Enforcing"))
                     sys.exit(0)
-                if "ausearch -m AVC" in remote_cmd:
-                    if beh.get("emit_avc"):
+                if "ausearch" in remote_cmd:
+                    # Handle checkpoint initialization vs post-job query realistically
+                    is_init = "rm -f" in remote_cmd and "--checkpoint" in remote_cmd
+                    if beh.get("ausearch_missing"):
+                        print("sudo: ausearch: command not found", file=sys.stderr)
+                        sys.exit(127)
+                    if is_init:
+                        # Checkpoint init always succeeds with exit 1 + <no matches> on clean boot
+                        print("<no matches>", file=sys.stderr)
+                        sys.exit(1)
+                    if beh.get("ausearch_error"):
+                        print("Error opening /var/log/audit/audit.log: Permission denied", file=sys.stderr)
+                        sys.exit(1)
+                    if beh.get("emit_avc") or (beh.get("emit_pre_reboot_avc") and "--checkpoint" in remote_cmd):
                         print("time->Thu Dec 31 11:00:00 2026")
                         print("type=AVC msg=audit(1:2): avc:  denied  { write } for pid=123 comm=secure-profiled")
-                    else:
-                        print("<no matches>")
-                    sys.exit(0)
+                        sys.exit(0)
+                    print("<no matches>", file=sys.stderr)
+                    sys.exit(1)
                 if "journalctl" in remote_cmd:
                     print("Dec 31 11:00:00 fedora secure-profiled[1]: started")
                     sys.exit(0)
@@ -282,7 +304,19 @@ class FakeEnv:
                 if "cat '/var/lib/secure-profiled/audit.jsonl'" in remote_cmd or "cat /var/lib/secure-profiled/audit.jsonl" in remote_cmd:
                     print('{"event": "confirm"}')
                     sys.exit(0)
-                if "sp-scripts.tar.gz" in remote_cmd or "sp-source.tar.gz" in remote_cmd or "mkdir -p" in remote_cmd:
+                if "sp-scripts.tar.gz" in remote_cmd:
+                    if beh.get("extract_fail"):
+                        # Run actual bash precedence check with tar forced to fail!
+                        test_cmd = remote_cmd.replace("tar -xzf", "false")
+                        test_cmd = test_cmd.replace("/var/tmp/sp-scripts", str(state_dir / "guest-scripts"))
+                        proc = subprocess.run(["bash", "-c", test_cmd], capture_output=True, text=True)
+                        if proc.stdout:
+                            print(proc.stdout, end="")
+                        if proc.stderr:
+                            print(proc.stderr, end="", file=sys.stderr)
+                        sys.exit(proc.returncode)
+                    sys.exit(0)
+                if "sp-source.tar.gz" in remote_cmd or "mkdir -p" in remote_cmd:
                     sys.exit(0)
                 if "SELF_REBOOT_CMD" in remote_cmd:
                     # Simulate guest initiating reboot and dropping SSH with exit code 255
@@ -327,12 +361,17 @@ class FakeEnv:
                 from pathlib import Path
 
                 state_dir = Path(os.environ["FAKE_STATE_DIR"])
+                behavior_file = state_dir / "behavior.json"
                 calls_file = state_dir / "calls.jsonl"
                 args = sys.argv[1:]
                 with calls_file.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"bin": "scp", "args": args}) + "\\n")
+                beh = json.loads(behavior_file.read_text(encoding="utf-8"))
                 # If copying from remote to local directory, drop a sample evidence file
                 if len(args) >= 2 and ":" in args[-2] and ":" not in args[-1]:
+                    if beh.get("scp_from_fail"):
+                        print("scp: /var/tmp/sp-job: No such file or directory", file=sys.stderr)
+                        sys.exit(1)
                     dest = Path(args[-1])
                     dest.mkdir(parents=True, exist_ok=True)
                     (dest / "evidence.txt").write_text("collected evidence\\n", encoding="utf-8")
@@ -351,20 +390,34 @@ class FakeEnv:
                 from pathlib import Path
 
                 state_dir = Path(os.environ["FAKE_STATE_DIR"])
+                behavior_file = state_dir / "behavior.json"
                 calls_file = state_dir / "calls.jsonl"
                 args = sys.argv[1:]
                 with calls_file.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"bin": "git", "args": args}) + "\\n")
 
-                if args[:2] == ["rev-parse", "--short=12"]:
-                    print("c4d0721abc12")
+                beh = json.loads(behavior_file.read_text(encoding="utf-8"))
+                ref_map = beh.get("git_refs", {
+                    "HEAD": "c4d0721abc120000000000000000000000000000",
+                    "other-ref": "9999999999990000000000000000000000000000",
+                })
+
+                if args[:1] == ["rev-parse"]:
+                    raw_ref = args[-1]
+                    ref = raw_ref[:-9] if raw_ref.endswith("^{commit}") else raw_ref
+                    sha = ref_map.get(ref, ref if len(ref) >= 12 else "c4d0721abc120000000000000000000000000000")
+                    if "--short=12" in args:
+                        print(sha[:12])
+                    else:
+                        print(sha)
                     sys.exit(0)
                 if args[:1] == ["archive"]:
                     out = Path(args[args.index("-o") + 1])
+                    treeish = args[-1]
                     with tarfile.open(out, "w:gz") as tf:
-                        readme = state_dir / "dummy-readme.txt"
-                        readme.write_text("hello\\n", encoding="utf-8")
-                        tf.add(readme, arcname="README.md")
+                        marker = state_dir / "archive-marker.txt"
+                        marker.write_text(f"treeish={treeish}\\n", encoding="utf-8")
+                        tf.add(marker, arcname="archive-marker.txt")
                     sys.exit(0)
                 print(f"unsupported fake git: {args}", file=sys.stderr)
                 sys.exit(1)
@@ -478,17 +531,19 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
                 f"{fake.vm_name}-os-VARS.fd",
                 f"{fake.vm_name}-domain.xml",
                 "manifest.json",
+                "known_hosts",
                 "SHA256SUMS",
             ):
                 p = golden_dir / fname
                 self.assertTrue(p.is_file(), msg=f"Missing {fname}")
                 self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o444)
 
-            self.assertTrue((golden_dir / "known_hosts").is_file())
+            self.assertIn("known_hosts", (golden_dir / "SHA256SUMS").read_text(encoding="utf-8"))
             backup_subdirs = list(backup_dir.iterdir())
             self.assertEqual(len(backup_subdirs), 1)
             self.assertTrue((backup_subdirs[0] / f"{fake.vm_name}-os.compressed.qcow2").is_file())
             self.assertTrue((backup_subdirs[0] / "SHA256SUMS").is_file())
+            self.assertIn("known_hosts", (backup_subdirs[0] / "SHA256SUMS").read_text(encoding="utf-8"))
 
             # Refuses overwrite without --force
             res_dup = self._capture_golden(fake)
@@ -544,7 +599,8 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake = FakeEnv(Path(tmp))
             self.assertEqual(self._capture_golden(fake).returncode, 0)
-            # Deliberately misconfigure domain XML to point directly at os-golden!
+            # Even if the foreign/misconfigured VM is currently RUNNING, XML safety must block BEFORE virsh destroy!
+            fake.set_vm_state({"state": "running", "boot_counter": 1})
             fake.set_domain_xml(
                 disk_path=fake.storage_root / "os-golden" / fake.vm_name / f"{fake.vm_name}-os.qcow2",
                 nvram_path=fake.storage_root / "work" / f"{fake.vm_name}-run-VARS.fd",
@@ -572,12 +628,18 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
                 cmd = "echo ok"
                 """,
             )
-            res = self._run_runner(fake, ["run", "--suite", str(suite), "--repo-root", str(fake.repo_dir)])
+            res = self._run_runner(
+                fake,
+                ["run", "--suite", str(suite), "--yes-disposable-vm", "--repo-root", str(fake.repo_dir)],
+            )
             self.assertEqual(res.returncode, 2)
             self.assertIn("SAFETY BLOCK", res.stderr)
-            # Ensure virsh start was NEVER called
-            starts = [c for c in fake.read_calls() if c["bin"] == "virsh" and "start" in c["args"]]
-            self.assertEqual(starts, [])
+            # Ensure neither virsh start NOR virsh destroy was called!
+            dangerous = [
+                c for c in fake.read_calls()
+                if c["bin"] == "virsh" and any(op in c["args"] for op in ("start", "destroy", "shutdown"))
+            ]
+            self.assertEqual(dangerous, [])
 
     def test_stage_creation_and_reuse_plus_overlay_reboot_host_and_auto_ip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -636,7 +698,10 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             )
 
             # 1. Stage once
-            res_stage = self._run_runner(fake, ["stage", "--suite", str(suite), "--repo-root", str(fake.repo_dir)])
+            res_stage = self._run_runner(
+                fake,
+                ["stage", "--suite", str(suite), "--yes-disposable-vm", "--repo-root", str(fake.repo_dir)],
+            )
             self.assertEqual(res_stage.returncode, 0, msg=res_stage.stderr + res_stage.stdout)
             staged_dir = fake.storage_root / "staged" / fake.vm_name / "c4d0721abc12"
             self.assertTrue((staged_dir / f"{fake.vm_name}-staged.qcow2").is_file())
@@ -646,13 +711,24 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             run_dir = Path(tmp) / "run-01"
             res_run = self._run_runner(
                 fake,
-                ["run", "--suite", str(suite), "--run-dir", str(run_dir), "--repo-root", str(fake.repo_dir)],
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
             )
             self.assertEqual(res_run.returncode, 0, msg=res_run.stderr + res_run.stdout)
             self.assertIn("Reusing verified staged image", res_run.stdout)
 
             state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
             self.assertEqual(len(state["jobs"]), 4)
+            self.assertEqual(state["scripts_source"], "git:c4d0721abc12")
+            self.assertFalse(state["skip_hash_check"])
             for j in state["jobs"]:
                 self.assertEqual(j["status"], "passed", msg=j)
 
@@ -672,6 +748,12 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             # Verify qemu-img create was called for stage + 4 jobs (5 times)
             creates = [c for c in fake.read_calls() if c["bin"] == "qemu-img" and c["args"][0] == "create"]
             self.assertEqual(len(creates), 5)
+            # Verify scripts were archived from exact git commit treeish (not local working tree)
+            git_script_archives = [
+                c for c in fake.read_calls()
+                if c["bin"] == "git" and c["args"][0] == "archive" and c["args"][-1].endswith(":scripts")
+            ]
+            self.assertEqual(len(git_script_archives), 3)  # 3 guest jobs
             # And status subcommand works
             res_status = self._run_runner(fake, ["status", "--run-dir", str(run_dir)])
             self.assertEqual(res_status.returncode, 0)
@@ -723,6 +805,7 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
                     "run",
                     "--suite",
                     str(suite),
+                    "--yes-disposable-vm",
                     "--run-dir",
                     str(run_dir),
                     "--only",
@@ -744,7 +827,15 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             # Resume with --retry-failed: skips alpha (stays 1 attempt), retries flaky (passes on attempt 2), runs beta
             res2 = self._run_runner(
                 fake,
-                ["run", "--resume", str(run_dir), "--retry-failed", "--repo-root", str(fake.repo_dir)],
+                [
+                    "run",
+                    "--resume",
+                    str(run_dir),
+                    "--yes-disposable-vm",
+                    "--retry-failed",
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
             )
             self.assertEqual(res2.returncode, 0, msg=res2.stderr + res2.stdout)
             st2 = {j["job_id"]: j for j in json.loads((run_dir / "state.json").read_text())["jobs"]}
@@ -801,7 +892,16 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             run_dir = Path(tmp) / "run-edge"
             res = self._run_runner(
                 fake,
-                ["run", "--suite", str(suite), "--run-dir", str(run_dir), "--repo-root", str(fake.repo_dir)],
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
             )
             self.assertEqual(res.returncode, 1)
             st = {j["job_id"]: j for j in json.loads((run_dir / "state.json").read_text())["jobs"]}
@@ -848,7 +948,9 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
             )
 
             # 1. Refuses configure-vm before os-golden backup exists
-            res_no_golden = self._run_runner(fake, ["configure-vm", "--suite", str(suite)])
+            res_no_golden = self._run_runner(
+                fake, ["configure-vm", "--suite", str(suite), "--yes-disposable-vm"]
+            )
             self.assertEqual(res_no_golden.returncode, 2)
             self.assertIn("does not exist", res_no_golden.stderr)
 
@@ -858,29 +960,479 @@ class VmSuiteCaptureAndRunnerTests(unittest.TestCase):
 
             # 2. Refuses configure-vm if VM is running
             fake.set_vm_state({"state": "running", "boot_counter": 1})
-            res_running = self._run_runner(fake, ["configure-vm", "--suite", str(suite)])
+            res_running = self._run_runner(
+                fake, ["configure-vm", "--suite", str(suite), "--yes-disposable-vm"]
+            )
             self.assertEqual(res_running.returncode, 2)
             self.assertIn("must be 'shut off'", res_running.stderr)
             fake.set_vm_state({"state": "shut off", "boot_counter": 1})
 
-            # 3. --dry-run shows diff without modifying domain XML
+            # 3. --dry-run works without --yes-disposable-vm and does not modify domain XML
             res_dry = self._run_runner(fake, ["configure-vm", "--suite", str(suite), "--dry-run"])
             self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
             self.assertIn(f"{fake.vm_name}-run.qcow2", res_dry.stdout)
             self.assertIn("Dry-run mode", res_dry.stdout)
             self.assertEqual(fake.xml_file.read_text(encoding="utf-8"), original_xml)
 
-            # 4. Real configure-vm --init-work redefines XML and materializes work/ overlay + VARS.fd
-            res_apply = self._run_runner(fake, ["configure-vm", "--suite", str(suite), "--init-work"])
+            # 4. Real configure-vm --init-work requires --yes-disposable-vm and redefines XML
+            res_apply = self._run_runner(
+                fake, ["configure-vm", "--suite", str(suite), "--init-work", "--yes-disposable-vm"]
+            )
             self.assertEqual(res_apply.returncode, 0, msg=res_apply.stderr + res_apply.stdout)
-            disks, nvram, serial = runner.parse_domain_xml(fake.xml_file.read_text(encoding="utf-8"))
-            self.assertEqual(disks[0], fake.storage_root / "work" / f"{fake.vm_name}-run.qcow2")
+            disks, non_file, nvram, serials = runner.parse_domain_xml(fake.xml_file.read_text(encoding="utf-8"))
+            self.assertEqual(non_file, [])
+            self.assertEqual(disks, [fake.storage_root / "work" / f"{fake.vm_name}-run.qcow2"])
             self.assertEqual(nvram, fake.storage_root / "work" / f"{fake.vm_name}-run-VARS.fd")
-            self.assertEqual(serial, fake.storage_root / "work" / f"{fake.vm_name}-serial.log")
+            self.assertEqual(serials, [fake.storage_root / "work" / f"{fake.vm_name}-serial.log"])
             self.assertTrue((fake.storage_root / "work" / f"{fake.vm_name}-run.qcow2").is_file())
             self.assertTrue((fake.storage_root / "work" / f"{fake.vm_name}-run-VARS.fd").is_file())
+
+    def test_destructive_subcommands_require_yes_disposable_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "confirm-guard"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = true
+                build_cmd = "STAGE_BUILD_CMD"
+
+                [[tests]]
+                id = "t1"
+                cmd = "echo ok"
+                """,
+            )
+            calls_before = len(fake.read_calls())
+            for argv in (
+                ["run", "--suite", str(suite)],
+                ["stage", "--suite", str(suite)],
+                ["configure-vm", "--suite", str(suite)],
+            ):
+                res = self._run_runner(fake, argv)
+                self.assertEqual(res.returncode, 2, msg=f"Expected exit 2 for {argv}")
+                self.assertIn("--yes-disposable-vm", res.stderr)
+            # Zero virsh/qemu-img/ssh calls should have occurred
+            self.assertEqual(len(fake.read_calls()), calls_before)
+
+    def test_xml_guard_and_capture_reject_secondary_disk_block_disk_external_nvram_and_serial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            work_disk = fake.storage_root / "work" / f"{fake.vm_name}-run.qcow2"
+            work_nvram = fake.storage_root / "work" / f"{fake.vm_name}-run-VARS.fd"
+            work_serial = fake.storage_root / "work" / f"{fake.vm_name}-serial.log"
+
+            # 1. Capture rejects multi-disk VM
+            fake.xml_file.write_text(
+                textwrap.dedent(
+                    f"""\
+                    <domain type='kvm'>
+                      <name>{fake.vm_name}</name>
+                      <os><type>hvm</type></os>
+                      <devices>
+                        <disk type='file' device='disk'>
+                          <source file='{fake.source_disk}'/>
+                        </disk>
+                        <disk type='file' device='disk'>
+                          <source file='/tmp/secondary-important.qcow2'/>
+                        </disk>
+                      </devices>
+                    </domain>
+                    """
+                ),
+                encoding="utf-8",
+            )
+            cap_multi = self._capture_golden(fake)
+            self.assertNotEqual(cap_multi.returncode, 0)
+            self.assertIn("multi-disk", cap_multi.stderr)
+
+            # Capture a clean BIOS golden (no NVRAM) to test expect_nvram=False external NVRAM rejection
+            fake.set_domain_xml(disk_path=fake.source_disk, nvram_path=None, serial_path=work_serial)
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+
+            vm_cfg = runner.VmConfig(
+                name=fake.vm_name,
+                libvirt_uri="qemu:///system",
+                ssh_host="192.168.122.45",
+                ssh_port=22,
+                ssh_user="root",
+                ssh_key=fake.ssh_key,
+                known_hosts=fake.storage_root / "os-golden" / fake.vm_name / "known_hosts",
+                storage_root=fake.storage_root,
+                reset_mode="overlay",
+                boot_timeout_secs=10,
+                reboot_timeout_secs=10,
+                shutdown_timeout_secs=10,
+                require_selinux_enforcing=True,
+                poll_interval_secs=0.02,
+            )
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "xml-strict"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "t1"
+                cmd = "echo ok"
+                """,
+            )
+
+            bad_xmls = [
+                # Secondary file disk
+                (
+                    "multi-disk",
+                    f"""<domain type='kvm'><name>{fake.vm_name}</name><os><type>hvm</type></os><devices>
+                    <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+                    <disk type='file' device='disk'><source file='/tmp/secondary-important.qcow2'/></disk>
+                    <serial type='pty'><log file='{work_serial}' append='off'/></serial>
+                    </devices></domain>""",
+                ),
+                # Block disk
+                (
+                    "non-file disk",
+                    f"""<domain type='kvm'><name>{fake.vm_name}</name><os><type>hvm</type></os><devices>
+                    <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+                    <disk type='block' device='disk'><source dev='/dev/sdb'/></disk>
+                    <serial type='pty'><log file='{work_serial}' append='off'/></serial>
+                    </devices></domain>""",
+                ),
+                # External NVRAM even when golden has no NVRAM
+                (
+                    "NVRAM is '/tmp/external-VARS.fd'",
+                    f"""<domain type='kvm'><name>{fake.vm_name}</name>
+                    <os><type>hvm</type><nvram>/tmp/external-VARS.fd</nvram></os><devices>
+                    <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+                    <serial type='pty'><log file='{work_serial}' append='off'/></serial>
+                    </devices></domain>""",
+                ),
+                # External serial log
+                (
+                    "serial log is '/tmp/external-serial.log'",
+                    f"""<domain type='kvm'><name>{fake.vm_name}</name><os><type>hvm</type></os><devices>
+                    <disk type='file' device='disk'><source file='{work_disk}'/></disk>
+                    <serial type='pty'><log file='/tmp/external-serial.log' append='off'/></serial>
+                    </devices></domain>""",
+                ),
+            ]
+            for expected_msg, xml_body in bad_xmls:
+                fake.xml_file.write_text(xml_body, encoding="utf-8")
+                res = self._run_runner(
+                    fake,
+                    ["run", "--suite", str(suite), "--yes-disposable-vm", "--repo-root", str(fake.repo_dir)],
+                )
+                self.assertEqual(res.returncode, 2, msg=f"Should reject {expected_msg}: {res.stderr}")
+                self.assertIn(expected_msg, res.stderr)
+            self.assertEqual(vm_cfg.work_nvram, work_nvram)
+
+    def test_failed_script_extraction_is_not_masked_and_fails_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            fake.set_behavior({"extract_fail": True})
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "extract-fail"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "t1"
+                cmd = "echo should-not-run"
+                """,
+            )
+            run_dir = Path(tmp) / "run-extract-fail"
+            res = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res.returncode, 1)
+            st = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["jobs"][0]["status"], "infra_error")
+            self.assertIn("Failed to extract scripts", st["jobs"][0]["failure_reason"])
+
+    def test_missing_avc_scp_failure_and_pre_reboot_avc_fail_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "evidence-strict"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                require_selinux_enforcing = true
+                boot_timeout_secs = 10
+                reboot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "reboot-test"
+                phases = [
+                  {{ name = "apply", cmd = "echo apply", reboot_after = true }},
+                  {{ name = "verify", cmd = "echo verify" }},
+                ]
+                """,
+            )
+
+            # 1. Missing/erroring ausearch must fail (avc_count=None cannot pass!)
+            fake.set_behavior({"ausearch_error": True})
+            run_missing = Path(tmp) / "run-missing-avc"
+            res1 = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--run-dir",
+                    str(run_missing),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res1.returncode, 1)
+            j1 = json.loads((run_missing / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j1["status"], "failed")
+            self.assertIsNone(j1["avc_count"])
+            self.assertIn("AVC evidence missing or invalid", j1["failure_reason"])
+
+            # 2. Failed scp workdir collection must fail passing guest job as infra_error
+            fake.set_behavior({"scp_from_fail": True})
+            run_scp = Path(tmp) / "run-scp-fail"
+            res2 = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--run-dir",
+                    str(run_scp),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res2.returncode, 1)
+            j2 = json.loads((run_scp / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j2["status"], "infra_error")
+            self.assertIn("Failed to collect guest evidence via scp", j2["failure_reason"])
+
+            # 3. Pre-reboot AVC detected via --checkpoint across reboot fails the job
+            fake.set_behavior({"emit_pre_reboot_avc": True})
+            run_pre_avc = Path(tmp) / "run-pre-reboot-avc"
+            res3 = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--run-dir",
+                    str(run_pre_avc),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res3.returncode, 1)
+            j3 = json.loads((run_pre_avc / "state.json").read_text())["jobs"][0]
+            self.assertEqual(j3["status"], "failed")
+            self.assertEqual(j3["avc_count"], 1)
+
+    def test_resume_blocks_cross_commit_or_stage_mixing_and_records_skip_hash_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "resume-pin"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                shutdown_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = true
+                build_cmd = "STAGE_BUILD_CMD"
+
+                [[tests]]
+                id = "job-a"
+                cmd = "echo a"
+
+                [[tests]]
+                id = "job-b"
+                cmd = "echo b"
+                """,
+            )
+            run_dir = Path(tmp) / "run-pinned"
+            res1 = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--skip-hash-check",
+                    "--run-dir",
+                    str(run_dir),
+                    "--only",
+                    "job-a*",
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr + res1.stdout)
+            summary_md = (run_dir / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("--skip-hash-check", summary_md)
+            self.assertIn("WARNING", summary_md)
+
+            # Attempting to resume with different --git-ref, --working-tree, --skip-stage, or --force-stage must fail!
+            for bad_flags in (
+                ["--git-ref", "other-ref"],
+                ["--working-tree"],
+                ["--skip-stage"],
+                ["--force-stage"],
+            ):
+                res_bad = self._run_runner(
+                    fake,
+                    [
+                        "run",
+                        "--resume",
+                        str(run_dir),
+                        "--yes-disposable-vm",
+                        *bad_flags,
+                        "--repo-root",
+                        str(fake.repo_dir),
+                    ],
+                )
+                self.assertEqual(res_bad.returncode, 2, msg=f"Should reject resume with {bad_flags}: {res_bad.stderr}")
+
+            # Clean resume finishes job-b on the exact same pinned commit/stage
+            res_ok = self._run_runner(
+                fake,
+                ["run", "--resume", str(run_dir), "--yes-disposable-vm", "--repo-root", str(fake.repo_dir)],
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr + res_ok.stdout)
+            st = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["stage_key"], "c4d0721abc12")
+            self.assertEqual([j["status"] for j in st["jobs"]], ["passed", "passed"])
+
+    def test_cleanup_shutdown_failure_marks_job_infra_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEnv(Path(tmp))
+            self.assertEqual(self._capture_golden(fake).returncode, 0)
+            fake.point_domain_to_work()
+            fake.set_behavior({"destroy_fail": True})
+            suite = self._write_suite_toml(
+                fake,
+                f"""
+                [suite]
+                name = "cleanup-fail"
+                results_root = "{tmp}/runs"
+
+                [vm]
+                name = "{fake.vm_name}"
+                ssh_host = "192.168.122.45"
+                ssh_key = "{fake.ssh_key}"
+                storage_root = "{fake.storage_root}"
+                boot_timeout_secs = 10
+                poll_interval_secs = 0.02
+
+                [stage]
+                enabled = false
+
+                [[tests]]
+                id = "t1"
+                cmd = "echo passed-but-cleanup-fails"
+                """,
+            )
+            run_dir = Path(tmp) / "run-cleanup-fail"
+            res = self._run_runner(
+                fake,
+                [
+                    "run",
+                    "--suite",
+                    str(suite),
+                    "--yes-disposable-vm",
+                    "--run-dir",
+                    str(run_dir),
+                    "--repo-root",
+                    str(fake.repo_dir),
+                ],
+            )
+            self.assertEqual(res.returncode, 1)
+            j = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))["jobs"][0]
+            self.assertEqual(j["status"], "infra_error")
+            self.assertIn("VM cleanup failed", j["failure_reason"])
+            meta = json.loads((run_dir / "artifacts" / "t1__run01" / "meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(meta["cleanup_error"])
 
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 

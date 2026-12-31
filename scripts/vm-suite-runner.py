@@ -565,19 +565,26 @@ def verify_layer_dir(layer_dir: Path, *, check_hashes: bool = True) -> LayerAsse
     )
 
 
-def parse_domain_xml(xml_text: str) -> tuple[list[Path], Path | None, Path | None]:
+def parse_domain_xml(xml_text: str) -> tuple[list[Path], list[str], Path | None, list[Path]]:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         raise InfraError(f"Failed to parse libvirt domain XML: {exc}") from exc
 
-    disks: list[Path] = []
+    file_disks: list[Path] = []
+    non_file_disks: list[str] = []
     for disk in root.findall("./devices/disk"):
         if disk.attrib.get("device") != "disk":
             continue
+        disk_type = disk.attrib.get("type", "")
         src = disk.find("source")
-        if src is not None and src.attrib.get("file"):
-            disks.append(Path(src.attrib["file"].strip()))
+        if disk_type == "file" and src is not None and src.attrib.get("file"):
+            file_disks.append(Path(src.attrib["file"].strip()))
+        else:
+            detail = disk_type or "unknown"
+            if src is not None:
+                detail = f"{detail}({','.join(f'{k}={v}' for k, v in sorted(src.attrib.items()))})"
+            non_file_disks.append(detail)
 
     nvram_path: Path | None = None
     nvram = root.find("./os/nvram")
@@ -589,14 +596,13 @@ def parse_domain_xml(xml_text: str) -> tuple[list[Path], Path | None, Path | Non
             if src is not None and src.attrib.get("file"):
                 nvram_path = Path(src.attrib["file"].strip())
 
-    serial_log: Path | None = None
+    serial_logs: list[Path] = []
     for elem in root.findall("./devices/serial/log") + root.findall("./devices/console/log"):
         fattr = elem.attrib.get("file")
         if fattr and fattr.strip():
-            serial_log = Path(fattr.strip())
-            break
+            serial_logs.append(Path(fattr.strip()))
 
-    return disks, nvram_path, serial_log
+    return file_disks, non_file_disks, nvram_path, serial_logs
 
 
 def rewrite_domain_xml_for_work(xml_text: str, vm: VmConfig, *, expect_nvram: bool) -> str:
@@ -610,16 +616,29 @@ def rewrite_domain_xml_for_work(xml_text: str, vm: VmConfig, *, expect_nvram: bo
     if devices is None:
         raise SafetyError(f"Domain '{vm.name}' XML is missing <devices>")
 
-    primary_disk = None
+    file_disk_elems = []
+    non_file_disks = []
     for disk in devices.findall("disk"):
-        if disk.attrib.get("device") == "disk":
-            src = disk.find("source")
-            if src is not None and src.attrib.get("file"):
-                primary_disk = disk
-                break
-    if primary_disk is None:
-        raise SafetyError(f"Domain '{vm.name}' XML has no file-backed primary <disk device='disk'>")
+        if disk.attrib.get("device") != "disk":
+            continue
+        disk_type = disk.attrib.get("type", "")
+        src = disk.find("source")
+        if disk_type == "file" and src is not None and src.attrib.get("file"):
+            file_disk_elems.append(disk)
+        else:
+            non_file_disks.append(disk_type or "unknown")
 
+    if non_file_disks:
+        raise SafetyError(
+            f"Domain '{vm.name}' XML has unsupported non-file disk(s): {', '.join(non_file_disks)}"
+        )
+    if len(file_disk_elems) != 1:
+        raise SafetyError(
+            f"Domain '{vm.name}' XML must have exactly 1 file-backed <disk device='disk'>, "
+            f"found {len(file_disk_elems)}"
+        )
+
+    primary_disk = file_disk_elems[0]
     src = primary_disk.find("source")
     assert src is not None
     src.attrib["file"] = str(vm.work_disk)
@@ -645,15 +664,20 @@ def rewrite_domain_xml_for_work(xml_text: str, vm: VmConfig, *, expect_nvram: bo
         elif nvram.text and nvram.text.strip():
             nvram.text = str(vm.work_nvram)
 
-    serial = devices.find("serial")
-    if serial is None:
-        serial = ET.SubElement(devices, "serial", {"type": "pty"})
-        ET.SubElement(serial, "target", {"port": "0"})
-    log_elem = serial.find("log")
-    if log_elem is None:
+    # Ensure every existing serial/console <log> points to work_serial, and add one if absent.
+    existing_logs = devices.findall("./serial/log") + devices.findall("./console/log")
+    if existing_logs:
+        for log_elem in existing_logs:
+            log_elem.attrib["file"] = str(vm.work_serial)
+            log_elem.attrib["append"] = "off"
+    else:
+        serial = devices.find("serial")
+        if serial is None:
+            serial = ET.SubElement(devices, "serial", {"type": "pty"})
+            ET.SubElement(serial, "target", {"port": "0"})
         log_elem = ET.SubElement(serial, "log")
-    log_elem.attrib["file"] = str(vm.work_serial)
-    log_elem.attrib["append"] = "off"
+        log_elem.attrib["file"] = str(vm.work_serial)
+        log_elem.attrib["append"] = "off"
 
     ET.indent(root, space="  ")
     return ET.tostring(root, encoding="unicode") + "\n"
@@ -725,25 +749,36 @@ class LibvirtController:
                 )
 
     def verify_domain_xml_safety(self, *, expect_nvram: bool) -> Path:
-        """Refuse to start VM if any disk/NVRAM points to os-golden/ or staged/, or misses work/."""
+        """Strictly require every disk, NVRAM, and serial log path to stay confined to work/."""
         xml_text = self.dumpxml()
-        disks, nvram_path, serial_log = parse_domain_xml(xml_text)
+        file_disks, non_file_disks, nvram_path, serial_logs = parse_domain_xml(xml_text)
 
         golden_root = self.vm.storage_root / "os-golden"
         staged_root = self.vm.storage_root / "staged"
 
-        if not disks:
+        if non_file_disks:
+            raise SafetyError(
+                f"SAFETY BLOCK: Domain '{self.vm.name}' has non-file disk(s) ({', '.join(non_file_disks)}); "
+                "refusing to run against non-ephemeral storage"
+            )
+
+        if len(file_disks) == 0:
             raise SafetyError(f"Domain '{self.vm.name}' has no file-backed disk in libvirt XML")
 
-        for disk in disks:
-            if is_within(disk, golden_root) or is_within(disk, staged_root):
-                raise SafetyError(
-                    f"SAFETY BLOCK: Domain '{self.vm.name}' disk points into immutable layer: {disk}"
-                )
-
-        if disks[0].resolve(strict=False) != self.vm.work_disk.resolve(strict=False):
+        if len(file_disks) > 1:
             raise SafetyError(
-                f"SAFETY BLOCK: Domain '{self.vm.name}' primary disk is '{disks[0]}', "
+                f"SAFETY BLOCK: Domain '{self.vm.name}' defines {len(file_disks)} disks "
+                f"({', '.join(str(d) for d in file_disks)}); multi-disk VMs are not permitted"
+            )
+
+        disk = file_disks[0]
+        if is_within(disk, golden_root) or is_within(disk, staged_root):
+            raise SafetyError(
+                f"SAFETY BLOCK: Domain '{self.vm.name}' disk points into immutable layer: {disk}"
+            )
+        if disk.resolve(strict=False) != self.vm.work_disk.resolve(strict=False):
+            raise SafetyError(
+                f"SAFETY BLOCK: Domain '{self.vm.name}' primary disk is '{disk}', "
                 f"expected ephemeral work disk '{self.vm.work_disk}'"
             )
 
@@ -752,7 +787,7 @@ class LibvirtController:
                 raise SafetyError(
                     f"SAFETY BLOCK: Domain '{self.vm.name}' NVRAM points into immutable layer: {nvram_path}"
                 )
-            if expect_nvram and nvram_path.resolve(strict=False) != self.vm.work_nvram.resolve(strict=False):
+            if nvram_path.resolve(strict=False) != self.vm.work_nvram.resolve(strict=False):
                 raise SafetyError(
                     f"SAFETY BLOCK: Domain '{self.vm.name}' NVRAM is '{nvram_path}', "
                     f"expected ephemeral work NVRAM '{self.vm.work_nvram}'"
@@ -762,13 +797,18 @@ class LibvirtController:
                 f"SAFETY BLOCK: Golden image has UEFI VARS.fd but domain '{self.vm.name}' XML has no <nvram>"
             )
 
-        if serial_log is not None:
-            if is_within(serial_log, golden_root) or is_within(serial_log, staged_root):
+        for slog in serial_logs:
+            if is_within(slog, golden_root) or is_within(slog, staged_root):
                 raise SafetyError(
-                    f"SAFETY BLOCK: Domain '{self.vm.name}' serial log points into immutable layer: {serial_log}"
+                    f"SAFETY BLOCK: Domain '{self.vm.name}' serial log points into immutable layer: {slog}"
                 )
-            return serial_log
-        return self.vm.work_serial
+            if not is_within(slog, self.vm.work_dir) or slog.resolve(strict=False) != self.vm.work_serial.resolve(strict=False):
+                raise SafetyError(
+                    f"SAFETY BLOCK: Domain '{self.vm.name}' serial log is '{slog}', "
+                    f"expected ephemeral work serial log '{self.vm.work_serial}'"
+                )
+
+        return serial_logs[0] if serial_logs else self.vm.work_serial
 
     def ensure_shut_off(self, *, graceful: bool = False) -> None:
         state = self.domstate()
@@ -801,15 +841,14 @@ class LibvirtController:
         raise InfraError(f"VM '{self.vm.name}' did not reach 'shut off' after destroy")
 
     def reset_work_from_layer(self, layer: LayerAssets) -> Path:
+        # Verify XML safety BEFORE issuing virsh destroy so a misconfigured or foreign VM is never killed.
+        serial_log_path = self.verify_domain_xml_safety(expect_nvram=layer.nvram_path is not None)
         self.ensure_shut_off(graceful=False)
         self.vm.work_dir.mkdir(parents=True, exist_ok=True)
 
-        serial_log_path = self.verify_domain_xml_safety(expect_nvram=layer.nvram_path is not None)
-
         safe_unlink_in_dir(self.vm.work_disk, self.vm.work_dir)
         safe_unlink_in_dir(self.vm.work_nvram, self.vm.work_dir)
-        if is_within(serial_log_path, self.vm.work_dir):
-            safe_unlink_in_dir(serial_log_path, self.vm.work_dir)
+        safe_unlink_in_dir(serial_log_path, self.vm.work_dir)
 
         if self.vm.reset_mode == "overlay":
             res = run_cmd(
@@ -984,7 +1023,40 @@ def wait_for_vm_ssh(
     )
 
 
-def create_scripts_tarball(repo_root: Path, dest_tar: Path) -> None:
+GUEST_AVC_CHECKPOINT = "/var/tmp/sp-ausearch.ckpt"
+
+
+def resolve_git_commit(repo_root: Path, git_ref: str) -> tuple[str, str]:
+    """Return (full_sha, short12_sha) for a git ref."""
+    full_res = run_cmd(["git", "rev-parse", "--verify", f"{git_ref}^{{commit}}"], cwd=repo_root, timeout=30.0)
+    if full_res.returncode != 0:
+        # Fallback for minimal git mocks that only implement --short=12
+        short_res = run_cmd(["git", "rev-parse", "--short=12", git_ref], cwd=repo_root, timeout=30.0)
+        if short_res.returncode != 0:
+            raise InfraError(f"git rev-parse {git_ref} failed: {full_res.stderr.strip() or short_res.stderr.strip()}")
+        short_sha = validate_safe_name(short_res.stdout.strip(), "git_sha")
+        return short_sha, short_sha
+    full_sha = validate_safe_name(full_res.stdout.strip(), "git_sha")
+    return full_sha, full_sha[:12]
+
+
+def create_scripts_tarball(
+    repo_root: Path,
+    dest_tar: Path,
+    *,
+    git_commit: str | None = None,
+    working_tree: bool = False,
+) -> None:
+    if not working_tree and git_commit:
+        arch = run_cmd(
+            ["git", "archive", "--format=tar.gz", "-o", str(dest_tar), f"{git_commit}:scripts"],
+            cwd=repo_root,
+            timeout=120.0,
+        )
+        if arch.returncode != 0:
+            raise InfraError(f"git archive {git_commit}:scripts failed: {arch.stderr.strip()}")
+        return
+
     scripts_dir = repo_root / "scripts"
     if not scripts_dir.is_dir():
         raise InfraError(f"Repository scripts directory not found: {scripts_dir}")
@@ -996,24 +1068,36 @@ def create_scripts_tarball(repo_root: Path, dest_tar: Path) -> None:
             tf.add(child, arcname=str(rel), recursive=False)
 
 
-def sync_scripts_to_guest(ssh: SshClient, repo_root: Path) -> None:
+def sync_scripts_to_guest(
+    ssh: SshClient,
+    repo_root: Path,
+    *,
+    git_commit: str | None = None,
+    working_tree: bool = False,
+) -> None:
     with tempfile.TemporaryDirectory(prefix="sp-scripts-tar-") as tmp:
         tar_path = Path(tmp) / "sp-scripts.tar.gz"
-        create_scripts_tarball(repo_root, tar_path)
+        create_scripts_tarball(
+            repo_root,
+            tar_path,
+            git_commit=git_commit,
+            working_tree=working_tree,
+        )
         remote_tar = "/var/tmp/sp-scripts.tar.gz"
         res_cp = ssh.copy_to(tar_path, remote_tar, timeout=60.0)
         if res_cp.returncode != 0:
             raise InfraError(f"Failed to upload scripts tarball: {res_cp.stderr.strip()}")
+        # Group chmod fallback inside `{ ... || true; }` so failures in rm/mkdir/tar are NEVER masked.
         extract_cmd = (
             f"rm -rf {shlex.quote(GUEST_SCRIPTS_DIR)} && "
             f"mkdir -p {shlex.quote(GUEST_SCRIPTS_DIR)} && "
             f"tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(GUEST_SCRIPTS_DIR)} && "
             f"rm -f {shlex.quote(remote_tar)} && "
-            f"chmod +x {shlex.quote(GUEST_SCRIPTS_DIR)}/*.sh 2>/dev/null || true"
+            f"{{ chmod +x {shlex.quote(GUEST_SCRIPTS_DIR)}/*.sh 2>/dev/null || true; }}"
         )
         res_ex = ssh.run(extract_cmd, timeout=60.0)
         if res_ex.returncode != 0:
-            raise InfraError(f"Failed to extract scripts inside VM: {res_ex.stderr.strip()}")
+            raise InfraError(f"Failed to extract scripts inside VM: {res_ex.stderr.strip() or res_ex.stdout.strip()}")
 
 
 def create_source_archive(
@@ -1024,18 +1108,15 @@ def create_source_archive(
     working_tree: bool,
 ) -> str:
     if not working_tree:
-        rev = run_cmd(["git", "rev-parse", "--short=12", git_ref], cwd=repo_root, timeout=30.0)
-        if rev.returncode != 0:
-            raise InfraError(f"git rev-parse {git_ref} failed: {rev.stderr.strip()}")
-        sha = validate_safe_name(rev.stdout.strip(), "git_sha")
+        full_sha, short_sha = resolve_git_commit(repo_root, git_ref)
         arch = run_cmd(
-            ["git", "archive", "--format=tar.gz", "-o", str(dest_tar), git_ref],
+            ["git", "archive", "--format=tar.gz", "-o", str(dest_tar), full_sha],
             cwd=repo_root,
             timeout=120.0,
         )
         if arch.returncode != 0:
-            raise InfraError(f"git archive {git_ref} failed: {arch.stderr.strip()}")
-        return sha
+            raise InfraError(f"git archive {full_sha} failed: {arch.stderr.strip()}")
+        return short_sha
 
     excluded = {".git", "target", "vm-test-runs", "__pycache__", ".pytest_cache"}
     digest = hashlib.sha256()
@@ -1062,19 +1143,101 @@ def count_avc_denials(ausearch_stdout: str) -> int:
     return count
 
 
+def parse_ausearch_result(res: CmdResult) -> tuple[int | None, str]:
+    """Strictly parse `ausearch` exit code and output without masking command failures.
+
+    Returns `(avc_count, error_message)`:
+    - exit 0 -> matched records; requires at least one AVC/USER_AVC line (otherwise error).
+    - exit 1 with '<no matches>' -> 0 AVCs.
+    - any other exit code or timeout -> `(None, reason)`.
+    """
+    if res.timed_out:
+        return None, "ausearch timed out"
+    combined = f"{res.stdout}\n{res.stderr}"
+    if res.returncode == 0:
+        count = count_avc_denials(res.stdout)
+        if count > 0:
+            return count, ""
+        # Some callers/environments print '<no matches>' with exit 0 only if wrapped; treat as error unless explicit
+        if "<no matches>" in combined:
+            return 0, ""
+        return None, "ausearch exited 0 without recognizable AVC records or '<no matches>'"
+    if res.returncode == 1 and "<no matches>" in combined:
+        return 0, ""
+    detail = (res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}")
+    return None, f"ausearch failed ({res.returncode}): {detail}"
+
+
+def init_avc_checkpoint(ssh: SshClient) -> tuple[bool, str]:
+    """Initialize a persistent ausearch checkpoint in /var/tmp so AVCs are captured across reboots."""
+    cmd = (
+        f"sudo rm -f {shlex.quote(GUEST_AVC_CHECKPOINT)} && "
+        f"sudo ausearch --checkpoint {shlex.quote(GUEST_AVC_CHECKPOINT)} -m AVC,USER_AVC"
+    )
+    res = ssh.run(cmd, timeout=20.0)
+    combined = f"{res.stdout}\n{res.stderr}"
+    if res.returncode == 0 or (res.returncode == 1 and "<no matches>" in combined):
+        return True, ""
+    detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+    return False, f"Failed to initialize ausearch checkpoint ({res.returncode}): {detail}"
+
+
+def probe_selinux_enforcing(ssh: SshClient, out_file: Path) -> tuple[str | None, str]:
+    res = ssh.run("getenforce", timeout=20.0)
+    out_file.write_text(
+        f"# exit_code={res.returncode} timed_out={res.timed_out}\n{res.stdout}{res.stderr}",
+        encoding="utf-8",
+    )
+    if res.timed_out:
+        return None, "getenforce timed out"
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+        return None, f"getenforce failed ({res.returncode}): {detail}"
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return None, "getenforce returned empty output"
+    return lines[0], ""
+
+
+def probe_selinux_avc(
+    ssh: SshClient,
+    out_file: Path,
+    *,
+    use_checkpoint: bool,
+) -> tuple[int | None, str]:
+    if use_checkpoint:
+        cmd = f"sudo ausearch --checkpoint {shlex.quote(GUEST_AVC_CHECKPOINT)} -m AVC,USER_AVC"
+    else:
+        cmd = "sudo ausearch -m AVC,USER_AVC -ts boot"
+    res = ssh.run(cmd, timeout=20.0)
+    out_file.write_text(
+        f"# cmd={cmd}\n# exit_code={res.returncode} timed_out={res.timed_out}\n"
+        f"=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n",
+        encoding="utf-8",
+    )
+    return parse_ausearch_result(res)
+
+
 def collect_guest_diagnostics(
     ssh: SshClient | None,
     artifact_dir: Path,
     serial_log_path: Path | None,
+    *,
+    use_avc_checkpoint: bool = False,
+    expect_workdir: bool = True,
 ) -> dict[str, Any]:
     collected_dir = artifact_dir / "collected"
     collected_dir.mkdir(parents=True, exist_ok=True)
 
     diag: dict[str, Any] = {
         "selinux_mode": None,
+        "selinux_error": "",
         "avc_count": None,
+        "avc_error": "",
         "serial_captured": False,
         "ssh_diagnostics_ok": False,
+        "workdir_collected": False,
+        "workdir_collect_error": "",
     }
 
     if serial_log_path is not None and serial_log_path.is_file():
@@ -1082,39 +1245,57 @@ def collect_guest_diagnostics(
         diag["serial_captured"] = True
 
     if ssh is None:
+        diag["selinux_error"] = "SSH session unavailable"
+        diag["avc_error"] = "SSH session unavailable"
+        diag["workdir_collect_error"] = "SSH session unavailable"
         return diag
 
-    # 1. SELinux enforcing mode
-    ge = ssh.run("getenforce 2>&1 || true", timeout=20.0)
-    if ge.returncode == 0 and ge.stdout.strip():
-        diag["selinux_mode"] = ge.stdout.strip().splitlines()[0].strip()
-        (collected_dir / "getenforce.txt").write_text(ge.stdout, encoding="utf-8")
+    # 1. SELinux enforcing mode (strict, no `|| true`)
+    mode, mode_err = probe_selinux_enforcing(ssh, collected_dir / "getenforce.txt")
+    diag["selinux_mode"] = mode
+    diag["selinux_error"] = mode_err
+    if mode is not None:
         diag["ssh_diagnostics_ok"] = True
 
-    # 2. SELinux AVC denials since boot
-    avc = ssh.run("sudo ausearch -m AVC,USER_AVC -ts boot 2>&1 || true", timeout=20.0)
-    if avc.returncode == 0:
-        (collected_dir / "selinux-avc.log").write_text(avc.stdout, encoding="utf-8")
-        diag["avc_count"] = count_avc_denials(avc.stdout)
+    # 2. SELinux AVC denials across entire job (checkpoint spans reboots) or current boot
+    avc_count, avc_err = probe_selinux_avc(
+        ssh,
+        collected_dir / "selinux-avc.log",
+        use_checkpoint=use_avc_checkpoint,
+    )
+    diag["avc_count"] = avc_count
+    diag["avc_error"] = avc_err
 
-    # 3. Daemon journal
-    jnl = ssh.run("sudo journalctl -u secure-profiled.service --no-pager 2>&1 || true", timeout=25.0)
-    if jnl.returncode == 0:
-        (collected_dir / "journal-secure-profiled.log").write_text(jnl.stdout, encoding="utf-8")
+    # 3. Daemon journal (best effort)
+    jnl = ssh.run("sudo journalctl -u secure-profiled.service --no-pager", timeout=25.0)
+    (collected_dir / "journal-secure-profiled.log").write_text(
+        jnl.stdout + (f"\n--- stderr (exit={jnl.returncode}) ---\n{jnl.stderr}" if jnl.stderr else ""),
+        encoding="utf-8",
+    )
 
     # 4. Daemon state & audit trail (best effort)
     for remote_file, local_name in (
         ("/var/lib/secure-profiled/state.json", "daemon-state.json"),
         ("/var/lib/secure-profiled/audit.jsonl", "audit.jsonl"),
     ):
-        cat_res = ssh.run(f"sudo cat {shlex.quote(remote_file)} 2>/dev/null || true", timeout=15.0)
+        cat_res = ssh.run(f"sudo cat {shlex.quote(remote_file)}", timeout=15.0)
         if cat_res.returncode == 0 and cat_res.stdout:
             (collected_dir / local_name).write_text(cat_res.stdout, encoding="utf-8")
 
-    # 5. Job workdir (/var/tmp/sp-job)
-    workdir_dest = collected_dir / "workdir"
-    workdir_dest.mkdir(parents=True, exist_ok=True)
-    ssh.copy_from(GUEST_JOB_ROOT, workdir_dest, recursive=True, timeout=45.0)
+    # 5. Job workdir (/var/tmp/sp-job) — check scp exit status explicitly for guest jobs
+    if expect_workdir:
+        workdir_dest = collected_dir / "workdir"
+        workdir_dest.mkdir(parents=True, exist_ok=True)
+        cp_res = ssh.copy_from(GUEST_JOB_ROOT, workdir_dest, recursive=True, timeout=45.0)
+        if cp_res.returncode == 0 and not cp_res.timed_out:
+            diag["workdir_collected"] = True
+        else:
+            diag["workdir_collected"] = False
+            diag["workdir_collect_error"] = (
+                cp_res.stderr.strip() or cp_res.stdout.strip() or f"scp exit code {cp_res.returncode}"
+            )
+    else:
+        diag["workdir_collected"] = True
 
     return diag
 
@@ -1299,7 +1480,12 @@ def write_reports(run_dir: Path, state: dict[str, Any]) -> None:
         "run_id": state["run_id"],
         "suite_name": state["suite_name"],
         "vm_name": state["vm_name"],
+        "git_ref": state.get("git_ref"),
+        "resolved_git_commit": state.get("resolved_git_commit"),
+        "working_tree": bool(state.get("working_tree", False)),
+        "scripts_source": state.get("scripts_source"),
         "stage_key": state.get("stage_key"),
+        "skip_hash_check": bool(state.get("skip_hash_check", False)),
         "updated_at": utc_now(),
         "total": len(jobs),
         "counts": counts,
@@ -1307,19 +1493,36 @@ def write_reports(run_dir: Path, state: dict[str, Any]) -> None:
     }
     atomic_write_json(run_dir / "summary.json", summary_payload)
 
+    warnings: list[str] = []
+    if summary_payload["skip_hash_check"]:
+        warnings.append("SHA-256 verification of golden/staged images was SKIPPED (`--skip-hash-check`).")
+    if summary_payload["working_tree"]:
+        warnings.append("Run used local working-tree sources/scripts (`--working-tree`), not an exact git commit.")
+
     lines = [
         f"# VM Test Suite Report: {state['suite_name']}",
         "",
         f"- **Run ID:** `{state['run_id']}`",
         f"- **VM:** `{state['vm_name']}`",
         f"- **Stage:** `{state.get('stage_key') or 'os-golden'}`",
+        f"- **Commit:** `{state.get('resolved_git_commit') or 'working-tree'}`",
+        f"- **Scripts source:** `{state.get('scripts_source') or 'unknown'}`",
+        f"- **Hash check verified:** `{'no (--skip-hash-check)' if summary_payload['skip_hash_check'] else 'yes'}`",
         f"- **Updated:** `{summary_payload['updated_at']}`",
         f"- **Totals:** {len(jobs)} jobs — "
         + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())),
-        "",
-        "| Job ID | Mode | Status | Attempts | Duration (s) | SELinux | AVC | Notes |",
-        "| :--- | :--- | :--- | ---: | ---: | :--- | ---: | :--- |",
     ]
+    if warnings:
+        lines.append("")
+        for warn in warnings:
+            lines.append(f"> **WARNING:** {warn}")
+    lines.extend(
+        [
+            "",
+            "| Job ID | Mode | Status | Attempts | Duration (s) | SELinux | AVC | Notes |",
+            "| :--- | :--- | :--- | ---: | ---: | :--- | ---: | :--- |",
+        ]
+    )
     for job in jobs:
         dur = f"{job['duration_secs']:.1f}" if job.get("duration_secs") is not None else "-"
         avc = str(job["avc_count"]) if job.get("avc_count") is not None else "-"
@@ -1339,18 +1542,38 @@ def execute_job(
     base_layer: LayerAssets,
     repo_root: Path,
     artifact_dir: Path,
+    *,
+    git_commit: str | None = None,
+    working_tree: bool = False,
 ) -> dict[str, Any]:
     libvirt = LibvirtController(cfg.vm)
     artifact_dir.mkdir(parents=True, exist_ok=True)
+    collected_dir = artifact_dir / "collected"
+    collected_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.monotonic()
     started_at = utc_now()
 
     boot_ids: list[str] = []
     phase_records: list[dict[str, Any]] = []
+    pre_reboot_selinux_failures: list[str] = []
     status = "passed"
     failure_reason = ""
     ssh: SshClient | None = None
     serial_log_path: Path | None = None
+    vm_safety_verified = False
+    avc_checkpoint_ready = False
+    avc_checkpoint_error = ""
+    cleanup_error = ""
+    diag: dict[str, Any] = {
+        "selinux_mode": None,
+        "selinux_error": "",
+        "avc_count": None,
+        "avc_error": "",
+        "serial_captured": False,
+        "ssh_diagnostics_ok": False,
+        "workdir_collected": False,
+        "workdir_collect_error": "",
+    }
 
     effective_require_selinux = (
         job.test.require_selinux_enforcing
@@ -1360,12 +1583,21 @@ def execute_job(
 
     try:
         serial_log_path = libvirt.reset_work_from_layer(base_layer)
+        vm_safety_verified = True
         libvirt.start(expect_nvram=base_layer.nvram_path is not None)
         ssh, initial_boot_id = wait_for_vm_ssh(libvirt, timeout_secs=cfg.vm.boot_timeout_secs)
         boot_ids.append(initial_boot_id)
 
+        if effective_require_selinux:
+            avc_checkpoint_ready, avc_checkpoint_error = init_avc_checkpoint(ssh)
+
         if job.test.mode == "guest":
-            sync_scripts_to_guest(ssh, repo_root)
+            sync_scripts_to_guest(
+                ssh,
+                repo_root,
+                git_commit=git_commit,
+                working_tree=working_tree,
+            )
             prep = ssh.run(
                 f"rm -rf {shlex.quote(GUEST_JOB_ROOT)} && mkdir -p {shlex.quote(GUEST_LOG_DIR)}",
                 timeout=30.0,
@@ -1454,6 +1686,16 @@ def execute_job(
                     failure_reason = f"Phase '{phase.name}' failed with exit code {res.returncode}"
                     break
                 if phase.reboot_after:
+                    if effective_require_selinux:
+                        boot_tag = f"boot{len(boot_ids):02d}"
+                        pre_mode, pre_mode_err = probe_selinux_enforcing(
+                            ssh, collected_dir / f"getenforce-{boot_tag}.txt"
+                        )
+                        if pre_mode != "Enforcing":
+                            pre_reboot_selinux_failures.append(
+                                f"Pre-reboot ({boot_tag}) SELinux mode is '{pre_mode}' "
+                                f"({pre_mode_err or 'expected Enforcing'})"
+                            )
                     prev_boot_id = boot_ids[-1]
                     libvirt.reboot()
                     try:
@@ -1468,29 +1710,66 @@ def execute_job(
                         failure_reason = str(exc)
                         break
 
-        diag = collect_guest_diagnostics(ssh, artifact_dir, serial_log_path)
+        diag = collect_guest_diagnostics(
+            ssh,
+            artifact_dir,
+            serial_log_path,
+            use_avc_checkpoint=avc_checkpoint_ready,
+            expect_workdir=(job.test.mode == "guest"),
+        )
 
         if status == "passed" and effective_require_selinux:
             selinux_mode = diag.get("selinux_mode")
             avc_count = diag.get("avc_count")
-            if selinux_mode != "Enforcing":
+            if pre_reboot_selinux_failures:
                 status = "failed"
-                failure_reason = f"SELinux mode is '{selinux_mode}', expected 'Enforcing'"
-            elif avc_count is not None and avc_count > 0 and not job.test.allow_avc:
+                failure_reason = "; ".join(pre_reboot_selinux_failures)
+            elif selinux_mode != "Enforcing":
+                detail = diag.get("selinux_error") or "expected 'Enforcing'"
+                status = "failed"
+                failure_reason = f"SELinux mode is '{selinux_mode}' ({detail})"
+            elif not avc_checkpoint_ready:
+                status = "failed"
+                failure_reason = f"SELinux AVC checkpoint unavailable: {avc_checkpoint_error}"
+            elif avc_count is None:
+                detail = diag.get("avc_error") or "missing AVC output"
+                status = "failed"
+                failure_reason = f"SELinux AVC evidence missing or invalid: {detail}"
+            elif avc_count > 0 and not job.test.allow_avc:
                 status = "failed"
                 failure_reason = f"Detected {avc_count} unexpected SELinux AVC denial(s)"
+
+        if status == "passed" and job.test.mode == "guest" and not diag.get("workdir_collected"):
+            status = "infra_error"
+            failure_reason = (
+                f"Failed to collect guest evidence via scp: {diag.get('workdir_collect_error') or 'unknown error'}"
+            )
 
     except SafetyError:
         raise
     except InfraError as exc:
         status = "infra_error"
         failure_reason = str(exc)
-        diag = collect_guest_diagnostics(None, artifact_dir, serial_log_path)
+        diag = collect_guest_diagnostics(
+            None,
+            artifact_dir,
+            serial_log_path,
+            use_avc_checkpoint=False,
+            expect_workdir=False,
+        )
     finally:
-        try:
-            libvirt.ensure_shut_off(graceful=False)
-        except Exception:
-            pass
+        if vm_safety_verified:
+            try:
+                libvirt.ensure_shut_off(graceful=False)
+            except Exception as exc:
+                cleanup_error = str(exc)
+
+    if cleanup_error:
+        status = "infra_error"
+        if failure_reason:
+            failure_reason = f"{failure_reason}; VM cleanup failed: {cleanup_error}"
+        else:
+            failure_reason = f"VM cleanup failed: {cleanup_error}"
 
     finished_at = utc_now()
     duration_secs = round(time.monotonic() - t_start, 2)
@@ -1508,7 +1787,10 @@ def execute_job(
         "boot_ids": boot_ids,
         "selinux_mode": diag.get("selinux_mode"),
         "avc_count": diag.get("avc_count"),
+        "avc_error": diag.get("avc_error", ""),
+        "workdir_collected": diag.get("workdir_collected", False),
         "serial_captured": diag.get("serial_captured", False),
+        "cleanup_error": cleanup_error,
         "phases": phase_records,
     }
     atomic_write_json(artifact_dir / "meta.json", meta)
@@ -1524,6 +1806,13 @@ def matches_only_filters(job_id: str, test_id: str, patterns: list[str]) -> bool
     return False
 
 
+def require_disposable_confirmation(args: argparse.Namespace, action: str) -> None:
+    if not getattr(args, "yes_disposable_vm", False):
+        raise ConfigError(
+            f"Refusing destructive VM operation '{action}' without --yes-disposable-vm"
+        )
+
+
 def cmd_verify_golden(args: argparse.Namespace) -> int:
     cfg = parse_suite_config(Path(args.suite))
     golden = verify_layer_dir(cfg.vm.golden_dir, check_hashes=not args.skip_hash_check)
@@ -1535,6 +1824,7 @@ def cmd_verify_golden(args: argparse.Namespace) -> int:
 
 
 def cmd_stage(args: argparse.Namespace) -> int:
+    require_disposable_confirmation(args, "stage")
     cfg = parse_suite_config(Path(args.suite))
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parent.parent
     vm_lock = cfg.vm.work_dir / f".{cfg.vm.name}.lock"
@@ -1557,7 +1847,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not state_path.is_file():
         raise ConfigError(f"state.json not found in {run_dir}")
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    print(f"Run: {state['run_id']}  Suite: {state['suite_name']}  VM: {state['vm_name']}  Stage: {state.get('stage_key') or 'os-golden'}")
+    print(
+        f"Run: {state['run_id']}  Suite: {state['suite_name']}  VM: {state['vm_name']}  "
+        f"Stage: {state.get('stage_key') or 'os-golden'}  Scripts: {state.get('scripts_source') or 'unknown'}"
+    )
     print(f"{'JOB ID':44} {'STATUS':12} {'ATT':3} {'DUR(s)':8} {'SELINUX':10} {'AVC':4} NOTES")
     for job in state["jobs"]:
         dur = f"{job['duration_secs']:.1f}" if job.get("duration_secs") is not None else "-"
@@ -1569,6 +1862,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    require_disposable_confirmation(args, "run")
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parent.parent
 
     if args.resume:
@@ -1604,37 +1898,95 @@ def cmd_run(args: argparse.Namespace) -> int:
                 only_patterns.append(part)
 
     with ExclusiveFileLock(vm_lock), ExclusiveFileLock(run_lock):
-        if cfg.stage.enabled and not args.skip_stage:
-            stage_key, base_layer = prepare_stage_layer(
-                cfg,
-                repo_root,
-                git_ref=args.git_ref,
-                working_tree=args.working_tree,
-                force_stage=args.force_stage,
-                skip_hash_check=args.skip_hash_check,
-                stage_log_dir=run_dir / "stage",
-            )
-        else:
-            stage_key = None
-            base_layer = verify_layer_dir(cfg.vm.golden_dir, check_hashes=not args.skip_hash_check)
-
         expanded = expand_jobs(cfg)
         job_spec_map = {j.job_id: j for j in expanded}
-
         state_path = run_dir / "state.json"
+
         if args.resume:
             state = json.loads(state_path.read_text(encoding="utf-8"))
-            state["stage_key"] = stage_key or state.get("stage_key")
-            state["base_layer_dir"] = str(base_layer.layer_dir)
+            pinned_working_tree = bool(state.get("working_tree", False))
+            pinned_skip_stage = bool(state.get("skip_stage", False))
+            pinned_git_commit = state.get("resolved_git_commit")
+            pinned_stage_key = state.get("stage_key")
+            pinned_base_layer_dir = state.get("base_layer_dir")
+
+            if args.force_stage:
+                raise ConfigError("Cannot combine --resume with --force-stage (would mix evidence across stages)")
+            if args.working_tree and not pinned_working_tree:
+                raise ConfigError(
+                    "Cannot resume an exact-commit run with --working-tree (would mix commits in one report)"
+                )
+            if args.skip_stage and not pinned_skip_stage:
+                raise ConfigError(
+                    "Cannot resume a staged run with --skip-stage (would mix os-golden and staged evidence)"
+                )
+            if args.git_ref is not None:
+                if pinned_working_tree:
+                    raise ConfigError("Cannot override --git-ref when resuming a --working-tree run")
+                req_full, _req_short = resolve_git_commit(repo_root, args.git_ref)
+                if pinned_git_commit and req_full != pinned_git_commit:
+                    raise ConfigError(
+                        f"Cannot resume run pinned to commit '{pinned_git_commit}' using different ref "
+                        f"'{args.git_ref}' (resolved to '{req_full}')"
+                    )
+            if not pinned_base_layer_dir:
+                raise ConfigError(f"Corrupt state.json in {run_dir}: missing base_layer_dir")
+
+            if pinned_working_tree and pinned_stage_key:
+                with tempfile.TemporaryDirectory(prefix="sp-wt-check-") as tmp:
+                    cur_wt_key = create_source_archive(
+                        repo_root, Path(tmp) / "wt.tar.gz", git_ref="HEAD", working_tree=True
+                    )
+                if cur_wt_key != pinned_stage_key:
+                    raise ConfigError(
+                        f"Working tree changed since run started (expected '{pinned_stage_key}', "
+                        f"current '{cur_wt_key}'); start a new run instead of resuming across changes"
+                    )
+
+            base_layer = verify_layer_dir(
+                Path(pinned_base_layer_dir),
+                check_hashes=not args.skip_hash_check,
+            )
+            effective_working_tree = pinned_working_tree
+            effective_git_commit = pinned_git_commit
+            if args.skip_hash_check:
+                state["skip_hash_check"] = True
         else:
+            effective_git_ref = args.git_ref or "HEAD"
+            effective_working_tree = bool(args.working_tree)
+            if effective_working_tree:
+                effective_git_commit = None
+                scripts_source = "working-tree"
+            else:
+                effective_git_commit, short_sha = resolve_git_commit(repo_root, effective_git_ref)
+                scripts_source = f"git:{short_sha}"
+
+            if cfg.stage.enabled and not args.skip_stage:
+                stage_key, base_layer = prepare_stage_layer(
+                    cfg,
+                    repo_root,
+                    git_ref=effective_git_commit or effective_git_ref,
+                    working_tree=effective_working_tree,
+                    force_stage=args.force_stage,
+                    skip_hash_check=args.skip_hash_check,
+                    stage_log_dir=run_dir / "stage",
+                )
+            else:
+                stage_key = None
+                base_layer = verify_layer_dir(cfg.vm.golden_dir, check_hashes=not args.skip_hash_check)
+
             state = {
                 "schema_version": 1,
                 "run_id": run_dir.name,
                 "suite_name": cfg.name,
                 "suite_file": str(run_dir / "suite.toml"),
                 "vm_name": cfg.vm.name,
-                "git_ref": args.git_ref,
-                "working_tree": args.working_tree,
+                "git_ref": effective_git_ref,
+                "resolved_git_commit": effective_git_commit,
+                "working_tree": effective_working_tree,
+                "scripts_source": scripts_source,
+                "skip_stage": bool(args.skip_stage),
+                "skip_hash_check": bool(args.skip_hash_check),
                 "stage_key": stage_key,
                 "base_layer_dir": str(base_layer.layer_dir),
                 "created_at": utc_now(),
@@ -1692,7 +2044,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             atomic_write_json(state_path, state)
 
             print(f"==> [{entry['attempts']}] Running job {jid} (mode={job_spec.test.mode})...")
-            meta = execute_job(cfg, job_spec, base_layer, repo_root, artifact_dir)
+            meta = execute_job(
+                cfg,
+                job_spec,
+                base_layer,
+                repo_root,
+                artifact_dir,
+                git_commit=effective_git_commit,
+                working_tree=effective_working_tree,
+            )
 
             entry["status"] = meta["status"]
             entry["finished_at"] = meta["finished_at"]
@@ -1717,6 +2077,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_configure_vm(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        require_disposable_confirmation(args, "configure-vm")
     cfg = parse_suite_config(Path(args.suite))
     golden = verify_layer_dir(cfg.vm.golden_dir, check_hashes=not args.skip_hash_check)
     libvirt = LibvirtController(cfg.vm)
@@ -1788,11 +2150,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also materialize an initial ephemeral overlay + VARS.fd in work/ from os-golden",
     )
+    p_cfg_vm.add_argument("--yes-disposable-vm", action="store_true", help="Confirm target VM is disposable (required unless --dry-run)")
     p_cfg_vm.add_argument("--skip-hash-check", action="store_true", help="Skip SHA-256 verification of os-golden")
     p_cfg_vm.set_defaults(func=cmd_configure_vm)
 
     p_stage = sub.add_parser("stage", help="Build and install commit once into read-only staged/<sha>/ image")
     p_stage.add_argument("--suite", required=True, help="Path to suite TOML file")
+    p_stage.add_argument("--yes-disposable-vm", action="store_true", help="Confirm target VM is disposable and may be reset/destroyed")
     p_stage.add_argument("--git-ref", default="HEAD", help="Git ref to archive and build (default: HEAD)")
     p_stage.add_argument("--working-tree", action="store_true", help="Archive current working tree instead of git archive")
     p_stage.add_argument("--force-stage", action="store_true", help="Rebuild staged image even if it already exists")
@@ -1802,15 +2166,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Execute (or resume) a VM test-suite run")
     p_run.add_argument("--suite", default="", help="Path to suite TOML file (required unless --resume)")
+    p_run.add_argument("--yes-disposable-vm", action="store_true", help="Confirm target VM is disposable and may be reset/destroyed")
     p_run.add_argument("--run-dir", default="", help="Explicit output directory for a new run")
     p_run.add_argument("--resume", default="", help="Resume an existing run directory using its state.json")
     p_run.add_argument("--retry-failed", action="store_true", help="With --resume, retry failed/timed_out/infra_error jobs")
     p_run.add_argument("--only", action="append", default=[], help="Glob filter on job_id or test_id (repeatable)")
-    p_run.add_argument("--git-ref", default="HEAD", help="Git ref for stage build (default: HEAD)")
-    p_run.add_argument("--working-tree", action="store_true", help="Use working tree instead of git archive for stage build")
-    p_run.add_argument("--force-stage", action="store_true", help="Force rebuilding staged image")
+    p_run.add_argument("--git-ref", default=None, help="Git ref for exact-head stage and scripts (default: HEAD on new runs)")
+    p_run.add_argument("--working-tree", action="store_true", help="Use local working tree instead of exact git commit")
+    p_run.add_argument("--force-stage", action="store_true", help="Force rebuilding staged image (new runs only)")
     p_run.add_argument("--skip-stage", action="store_true", help="Run directly on os-golden without staging")
-    p_run.add_argument("--skip-hash-check", action="store_true", help="Skip SHA-256 checks on os-golden/staged")
+    p_run.add_argument("--skip-hash-check", action="store_true", help="Skip SHA-256 checks on os-golden/staged (recorded in report)")
     p_run.add_argument("--repo-root", default="", help="Override repository root path")
     p_run.set_defaults(func=cmd_run)
 
