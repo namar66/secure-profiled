@@ -34,6 +34,21 @@ struct FirewallManifest {
     /// Write-ahead intent: permanent service currently being added (cleaned up on rollback even if interrupted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_permanent_add: Option<String>,
+    /// Non-standard ports (`<port>/<proto>`, e.g. `2222/tcp`) added to runtime `managed_zone`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owned_runtime_ports: Vec<String>,
+    /// Non-standard ports added to permanent `managed_zone`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owned_permanent_ports: Vec<String>,
+    /// All managed ports in `managed_zone` (including preexisting ones).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    managed_ports: Vec<String>,
+    /// Write-ahead intent: runtime port currently being added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_runtime_port_add: Option<String>,
+    /// Write-ahead intent: permanent port currently being added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_permanent_port_add: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,6 +59,38 @@ struct FirewallSnapshot {
     target_zone_preexisting_services: Vec<String>,
     #[serde(default)]
     target_zone_preexisting_permanent_services: Vec<String>,
+    #[serde(default)]
+    target_zone_preexisting_ports: Vec<String>,
+    #[serde(default)]
+    target_zone_preexisting_permanent_ports: Vec<String>,
+}
+
+fn parse_port_spec<'a>(spec: &'a str, label: &str) -> Result<(&'a str, &'a str)> {
+    let Some((port_str, proto)) = spec.split_once('/') else {
+        bail!(
+            "Invalid port specification '{}' in {} (expected '<port>/<proto>')",
+            spec,
+            label
+        );
+    };
+    let port: u16 = port_str.parse().with_context(|| {
+        format!(
+            "Invalid port number '{}' in {} ('{}')",
+            port_str, label, spec
+        )
+    })?;
+    if port == 0 || port_str != port.to_string() {
+        bail!(
+            "Invalid non-canonical or zero port '{}' in {} ('{}')",
+            port_str,
+            label,
+            spec
+        );
+    }
+    if !matches!(proto, "tcp" | "udp") {
+        bail!("Unsupported protocol '{}' in {} ('{}')", proto, label, spec);
+    }
+    Ok((port_str, proto))
 }
 
 #[derive(Debug, Clone)]
@@ -101,8 +148,15 @@ impl FirewalldBackend {
             || !manifest.managed_services.is_empty()
             || manifest.pending_runtime_add.is_some()
             || manifest.pending_permanent_add.is_some()
+            || !manifest.owned_runtime_ports.is_empty()
+            || !manifest.owned_permanent_ports.is_empty()
+            || !manifest.managed_ports.is_empty()
+            || manifest.pending_runtime_port_add.is_some()
+            || manifest.pending_permanent_port_add.is_some()
         {
-            bail!("Manifest has empty managed_zone alongside recorded services or pending entries");
+            bail!(
+                "Manifest has empty managed_zone alongside recorded services, ports, or pending entries"
+            );
         }
 
         for (label, list) in [
@@ -122,6 +176,20 @@ impl FirewalldBackend {
             }
         }
 
+        for (label, list) in [
+            ("owned_runtime_ports", &manifest.owned_runtime_ports),
+            ("owned_permanent_ports", &manifest.owned_permanent_ports),
+            ("managed_ports", &manifest.managed_ports),
+        ] {
+            let mut seen = BTreeSet::new();
+            for port_spec in list {
+                parse_port_spec(port_spec, &format!("firewalld manifest {}", label))?;
+                if !seen.insert(port_spec.as_str()) {
+                    warnings.push(format!("duplicate port '{}' in {}", port_spec, label));
+                }
+            }
+        }
+
         if let Some(ref svc) = manifest.pending_runtime_add {
             crate::validation::validate_token(svc, "firewalld manifest pending_runtime_add")?;
             warnings.push(format!("pending_runtime_add left set for '{}'", svc));
@@ -129,6 +197,20 @@ impl FirewalldBackend {
         if let Some(ref svc) = manifest.pending_permanent_add {
             crate::validation::validate_token(svc, "firewalld manifest pending_permanent_add")?;
             warnings.push(format!("pending_permanent_add left set for '{}'", svc));
+        }
+        if let Some(ref port_spec) = manifest.pending_runtime_port_add {
+            parse_port_spec(port_spec, "firewalld manifest pending_runtime_port_add")?;
+            warnings.push(format!(
+                "pending_runtime_port_add left set for '{}'",
+                port_spec
+            ));
+        }
+        if let Some(ref port_spec) = manifest.pending_permanent_port_add {
+            parse_port_spec(port_spec, "firewalld manifest pending_permanent_port_add")?;
+            warnings.push(format!(
+                "pending_permanent_port_add left set for '{}'",
+                port_spec
+            ));
         }
 
         Ok(warnings)
@@ -225,6 +307,23 @@ impl FirewalldBackend {
             }
             _ => false,
         }
+    }
+
+    /// Detects verified non-22 TCP listening ports owned by a host-root SSH server executable
+    /// (`sshd`, `sshd-session`, `sshd-auth`, `dropbear`) when `preserve_ssh = true`.
+    /// Relies strictly on PR-1S verified host-root LISTEN evidence; never opens ports for
+    /// unknown/unreadable or unprivileged sockets.
+    async fn detect_protected_ssh_ports(profile: &Profile, paths: &SystemPaths) -> Vec<String> {
+        if paths.dry_run_mode || !profile.network.firewall.preserve_ssh {
+            return Vec::new();
+        }
+        let mut ports = BTreeSet::new();
+        for port in paths.ops.verified_ssh_listen_ports().await {
+            if port != 0 && port != 22 {
+                ports.insert(format!("{}/tcp", port));
+            }
+        }
+        ports.into_iter().collect()
     }
 
     /// Computes the effective list of firewalld services to open in the target zone:
@@ -359,6 +458,43 @@ impl SubsystemBackend for FirewalldBackend {
                         target: "enabled (permanent)".to_string(),
                         shadowed_by: None,
                     });
+                }
+            }
+        }
+        let protected_ports = Self::detect_protected_ssh_ports(profile, paths).await;
+        if !protected_ports.is_empty() {
+            let active_ports = paths
+                .ops
+                .firewalld_runtime_ports(target_zone)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed reading runtime ports for firewalld zone '{}'",
+                        target_zone
+                    )
+                })?;
+            for port_spec in &protected_ports {
+                if !active_ports.contains(port_spec) {
+                    items.push(DiffItem {
+                        subsystem: "firewalld".to_string(),
+                        key: format!("port:{}", port_spec),
+                        current: "<closed>".to_string(),
+                        target: "enabled (anti-lockout: verified non-22 SSH port)".to_string(),
+                        shadowed_by: None,
+                    });
+                }
+            }
+            if let Ok(perm_ports) = paths.ops.firewalld_permanent_ports(target_zone).await {
+                for port_spec in &protected_ports {
+                    if !perm_ports.contains(port_spec) {
+                        items.push(DiffItem {
+                            subsystem: "firewalld".to_string(),
+                            key: format!("permanent-port:{}", port_spec),
+                            current: "<closed>".to_string(),
+                            target: "enabled (permanent)".to_string(),
+                            shadowed_by: None,
+                        });
+                    }
                 }
             }
         }
@@ -505,6 +641,70 @@ impl SubsystemBackend for FirewalldBackend {
                 }
             }
         }
+        let protected_ports = Self::detect_protected_ssh_ports(profile, paths).await;
+        if !protected_ports.is_empty() {
+            let active_ports = paths
+                .ops
+                .firewalld_runtime_ports(&actual_zone)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed reading runtime ports for firewalld zone '{}'",
+                        actual_zone
+                    )
+                })?;
+            for port_spec in &protected_ports {
+                let present = active_ports.contains(port_spec);
+                items.push(AuditItem {
+                    subsystem: "firewalld".to_string(),
+                    key: format!("port:{}", port_spec),
+                    status: if present {
+                        AuditStatus::Pass
+                    } else {
+                        AuditStatus::Drift
+                    },
+                    compliant: present,
+                    expected: "enabled".to_string(),
+                    actual: if present {
+                        "enabled".to_string()
+                    } else {
+                        "missing".to_string()
+                    },
+                    note: Some("anti-lockout: verified non-22 SSH port".to_string()),
+                });
+            }
+            if zone_ok {
+                if let Ok(perm_ports) = paths.ops.firewalld_permanent_ports(expected_zone).await {
+                    for port_spec in &protected_ports {
+                        let perm_present = perm_ports.contains(port_spec);
+                        items.push(AuditItem {
+                            subsystem: "firewalld".to_string(),
+                            key: format!("permanent-port:{}", port_spec),
+                            status: if perm_present {
+                                AuditStatus::Pass
+                            } else {
+                                AuditStatus::Drift
+                            },
+                            compliant: perm_present,
+                            expected: "enabled".to_string(),
+                            actual: if perm_present {
+                                "enabled".to_string()
+                            } else {
+                                "missing".to_string()
+                            },
+                            note: if perm_present {
+                                None
+                            } else {
+                                Some(
+                                    "Permanent firewalld configuration is missing this SSH port (will disappear on reload/reboot)"
+                                        .to_string(),
+                                )
+                            },
+                        });
+                    }
+                }
+            }
+        }
         Ok(items)
     }
 
@@ -531,7 +731,9 @@ impl SubsystemBackend for FirewalldBackend {
                 let previous_manifest = Self::load_manifest(paths)?;
                 if !previous_manifest.managed_zone.is_empty()
                     && (!previous_manifest.owned_runtime_services.is_empty()
-                        || !previous_manifest.owned_permanent_services.is_empty())
+                        || !previous_manifest.owned_permanent_services.is_empty()
+                        || !previous_manifest.owned_runtime_ports.is_empty()
+                        || !previous_manifest.owned_permanent_ports.is_empty())
                 {
                     let previous_zone = paths
                         .ops
@@ -548,6 +750,8 @@ impl SubsystemBackend for FirewalldBackend {
                         target_zone: String::new(),
                         target_zone_preexisting_services: Vec::new(),
                         target_zone_preexisting_permanent_services: Vec::new(),
+                        target_zone_preexisting_ports: Vec::new(),
+                        target_zone_preexisting_permanent_ports: Vec::new(),
                     };
                     atomic_write_synced_and_root(
                         &snap_dir.join("firewalld.json"),
@@ -595,6 +799,26 @@ impl SubsystemBackend for FirewalldBackend {
                     target_zone
                 )
             })?;
+        let target_zone_preexisting_ports = paths
+            .ops
+            .firewalld_runtime_ports(target_zone)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed reading preexisting runtime ports for zone '{}' during snapshot",
+                    target_zone
+                )
+            })?;
+        let target_zone_preexisting_permanent_ports = paths
+            .ops
+            .firewalld_permanent_ports(target_zone)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed reading preexisting permanent ports for zone '{}' during snapshot",
+                    target_zone
+                )
+            })?;
 
         let snap = FirewallSnapshot {
             previous_zone,
@@ -602,6 +826,8 @@ impl SubsystemBackend for FirewalldBackend {
             target_zone: target_zone.clone(),
             target_zone_preexisting_services,
             target_zone_preexisting_permanent_services,
+            target_zone_preexisting_ports,
+            target_zone_preexisting_permanent_ports,
         };
         atomic_write_synced_and_root(
             &snap_dir.join("firewalld.json"),
@@ -633,42 +859,83 @@ impl SubsystemBackend for FirewalldBackend {
             {
                 let mut prev_manifest = Self::load_manifest(paths)?;
                 if !prev_manifest.managed_zone.is_empty()
-                    && !prev_manifest.owned_runtime_services.is_empty()
+                    && (!prev_manifest.owned_runtime_services.is_empty()
+                        || !prev_manifest.owned_runtime_ports.is_empty())
                 {
                     let protected =
                         Self::detect_protected_management_services(profile, paths).await;
-                    let old_rt = paths
-                        .ops
-                        .firewalld_runtime_services(&prev_manifest.managed_zone)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed reading runtime services for previous managed zone '{}'",
-                                prev_manifest.managed_zone
-                            )
-                        })?;
-                    let old_owned = prev_manifest.owned_runtime_services.clone();
-                    for old_svc in &old_owned {
-                        let is_protected = protected.iter().any(|p| p.service == old_svc);
-                        if !is_protected && old_rt.contains(old_svc) {
-                            paths
-                                .ops
-                                .firewalld_remove_runtime_service(
-                                    &prev_manifest.managed_zone,
-                                    old_svc,
+                    let protected_ports = Self::detect_protected_ssh_ports(profile, paths).await;
+                    if !prev_manifest.owned_runtime_services.is_empty() {
+                        let old_rt = paths
+                            .ops
+                            .firewalld_runtime_services(&prev_manifest.managed_zone)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed reading runtime services for previous managed zone '{}'",
+                                    prev_manifest.managed_zone
                                 )
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed removing stale runtime firewalld service '{}' from zone '{}'",
-                                        old_svc, prev_manifest.managed_zone
+                            })?;
+                        let old_owned = prev_manifest.owned_runtime_services.clone();
+                        for old_svc in &old_owned {
+                            let is_protected = protected.iter().any(|p| p.service == old_svc);
+                            if !is_protected && old_rt.contains(old_svc) {
+                                paths
+                                    .ops
+                                    .firewalld_remove_runtime_service(
+                                        &prev_manifest.managed_zone,
+                                        old_svc,
                                     )
-                                })?;
-                            prev_manifest
-                                .owned_runtime_services
-                                .retain(|s| s != old_svc);
-                            prev_manifest.managed_services.retain(|s| s != old_svc);
-                            Self::save_manifest(paths, &prev_manifest)?;
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "Failed removing stale runtime firewalld service '{}' from zone '{}'",
+                                            old_svc, prev_manifest.managed_zone
+                                        )
+                                    })?;
+                                prev_manifest
+                                    .owned_runtime_services
+                                    .retain(|s| s != old_svc);
+                                prev_manifest.managed_services.retain(|s| s != old_svc);
+                                Self::save_manifest(paths, &prev_manifest)?;
+                            }
+                        }
+                    }
+                    if !prev_manifest.owned_runtime_ports.is_empty() {
+                        let old_rt_ports = paths
+                            .ops
+                            .firewalld_runtime_ports(&prev_manifest.managed_zone)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed reading runtime ports for previous managed zone '{}'",
+                                    prev_manifest.managed_zone
+                                )
+                            })?;
+                        let old_owned_ports = prev_manifest.owned_runtime_ports.clone();
+                        for old_port in &old_owned_ports {
+                            let is_protected = protected_ports.contains(old_port);
+                            if !is_protected && old_rt_ports.contains(old_port) {
+                                let (port, proto) =
+                                    parse_port_spec(old_port, "firewalld owned_runtime_ports")?;
+                                paths
+                                    .ops
+                                    .firewalld_remove_runtime_port(
+                                        &prev_manifest.managed_zone,
+                                        port,
+                                        proto,
+                                    )
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "Failed removing stale runtime firewalld port '{}' from zone '{}'",
+                                            old_port, prev_manifest.managed_zone
+                                        )
+                                    })?;
+                                prev_manifest.owned_runtime_ports.retain(|p| p != old_port);
+                                prev_manifest.managed_ports.retain(|p| p != old_port);
+                                Self::save_manifest(paths, &prev_manifest)?;
+                            }
                         }
                     }
                 }
@@ -713,24 +980,43 @@ impl SubsystemBackend for FirewalldBackend {
                 );
             }
         }
+        let protected_ports = Self::detect_protected_ssh_ports(profile, paths).await;
+        for port_spec in &protected_ports {
+            info!(
+                "Keeping verified non-22 SSH port '{}' open in zone '{}' (anti-lockout)",
+                port_spec, zone
+            );
+        }
 
         let prev_manifest = Self::load_manifest(paths)?;
 
-        // Prepare required + anti-lockout services before confirm switches both runtime and
-        // permanent default_zone; apply itself must not mutate the permanent default zone.
+        // Prepare required + anti-lockout services and ports before confirm switches both runtime
+        // and permanent default_zone; apply itself must not mutate the permanent default zone.
         let _ = timeout_secs;
         let existing = paths
             .ops
             .firewalld_runtime_services(zone)
             .await
             .with_context(|| format!("Failed reading runtime services for zone '{}'", zone))?;
+        let existing_ports = paths
+            .ops
+            .firewalld_runtime_ports(zone)
+            .await
+            .with_context(|| format!("Failed reading runtime ports for zone '{}'", zone))?;
         let preserved_perm: Vec<String> = if prev_manifest.managed_zone == *zone {
             prev_manifest.owned_permanent_services.clone()
         } else {
             Vec::new()
         };
+        let preserved_perm_ports: Vec<String> = if prev_manifest.managed_zone == *zone {
+            prev_manifest.owned_permanent_ports.clone()
+        } else {
+            Vec::new()
+        };
         let mut newly_owned_runtime = Vec::new();
         let mut newly_managed = Vec::new();
+        let mut newly_owned_runtime_ports = Vec::new();
+        let mut newly_managed_ports = Vec::new();
         for svc in &effective_svcs {
             let was_already_owned_rt = prev_manifest.managed_zone == *zone
                 && prev_manifest.owned_runtime_services.contains(svc);
@@ -745,6 +1031,11 @@ impl SubsystemBackend for FirewalldBackend {
                         managed_services: newly_managed.clone(),
                         pending_runtime_add: Some(svc.clone()),
                         pending_permanent_add: None,
+                        owned_runtime_ports: newly_owned_runtime_ports.clone(),
+                        owned_permanent_ports: preserved_perm_ports.clone(),
+                        managed_ports: newly_managed_ports.clone(),
+                        pending_runtime_port_add: None,
+                        pending_permanent_port_add: None,
                     },
                 )?;
                 paths
@@ -771,11 +1062,70 @@ impl SubsystemBackend for FirewalldBackend {
                     managed_services: newly_managed.clone(),
                     pending_runtime_add: None,
                     pending_permanent_add: None,
+                    owned_runtime_ports: newly_owned_runtime_ports.clone(),
+                    owned_permanent_ports: preserved_perm_ports.clone(),
+                    managed_ports: newly_managed_ports.clone(),
+                    pending_runtime_port_add: None,
+                    pending_permanent_port_add: None,
                 },
             )?;
         }
 
-        // Verify all required & anti-lockout services remain active before confirm.
+        for port_spec in &protected_ports {
+            let (port, proto) = parse_port_spec(port_spec, "protected SSH port")?;
+            let was_already_owned_rt = prev_manifest.managed_zone == *zone
+                && prev_manifest.owned_runtime_ports.contains(port_spec);
+            if !existing_ports.contains(port_spec) {
+                Self::save_manifest(
+                    paths,
+                    &FirewallManifest {
+                        managed_zone: zone.clone(),
+                        owned_runtime_services: newly_owned_runtime.clone(),
+                        owned_permanent_services: preserved_perm.clone(),
+                        managed_services: newly_managed.clone(),
+                        pending_runtime_add: None,
+                        pending_permanent_add: None,
+                        owned_runtime_ports: newly_owned_runtime_ports.clone(),
+                        owned_permanent_ports: preserved_perm_ports.clone(),
+                        managed_ports: newly_managed_ports.clone(),
+                        pending_runtime_port_add: Some(port_spec.clone()),
+                        pending_permanent_port_add: None,
+                    },
+                )?;
+                paths
+                    .ops
+                    .firewalld_add_runtime_port(zone, port, proto, 0)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed enabling protected SSH firewalld port '{}' in zone '{}'",
+                            port_spec, zone
+                        )
+                    })?;
+                newly_owned_runtime_ports.push(port_spec.clone());
+            } else if was_already_owned_rt {
+                newly_owned_runtime_ports.push(port_spec.clone());
+            }
+            newly_managed_ports.push(port_spec.clone());
+            Self::save_manifest(
+                paths,
+                &FirewallManifest {
+                    managed_zone: zone.clone(),
+                    owned_runtime_services: newly_owned_runtime.clone(),
+                    owned_permanent_services: preserved_perm.clone(),
+                    managed_services: newly_managed.clone(),
+                    pending_runtime_add: None,
+                    pending_permanent_add: None,
+                    owned_runtime_ports: newly_owned_runtime_ports.clone(),
+                    owned_permanent_ports: preserved_perm_ports.clone(),
+                    managed_ports: newly_managed_ports.clone(),
+                    pending_runtime_port_add: None,
+                    pending_permanent_port_add: None,
+                },
+            )?;
+        }
+
+        // Verify all required & anti-lockout services and ports remain active before confirm.
         let verified_svcs = paths
             .ops
             .firewalld_runtime_services(zone)
@@ -794,6 +1144,11 @@ impl SubsystemBackend for FirewalldBackend {
                         managed_services: newly_managed.clone(),
                         pending_runtime_add: Some(svc.clone()),
                         pending_permanent_add: None,
+                        owned_runtime_ports: newly_owned_runtime_ports.clone(),
+                        owned_permanent_ports: preserved_perm_ports.clone(),
+                        managed_ports: newly_managed_ports.clone(),
+                        pending_runtime_port_add: None,
+                        pending_permanent_port_add: None,
                     },
                 )?;
                 paths
@@ -821,8 +1176,73 @@ impl SubsystemBackend for FirewalldBackend {
                         managed_services: newly_managed.clone(),
                         pending_runtime_add: None,
                         pending_permanent_add: None,
+                        owned_runtime_ports: newly_owned_runtime_ports.clone(),
+                        owned_permanent_ports: preserved_perm_ports.clone(),
+                        managed_ports: newly_managed_ports.clone(),
+                        pending_runtime_port_add: None,
+                        pending_permanent_port_add: None,
                     },
                 )?;
+            }
+        }
+        if !protected_ports.is_empty() {
+            let verified_ports = paths
+                .ops
+                .firewalld_runtime_ports(zone)
+                .await
+                .with_context(|| format!("Failed verifying runtime ports for zone '{}'", zone))?;
+            for port_spec in &protected_ports {
+                if !verified_ports.contains(port_spec) {
+                    let (port, proto) = parse_port_spec(port_spec, "protected SSH port")?;
+                    Self::save_manifest(
+                        paths,
+                        &FirewallManifest {
+                            managed_zone: zone.clone(),
+                            owned_runtime_services: newly_owned_runtime.clone(),
+                            owned_permanent_services: preserved_perm.clone(),
+                            managed_services: newly_managed.clone(),
+                            pending_runtime_add: None,
+                            pending_permanent_add: None,
+                            owned_runtime_ports: newly_owned_runtime_ports.clone(),
+                            owned_permanent_ports: preserved_perm_ports.clone(),
+                            managed_ports: newly_managed_ports.clone(),
+                            pending_runtime_port_add: Some(port_spec.clone()),
+                            pending_permanent_port_add: None,
+                        },
+                    )?;
+                    paths
+                        .ops
+                        .firewalld_add_runtime_port(zone, port, proto, 0)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed re-enabling firewalld port '{}' in zone '{}' during apply",
+                                port_spec, zone
+                            )
+                        })?;
+                    if !newly_owned_runtime_ports.contains(port_spec) {
+                        newly_owned_runtime_ports.push(port_spec.clone());
+                    }
+                    if !newly_managed_ports.contains(port_spec) {
+                        newly_managed_ports.push(port_spec.clone());
+                    }
+                    Self::save_manifest(
+                        paths,
+                        &FirewallManifest {
+                            managed_zone: zone.clone(),
+                            owned_runtime_services: newly_owned_runtime.clone(),
+                            owned_permanent_services: preserved_perm.clone(),
+                            managed_services: newly_managed.clone(),
+                            pending_runtime_add: None,
+                            pending_permanent_add: None,
+                            owned_runtime_ports: newly_owned_runtime_ports.clone(),
+                            owned_permanent_ports: preserved_perm_ports.clone(),
+                            managed_ports: newly_managed_ports.clone(),
+                            pending_runtime_port_add: None,
+                            pending_permanent_port_add: None,
+                        },
+                    )?;
+                }
             }
         }
 
@@ -835,6 +1255,11 @@ impl SubsystemBackend for FirewalldBackend {
                 managed_services: newly_managed,
                 pending_runtime_add: None,
                 pending_permanent_add: None,
+                owned_runtime_ports: newly_owned_runtime_ports,
+                owned_permanent_ports: preserved_perm_ports,
+                managed_ports: newly_managed_ports,
+                pending_runtime_port_add: None,
+                pending_permanent_port_add: None,
             },
         )?;
 
@@ -851,6 +1276,7 @@ impl SubsystemBackend for FirewalldBackend {
         if paths.dry_run_mode {
             return Ok(BackendOutcome::default());
         }
+        let snap_file = snap_dir.join("firewalld.json");
         let Some(zone) = &profile.network.firewall.default_zone else {
             if !Self::is_available(paths).await {
                 if profile.network.firewall.required {
@@ -859,13 +1285,29 @@ impl SubsystemBackend for FirewalldBackend {
                         profile.meta.name
                     );
                 }
+                if snap_file.exists() {
+                    bail!(
+                        "firewalld.service became inactive between apply and confirm for profile '{}'",
+                        profile.meta.name
+                    );
+                }
                 return Ok(BackendOutcome::default());
             }
             {
                 let mut manifest = Self::load_manifest(paths)?;
                 if !manifest.managed_zone.is_empty() {
+                    let has_owned_perm = !manifest.owned_permanent_services.is_empty()
+                        || !manifest.owned_permanent_ports.is_empty();
+                    if has_owned_perm && !snap_file.exists() {
+                        bail!(
+                            "Refusing to remove permanent firewalld rules for zone '{}' without snapshot ({} missing): firewalld availability changed after snapshot capture; re-run apply",
+                            manifest.managed_zone,
+                            snap_file.display()
+                        );
+                    }
                     let protected =
                         Self::detect_protected_management_services(profile, paths).await;
+                    let protected_ports = Self::detect_protected_ssh_ports(profile, paths).await;
                     if !manifest.owned_permanent_services.is_empty() {
                         let prev_perm = paths
                             .ops
@@ -900,11 +1342,51 @@ impl SubsystemBackend for FirewalldBackend {
                             }
                         }
                     }
+                    if !manifest.owned_permanent_ports.is_empty() {
+                        let prev_perm_ports = paths
+                            .ops
+                            .firewalld_permanent_ports(&manifest.managed_zone)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed reading permanent ports for previous zone '{}'",
+                                    manifest.managed_zone
+                                )
+                            })?;
+                        let old_perm_ports = manifest.owned_permanent_ports.clone();
+                        for old_port in &old_perm_ports {
+                            let is_protected = protected_ports.contains(old_port);
+                            if !is_protected && prev_perm_ports.contains(old_port) {
+                                let (port, proto) =
+                                    parse_port_spec(old_port, "firewalld owned_permanent_ports")?;
+                                paths
+                                    .ops
+                                    .firewalld_remove_permanent_port(
+                                        &manifest.managed_zone,
+                                        port,
+                                        proto,
+                                    )
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "Failed removing stale permanent port '{}' from previous zone '{}'",
+                                            old_port, manifest.managed_zone
+                                        )
+                                    })?;
+                            }
+                            if !is_protected {
+                                manifest.owned_permanent_ports.retain(|p| p != old_port);
+                            }
+                        }
+                    }
                     if manifest.owned_runtime_services.is_empty()
                         && manifest.owned_permanent_services.is_empty()
+                        && manifest.owned_runtime_ports.is_empty()
+                        && manifest.owned_permanent_ports.is_empty()
                     {
                         manifest.managed_zone.clear();
                         manifest.managed_services.clear();
+                        manifest.managed_ports.clear();
                     }
                     Self::save_manifest(paths, &manifest)?;
                 }
@@ -918,35 +1400,59 @@ impl SubsystemBackend for FirewalldBackend {
                     profile.meta.name
                 );
             }
+            if snap_file.exists() {
+                bail!(
+                    "firewalld.service became inactive between apply and confirm for profile '{}'",
+                    profile.meta.name
+                );
+            }
             return Ok(BackendOutcome::default());
         }
+
+        // TX-01: Fail closed if firewalld was inactive during capture_snapshot() (no snapshot)
+        // and became active before confirm — never switch default_zone without a rollback snapshot.
+        if !snap_file.exists() {
+            bail!(
+                "Refusing to confirm firewalld zone '{}' without transaction snapshot ({} missing): firewalld became active after snapshot capture; re-run apply",
+                zone,
+                snap_file.display()
+            );
+        }
+        let snap: FirewallSnapshot = serde_json::from_str(&fs::read_to_string(&snap_file)?)?;
+
+        // TX-01 & TX-02: Always recompute effective open services and verified SSH ports during
+        // confirm (e.g. if sshd/cockpit started between apply and confirm).
+        let (to_persist, _protected) = Self::effective_open_services(profile, paths).await;
+        let ports_to_persist = Self::detect_protected_ssh_ports(profile, paths).await;
 
         let perm_services = paths
             .ops
             .firewalld_permanent_services(zone)
             .await
             .with_context(|| format!("Failed reading permanent services for zone '{}'", zone))?;
+        let perm_ports = paths
+            .ops
+            .firewalld_permanent_ports(zone)
+            .await
+            .with_context(|| format!("Failed reading permanent ports for zone '{}'", zone))?;
         let manifest = Self::load_manifest(paths)?;
 
-        let to_persist = if manifest.managed_services.is_empty() {
-            manifest.owned_runtime_services.clone()
-        } else {
-            manifest.managed_services.clone()
-        };
-
-        let snap_file = snap_dir.join("firewalld.json");
-        let snap = if snap_file.exists() {
-            Some(serde_json::from_str::<FirewallSnapshot>(
-                &fs::read_to_string(&snap_file)?,
-            )?)
-        } else {
-            None
-        };
-
         let mut updated_manifest = manifest;
+        if updated_manifest.managed_zone != *zone {
+            updated_manifest.managed_zone = zone.clone();
+            updated_manifest.owned_runtime_services.clear();
+            updated_manifest.owned_permanent_services.clear();
+            updated_manifest.owned_runtime_ports.clear();
+            updated_manifest.owned_permanent_ports.clear();
+        }
+        updated_manifest.managed_services = to_persist.clone();
+        updated_manifest.managed_ports = ports_to_persist.clone();
         updated_manifest
             .owned_permanent_services
             .retain(|svc| to_persist.contains(svc));
+        updated_manifest
+            .owned_permanent_ports
+            .retain(|port| ports_to_persist.contains(port));
 
         let runtime_services = paths
             .ops
@@ -991,6 +1497,57 @@ impl SubsystemBackend for FirewalldBackend {
             }
         }
 
+        if !ports_to_persist.is_empty() {
+            let runtime_ports = paths
+                .ops
+                .firewalld_runtime_ports(zone)
+                .await
+                .with_context(|| format!("Failed reading runtime ports for zone '{}'", zone))?;
+            for port_spec in &ports_to_persist {
+                let (port, proto) = parse_port_spec(port_spec, "protected SSH port")?;
+                if !runtime_ports.contains(port_spec) {
+                    updated_manifest.pending_runtime_port_add = Some(port_spec.clone());
+                    Self::save_manifest(paths, &updated_manifest)?;
+                    paths
+                        .ops
+                        .firewalld_add_runtime_port(zone, port, proto, 0)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed enabling runtime SSH port '{}' in '{}'",
+                                port_spec, zone
+                            )
+                        })?;
+                    updated_manifest.pending_runtime_port_add = None;
+                    if !updated_manifest.owned_runtime_ports.contains(port_spec) {
+                        updated_manifest.owned_runtime_ports.push(port_spec.clone());
+                    }
+                    Self::save_manifest(paths, &updated_manifest)?;
+                }
+                if !perm_ports.contains(port_spec) {
+                    updated_manifest.pending_permanent_port_add = Some(port_spec.clone());
+                    Self::save_manifest(paths, &updated_manifest)?;
+                    paths
+                        .ops
+                        .firewalld_add_permanent_port(zone, port, proto)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed persisting permanent firewalld SSH port '{}' in zone '{}'",
+                                port_spec, zone
+                            )
+                        })?;
+                    updated_manifest.pending_permanent_port_add = None;
+                    if !updated_manifest.owned_permanent_ports.contains(port_spec) {
+                        updated_manifest
+                            .owned_permanent_ports
+                            .push(port_spec.clone());
+                    }
+                    Self::save_manifest(paths, &updated_manifest)?;
+                }
+            }
+        }
+
         let current_zone = paths
             .ops
             .firewalld_default_zone()
@@ -1027,78 +1584,181 @@ impl SubsystemBackend for FirewalldBackend {
                 Self::save_manifest(paths, &updated_manifest)?;
             }
         }
+        if !ports_to_persist.is_empty() {
+            let post_switch_runtime_ports = paths
+                .ops
+                .firewalld_runtime_ports(zone)
+                .await
+                .with_context(|| format!("Failed verifying runtime ports for zone '{}'", zone))?;
+            for port_spec in &ports_to_persist {
+                if !post_switch_runtime_ports.contains(port_spec) {
+                    let (port, proto) = parse_port_spec(port_spec, "protected SSH port")?;
+                    updated_manifest.pending_runtime_port_add = Some(port_spec.clone());
+                    Self::save_manifest(paths, &updated_manifest)?;
+                    paths
+                        .ops
+                        .firewalld_add_runtime_port(zone, port, proto, 0)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed re-enabling runtime SSH port '{}' in '{}'",
+                                port_spec, zone
+                            )
+                        })?;
+                    updated_manifest.pending_runtime_port_add = None;
+                    if !updated_manifest.owned_runtime_ports.contains(port_spec) {
+                        updated_manifest.owned_runtime_ports.push(port_spec.clone());
+                    }
+                    Self::save_manifest(paths, &updated_manifest)?;
+                }
+            }
+        }
 
-        if let Some(ref snap) = snap {
-            let prev_zone = &snap.previous_manifest.managed_zone;
-            if !prev_zone.is_empty() && !snap.previous_manifest.owned_runtime_services.is_empty() {
-                let prev_rt_services = paths
-                    .ops
-                    .firewalld_runtime_services(prev_zone)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Failed reading runtime services for previous zone '{}'",
-                            prev_zone
-                        )
-                    })?;
-                for old_svc in &snap.previous_manifest.owned_runtime_services {
-                    if (prev_zone != zone || !to_persist.contains(old_svc))
-                        && prev_rt_services.contains(old_svc)
-                    {
+        let prev_zone = &snap.previous_manifest.managed_zone;
+        if !prev_zone.is_empty() && !snap.previous_manifest.owned_runtime_services.is_empty() {
+            let prev_rt_services = paths
+                .ops
+                .firewalld_runtime_services(prev_zone)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed reading runtime services for previous zone '{}'",
+                        prev_zone
+                    )
+                })?;
+            for old_svc in &snap.previous_manifest.owned_runtime_services {
+                if (prev_zone != zone || !to_persist.contains(old_svc))
+                    && prev_rt_services.contains(old_svc)
+                {
+                    paths
+                        .ops
+                        .firewalld_remove_runtime_service(prev_zone, old_svc)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed removing stale runtime service '{}' from previous zone '{}'",
+                                old_svc, prev_zone
+                            )
+                        })?;
+                }
+            }
+        }
+        if !prev_zone.is_empty() && !snap.previous_manifest.owned_runtime_ports.is_empty() {
+            let prev_rt_ports = paths
+                .ops
+                .firewalld_runtime_ports(prev_zone)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed reading runtime ports for previous zone '{}'",
+                        prev_zone
+                    )
+                })?;
+            for old_port in &snap.previous_manifest.owned_runtime_ports {
+                if (prev_zone != zone || !ports_to_persist.contains(old_port))
+                    && prev_rt_ports.contains(old_port)
+                {
+                    let (port, proto) =
+                        parse_port_spec(old_port, "previous firewalld owned_runtime_ports")?;
+                    paths
+                        .ops
+                        .firewalld_remove_runtime_port(prev_zone, port, proto)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed removing stale runtime port '{}' from previous zone '{}'",
+                                old_port, prev_zone
+                            )
+                        })?;
+                }
+            }
+        }
+        if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty() {
+            if prev_zone == zone {
+                for old_svc in &snap.previous_manifest.owned_permanent_services {
+                    if !to_persist.contains(old_svc) && perm_services.contains(old_svc) {
                         paths
                             .ops
-                            .firewalld_remove_runtime_service(prev_zone, old_svc)
+                            .firewalld_remove_permanent_service(zone, old_svc)
                             .await
                             .with_context(|| {
                                 format!(
-                                    "Failed removing stale runtime service '{}' from previous zone '{}'",
+                                    "Failed removing stale service '{}' from permanent zone '{}'",
+                                    old_svc, zone
+                                )
+                            })?;
+                    }
+                }
+            } else {
+                let prev_perm_services = paths
+                    .ops
+                    .firewalld_permanent_services(prev_zone)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed reading permanent services for previous zone '{}'",
+                            prev_zone
+                        )
+                    })?;
+                for old_svc in &snap.previous_manifest.owned_permanent_services {
+                    if prev_perm_services.contains(old_svc) {
+                        paths
+                            .ops
+                            .firewalld_remove_permanent_service(prev_zone, old_svc)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed removing stale service '{}' from previous permanent zone '{}'",
                                     old_svc, prev_zone
                                 )
                             })?;
                     }
                 }
             }
-            if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty()
-            {
-                if prev_zone == zone {
-                    for old_svc in &snap.previous_manifest.owned_permanent_services {
-                        if !to_persist.contains(old_svc) && perm_services.contains(old_svc) {
-                            paths
-                                .ops
-                                .firewalld_remove_permanent_service(zone, old_svc)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed removing stale service '{}' from permanent zone '{}'",
-                                        old_svc, zone
-                                    )
-                                })?;
-                        }
+        }
+        if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_ports.is_empty() {
+            if prev_zone == zone {
+                for old_port in &snap.previous_manifest.owned_permanent_ports {
+                    if !ports_to_persist.contains(old_port) && perm_ports.contains(old_port) {
+                        let (port, proto) =
+                            parse_port_spec(old_port, "previous firewalld owned_permanent_ports")?;
+                        paths
+                            .ops
+                            .firewalld_remove_permanent_port(zone, port, proto)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed removing stale port '{}' from permanent zone '{}'",
+                                    old_port, zone
+                                )
+                            })?;
                     }
-                } else {
-                    let prev_perm_services = paths
-                        .ops
-                        .firewalld_permanent_services(prev_zone)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed reading permanent services for previous zone '{}'",
-                                prev_zone
-                            )
-                        })?;
-                    for old_svc in &snap.previous_manifest.owned_permanent_services {
-                        if prev_perm_services.contains(old_svc) {
-                            paths
-                                .ops
-                                .firewalld_remove_permanent_service(prev_zone, old_svc)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed removing stale service '{}' from previous permanent zone '{}'",
-                                        old_svc, prev_zone
-                                    )
-                                })?;
-                        }
+                }
+            } else {
+                let prev_perm_ports = paths
+                    .ops
+                    .firewalld_permanent_ports(prev_zone)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed reading permanent ports for previous zone '{}'",
+                            prev_zone
+                        )
+                    })?;
+                for old_port in &snap.previous_manifest.owned_permanent_ports {
+                    if prev_perm_ports.contains(old_port) {
+                        let (port, proto) =
+                            parse_port_spec(old_port, "previous firewalld owned_permanent_ports")?;
+                        paths
+                            .ops
+                            .firewalld_remove_permanent_port(prev_zone, port, proto)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed removing stale port '{}' from previous permanent zone '{}'",
+                                    old_port, prev_zone
+                                )
+                            })?;
                     }
                 }
             }
@@ -1158,7 +1818,7 @@ impl SubsystemBackend for FirewalldBackend {
             }
         }
 
-        // 2. Restore any runtime services owned in the previous managed zone
+        // 2. Restore any runtime services and ports owned in the previous managed zone
         let prev_rt_zone = if !snap.previous_manifest.managed_zone.is_empty() {
             &snap.previous_manifest.managed_zone
         } else {
@@ -1188,9 +1848,39 @@ impl SubsystemBackend for FirewalldBackend {
                 )),
             }
         }
+        if !prev_rt_zone.is_empty() && !snap.previous_manifest.owned_runtime_ports.is_empty() {
+            match paths.ops.firewalld_runtime_ports(prev_rt_zone).await {
+                Ok(prev_rt_ports) => {
+                    for port_spec in &snap.previous_manifest.owned_runtime_ports {
+                        if !prev_rt_ports.contains(port_spec) {
+                            match parse_port_spec(port_spec, "previous owned_runtime_ports") {
+                                Ok((port, proto)) => {
+                                    if let Err(e) = paths
+                                        .ops
+                                        .firewalld_add_runtime_port(prev_rt_zone, port, proto, 0)
+                                        .await
+                                    {
+                                        errors.push(format!(
+                                            "Failed restoring runtime port '{}' in '{}': {}",
+                                            port_spec, prev_rt_zone, e
+                                        ));
+                                    }
+                                }
+                                Err(e) => errors.push(e.to_string()),
+                            }
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!(
+                    "Failed reading runtime ports for previous zone '{}': {}",
+                    prev_rt_zone, e
+                )),
+            }
+        }
 
-        // 3. Revert any runtime services owned (or write-ahead pending) in the target zone
+        // 3. Revert any runtime services and ports owned (or write-ahead pending) in the target zone
         let mut preserved_in_same_zone: Vec<String> = Vec::new();
+        let mut preserved_ports_in_same_zone: Vec<String> = Vec::new();
         let mut rt_to_revert = current_manifest.owned_runtime_services.clone();
         if let Some(ref pend_rt) = current_manifest.pending_runtime_add {
             if !rt_to_revert.contains(pend_rt) {
@@ -1251,7 +1941,72 @@ impl SubsystemBackend for FirewalldBackend {
             }
         }
 
-        // 4. Revert any permanent services added (or write-ahead pending) during a partial `confirm`
+        let mut rt_ports_to_revert = current_manifest.owned_runtime_ports.clone();
+        if let Some(ref pend_port) = current_manifest.pending_runtime_port_add {
+            if !rt_ports_to_revert.contains(pend_port) {
+                rt_ports_to_revert.push(pend_port.clone());
+            }
+        }
+        if !snap.target_zone.is_empty()
+            && !current_manifest.managed_zone.is_empty()
+            && !rt_ports_to_revert.is_empty()
+        {
+            match paths
+                .ops
+                .firewalld_runtime_ports(&current_manifest.managed_zone)
+                .await
+            {
+                Ok(cur_rt_ports) => {
+                    let live_ssh =
+                        Self::is_management_channel_actively_connected(paths, "ssh").await;
+                    for port_spec in &rt_ports_to_revert {
+                        let zone_still_active_on_failure =
+                            !zone_restored && current_manifest.managed_zone != snap.previous_zone;
+                        let same_zone_live_session =
+                            current_manifest.managed_zone == snap.previous_zone && live_ssh;
+                        if zone_still_active_on_failure || same_zone_live_session {
+                            warn!(
+                                "Preserving runtime SSH port '{}' in active zone '{}' during rollback to avoid severing active session",
+                                port_spec, current_manifest.managed_zone
+                            );
+                            if same_zone_live_session {
+                                preserved_ports_in_same_zone.push(port_spec.clone());
+                            }
+                            continue;
+                        }
+                        if !snap.target_zone_preexisting_ports.contains(port_spec)
+                            && cur_rt_ports.contains(port_spec)
+                        {
+                            match parse_port_spec(port_spec, "owned_runtime_ports") {
+                                Ok((port, proto)) => {
+                                    if let Err(e) = paths
+                                        .ops
+                                        .firewalld_remove_runtime_port(
+                                            &current_manifest.managed_zone,
+                                            port,
+                                            proto,
+                                        )
+                                        .await
+                                    {
+                                        errors.push(format!(
+                                            "Failed removing runtime port '{}' from '{}': {}",
+                                            port_spec, current_manifest.managed_zone, e
+                                        ));
+                                    }
+                                }
+                                Err(e) => errors.push(e.to_string()),
+                            }
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!(
+                    "Failed reading runtime ports for zone '{}': {}",
+                    current_manifest.managed_zone, e
+                )),
+            }
+        }
+
+        // 4. Revert any permanent services and ports added (or write-ahead pending) during a partial `confirm`
         let mut perm_to_revert = current_manifest.owned_permanent_services.clone();
         if let Some(ref pend_perm) = current_manifest.pending_permanent_add {
             if !perm_to_revert.contains(pend_perm) {
@@ -1297,7 +2052,58 @@ impl SubsystemBackend for FirewalldBackend {
             }
         }
 
-        // 5. Re-add any permanent services from `previous_manifest` that `confirm` had removed
+        let mut perm_ports_to_revert = current_manifest.owned_permanent_ports.clone();
+        if let Some(ref pend_perm_port) = current_manifest.pending_permanent_port_add {
+            if !perm_ports_to_revert.contains(pend_perm_port) {
+                perm_ports_to_revert.push(pend_perm_port.clone());
+            }
+        }
+        if !snap.target_zone.is_empty()
+            && !current_manifest.managed_zone.is_empty()
+            && !perm_ports_to_revert.is_empty()
+        {
+            match paths
+                .ops
+                .firewalld_permanent_ports(&current_manifest.managed_zone)
+                .await
+            {
+                Ok(cur_perm_ports) => {
+                    for port_spec in &perm_ports_to_revert {
+                        if !snap
+                            .target_zone_preexisting_permanent_ports
+                            .contains(port_spec)
+                            && cur_perm_ports.contains(port_spec)
+                        {
+                            match parse_port_spec(port_spec, "owned_permanent_ports") {
+                                Ok((port, proto)) => {
+                                    if let Err(e) = paths
+                                        .ops
+                                        .firewalld_remove_permanent_port(
+                                            &current_manifest.managed_zone,
+                                            port,
+                                            proto,
+                                        )
+                                        .await
+                                    {
+                                        errors.push(format!(
+                                            "Failed removing permanent port '{}' from '{}': {}",
+                                            port_spec, current_manifest.managed_zone, e
+                                        ));
+                                    }
+                                }
+                                Err(e) => errors.push(e.to_string()),
+                            }
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!(
+                    "Failed reading permanent ports for zone '{}': {}",
+                    current_manifest.managed_zone, e
+                )),
+            }
+        }
+
+        // 5. Re-add any permanent services and ports from `previous_manifest` that `confirm` had removed
         let prev_zone = &snap.previous_manifest.managed_zone;
         if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty() {
             match paths.ops.firewalld_permanent_services(prev_zone).await {
@@ -1323,12 +2129,41 @@ impl SubsystemBackend for FirewalldBackend {
                 )),
             }
         }
+        if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_ports.is_empty() {
+            match paths.ops.firewalld_permanent_ports(prev_zone).await {
+                Ok(cur_prev_perm_ports) => {
+                    for port_spec in &snap.previous_manifest.owned_permanent_ports {
+                        if !cur_prev_perm_ports.contains(port_spec) {
+                            match parse_port_spec(port_spec, "previous owned_permanent_ports") {
+                                Ok((port, proto)) => {
+                                    if let Err(e) = paths
+                                        .ops
+                                        .firewalld_add_permanent_port(prev_zone, port, proto)
+                                        .await
+                                    {
+                                        errors.push(format!(
+                                            "Failed restoring permanent port '{}' in '{}': {}",
+                                            port_spec, prev_zone, e
+                                        ));
+                                    }
+                                }
+                                Err(e) => errors.push(e.to_string()),
+                            }
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!(
+                    "Failed reading permanent ports for previous zone '{}': {}",
+                    prev_zone, e
+                )),
+            }
+        }
 
         if !errors.is_empty() {
             bail!("{}", errors.join("; "));
         }
 
-        // 6. Post-rollback verification: confirm live zone, runtime services, and permanent services
+        // 6. Post-rollback verification: confirm live zone, runtime & permanent services and ports
         let verified_zone = paths
             .ops
             .firewalld_default_zone()
@@ -1357,6 +2192,22 @@ impl SubsystemBackend for FirewalldBackend {
                 }
             }
         }
+        if !prev_rt_zone.is_empty() && !snap.previous_manifest.owned_runtime_ports.is_empty() {
+            let verified_rt_ports = paths
+                .ops
+                .firewalld_runtime_ports(prev_rt_zone)
+                .await
+                .with_context(|| "Post-rollback runtime ports verification failed")?;
+            for port_spec in &snap.previous_manifest.owned_runtime_ports {
+                if !verified_rt_ports.contains(port_spec) {
+                    bail!(
+                        "Post-rollback verification failed: runtime port '{}' missing from zone '{}'",
+                        port_spec,
+                        prev_rt_zone
+                    );
+                }
+            }
+        }
         if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_services.is_empty() {
             let verified_perm = paths
                 .ops
@@ -1373,15 +2224,38 @@ impl SubsystemBackend for FirewalldBackend {
                 }
             }
         }
+        if !prev_zone.is_empty() && !snap.previous_manifest.owned_permanent_ports.is_empty() {
+            let verified_perm_ports = paths
+                .ops
+                .firewalld_permanent_ports(prev_zone)
+                .await
+                .with_context(|| "Post-rollback permanent ports verification failed")?;
+            for port_spec in &snap.previous_manifest.owned_permanent_ports {
+                if !verified_perm_ports.contains(port_spec) {
+                    bail!(
+                        "Post-rollback verification failed: permanent port '{}' missing from zone '{}'",
+                        port_spec,
+                        prev_zone
+                    );
+                }
+            }
+        }
 
         let mut clean_prev_manifest = snap.previous_manifest;
         clean_prev_manifest.pending_runtime_add = None;
         clean_prev_manifest.pending_permanent_add = None;
-        if !preserved_in_same_zone.is_empty() {
+        clean_prev_manifest.pending_runtime_port_add = None;
+        clean_prev_manifest.pending_permanent_port_add = None;
+        if !preserved_in_same_zone.is_empty() || !preserved_ports_in_same_zone.is_empty() {
             clean_prev_manifest.managed_zone = snap.previous_zone.clone();
             for svc in preserved_in_same_zone {
                 if !clean_prev_manifest.owned_runtime_services.contains(&svc) {
                     clean_prev_manifest.owned_runtime_services.push(svc);
+                }
+            }
+            for port_spec in preserved_ports_in_same_zone {
+                if !clean_prev_manifest.owned_runtime_ports.contains(&port_spec) {
+                    clean_prev_manifest.owned_runtime_ports.push(port_spec);
                 }
             }
         }

@@ -55,6 +55,21 @@ trait FirewallDZone {
 
     #[zbus(name = "getServices")]
     fn get_services(&self, zone: &str) -> zbus::Result<Vec<String>>;
+
+    #[zbus(name = "addPort")]
+    fn add_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+        timeout: i32,
+    ) -> zbus::Result<String>;
+
+    #[zbus(name = "removePort")]
+    fn remove_port(&self, zone: &str, port: &str, protocol: &str) -> zbus::Result<String>;
+
+    #[zbus(name = "getPorts")]
+    fn get_ports(&self, zone: &str) -> zbus::Result<Vec<Vec<String>>>;
 }
 
 #[proxy(
@@ -80,6 +95,15 @@ trait FirewallDConfigZone {
 
     #[zbus(name = "getServices")]
     fn get_services(&self) -> zbus::Result<Vec<String>>;
+
+    #[zbus(name = "addPort")]
+    fn add_port(&self, port: &str, protocol: &str) -> zbus::Result<()>;
+
+    #[zbus(name = "removePort")]
+    fn remove_port(&self, port: &str, protocol: &str) -> zbus::Result<()>;
+
+    #[zbus(name = "getPorts")]
+    fn get_ports(&self) -> zbus::Result<Vec<(String, String)>>;
 }
 
 #[proxy(
@@ -180,6 +204,11 @@ pub trait SystemOps: Send + Sync {
     async fn has_ssh_listener(&self) -> bool {
         self.is_tcp_port_listening(22).await
     }
+    /// Verified host-root SSH server TCP listening ports (from PR-1S `ssh_server_listen_ports`).
+    /// Never includes unknown/unreadable or non-root sockets.
+    async fn verified_ssh_listen_ports(&self) -> Vec<u16> {
+        Vec::new()
+    }
     async fn listening_ports(&self) -> Vec<ListeningPort>;
 
     // Boot, firmware & CPU mitigation inspection (read-only)
@@ -223,6 +252,45 @@ pub trait SystemOps: Send + Sync {
     async fn firewalld_permanent_services(&self, zone: &str) -> Result<Vec<String>>;
     async fn firewalld_add_permanent_service(&self, zone: &str, service: &str) -> Result<()>;
     async fn firewalld_remove_permanent_service(&self, zone: &str, service: &str) -> Result<()>;
+    async fn firewalld_runtime_ports(&self, _zone: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn firewalld_add_runtime_port(
+        &self,
+        _zone: &str,
+        _port: &str,
+        _protocol: &str,
+        _timeout: i32,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn firewalld_remove_runtime_port(
+        &self,
+        _zone: &str,
+        _port: &str,
+        _protocol: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn firewalld_permanent_ports(&self, _zone: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn firewalld_add_permanent_port(
+        &self,
+        _zone: &str,
+        _port: &str,
+        _protocol: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn firewalld_remove_permanent_port(
+        &self,
+        _zone: &str,
+        _port: &str,
+        _protocol: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Production implementation talking to `/proc/sys`, `systemctl`, `restorecon`, and system D-Bus.
@@ -693,6 +761,13 @@ impl SystemOps for LiveSystemOps {
         !ssh_server_listen_ports(&inode_procs).is_empty() || tcp_tables_unreadable()
     }
 
+    async fn verified_ssh_listen_ports(&self) -> Vec<u16> {
+        let inode_procs = map_socket_inodes_to_processes();
+        let mut ports: Vec<u16> = ssh_server_listen_ports(&inode_procs).into_iter().collect();
+        ports.sort_unstable();
+        ports
+    }
+
     async fn listening_ports(&self) -> Vec<ListeningPort> {
         let inode_procs = map_socket_inodes_to_processes();
         let (ephemeral_lo, ephemeral_hi) = read_ip_local_port_range();
@@ -914,6 +989,96 @@ impl SystemOps for LiveSystemOps {
             .build()
             .await?;
         cfg_zone_proxy.remove_service(service).await?;
+        Ok(())
+    }
+
+    async fn firewalld_runtime_ports(&self, zone: &str) -> Result<Vec<String>> {
+        let conn = Connection::system().await?;
+        let zone_proxy = FirewallDZoneProxy::new(&conn).await?;
+        let raw = zone_proxy.get_ports(zone).await?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|pair| {
+                if pair.len() == 2 {
+                    Some(format!("{}/{}", pair[0], pair[1]))
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+
+    async fn firewalld_add_runtime_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+        timeout: i32,
+    ) -> Result<()> {
+        let conn = Connection::system().await?;
+        let zone_proxy = FirewallDZoneProxy::new(&conn).await?;
+        zone_proxy.add_port(zone, port, protocol, timeout).await?;
+        Ok(())
+    }
+
+    async fn firewalld_remove_runtime_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+    ) -> Result<()> {
+        let conn = Connection::system().await?;
+        let zone_proxy = FirewallDZoneProxy::new(&conn).await?;
+        zone_proxy.remove_port(zone, port, protocol).await?;
+        Ok(())
+    }
+
+    async fn firewalld_permanent_ports(&self, zone: &str) -> Result<Vec<String>> {
+        let conn = Connection::system().await?;
+        let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
+        let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
+        let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
+            .path(zone_obj_path)
+            .build()
+            .await?;
+        let raw = cfg_zone_proxy.get_ports().await?;
+        Ok(raw
+            .into_iter()
+            .map(|(port, proto)| format!("{}/{}", port, proto))
+            .collect())
+    }
+
+    async fn firewalld_add_permanent_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+    ) -> Result<()> {
+        let conn = Connection::system().await?;
+        let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
+        let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
+        let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
+            .path(zone_obj_path)
+            .build()
+            .await?;
+        cfg_zone_proxy.add_port(port, protocol).await?;
+        Ok(())
+    }
+
+    async fn firewalld_remove_permanent_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+    ) -> Result<()> {
+        let conn = Connection::system().await?;
+        let cfg_proxy = FirewallDConfigProxy::new(&conn).await?;
+        let zone_obj_path = cfg_proxy.get_zone_by_name(zone).await?;
+        let cfg_zone_proxy = FirewallDConfigZoneProxy::builder(&conn)
+            .path(zone_obj_path)
+            .build()
+            .await?;
+        cfg_zone_proxy.remove_port(port, protocol).await?;
         Ok(())
     }
 }

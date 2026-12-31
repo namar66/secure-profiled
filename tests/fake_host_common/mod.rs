@@ -39,18 +39,28 @@ pub(crate) struct FakeHostState {
     pub(crate) fw_permanent_default_zone: String,
     pub(crate) fw_runtime_zones: BTreeMap<String, BTreeSet<String>>,
     pub(crate) fw_permanent_zones: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) fw_runtime_ports: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) fw_permanent_ports: BTreeMap<String, BTreeSet<String>>,
     /// Simulated default route and DNS resolution behavior for post-apply health checks.
     pub(crate) has_default_route: bool,
     pub(crate) dns_fails_when_dnssec_strict: bool,
     /// Simulated active remote SSH sessions and listening TCP ports.
     pub(crate) has_remote_ssh_session: bool,
     pub(crate) listening_ports: BTreeSet<u16>,
+    /// Simulated verified host-root SSH listening ports (PR-1S / TX-02).
+    pub(crate) verified_ssh_ports: BTreeSet<u16>,
     /// If set, `firewalld_add_runtime_service` returns an error for this service name.
     pub(crate) fail_fw_add_service: Option<String>,
+    /// If set, `firewalld_add_runtime_port` returns an error for this `<port>/<proto>` spec.
+    pub(crate) fail_fw_add_port: Option<String>,
     /// If set, `firewalld_add_permanent_service` returns an error for this service name.
     pub(crate) fail_fw_add_permanent: Option<String>,
+    /// If set, `firewalld_add_permanent_port` returns an error for this `<port>/<proto>` spec.
+    pub(crate) fail_fw_add_permanent_port: Option<String>,
     /// If set, `firewalld_remove_permanent_service` returns an error for this service name.
     pub(crate) fail_fw_remove_permanent: Option<String>,
+    /// If set, `firewalld_remove_permanent_port` returns an error for this `<port>/<proto>` spec.
+    pub(crate) fail_fw_remove_permanent_port: Option<String>,
     /// If set, `firewalld_set_default_zone` returns an error for this target zone.
     pub(crate) fail_fw_set_default_zone: Option<String>,
     /// Chronological trace of firewalld mutations to verify ordering (e.g. add_service before set_default_zone).
@@ -101,6 +111,8 @@ impl FakeHost {
         for z in ["drop", "block", "public", "home", "FedoraWorkstation"] {
             st.fw_runtime_zones.insert(z.to_string(), BTreeSet::new());
             st.fw_permanent_zones.insert(z.to_string(), BTreeSet::new());
+            st.fw_runtime_ports.insert(z.to_string(), BTreeSet::new());
+            st.fw_permanent_ports.insert(z.to_string(), BTreeSet::new());
         }
         for svc in ["ssh", "mdns", "samba-client", "dhcpv6-client"] {
             st.fw_runtime_zones
@@ -251,11 +263,33 @@ impl SystemOps for FakeHost {
                 bail!("simulated systemctl failure for '{}'", first);
             }
         }
-        // Simulate systemd-resolved reloading its drop-ins when restarted/reloaded
+        if args.len() == 2 && args[0] == "reset-failed" && args[1] == "systemd-resolved.service" {
+            if let Some(props) = st.unit_properties.get_mut("systemd-resolved.service") {
+                if props.get("ActiveState").map(String::as_str) == Some("failed") {
+                    props.insert("ActiveState".to_string(), "inactive".to_string());
+                    props.insert("SubState".to_string(), "dead".to_string());
+                }
+            }
+            return Ok(());
+        }
+        // Simulate systemd-resolved reloading/restarting its drop-ins
         if args.len() == 2
-            && matches!(args[0], "reload" | "try-reload-or-restart" | "try-restart")
+            && matches!(
+                args[0],
+                "reload" | "try-reload-or-restart" | "try-restart" | "restart"
+            )
             && args[1] == "systemd-resolved.service"
         {
+            if args[0] == "restart" {
+                st.active_units
+                    .insert("systemd-resolved.service".to_string());
+                let props = st
+                    .unit_properties
+                    .entry("systemd-resolved.service".to_string())
+                    .or_default();
+                props.insert("ActiveState".to_string(), "active".to_string());
+                props.insert("SubState".to_string(), "running".to_string());
+            }
             st.resolved_props
                 .insert("DNSSEC".to_string(), "allow-downgrade".to_string());
             st.resolved_props
@@ -321,8 +355,25 @@ impl SystemOps for FakeHost {
     ) -> Result<std::collections::HashMap<String, String>> {
         let st = self.inner.lock().unwrap();
         let mut out = std::collections::HashMap::new();
-        out.insert("ActiveState".to_string(), "active".to_string());
-        out.insert("SubState".to_string(), "running".to_string());
+        let default_active = if unit == "systemd-resolved.service" {
+            if st.active_units.contains(unit) {
+                "active"
+            } else {
+                "inactive"
+            }
+        } else {
+            "active"
+        };
+        out.insert("ActiveState".to_string(), default_active.to_string());
+        out.insert(
+            "SubState".to_string(),
+            if default_active == "active" {
+                "running"
+            } else {
+                "dead"
+            }
+            .to_string(),
+        );
         out.insert("Result".to_string(), "success".to_string());
         out.insert("NRestarts".to_string(), "0".to_string());
         out.insert("Type".to_string(), "notify".to_string());
@@ -382,6 +433,21 @@ impl SystemOps for FakeHost {
 
     async fn is_tcp_port_listening(&self, port: u16) -> bool {
         self.inner.lock().unwrap().listening_ports.contains(&port)
+    }
+
+    async fn has_ssh_listener(&self) -> bool {
+        let st = self.inner.lock().unwrap();
+        st.listening_ports.contains(&22) || !st.verified_ssh_ports.is_empty()
+    }
+
+    async fn verified_ssh_listen_ports(&self) -> Vec<u16> {
+        self.inner
+            .lock()
+            .unwrap()
+            .verified_ssh_ports
+            .iter()
+            .copied()
+            .collect()
     }
 
     async fn listening_ports(&self) -> Vec<ListeningPort> {
@@ -533,6 +599,110 @@ impl SystemOps for FakeHost {
         }
         st.fw_events
             .push(format!("remove_perm:{}:{}", zone, service));
+        Ok(())
+    }
+
+    async fn firewalld_runtime_ports(&self, zone: &str) -> Result<Vec<String>> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .fw_runtime_ports
+            .get(zone)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    async fn firewalld_add_runtime_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+        timeout: i32,
+    ) -> Result<()> {
+        let spec = format!("{}/{}", port, protocol);
+        let mut st = self.inner.lock().unwrap();
+        if st.fail_fw_add_port.as_deref() == Some(spec.as_str()) {
+            bail!("simulated firewalld add_port failure for '{}'", spec);
+        }
+        st.fw_runtime_ports
+            .entry(zone.to_string())
+            .or_default()
+            .insert(spec.clone());
+        st.fw_events
+            .push(format!("add_runtime_port:{}:{}:{}", zone, spec, timeout));
+        Ok(())
+    }
+
+    async fn firewalld_remove_runtime_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+    ) -> Result<()> {
+        let spec = format!("{}/{}", port, protocol);
+        let mut st = self.inner.lock().unwrap();
+        if let Some(ports) = st.fw_runtime_ports.get_mut(zone) {
+            ports.remove(&spec);
+        }
+        st.fw_events
+            .push(format!("remove_runtime_port:{}:{}", zone, spec));
+        Ok(())
+    }
+
+    async fn firewalld_permanent_ports(&self, zone: &str) -> Result<Vec<String>> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .fw_permanent_ports
+            .get(zone)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    async fn firewalld_add_permanent_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+    ) -> Result<()> {
+        let spec = format!("{}/{}", port, protocol);
+        let mut st = self.inner.lock().unwrap();
+        if st.fail_fw_add_permanent_port.as_deref() == Some(spec.as_str()) {
+            bail!(
+                "simulated firewalld permanent add_port failure for '{}'",
+                spec
+            );
+        }
+        st.fw_permanent_ports
+            .entry(zone.to_string())
+            .or_default()
+            .insert(spec.clone());
+        st.fw_events
+            .push(format!("add_perm_port:{}:{}", zone, spec));
+        Ok(())
+    }
+
+    async fn firewalld_remove_permanent_port(
+        &self,
+        zone: &str,
+        port: &str,
+        protocol: &str,
+    ) -> Result<()> {
+        let spec = format!("{}/{}", port, protocol);
+        let mut st = self.inner.lock().unwrap();
+        if st.fail_fw_remove_permanent_port.as_deref() == Some(spec.as_str()) {
+            bail!(
+                "simulated firewalld permanent remove_port failure for '{}'",
+                spec
+            );
+        }
+        if let Some(ports) = st.fw_permanent_ports.get_mut(zone) {
+            ports.remove(&spec);
+        }
+        st.fw_events
+            .push(format!("remove_perm_port:{}:{}", zone, spec));
         Ok(())
     }
 }

@@ -727,3 +727,186 @@ fallback_dns = []
         && i.actual == "9.9.9.9#dns.quad9.net 1.1.1.1"
         && i.status == AuditStatus::Drift));
 }
+
+#[tokio::test]
+async fn resolved_rollback_recovers_failed_service_and_respects_previously_active() {
+    use secure_profiled::backends::resolved::ResolvedBackend;
+    use secure_profiled::backends::{SubsystemBackend, SystemPaths};
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "res-tx06"
+description = "Resolved TX-06 rollback test"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("res-tx06.toml"), prof_toml).unwrap();
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, canon, sha) = build_loader(&cfg).load_resolved("res-tx06").unwrap();
+
+    // 1. Service was active before apply -> crashes to `failed` -> rollback runs reset-failed + restart
+    let tx1 = mgr
+        .begin_apply(&prof, &canon, sha.clone(), Some(30))
+        .await
+        .unwrap();
+    let snap1 = cfg.state_dir.join("snapshots").join(&tx1.transaction_id);
+    assert!(snap1.join("resolved-snapshot.json").exists());
+    assert!(snap1.join("resolved-snapshot.flag").exists());
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.remove("systemd-resolved.service");
+        st.unit_properties
+            .entry("systemd-resolved.service".to_string())
+            .or_default()
+            .insert("ActiveState".to_string(), "failed".to_string());
+        st.systemctl_calls.clear();
+    }
+
+    mgr.rollback(Some(&tx1.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(
+            st.active_units.contains("systemd-resolved.service"),
+            "rollback must bring previously active systemd-resolved back to active"
+        );
+        let reset_idx = st
+            .systemctl_calls
+            .iter()
+            .position(|c| c == &vec!["reset-failed", "systemd-resolved.service"])
+            .expect("rollback must call systemctl reset-failed");
+        let restart_idx = st
+            .systemctl_calls
+            .iter()
+            .position(|c| c == &vec!["restart", "systemd-resolved.service"])
+            .expect("rollback must call systemctl restart");
+        assert!(reset_idx < restart_idx);
+    }
+
+    // 2. Service was inactive before apply -> rollback must NOT start it
+    {
+        let mut st = host.inner.lock().unwrap();
+        st.active_units.remove("systemd-resolved.service");
+        st.unit_properties.remove("systemd-resolved.service");
+        st.systemctl_calls.clear();
+    }
+    let tx2 = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    mgr.rollback(Some(&tx2.transaction_id)).await.unwrap();
+    {
+        let st = host.inner.lock().unwrap();
+        assert!(!st.active_units.contains("systemd-resolved.service"));
+        assert!(
+            !st.systemctl_calls
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some("restart")),
+            "rollback must not start previously inactive systemd-resolved: {:?}",
+            st.systemctl_calls
+        );
+    }
+
+    // 3. Legacy snapshot (flag only, no resolved-snapshot.json):
+    //    - inactive optional service -> succeeds without starting it
+    //    - failed service -> fails closed instead of guessing
+    let paths = SystemPaths {
+        state_dir: cfg.state_dir.clone(),
+        run_root: cfg.run_root.clone(),
+        etc_root: cfg.etc_root.clone(),
+        dry_run_root: cfg.dry_run_root.clone(),
+        dry_run_mode: false,
+        ops: Arc::new(host.clone()),
+    };
+    let legacy_snap = cfg.state_dir.join("snapshots/legacy-tx");
+    fs::create_dir_all(&legacy_snap).unwrap();
+    fs::write(legacy_snap.join("resolved-snapshot.flag"), "1\n").unwrap();
+    let run_pending = cfg
+        .run_root
+        .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+    fs::create_dir_all(run_pending.parent().unwrap()).unwrap();
+    fs::write(&run_pending, "[Resolve]\nDNSSEC=yes\n").unwrap();
+
+    // Legacy + inactive -> Ok without starting
+    host.inner.lock().unwrap().systemctl_calls.clear();
+    ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .unwrap();
+    assert!(!run_pending.exists());
+    assert!(!host
+        .inner
+        .lock()
+        .unwrap()
+        .active_units
+        .contains("systemd-resolved.service"));
+
+    // Legacy + failed -> Err (fail-closed)
+    fs::create_dir_all(run_pending.parent().unwrap()).unwrap();
+    fs::write(&run_pending, "[Resolve]\nDNSSEC=yes\n").unwrap();
+    host.inner
+        .lock()
+        .unwrap()
+        .unit_properties
+        .entry("systemd-resolved.service".to_string())
+        .or_default()
+        .insert("ActiveState".to_string(), "failed".to_string());
+    let legacy_err = ResolvedBackend
+        .rollback(&paths, &legacy_snap)
+        .await
+        .expect_err("legacy snapshot with failed resolved must fail closed");
+    assert!(legacy_err.to_string().contains("previously_active"));
+}
+
+#[tokio::test]
+async fn resolved_confirm_fails_closed_when_optional_service_stops_with_pending_dropin() {
+    let (_tmp, cfg, host) = setup_host_env();
+    let prof_toml = r#"
+[meta]
+name = "res-tx15"
+description = "Resolved TX-15 orphan pending drop-in test"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+    fs::write(cfg.etc_profiles_dir.join("res-tx15.toml"), prof_toml).unwrap();
+
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let (prof, canon, sha) = build_loader(&cfg).load_resolved("res-tx15").unwrap();
+
+    // Apply while systemd-resolved is active -> creates run_pending
+    let tx = mgr.begin_apply(&prof, &canon, sha, Some(30)).await.unwrap();
+    let run_pending = cfg
+        .run_root
+        .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+    let etc_managed = cfg
+        .etc_root
+        .join("systemd/resolved.conf.d/80-secure-profiled-managed.conf");
+    assert!(run_pending.exists());
+    assert!(!etc_managed.exists());
+
+    // Stop systemd-resolved before confirm -> confirm must fail closed and rollback cleans run_pending
+    host.inner
+        .lock()
+        .unwrap()
+        .active_units
+        .remove("systemd-resolved.service");
+    let err = mgr
+        .confirm(Some(&tx.transaction_id))
+        .await
+        .expect_err("confirm must fail closed when optional resolved stops with pending drop-in");
+    assert!(
+        err.to_string().contains("pending drop-in"),
+        "unexpected error: {}",
+        err
+    );
+    assert!(
+        !run_pending.exists(),
+        "failed confirm rollback must remove orphaned pending drop-in"
+    );
+    assert!(!etc_managed.exists());
+    assert!(mgr.load_state().unwrap().active_profile.is_none());
+}
