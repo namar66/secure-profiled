@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use rustix::fs as rx;
-use rustix::process::{geteuid, Gid, Uid};
+use rustix::process::{getegid, geteuid, Gid, Uid};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -530,16 +530,147 @@ impl DryRunRoot {
     }
 
     pub fn read_file(&self, path: &Path) -> Result<(Vec<u8>, u32)> {
-        let mut file = self.open_file(
+        let (content, mode, _, _) = self.read_file_with_metadata(path, None)?;
+        Ok((content, mode & 0o777))
+    }
+
+    pub fn read_file_with_metadata(
+        &self,
+        path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<(Vec<u8>, u32, u32, u32)> {
+        let file = self.open_file(
             path,
             rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
             0,
             false,
         )?;
-        let mode = file.metadata()?.permissions().mode() & 0o777;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            bail!(
+                "Refusing to read non-regular dry-run file '{}'",
+                path.display()
+            );
+        }
+        if let Some(limit) = max_bytes {
+            if meta.len() > limit {
+                bail!(
+                    "Refusing to back up oversized existing file '{}' ({} bytes > {} bytes)",
+                    path.display(),
+                    meta.len(),
+                    limit
+                );
+            }
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        let uid = meta.uid();
+        let gid = meta.gid();
         let mut content = Vec::new();
-        file.read_to_end(&mut content)?;
-        Ok((content, mode))
+        if let Some(limit) = max_bytes {
+            file.take(limit + 1).read_to_end(&mut content)?;
+            if content.len() as u64 > limit {
+                bail!(
+                    "Refusing to back up oversized existing file '{}'",
+                    path.display()
+                );
+            }
+        } else {
+            let mut file = file;
+            file.read_to_end(&mut content)?;
+        }
+        Ok((content, mode, uid, gid))
+    }
+
+    fn ensure_regular_or_missing(parent: &File, name: &OsStr, path: &Path) -> Result<()> {
+        match rx::statat(parent, name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => match rx::FileType::from_raw_mode(st.st_mode) {
+                rx::FileType::RegularFile => Ok(()),
+                rx::FileType::Symlink => {
+                    bail!("Refusing to read or overwrite symlink '{}'", path.display());
+                }
+                _ => {
+                    bail!(
+                        "Refusing to overwrite non-regular file '{}'",
+                        path.display()
+                    );
+                }
+            },
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn atomic_write_with_owner(
+        &self,
+        path: &Path,
+        content: &[u8],
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<()> {
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, true)?;
+        Self::ensure_regular_or_missing(&parent, &name, path)?;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = OsString::from(".");
+        temp_name.push(&name);
+        temp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+        let fd = openat2(
+            &parent,
+            &temp_name,
+            rx::OFlags::WRONLY
+                | rx::OFlags::CREATE
+                | rx::OFlags::EXCL
+                | rx::OFlags::CLOEXEC
+                | rx::OFlags::NOFOLLOW,
+            rx::Mode::from_raw_mode(0o600),
+            resolve_flags(),
+        )?;
+        let mut file = File::from(fd);
+        let write_result = (|| -> Result<()> {
+            file.write_all(content)?;
+            if let Some((uid, gid)) = owner {
+                let cur_uid = geteuid().as_raw();
+                let cur_gid = getegid().as_raw();
+                if uid != cur_uid || gid != cur_gid {
+                    let target_uid = (uid != cur_uid).then(|| Uid::from_raw(uid));
+                    let target_gid = (gid != cur_gid).then(|| Gid::from_raw(gid));
+                    rx::fchown(&file, target_uid, target_gid)?;
+                }
+            }
+            let final_mode = mode.unwrap_or(0o644) & 0o7777;
+            file.set_permissions(fs::Permissions::from_mode(final_mode))?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(error);
+        }
+        if let Err(error) = Self::ensure_regular_or_missing(&parent, &name, path) {
+            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(error);
+        }
+        if let Err(error) = rx::renameat(&parent, &temp_name, &parent, &name) {
+            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(error.into());
+        }
+        parent.sync_all()?;
+        Ok(())
+    }
+
+    pub fn remove_regular_file(&self, path: &Path) -> Result<()> {
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, false)?;
+        Self::ensure_regular_or_missing(&parent, &name, path)?;
+        match rx::unlinkat(&parent, &name, rx::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        parent.sync_all().ok();
+        Ok(())
     }
 
     pub fn atomic_write(

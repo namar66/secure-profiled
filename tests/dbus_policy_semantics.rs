@@ -4,6 +4,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
+use zbus::export::ordered_stream::OrderedStreamExt;
+use zbus::object_server::SignalEmitter;
 use zbus::proxy::CacheProperties;
 use zbus::{connection, fdo, interface, Connection, OwnedVariant, Proxy};
 
@@ -23,6 +25,11 @@ impl OtherService {
     async fn ping(&self) -> String {
         "pong".to_string()
     }
+
+    #[zbus(property)]
+    async fn status(&self) -> String {
+        "ok".to_string()
+    }
 }
 
 struct ManagerFixture;
@@ -37,6 +44,9 @@ impl ManagerFixture {
     async fn active_profile(&self) -> String {
         "fixture".to_string()
     }
+
+    #[zbus(signal)]
+    async fn transaction_event(emitter: &SignalEmitter<'_>, event: &str) -> zbus::Result<()>;
 }
 
 struct DaemonGuard {
@@ -54,6 +64,9 @@ struct Scenario {
     other_pong: String,
     manager: std::result::Result<String, zbus::Error>,
     properties: std::result::Result<OwnedVariant, zbus::Error>,
+    other_properties_changed_received: bool,
+    manager_tx_event_received: bool,
+    service_properties_changed_received: bool,
 }
 
 fn xml_escape(value: &str) -> String {
@@ -152,13 +165,17 @@ async fn run_scenario(include_project_policy: bool) -> Result<Scenario> {
             .context("failed to start dbus-daemon; install the D-Bus daemon package")?,
     };
     let client = connect_client(&address, &mut daemon.child).await?;
-    let service = connection::Builder::address(address.as_str())
+    let other_service = connection::Builder::address(address.as_str())
         .serve_at(OTHER_PATH, OtherService)
+        .build()
+        .await?;
+    other_service.request_name(OTHER_SERVICE).await?;
+
+    let secure_service = connection::Builder::address(address.as_str())
         .serve_at(SERVICE_PATH, ManagerFixture)
         .build()
         .await?;
-    service.request_name(OTHER_SERVICE).await?;
-    service.request_name(SERVICE).await?;
+    secure_service.request_name(SERVICE).await?;
 
     let other: Proxy<'_> = zbus::proxy::Builder::new(&client)
         .destination(OTHER_SERVICE)
@@ -187,10 +204,67 @@ async fn run_scenario(include_project_policy: bool) -> Result<Scenario> {
         .await?;
     let properties_result = properties.call("Get", &(MANAGER, "ActiveProfile")).await;
 
+    let other_properties: Proxy<'_> = zbus::proxy::Builder::new(&client)
+        .destination(OTHER_SERVICE)
+        .path(OTHER_PATH)
+        .interface(PROPERTIES)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+
+    let mut service_props_changed = properties.receive_signal("PropertiesChanged").await?;
+    let mut other_props_changed = other_properties.receive_signal("PropertiesChanged").await?;
+    let mut manager_tx_event = manager.receive_signal("TransactionEvent").await?;
+
+    // Emit PropertiesChanged BEFORE TransactionEvent on the same secure_service connection so
+    // receiving TransactionEvent proves dbus-daemon has already processed PropertiesChanged.
+    let manager_iface = secure_service
+        .object_server()
+        .interface::<_, ManagerFixture>(SERVICE_PATH)
+        .await?;
+    manager_iface
+        .get()
+        .await
+        .active_profile_changed(manager_iface.signal_emitter())
+        .await?;
+    ManagerFixture::transaction_event(manager_iface.signal_emitter(), "applied").await?;
+
+    let other_iface = other_service
+        .object_server()
+        .interface::<_, OtherService>(OTHER_PATH)
+        .await?;
+    other_iface
+        .get()
+        .await
+        .status_changed(other_iface.signal_emitter())
+        .await?;
+
+    let manager_tx_event_received =
+        tokio::time::timeout(Duration::from_secs(2), manager_tx_event.next())
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    let other_properties_changed_received =
+        tokio::time::timeout(Duration::from_secs(2), other_props_changed.next())
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    let service_properties_changed_received =
+        tokio::time::timeout(Duration::from_millis(250), service_props_changed.next())
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+
     Ok(Scenario {
         other_pong,
         manager: manager_result,
         properties: properties_result,
+        other_properties_changed_received,
+        manager_tx_event_received,
+        service_properties_changed_received,
     })
 }
 
@@ -219,10 +293,34 @@ async fn system_policy_preserves_other_service_and_enforces_project_rules() -> R
         "negative control unexpectedly blocked Properties: {:?}",
         control.properties
     );
+    assert!(
+        control.other_properties_changed_received,
+        "negative control did not receive OtherService PropertiesChanged signal"
+    );
+    assert!(
+        control.manager_tx_event_received,
+        "negative control did not receive Manager TransactionEvent signal"
+    );
+    assert!(
+        control.service_properties_changed_received,
+        "negative control unexpectedly blocked SecureProfile1 PropertiesChanged signal"
+    );
 
     let enforced = run_scenario(true).await?;
     assert_eq!(enforced.other_pong, "pong");
     assert_eq!(enforced.manager.unwrap(), "fixture");
+    assert!(
+        enforced.other_properties_changed_received,
+        "project policy broke OtherService PropertiesChanged signal delivery"
+    );
+    assert!(
+        enforced.manager_tx_event_received,
+        "project policy blocked Manager TransactionEvent signal delivery"
+    );
+    assert!(
+        !enforced.service_properties_changed_received,
+        "project policy did not deny receiving SecureProfile1 PropertiesChanged signal"
+    );
     if rustix::process::geteuid().is_root() {
         assert!(
             enforced.properties.is_ok(),

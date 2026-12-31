@@ -1223,10 +1223,42 @@ fn strict_requires_zero_suid_dumpable_and_finite_network_choices() {
 
 #[test]
 fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
+    use rustix::fs as rx;
+    use rustix::process::{getegid, geteuid, Gid};
     use secure_profiled::backends::SafeDirectFileTarget;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
     let tmp = TempDir::new().unwrap();
+
+    // Find a supplementary GID distinct from primary EGID that fchown accepts in this namespace.
+    let primary_gid = getegid().as_raw();
+    let alt_gid: Option<u32> = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("Groups:"))
+                .map(|line| {
+                    line.trim_start_matches("Groups:")
+                        .split_whitespace()
+                        .filter_map(|tok| tok.parse::<u32>().ok())
+                        .collect::<Vec<_>>()
+                })
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .find(|&gid| {
+            if gid == primary_gid {
+                return false;
+            }
+            let probe = tmp.path().join(format!("gid-probe-{}", gid));
+            let Ok(file) = fs::File::create(&probe) else {
+                return false;
+            };
+            let ok = rx::fchown(&file, None, Some(Gid::from_raw(gid))).is_ok();
+            let _ = fs::remove_file(&probe);
+            ok
+        });
 
     // 1. Target symlink must be refused on read_existing, atomic_write, and rollback
     let secret = tmp.path().join("secret.txt");
@@ -1256,10 +1288,16 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let traversal = tmp.path().join("subdir/../out.toml");
     assert!(SafeDirectFileTarget::open(&traversal, None).is_err());
 
-    // 4. Existing restrictive (0600) file preserves exact content and mode across write + rollback
+    // 4. Live existing file preserves content, full mode (incl. special bits), UID and GID across rollback
     let existing = tmp.path().join("existing.toml");
     fs::write(&existing, b"original-content").unwrap();
-    fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+    if let Some(gid) = alt_gid {
+        let f = fs::File::open(&existing).unwrap();
+        rx::fchown(&f, None, Some(Gid::from_raw(gid))).unwrap();
+    }
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o1600)).unwrap();
+    let expected_uid = geteuid().as_raw();
+    let expected_gid = alt_gid.unwrap_or(primary_gid);
 
     let safe_existing = SafeDirectFileTarget::open(&existing, None).unwrap();
     let snapshot = safe_existing
@@ -1267,23 +1305,25 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
         .unwrap()
         .expect("existing snapshot");
     assert_eq!(snapshot.content, b"original-content");
-    assert_eq!(snapshot.mode & 0o777, 0o600);
+    assert_eq!(snapshot.mode & 0o7777, 0o1600);
+    assert_eq!(snapshot.uid, expected_uid);
+    assert_eq!(snapshot.gid, expected_gid);
 
     safe_existing
         .atomic_write(b"replacement-content", 0o644, None)
         .unwrap();
     assert_eq!(fs::read(&existing).unwrap(), b"replacement-content");
     assert_eq!(
-        fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&existing).unwrap().permissions().mode() & 0o7777,
         0o644
     );
 
     safe_existing.rollback(Some(&snapshot)).unwrap();
+    let restored_meta = fs::metadata(&existing).unwrap();
     assert_eq!(fs::read(&existing).unwrap(), b"original-content");
-    assert_eq!(
-        fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert_eq!(restored_meta.permissions().mode() & 0o7777, 0o1600);
+    assert_eq!(restored_meta.uid(), expected_uid);
+    assert_eq!(restored_meta.gid(), expected_gid);
 
     // 5. Newly created file is cleanly removed on rollback(None)
     let created = tmp.path().join("nested/new.toml");
@@ -1292,13 +1332,13 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     safe_new.atomic_write(b"new-body", 0o640, None).unwrap();
     assert_eq!(fs::read(&created).unwrap(), b"new-body");
     assert_eq!(
-        fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&created).unwrap().permissions().mode() & 0o7777,
         0o640
     );
     safe_new.rollback(None).unwrap();
     assert!(!created.exists());
 
-    // 6. Dry-run mode delegates through DryRunRoot safely and rejects root escapes
+    // 6. Dry-run mode refuses escapes/symlinks AND preserves content, full mode, UID and GID on rollback
     let dry_root = TempDir::new().unwrap();
     fs::set_permissions(dry_root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let escaped_dry = SafeDirectFileTarget::open(
@@ -1308,15 +1348,57 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     .unwrap();
     assert!(escaped_dry.atomic_write(b"nope", 0o600, None).is_err());
 
-    let dry_target = dry_root
-        .path()
-        .join("etc/secure-profiled/profiles/dry.toml");
-    let safe_dry = SafeDirectFileTarget::open(&dry_target, Some(dry_root.path())).unwrap();
-    assert!(safe_dry.read_existing().unwrap().is_none());
-    safe_dry.atomic_write(b"dry-body", 0o600, None).unwrap();
-    let dry_snap = safe_dry.read_existing().unwrap().expect("dry snapshot");
-    assert_eq!(dry_snap.content, b"dry-body");
-    assert_eq!(dry_snap.mode & 0o777, 0o600);
-    safe_dry.rollback(None).unwrap();
-    assert!(safe_dry.read_existing().unwrap().is_none());
+    let dry_dir = dry_root.path().join("etc/secure-profiled/profiles");
+    fs::create_dir_all(&dry_dir).unwrap();
+    let dry_existing = dry_dir.join("dry-existing.toml");
+    fs::write(&dry_existing, b"dry-original").unwrap();
+    if let Some(gid) = alt_gid {
+        let f = fs::File::open(&dry_existing).unwrap();
+        rx::fchown(&f, None, Some(Gid::from_raw(gid))).unwrap();
+    }
+    fs::set_permissions(&dry_existing, fs::Permissions::from_mode(0o1600)).unwrap();
+
+    let safe_dry_existing =
+        SafeDirectFileTarget::open(&dry_existing, Some(dry_root.path())).unwrap();
+    let dry_prev = safe_dry_existing
+        .read_existing()
+        .unwrap()
+        .expect("dry existing snapshot");
+    assert_eq!(dry_prev.content, b"dry-original");
+    assert_eq!(dry_prev.mode & 0o7777, 0o1600);
+    assert_eq!(dry_prev.uid, expected_uid);
+    assert_eq!(dry_prev.gid, expected_gid);
+
+    safe_dry_existing
+        .atomic_write(b"dry-replacement", 0o644, None)
+        .unwrap();
+    assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-replacement");
+    assert_eq!(
+        fs::metadata(&dry_existing).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+
+    safe_dry_existing.rollback(Some(&dry_prev)).unwrap();
+    let dry_restored_meta = fs::metadata(&dry_existing).unwrap();
+    assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-original");
+    assert_eq!(dry_restored_meta.permissions().mode() & 0o7777, 0o1600);
+    assert_eq!(dry_restored_meta.uid(), expected_uid);
+    assert_eq!(dry_restored_meta.gid(), expected_gid);
+
+    // Dry-run symlink target is also refused on read/write/rollback
+    let dry_link = dry_dir.join("dry-link.toml");
+    symlink(&dry_existing, &dry_link).unwrap();
+    let safe_dry_link = SafeDirectFileTarget::open(&dry_link, Some(dry_root.path())).unwrap();
+    assert!(safe_dry_link.read_existing().is_err());
+    assert!(safe_dry_link.atomic_write(b"nope", 0o600, None).is_err());
+    assert!(safe_dry_link.rollback(None).is_err());
+    assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-original");
+
+    // Dry-run newly created file is removed cleanly on rollback(None)
+    let dry_new = dry_dir.join("dry-new.toml");
+    let safe_dry_new = SafeDirectFileTarget::open(&dry_new, Some(dry_root.path())).unwrap();
+    assert!(safe_dry_new.read_existing().unwrap().is_none());
+    safe_dry_new.atomic_write(b"dry-body", 0o600, None).unwrap();
+    safe_dry_new.rollback(None).unwrap();
+    assert!(safe_dry_new.read_existing().unwrap().is_none());
 }

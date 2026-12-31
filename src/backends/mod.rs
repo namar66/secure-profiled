@@ -472,29 +472,31 @@ impl SafeDirectFileTarget {
 
     pub fn read_existing(&self) -> Result<Option<PreviousFileSnapshot>> {
         match &self.inner {
-            SafeTargetInner::DryRun { root, target_path } => match root.read_file(target_path) {
-                Ok((content, mode)) => Ok(Some(PreviousFileSnapshot {
-                    content,
-                    mode,
-                    uid: geteuid().as_raw(),
-                    gid: getegid().as_raw(),
-                })),
-                Err(error) => {
-                    let not_found = error.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                            || cause
-                                .downcast_ref::<Errno>()
-                                .is_some_and(|io| *io == Errno::NOENT)
-                    });
-                    if not_found {
-                        Ok(None)
-                    } else {
-                        Err(error)
+            SafeTargetInner::DryRun { root, target_path } => {
+                match root.read_file_with_metadata(target_path, Some(MAX_SAFE_BACKUP_BYTES)) {
+                    Ok((content, mode, uid, gid)) => Ok(Some(PreviousFileSnapshot {
+                        content,
+                        mode,
+                        uid,
+                        gid,
+                    })),
+                    Err(error) => {
+                        let not_found = error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                                || cause
+                                    .downcast_ref::<Errno>()
+                                    .is_some_and(|io| *io == Errno::NOENT)
+                        });
+                        if not_found {
+                            Ok(None)
+                        } else {
+                            Err(error)
+                        }
                     }
                 }
-            },
+            }
             SafeTargetInner::Live {
                 parent_dir,
                 file_name,
@@ -574,9 +576,12 @@ impl SafeDirectFileTarget {
         restore_owner: Option<(u32, u32)>,
     ) -> Result<()> {
         match &self.inner {
-            SafeTargetInner::DryRun { root, target_path } => {
-                root.atomic_write(target_path, content, Some(mode & 0o777), None)
-            }
+            SafeTargetInner::DryRun { root, target_path } => root.atomic_write_with_owner(
+                target_path,
+                content,
+                Some(mode & 0o7777),
+                restore_owner,
+            ),
             SafeTargetInner::Live {
                 parent_dir,
                 file_name,
@@ -618,8 +623,9 @@ impl SafeDirectFileTarget {
                         let cur_uid = geteuid().as_raw();
                         let cur_gid = getegid().as_raw();
                         if uid != cur_uid || gid != cur_gid {
-                            rx::fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
-                                .with_context(|| {
+                            let target_uid = (uid != cur_uid).then(|| Uid::from_raw(uid));
+                            let target_gid = (gid != cur_gid).then(|| Gid::from_raw(gid));
+                            rx::fchown(&file, target_uid, target_gid).with_context(|| {
                                 format!(
                                     "Failed restoring ownership {}:{} on '{}'",
                                     uid,
@@ -675,7 +681,9 @@ impl SafeDirectFileTarget {
         match previous {
             Some(prev) => self.atomic_write(&prev.content, prev.mode, Some((prev.uid, prev.gid))),
             None => match &self.inner {
-                SafeTargetInner::DryRun { root, target_path } => root.remove_file(target_path),
+                SafeTargetInner::DryRun { root, target_path } => {
+                    root.remove_regular_file(target_path)
+                }
                 SafeTargetInner::Live {
                     parent_dir,
                     file_name,
