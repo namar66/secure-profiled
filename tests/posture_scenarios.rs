@@ -1005,7 +1005,10 @@ async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not
         .expect_err("no-op legacy rollback must fail closed when resolved is failed");
     assert!(failed_err.to_string().contains("previously_active"));
 
-    // 2. No-op legacy + LoadState=not-found & ActiveState=inactive -> fail closed
+    // 2. No-op legacy + LoadState=not-found & ActiveState=inactive -> fail closed (fresh dirty=false)
+    let dirty_flag = cfg.state_dir.join("resolved-dirty.flag");
+    let _ = fs::remove_file(&dirty_flag);
+    assert!(!dirty_flag.exists());
     {
         let mut st = host.inner.lock().unwrap();
         let entry = st
@@ -1021,7 +1024,9 @@ async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not
         .expect_err("no-op legacy rollback must fail closed when LoadState=not-found");
     assert!(not_found_err.to_string().contains("NotFound"));
 
-    // 3. No-op legacy + unreadable / query failure -> fail closed
+    // 3. No-op legacy + unreadable / query failure -> fail closed (fresh dirty=false)
+    let _ = fs::remove_file(&dirty_flag);
+    assert!(!dirty_flag.exists());
     {
         let mut st = host.inner.lock().unwrap();
         st.unit_properties.remove("systemd-resolved.service");
@@ -1037,6 +1042,8 @@ async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not
     assert!(query_err.to_string().contains("systemd-resolved.service"));
 
     // 4. No-op legacy + LoadState=loaded & ActiveState=inactive -> succeeds without starting service
+    let _ = fs::remove_file(&dirty_flag);
+    assert!(!dirty_flag.exists());
     {
         let mut st = host.inner.lock().unwrap();
         st.fail_unit_queries.remove("systemd-resolved.service");
@@ -1052,6 +1059,8 @@ async fn legacy_resolved_noop_rollback_fails_closed_on_failed_unreadable_and_not
     );
 
     // 5. Modern snapshot with previously_active=true + LoadState=not-found -> fail closed without blind restart
+    let _ = fs::remove_file(&dirty_flag);
+    assert!(!dirty_flag.exists());
     let modern_snap = cfg.state_dir.join("snapshots/modern-not-found");
     fs::create_dir_all(&modern_snap).unwrap();
     fs::write(
@@ -1441,6 +1450,204 @@ dnssec = "yes"
                 .any(|c| c == &["reload", "systemd-resolved.service"]),
             "rollback removing dangling run_pending must reload systemd-resolved: {:?}",
             host.inner.lock().unwrap().systemctl_calls
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_flag_only_recovery_with_clean_dirty_marker_still_reloads_live_state() {
+    use secure_profiled::transaction::{TransactionOutcome, TransactionPhase};
+
+    let prof_a_toml = r#"
+[meta]
+name = "res-r7-a"
+description = "Profile A with resolved DNSSEC allow-downgrade"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "allow-downgrade"
+"#;
+    let prof_b_toml = r#"
+[meta]
+name = "res-r7-b"
+description = "Profile B with resolved DNSSEC yes"
+inherits = "base"
+
+[network.resolved]
+required = false
+dnssec = "yes"
+"#;
+
+    // 1. One-attempt flag-only legacy rollback with live B, run_pending absent, /etc == A + backup,
+    //    NO dirty marker, active systemd-resolved -> must still reload and restore live A.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r7-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r7-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r7-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r7-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+
+        // Simulate pre-upgrade legacy state: flag-only snapshot (no resolved-snapshot.json),
+        // run_pending already unlinked, /etc == A matches resolved-etc.conf, dirty marker absent,
+        // while live resolved is still running B (DNSSEC=yes).
+        let snap_dir = cfg.state_dir.join("snapshots").join(&tx_b.transaction_id);
+        fs::remove_file(snap_dir.join("resolved-snapshot.json")).unwrap();
+        assert!(snap_dir.join("resolved-snapshot.flag").exists());
+        assert!(snap_dir.join("resolved-etc.conf").exists());
+
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        fs::remove_file(&run_pending).unwrap();
+        assert!(!run_pending.exists());
+
+        let dirty_flag = cfg.state_dir.join("resolved-dirty.flag");
+        assert!(!dirty_flag.exists());
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        host.inner.lock().unwrap().systemctl_calls.clear();
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "one-attempt legacy rollback with dirty=false must still reload active systemd-resolved: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("allow-downgrade"),
+            "one-attempt legacy rollback must restore live profile A"
+        );
+        assert!(!dirty_flag.exists());
+        let state = mgr.load_state().unwrap();
+        assert!(!state.recovery_required);
+        assert!(state.pending_transaction.is_none());
+        assert_eq!(
+            state.last_transaction.unwrap().outcome,
+            TransactionOutcome::RolledBack
+        );
+    }
+
+    // 2. Simulated pre-upgrade base rollback failure -> RecoveryRequired with dirty=false ->
+    //    upgrade retry must reload active systemd-resolved and restore live A before RolledBack.
+    {
+        let (_tmp, cfg, host) = setup_host_env();
+        fs::write(cfg.etc_profiles_dir.join("res-r7-a.toml"), prof_a_toml).unwrap();
+        fs::write(cfg.etc_profiles_dir.join("res-r7-b.toml"), prof_b_toml).unwrap();
+
+        let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+        let loader = build_loader(&cfg);
+
+        let (prof_a, canon_a, sha_a) = loader.load_resolved("res-r7-a").unwrap();
+        let tx_a = mgr
+            .begin_apply(&prof_a, &canon_a, sha_a, Some(30))
+            .await
+            .unwrap();
+        mgr.confirm(Some(&tx_a.transaction_id)).await.unwrap();
+
+        let (prof_b, canon_b, sha_b) = loader.load_resolved("res-r7-b").unwrap();
+        let tx_b = mgr
+            .begin_apply(&prof_b, &canon_b, sha_b, Some(30))
+            .await
+            .unwrap();
+
+        // Simulate base-version rollback failing after unlinking run_pending and before mark_dirty:
+        // flag-only snapshot + RecoveryRequired in state.json + dirty=false + live B.
+        let snap_dir = cfg.state_dir.join("snapshots").join(&tx_b.transaction_id);
+        fs::remove_file(snap_dir.join("resolved-snapshot.json")).unwrap();
+        let run_pending = cfg
+            .run_root
+            .join("systemd/resolved.conf.d/85-secure-profiled-pending.conf");
+        fs::remove_file(&run_pending).unwrap();
+
+        let state_path = cfg.state_dir.join("state.json");
+        let mut st_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        st_json["recovery_required"] = serde_json::json!(true);
+        st_json["recovery_reason"] =
+            serde_json::json!("simulated base etc_bak read error before mark_dirty");
+        st_json["pending_transaction"]["phase"] = serde_json::json!("RecoveryRequired");
+        fs::write(&state_path, serde_json::to_string_pretty(&st_json).unwrap()).unwrap();
+
+        let pre_state = mgr.load_state().unwrap();
+        assert!(pre_state.recovery_required);
+        assert_eq!(
+            pre_state.pending_transaction.unwrap().phase,
+            TransactionPhase::RecoveryRequired
+        );
+        assert!(!cfg.state_dir.join("resolved-dirty.flag").exists());
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        host.inner.lock().unwrap().systemctl_calls.clear();
+        mgr.rollback(Some(&tx_b.transaction_id)).await.unwrap();
+
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .systemctl_calls
+                .iter()
+                .any(|c| c == &["reload", "systemd-resolved.service"]),
+            "upgrade recovery retry must reload active systemd-resolved: {:?}",
+            host.inner.lock().unwrap().systemctl_calls
+        );
+        assert_eq!(
+            host.inner
+                .lock()
+                .unwrap()
+                .resolved_props
+                .get("DNSSEC")
+                .map(String::as_str),
+            Some("allow-downgrade"),
+            "upgrade recovery retry must restore live profile A"
+        );
+        let post_state = mgr.load_state().unwrap();
+        assert!(!post_state.recovery_required);
+        assert!(post_state.pending_transaction.is_none());
+        assert_eq!(
+            post_state.last_transaction.unwrap().outcome,
+            TransactionOutcome::RolledBack
         );
     }
 }

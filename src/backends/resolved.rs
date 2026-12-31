@@ -840,10 +840,7 @@ impl SubsystemBackend for ResolvedBackend {
         }
 
         // Persist the dirty/reload-needed marker BEFORE any fallible rollback step so any error
-        // (metadata read, pending inspection/removal, unit-state probe, or reload/restart failure)
-        // leaves the marker on disk and guarantees a subsequent recovery retry reloads live state
-        // before clearing the marker and reporting success.
-        let mut changed = Self::is_dirty(paths);
+        // leaves recovery visibility on disk until rollback completes cleanly including reload.
         Self::mark_dirty(paths)?;
 
         let previously_active: Option<bool> = if snap_meta.exists() {
@@ -873,7 +870,6 @@ impl SubsystemBackend for ResolvedBackend {
             if let Some(parent) = run_pending.parent() {
                 crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
             }
-            changed = true;
         }
 
         let etc_file = paths.etc_root.join(MANAGED_REL);
@@ -882,23 +878,23 @@ impl SubsystemBackend for ResolvedBackend {
             if fs::read_to_string(&etc_file).ok().as_deref() != Some(orig.as_str()) {
                 Self::write_dropin(paths, &etc_file, &orig)?;
                 relabel_if_selinux(paths, &etc_file).await;
-                changed = true;
             }
         } else if etc_file.exists() {
             crate::dry_run::remove_file_with_root(paths.dry_run_root_opt(), &etc_file)?;
             if let Some(parent) = etc_file.parent() {
                 crate::dry_run::remove_dir_with_root(paths.dry_run_root_opt(), parent).ok();
             }
-            changed = true;
         }
 
-        if !paths.dry_run_mode && (changed || previously_active != Some(false)) {
+        // Conservatively evaluate unit state on every non-dry-run snapshot rollback and always
+        // reload an active systemd-resolved before clearing dirty/reporting success, even if
+        // files already match and the incoming dirty marker was absent (e.g. legacy pre-upgrade
+        // recovery retry). Intentionally inactive services are still never started.
+        if !paths.dry_run_mode {
             let unit_state = Self::probe_unit_state(paths).await?;
             match (unit_state, previously_active) {
                 (ResolvedUnitState::Active, _) => {
-                    if changed {
-                        Self::reload_resolved(paths).await?;
-                    }
+                    Self::reload_resolved(paths).await?;
                 }
                 (ResolvedUnitState::NotFound, Some(true)) => {
                     bail!(
