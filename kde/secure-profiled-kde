@@ -35,6 +35,56 @@ def resolved_value_choices(key: str) -> list[str]:
     return ["no", "resolve", "yes"]
 
 
+def review_and_save_custom_profile(
+    prof_name: str,
+    toml_text: str,
+    sign_after: bool,
+    confirm_one_way,
+    on_error=None,
+) -> str | None:
+    """Review a custom profile for one-way sysctls, confirm if required, and save via D-Bus."""
+    try:
+        raw_review = bus_call(
+            "ReviewCustomProfile", "ss", prof_name, toml_text, timeout=120
+        )
+        selections = (
+            json.loads(raw_review) if isinstance(raw_review, str) else raw_review
+        )
+    except Exception as exc:
+        if on_error is not None:
+            on_error("Profile Review Failed", str(exc))
+            return None
+        raise
+
+    if selections and not confirm_one_way(selections):
+        return None
+
+    try:
+        if selections:
+            return bus_call(
+                "SaveCustomProfileWithOneWayAcknowledgment",
+                "ssbb",
+                prof_name,
+                toml_text,
+                "true" if sign_after else "false",
+                "true",
+                timeout=120,
+            )
+        return bus_call(
+            "SaveCustomProfile",
+            "ssb",
+            prof_name,
+            toml_text,
+            "true" if sign_after else "false",
+            timeout=120,
+        )
+    except Exception as exc:
+        if on_error is not None:
+            on_error("Save Custom Profile Failed", str(exc))
+            return None
+        raise
+
+
 def try_pyqt6() -> bool:
     try:
         from PyQt6.QtCore import Qt, QTimer
@@ -484,34 +534,6 @@ def try_pyqt6() -> bool:
                 )
                 return
 
-            if item.get("subsystem") == "sysctl" and new_val is not None:
-                try:
-                    value = int(new_val)
-                except ValueError:
-                    selections = []
-                else:
-                    selections = irreversible_sysctl_selections(
-                        self.sysctl_catalog,
-                        {str(item.get("key", "")): value},
-                    )
-                if selections:
-                    details = "\n".join(
-                        format_one_way_selection(selection) for selection in selections
-                    )
-                    reply = QMessageBox.question(
-                        self,
-                        "One-Way Sysctl Override",
-                        "The selected override includes a one-way kernel value:\n\n"
-                        f"{details}\n\n"
-                        "Applying this value can prevent lowering it until reboot; "
-                        "a profile rollback does not undo the kernel lock.\n\n"
-                        "Save this profile anyway?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    )
-                    if reply != QMessageBox.StandardButton.Yes:
-                        return
-
             toml_text = build_derived_profile_toml(
                 name=prof_name,
                 inherits=self.active_profile_name,
@@ -521,17 +543,31 @@ def try_pyqt6() -> bool:
                 rationale=rationale or None,
                 rollback_timeout=self.timeout_spin.value(),
             )
-            try:
-                saved_path = bus_call(
-                    "SaveCustomProfile",
-                    "ssb",
-                    prof_name,
-                    toml_text,
-                    "true" if sign_after else "false",
-                    timeout=120,
+            def _confirm_posture_one_way(selections: list[dict[str, Any]]) -> bool:
+                details = "\n".join(
+                    format_one_way_selection(selection) for selection in selections
                 )
-            except Exception as exc:
-                QMessageBox.critical(self, "Save Custom Profile Failed", str(exc))
+                reply = QMessageBox.question(
+                    self,
+                    "One-Way Sysctl Override",
+                    "The selected override includes a one-way kernel value:\n\n"
+                    f"{details}\n\n"
+                    "Applying this value can prevent lowering it until reboot; "
+                    "a profile rollback does not undo the kernel lock.\n\n"
+                    "Save this profile anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                return reply == QMessageBox.StandardButton.Yes
+
+            saved_path = review_and_save_custom_profile(
+                prof_name=prof_name,
+                toml_text=toml_text,
+                sign_after=sign_after,
+                confirm_one_way=_confirm_posture_one_way,
+                on_error=lambda title, msg: QMessageBox.critical(self, title, msg),
+            )
+            if saved_path is None:
                 return
 
             reply = QMessageBox.question(

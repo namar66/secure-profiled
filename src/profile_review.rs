@@ -10,16 +10,25 @@ pub struct OneWaySysctlSelection {
     pub label: String,
 }
 
+fn sysctl_values_match(actual: &str, expected: &str) -> bool {
+    match (actual.trim().parse::<i64>(), expected.trim().parse::<i64>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => actual == expected,
+    }
+}
+
 fn rule_allows_choice(rule: &SysctlRule, choice: &SysctlChoice) -> bool {
     match rule {
-        SysctlRule::ExactInt(value) => choice.value == value.to_string(),
-        SysctlRule::ExactBool(value) => choice.value == if *value { "1" } else { "0" },
-        SysctlRule::ExactStr(value) => choice.value == *value,
+        SysctlRule::ExactInt(value) => sysctl_values_match(&value.to_string(), &choice.value),
+        SysctlRule::ExactBool(value) => {
+            sysctl_values_match(if *value { "1" } else { "0" }, &choice.value)
+        }
+        SysctlRule::ExactStr(value) => sysctl_values_match(value, &choice.value),
         SysctlRule::Min { min } => choice.value.parse::<i64>().is_ok_and(|value| value >= *min),
         SysctlRule::Max { max } => choice.value.parse::<i64>().is_ok_and(|value| value <= *max),
-        SysctlRule::OneOf { one_of } => {
-            one_of.iter().any(|value| choice.value == value.to_string())
-        }
+        SysctlRule::OneOf { one_of } => one_of
+            .iter()
+            .any(|value| sysctl_values_match(&value.to_string(), &choice.value)),
     }
 }
 
@@ -56,7 +65,7 @@ pub fn one_way_sysctl_targets_for_profile(profile: &Profile) -> Vec<OneWaySysctl
         if let Some(choice) = entry
             .choices
             .iter()
-            .find(|choice| choice.irreversible && choice.value == target)
+            .find(|choice| choice.irreversible && sysctl_values_match(&target, &choice.value))
         {
             selections.push(OneWaySysctlSelection {
                 key: key.clone(),
@@ -185,5 +194,52 @@ name = "manual"
     #[test]
     fn invalid_toml_is_an_error() {
         assert!(one_way_sysctl_selections("not valid TOML").is_err());
+    }
+
+    #[test]
+    fn non_canonical_numeric_strings_and_memfd_noexec_are_detected() {
+        let profile: Profile = toml::from_str(
+            r#"
+[meta]
+name = "non-canonical"
+
+[kernel.sysctl]
+"kernel.kexec_load_disabled" = "01"
+"kernel.unprivileged_bpf_disabled" = "+1"
+"kernel.yama.ptrace_scope" = " 3 "
+"vm.memfd_noexec" = "02"
+"#,
+        )
+        .unwrap();
+
+        let selections = one_way_sysctl_selections_for_profile(&profile);
+        assert_eq!(selections.len(), 4);
+        assert!(selections
+            .iter()
+            .any(|s| s.key == "kernel.kexec_load_disabled" && s.value == "1"));
+        assert!(selections
+            .iter()
+            .any(|s| s.key == "kernel.unprivileged_bpf_disabled" && s.value == "1"));
+        assert!(selections
+            .iter()
+            .any(|s| s.key == "kernel.yama.ptrace_scope" && s.value == "3"));
+        assert!(selections
+            .iter()
+            .any(|s| s.key == "vm.memfd_noexec" && s.value == "2"));
+
+        let targets = one_way_sysctl_targets_for_profile(&profile);
+        assert_eq!(targets.len(), 4);
+
+        let reversible = one_way_sysctl_selections(
+            r#"
+[meta]
+name = "memfd-zero"
+
+[kernel.sysctl]
+"vm.memfd_noexec" = 0
+"#,
+        )
+        .unwrap();
+        assert!(reversible.is_empty());
     }
 }

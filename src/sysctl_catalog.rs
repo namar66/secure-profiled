@@ -363,12 +363,12 @@ pub fn sysctl_catalog() -> Vec<SysctlCatalogEntry> {
             category: SysctlCategory::Fs,
             description: "Controls core dump creation for setuid/setgid or privileged processes.".to_string(),
             recommended: "0".to_string(),
-            choices: vec![
-                c("0", "Disabled (recommended)"),
-                c("1", "Debug mode (not recommended on production hosts)"),
-            ],
+            choices: vec![c("0", "Disabled (recommended)")],
             one_way_lock: false,
-            note: Some("Value 2 (suidsafe) is rejected by validator.".to_string()),
+            note: Some(
+                "Only value 0 is permitted by validator; values 1 (debug) and 2 (suidsafe) are rejected."
+                    .to_string(),
+            ),
         },
         SysctlCatalogEntry {
             key: "fs.protected_symlinks".to_string(),
@@ -443,6 +443,22 @@ pub fn sysctl_catalog() -> Vec<SysctlCatalogEntry> {
             choices: vec![c("0", "Disabled (recommended)"), c("1", "Enabled")],
             one_way_lock: false,
             note: None,
+        },
+        SysctlCatalogEntry {
+            key: "vm.memfd_noexec".to_string(),
+            category: SysctlCategory::Vm,
+            description: "Controls whether memfd_create() anonymous memory files are non-executable.".to_string(),
+            recommended: "1".to_string(),
+            choices: vec![
+                c("0", "Allow executable memfd (kernel default)"),
+                c_lock("1", "Non-executable memfd by default (monotonic / one-way increase)"),
+                c_lock("2", "Strictly disallow executable memfd (monotonic / one-way increase)"),
+            ],
+            one_way_lock: true,
+            note: Some(
+                "Raising vm.memfd_noexec is monotonic per PID namespace and cannot be lowered without reboot."
+                    .to_string(),
+            ),
         },
         // --- Advanced / One-way locks ---
         SysctlCatalogEntry {

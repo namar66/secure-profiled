@@ -198,3 +198,49 @@ async fn read_variants_fail_closed_and_share_session_bus_results() {
         session.get_posture_quiet(hdr.clone()).await.unwrap()
     );
 }
+
+#[test]
+fn properties_disable_emits_changed_signal_to_prevent_unprivileged_state_leak() {
+    use zbus::object_server::Interface;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let service = SecureProfileService::new(
+        Arc::new(std::sync::OnceLock::new()),
+        true,
+        cfg.clone(),
+        build_loader(&cfg),
+        Arc::new(RwLock::new(build_tx_manager_with_ops(&cfg, Arc::new(host)))),
+    );
+
+    let mut xml = String::new();
+    service.introspect_to_writer(&mut xml, 0);
+
+    for prop in ["ActiveProfile", "PendingTransactionId"] {
+        let marker = format!("name=\"{}\"", prop);
+        let start = xml
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing property {} in introspection XML:\n{}", prop, xml));
+        let end = xml[start..]
+            .find("</property>")
+            .unwrap_or_else(|| panic!("unterminated property {} in XML:\n{}", prop, xml))
+            + start;
+        let block = &xml[start..end];
+        assert!(
+            block.contains("org.freedesktop.DBus.Property.EmitsChangedSignal")
+                && block.contains("value=\"false\""),
+            "property {} must declare EmitsChangedSignal=false, got:\n{}",
+            prop,
+            block
+        );
+    }
+
+    let source =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dbus_service.rs"))
+            .expect("read D-Bus service source");
+    assert!(
+        !source.contains("emit_state_changed")
+            && !source.contains("active_profile_changed")
+            && !source.contains("pending_transaction_id_changed"),
+        "D-Bus service must not broadcast PropertiesChanged signals"
+    );
+}

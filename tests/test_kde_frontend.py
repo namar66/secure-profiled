@@ -325,9 +325,84 @@ class TestKdeFrontend(unittest.TestCase):
         self.assertIn('"stb"', apply_body)
 
         dialog_body = kde_source.split("def open_edit_dialog", 1)[1].split("def render_repair_text", 1)[0]
+        self.assertIn("review_and_save_custom_profile(", dialog_body)
+        self.assertNotIn('"SaveCustomProfile"', dialog_body)
         self.assertLess(dialog_body.index("ReviewProfile"), dialog_body.index("ApplyProfileWithOneWayAcknowledgment"))
         self.assertIn("_confirm_builder_one_way(selections, action=\"Apply\")", dialog_body)
         self.assertIn('"stb"', dialog_body)
+
+    def test_posture_review_and_save_acknowledges_one_way_sysctls(self) -> None:
+        toml_text = (
+            '[meta]\nname = "posture-custom"\n\n[kernel.sysctl]\n'
+            '"kernel.yama.ptrace_scope" = 3\n'
+        )
+        selections = [
+            {"key": "kernel.yama.ptrace_scope", "value": "3", "label": "No attach"}
+        ]
+
+        # 1. One-way selection accepted -> SaveCustomProfileWithOneWayAcknowledgment
+        def fake_bus_ack(method, *args, **kwargs):
+            if method == "ReviewCustomProfile":
+                self.assertEqual(args, ("ss", "posture-custom", toml_text))
+                return json.dumps(selections)
+            if method == "SaveCustomProfileWithOneWayAcknowledgment":
+                self.assertEqual(args, ("ssbb", "posture-custom", toml_text, "true", "true"))
+                return "/etc/secure-profiled/profiles/posture-custom.toml"
+            raise AssertionError(f"unexpected D-Bus method: {method}")
+
+        confirm = MagicMock(return_value=True)
+        on_error = MagicMock()
+        with patch.object(kde_mod, "bus_call", side_effect=fake_bus_ack) as bus_mock:
+            saved = kde_mod.review_and_save_custom_profile(
+                "posture-custom", toml_text, True, confirm, on_error=on_error
+            )
+        self.assertEqual(saved, "/etc/secure-profiled/profiles/posture-custom.toml")
+        self.assertEqual(
+            [c.args[0] for c in bus_mock.call_args_list],
+            ["ReviewCustomProfile", "SaveCustomProfileWithOneWayAcknowledgment"],
+        )
+        confirm.assert_called_once_with(selections)
+        on_error.assert_not_called()
+
+        # 2. One-way selection declined -> no save call
+        confirm_no = MagicMock(return_value=False)
+        with patch.object(
+            kde_mod, "bus_call", return_value=json.dumps(selections)
+        ) as bus_mock:
+            saved = kde_mod.review_and_save_custom_profile(
+                "posture-custom", toml_text, False, confirm_no, on_error=on_error
+            )
+        self.assertIsNone(saved)
+        self.assertEqual([c.args[0] for c in bus_mock.call_args_list], ["ReviewCustomProfile"])
+        confirm_no.assert_called_once_with(selections)
+
+        # 3. No one-way selections -> SaveCustomProfile directly without confirmation
+        def fake_bus_plain(method, *args, **kwargs):
+            if method == "ReviewCustomProfile":
+                return "[]"
+            if method == "SaveCustomProfile":
+                self.assertEqual(args, ("ssb", "posture-custom", toml_text, "false"))
+                return "/etc/secure-profiled/profiles/posture-custom.toml"
+            raise AssertionError(f"unexpected D-Bus method: {method}")
+
+        confirm_unused = MagicMock(return_value=True)
+        with patch.object(kde_mod, "bus_call", side_effect=fake_bus_plain) as bus_mock:
+            saved = kde_mod.review_and_save_custom_profile(
+                "posture-custom", toml_text, False, confirm_unused, on_error=on_error
+            )
+        self.assertEqual(saved, "/etc/secure-profiled/profiles/posture-custom.toml")
+        confirm_unused.assert_not_called()
+
+        # 4. Review error -> reports Profile Review Failed and never calls save
+        with patch.object(
+            kde_mod, "bus_call", side_effect=RuntimeError("invalid profile")
+        ) as bus_mock:
+            saved = kde_mod.review_and_save_custom_profile(
+                "posture-custom", toml_text, False, confirm_unused, on_error=on_error
+            )
+        self.assertIsNone(saved)
+        self.assertEqual([c.args[0] for c in bus_mock.call_args_list], ["ReviewCustomProfile"])
+        on_error.assert_called_once_with("Profile Review Failed", "invalid profile")
 
     def test_posture_editor_uses_catalog_instead_of_static_one_way_keys(self) -> None:
         source = (Path(__file__).resolve().parent.parent / "kde" / "secure-profiled-kde").read_text()

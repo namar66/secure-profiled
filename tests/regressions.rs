@@ -1034,3 +1034,371 @@ fn audit_logger_reads_multi_rotated_backups_oldest_first() {
     let actions: Vec<&str> = entries.iter().map(|e| e.action.as_str()).collect();
     assert_eq!(actions, vec!["old-3", "old-2", "old-1", "live-entry"]);
 }
+
+#[test]
+fn canonical_sysctl_strings_and_memfd_noexec_one_way_hardening() {
+    use secure_profiled::sysctl_catalog::sysctl_catalog;
+
+    // Non-canonical numeric ExactStr values must be rejected by validator
+    for (key, raw_val) in [
+        ("kernel.kexec_load_disabled", "\"01\""),
+        ("kernel.unprivileged_bpf_disabled", "\"+1\""),
+        ("kernel.yama.ptrace_scope", "\" 3 \""),
+        ("kernel.modules_disabled", "\"00\""),
+        ("vm.memfd_noexec", "\"01\""),
+        ("vm.memfd_noexec", "\"+2\""),
+        ("fs.suid_dumpable", "\"-0\""),
+        ("net.ipv4.ip_forward", "\"00\""),
+    ] {
+        let toml_src = format!(
+            "[meta]\nname = \"bad-canon\"\ndescription = \"test\"\n[kernel.sysctl]\n\"{}\" = {}\n",
+            key, raw_val
+        );
+        let prof: secure_profiled::profile::Profile = toml::from_str(&toml_src).unwrap();
+        assert!(
+            validate_profile(&prof).is_err(),
+            "expected non-canonical string {} = {} to be rejected",
+            key,
+            raw_val
+        );
+    }
+
+    // Canonical string forms and integer forms for vm.memfd_noexec (0, 1, 2) must pass; 3/-1 fail
+    for ok_val in ["0", "1", "2", "\"0\"", "\"1\"", "\"2\""] {
+        let toml_src = format!(
+            "[meta]\nname = \"ok-memfd\"\ndescription = \"test\"\n[kernel.sysctl]\n\"vm.memfd_noexec\" = {}\n",
+            ok_val
+        );
+        let prof: secure_profiled::profile::Profile = toml::from_str(&toml_src).unwrap();
+        assert!(
+            validate_profile(&prof).is_ok(),
+            "expected vm.memfd_noexec = {} to be accepted",
+            ok_val
+        );
+    }
+    for bad_val in ["3", "-1", "\"3\"", "{ one_of = [0, 3] }"] {
+        let toml_src = format!(
+            "[meta]\nname = \"bad-memfd\"\ndescription = \"test\"\n[kernel.sysctl]\n\"vm.memfd_noexec\" = {}\n",
+            bad_val
+        );
+        let prof: secure_profiled::profile::Profile = toml::from_str(&toml_src).unwrap();
+        assert!(
+            validate_profile(&prof).is_err(),
+            "expected vm.memfd_noexec = {} to be rejected",
+            bad_val
+        );
+    }
+
+    // Defense-in-depth: is_irreversible_sysctl parses numeric forms canonically
+    assert!(is_irreversible_sysctl(
+        "kernel.kexec_load_disabled",
+        "0",
+        "01"
+    ));
+    assert!(is_irreversible_sysctl(
+        "kernel.unprivileged_bpf_disabled",
+        "0",
+        "+1"
+    ));
+    assert!(is_irreversible_sysctl(
+        "kernel.yama.ptrace_scope",
+        "1",
+        " 3 "
+    ));
+    assert!(is_irreversible_sysctl("vm.memfd_noexec", "0", "01"));
+    assert!(is_irreversible_sysctl("vm.memfd_noexec", "1", "+2"));
+
+    // Catalog exposes vm.memfd_noexec with one_way_lock = true and irreversible choices 1 and 2
+    let catalog = sysctl_catalog();
+    let memfd = catalog
+        .iter()
+        .find(|e| e.key == "vm.memfd_noexec")
+        .expect("vm.memfd_noexec missing from sysctl_catalog");
+    assert!(memfd.one_way_lock);
+    assert!(memfd
+        .choices
+        .iter()
+        .any(|c| c.value == "0" && !c.irreversible));
+    assert!(memfd
+        .choices
+        .iter()
+        .any(|c| c.value == "1" && c.irreversible));
+    assert!(memfd
+        .choices
+        .iter()
+        .any(|c| c.value == "2" && c.irreversible));
+}
+
+#[test]
+fn strict_requires_zero_suid_dumpable_and_finite_network_choices() {
+    use secure_profiled::sysctl_catalog::sysctl_catalog;
+
+    // SEC-03: requires_zero keys (including *.forwarding) reject ANY non-zero value or range
+    for (key, bad_val) in [
+        ("net.ipv4.ip_forward", "1"),
+        ("net.ipv4.ip_forward", "2"),
+        ("net.ipv4.ip_forward", "-1"),
+        ("net.ipv4.ip_forward", "\"2\""),
+        ("net.ipv4.ip_forward", "{ min = 0 }"),
+        ("net.ipv4.ip_forward", "{ max = 0 }"),
+        ("net.ipv4.ip_forward", "{ one_of = [0, 2] }"),
+        ("net.ipv4.conf.all.forwarding", "1"),
+        ("net.ipv4.conf.default.forwarding", "1"),
+        ("net.ipv4.conf.eth0.forwarding", "2"),
+        ("net.ipv6.conf.all.forwarding", "2"),
+        ("net.ipv6.conf.eth0.forwarding", "1"),
+        ("net.ipv4.conf.all.accept_redirects", "2"),
+        ("net.ipv4.conf.all.secure_redirects", "-1"),
+        ("net.ipv4.conf.all.accept_source_route", "2"),
+        ("net.ipv4.conf.all.send_redirects", "2"),
+        // fs.suid_dumpable strictly 0 (1=debug and 2=suidsafe both rejected)
+        ("fs.suid_dumpable", "1"),
+        ("fs.suid_dumpable", "2"),
+        ("fs.suid_dumpable", "-1"),
+        ("fs.suid_dumpable", "\"1\""),
+        ("fs.suid_dumpable", "\"2\""),
+        ("fs.suid_dumpable", "{ one_of = [0, 1] }"),
+        ("fs.suid_dumpable", "{ min = 0 }"),
+        ("fs.suid_dumpable", "{ max = 0 }"),
+        // Finite network choices reject out-of-range values
+        ("net.ipv4.conf.all.rp_filter", "0"),
+        ("net.ipv4.conf.all.rp_filter", "3"),
+        ("net.ipv4.conf.all.rp_filter", "-1"),
+        ("net.ipv4.conf.all.log_martians", "2"),
+        ("net.ipv4.conf.all.log_martians", "-1"),
+        ("net.ipv6.conf.all.accept_ra", "3"),
+        ("net.ipv6.conf.all.accept_ra", "-1"),
+        ("net.ipv4.icmp_ignore_bogus_error_responses", "2"),
+    ] {
+        let toml_src = format!(
+            "[meta]\nname = \"bad-net\"\ndescription = \"test\"\n[kernel.sysctl]\n\"{}\" = {}\n",
+            key, bad_val
+        );
+        let prof: secure_profiled::profile::Profile = toml::from_str(&toml_src).unwrap();
+        assert!(
+            validate_profile(&prof).is_err(),
+            "expected {} = {} to be rejected",
+            key,
+            bad_val
+        );
+    }
+
+    // Valid canonical zero and finite values still pass
+    for (key, ok_val) in [
+        ("net.ipv4.ip_forward", "0"),
+        ("net.ipv4.conf.all.forwarding", "0"),
+        ("net.ipv4.conf.eth0.forwarding", "\"0\""),
+        ("net.ipv6.conf.all.forwarding", "false"),
+        ("fs.suid_dumpable", "0"),
+        ("fs.suid_dumpable", "\"0\""),
+        ("fs.suid_dumpable", "false"),
+        ("net.ipv4.conf.all.rp_filter", "1"),
+        ("net.ipv4.conf.all.rp_filter", "2"),
+        ("net.ipv4.conf.all.log_martians", "1"),
+        ("net.ipv6.conf.all.accept_ra", "0"),
+        ("net.ipv4.icmp_ignore_bogus_error_responses", "1"),
+    ] {
+        let toml_src = format!(
+            "[meta]\nname = \"ok-net\"\ndescription = \"test\"\n[kernel.sysctl]\n\"{}\" = {}\n",
+            key, ok_val
+        );
+        let prof: secure_profiled::profile::Profile = toml::from_str(&toml_src).unwrap();
+        assert!(
+            validate_profile(&prof).is_ok(),
+            "expected {} = {} to be accepted",
+            key,
+            ok_val
+        );
+    }
+
+    // Catalog for fs.suid_dumpable only offers "0"
+    let catalog = sysctl_catalog();
+    let suid = catalog
+        .iter()
+        .find(|e| e.key == "fs.suid_dumpable")
+        .expect("fs.suid_dumpable missing from sysctl_catalog");
+    assert_eq!(suid.choices.len(), 1);
+    assert_eq!(suid.choices[0].value, "0");
+}
+
+#[test]
+fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
+    use rustix::fs as rx;
+    use rustix::process::{getegid, geteuid, Gid};
+    use secure_profiled::backends::SafeDirectFileTarget;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let tmp = TempDir::new().unwrap();
+
+    // Find a supplementary GID distinct from primary EGID that fchown accepts in this namespace.
+    let primary_gid = getegid().as_raw();
+    let alt_gid: Option<u32> = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("Groups:"))
+                .map(|line| {
+                    line.trim_start_matches("Groups:")
+                        .split_whitespace()
+                        .filter_map(|tok| tok.parse::<u32>().ok())
+                        .collect::<Vec<_>>()
+                })
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .find(|&gid| {
+            if gid == primary_gid {
+                return false;
+            }
+            let probe = tmp.path().join(format!("gid-probe-{}", gid));
+            let Ok(file) = fs::File::create(&probe) else {
+                return false;
+            };
+            let ok = rx::fchown(&file, None, Some(Gid::from_raw(gid))).is_ok();
+            fs::remove_file(&probe).ok();
+            ok
+        });
+
+    // 1. Target symlink must be refused on read_existing, atomic_write, and rollback
+    let secret = tmp.path().join("secret.txt");
+    fs::write(&secret, b"untouched-secret").unwrap();
+    let link_target = tmp.path().join("profile.toml");
+    symlink(&secret, &link_target).unwrap();
+
+    let safe_link = SafeDirectFileTarget::open(&link_target, None).unwrap();
+    assert!(safe_link.read_existing().is_err());
+    assert!(safe_link.atomic_write(b"overwritten", 0o600, None).is_err());
+    assert!(safe_link.rollback(None).is_err());
+    assert_eq!(fs::read(&secret).unwrap(), b"untouched-secret");
+    assert!(fs::symlink_metadata(&link_target)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // 2. Symlinked parent directory component must be refused on open
+    let real_dir = tmp.path().join("real-dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = tmp.path().join("link-dir");
+    symlink(&real_dir, &link_dir).unwrap();
+    let escaped_target = link_dir.join("out.toml");
+    assert!(SafeDirectFileTarget::open(&escaped_target, None).is_err());
+
+    // 3. Parent traversal ('..') must be refused on open
+    let traversal = tmp.path().join("subdir/../out.toml");
+    assert!(SafeDirectFileTarget::open(&traversal, None).is_err());
+
+    // 4. Live existing file preserves content, full mode (incl. special bits), UID and GID across rollback
+    let existing = tmp.path().join("existing.toml");
+    fs::write(&existing, b"original-content").unwrap();
+    if let Some(gid) = alt_gid {
+        let f = fs::File::open(&existing).unwrap();
+        rx::fchown(&f, None, Some(Gid::from_raw(gid))).unwrap();
+    }
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o1600)).unwrap();
+    let expected_uid = geteuid().as_raw();
+    let expected_gid = alt_gid.unwrap_or(primary_gid);
+
+    let safe_existing = SafeDirectFileTarget::open(&existing, None).unwrap();
+    let snapshot = safe_existing
+        .read_existing()
+        .unwrap()
+        .expect("existing snapshot");
+    assert_eq!(snapshot.content, b"original-content");
+    assert_eq!(snapshot.mode & 0o7777, 0o1600);
+    assert_eq!(snapshot.uid, expected_uid);
+    assert_eq!(snapshot.gid, expected_gid);
+
+    safe_existing
+        .atomic_write(b"replacement-content", 0o644, None)
+        .unwrap();
+    assert_eq!(fs::read(&existing).unwrap(), b"replacement-content");
+    assert_eq!(
+        fs::metadata(&existing).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+
+    safe_existing.rollback(Some(&snapshot)).unwrap();
+    let restored_meta = fs::metadata(&existing).unwrap();
+    assert_eq!(fs::read(&existing).unwrap(), b"original-content");
+    assert_eq!(restored_meta.permissions().mode() & 0o7777, 0o1600);
+    assert_eq!(restored_meta.uid(), expected_uid);
+    assert_eq!(restored_meta.gid(), expected_gid);
+
+    // 5. Newly created file is cleanly removed on rollback(None)
+    let created = tmp.path().join("nested/new.toml");
+    let safe_new = SafeDirectFileTarget::open(&created, None).unwrap();
+    assert!(safe_new.read_existing().unwrap().is_none());
+    safe_new.atomic_write(b"new-body", 0o640, None).unwrap();
+    assert_eq!(fs::read(&created).unwrap(), b"new-body");
+    assert_eq!(
+        fs::metadata(&created).unwrap().permissions().mode() & 0o7777,
+        0o640
+    );
+    safe_new.rollback(None).unwrap();
+    assert!(!created.exists());
+
+    // 6. Dry-run mode refuses escapes/symlinks AND preserves content, full mode, UID and GID on rollback
+    let dry_root = TempDir::new().unwrap();
+    fs::set_permissions(dry_root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let escaped_dry = SafeDirectFileTarget::open(
+        std::path::Path::new("/etc/secure-profiled/profiles/escape.toml"),
+        Some(dry_root.path()),
+    )
+    .unwrap();
+    assert!(escaped_dry.atomic_write(b"nope", 0o600, None).is_err());
+
+    let dry_dir = dry_root.path().join("etc/secure-profiled/profiles");
+    fs::create_dir_all(&dry_dir).unwrap();
+    let dry_existing = dry_dir.join("dry-existing.toml");
+    fs::write(&dry_existing, b"dry-original").unwrap();
+    if let Some(gid) = alt_gid {
+        let f = fs::File::open(&dry_existing).unwrap();
+        rx::fchown(&f, None, Some(Gid::from_raw(gid))).unwrap();
+    }
+    fs::set_permissions(&dry_existing, fs::Permissions::from_mode(0o1600)).unwrap();
+
+    let safe_dry_existing =
+        SafeDirectFileTarget::open(&dry_existing, Some(dry_root.path())).unwrap();
+    let dry_prev = safe_dry_existing
+        .read_existing()
+        .unwrap()
+        .expect("dry existing snapshot");
+    assert_eq!(dry_prev.content, b"dry-original");
+    assert_eq!(dry_prev.mode & 0o7777, 0o1600);
+    assert_eq!(dry_prev.uid, expected_uid);
+    assert_eq!(dry_prev.gid, expected_gid);
+
+    safe_dry_existing
+        .atomic_write(b"dry-replacement", 0o644, None)
+        .unwrap();
+    assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-replacement");
+    assert_eq!(
+        fs::metadata(&dry_existing).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+
+    safe_dry_existing.rollback(Some(&dry_prev)).unwrap();
+    let dry_restored_meta = fs::metadata(&dry_existing).unwrap();
+    assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-original");
+    assert_eq!(dry_restored_meta.permissions().mode() & 0o7777, 0o1600);
+    assert_eq!(dry_restored_meta.uid(), expected_uid);
+    assert_eq!(dry_restored_meta.gid(), expected_gid);
+
+    // Dry-run symlink target is also refused on read/write/rollback
+    let dry_link = dry_dir.join("dry-link.toml");
+    symlink(&dry_existing, &dry_link).unwrap();
+    let safe_dry_link = SafeDirectFileTarget::open(&dry_link, Some(dry_root.path())).unwrap();
+    assert!(safe_dry_link.read_existing().is_err());
+    assert!(safe_dry_link.atomic_write(b"nope", 0o600, None).is_err());
+    assert!(safe_dry_link.rollback(None).is_err());
+    assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-original");
+
+    // Dry-run newly created file is removed cleanly on rollback(None)
+    let dry_new = dry_dir.join("dry-new.toml");
+    let safe_dry_new = SafeDirectFileTarget::open(&dry_new, Some(dry_root.path())).unwrap();
+    assert!(safe_dry_new.read_existing().unwrap().is_none());
+    safe_dry_new.atomic_write(b"dry-body", 0o600, None).unwrap();
+    safe_dry_new.rollback(None).unwrap();
+    assert!(safe_dry_new.read_existing().unwrap().is_none());
+}
