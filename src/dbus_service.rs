@@ -2381,6 +2381,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let vendor_dir = root.join("vendor");
         let etc_root = root.join("etc");
         let sp_etc = etc_root.join("secure-profiled");
@@ -2420,18 +2421,19 @@ mod tests {
             ..AppConfig::default()
         };
         assert!(cfg.dry_run_root_opt().is_none());
+        // `session_bus: true` skips only wire Polkit while keeping `dry_run_mode: false`
+        // (`dry_run_root_opt() == None`) and isolated TempDir paths.
         let svc = SecureProfileService::new(
             Arc::new(OnceLock::new()),
-            false,
+            true,
             cfg.clone(),
             build_loader(&cfg),
             Arc::new(RwLock::new(build_tx_manager(&cfg))),
         );
-        let actor = AuditActor {
-            user: "tester".to_string(),
-            uid: 1000,
-            source: "dbus-test".to_string(),
-        };
+        let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+            .build(&())
+            .unwrap();
+        let hdr = msg.header();
         let outside = root.join("live-outside");
         std::fs::write(&outside, "live-untouched").unwrap();
 
@@ -2454,10 +2456,11 @@ mod tests {
                 }
             });
 
-            // Exercises the exact production `save_custom_profile_core` joint write -> sign ->
-            // PreRenameLeafConflict -> rollback -> audit -> fdo::Error path in live mode!
+            // Exercises the full public `save_custom_profile` -> `save_custom_profile_impl` ->
+            // `save_custom_profile_core` joint write -> sign -> PreRenameLeafConflict ->
+            // rollback -> audit -> fdo::Error path in live mode!
             let err = svc
-                .save_custom_profile_core(actor.clone(), name.to_string(), updated, true, false)
+                .save_custom_profile(hdr.clone(), name.to_string(), updated, true)
                 .await
                 .expect_err("F-03(c): live service joint save external sig replacement must fail");
             let msg = err.to_string();
