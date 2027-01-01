@@ -250,6 +250,93 @@ fn handle_direct_sign_failure(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_direct_wizard_save_and_sign(
+    paths: &SystemPaths,
+    profile_name: &str,
+    target_path: &std::path::Path,
+    rendered_toml: &[u8],
+    dry_run_mode: bool,
+    safe_target: &secure_profiled::backends::SafeDirectFileTarget,
+    previous_snapshot: Option<&secure_profiled::backends::PreviousFileSnapshot>,
+    prepared_sig_tx: Option<(
+        std::path::PathBuf,
+        secure_profiled::backends::SafeDirectFileTarget,
+        Option<secure_profiled::backends::PreviousFileSnapshot>,
+    )>,
+    priv_key_path: &std::path::Path,
+    audit_logger: &AuditLogger,
+    audit_actor: &AuditActor,
+) -> Result<String> {
+    let write_mode = previous_snapshot
+        .map(|prev| prev.mode & 0o777)
+        .unwrap_or(0o644);
+    let written_profile_id = match safe_target.atomic_write_with_rollback_tracked(
+        rendered_toml,
+        write_mode,
+        None,
+        previous_snapshot,
+    ) {
+        Ok(id) => id,
+        Err(e) => {
+            audit_logger.append(
+                audit_actor,
+                "wizard_save",
+                profile_name,
+                None,
+                "failed",
+                Some(format!("Profile write failed: {:#}", e)),
+            );
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
+                    target_path.display()
+                )
+            });
+        }
+    };
+    if !dry_run_mode {
+        paths.ops.restorecon(target_path).await;
+    }
+    let mut detail = format!("Saved {}", target_path.display());
+    if let Some((target_sig, sig_target, previous_sig)) = prepared_sig_tx {
+        #[cfg(test)]
+        if let Some(action) = f03c_cli_reporting_tests::take_post_write_action(profile_name) {
+            action(&target_sig);
+        }
+        let (sig_p, _) = match sign_wizard_profile_verified_in_target(
+            paths,
+            profile_name,
+            target_path,
+            rendered_toml,
+            written_profile_id,
+            safe_target,
+            priv_key_path,
+            &sig_target,
+            &target_sig,
+            previous_sig.as_ref(),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                return Err(handle_direct_sign_failure(
+                    e,
+                    profile_name,
+                    target_path,
+                    safe_target,
+                    previous_snapshot,
+                    written_profile_id,
+                    audit_logger,
+                    audit_actor,
+                ));
+            }
+        };
+        detail.push_str(&format!(" (signed -> {})", sig_p.display()));
+    }
+    Ok(detail)
+}
+
 pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Result<()> {
     let paths = SystemPaths::live(
         cfg.state_dir.clone(),
@@ -979,69 +1066,22 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                 return Err(e);
             }
         };
-        let write_mode = previous_snapshot
-            .as_ref()
-            .map(|prev| prev.mode & 0o777)
-            .unwrap_or(0o644);
-        let written_profile_id = match safe_target.atomic_write_with_rollback_tracked(
+        let has_sig_tx = prepared_sig_tx.is_some();
+        let detail = execute_direct_wizard_save_and_sign(
+            &paths,
+            &profile_name,
+            &target_path,
             report.rendered_profile_toml.as_bytes(),
-            write_mode,
-            None,
+            cfg.dry_run_mode,
+            &safe_target,
             previous_snapshot.as_ref(),
-        ) {
-            Ok(id) => id,
-            Err(e) => {
-                audit_logger.append(
-                    &audit_actor,
-                    "wizard_save",
-                    &profile_name,
-                    None,
-                    "failed",
-                    Some(format!("Profile write failed: {:#}", e)),
-                );
-                return Err(e).with_context(|| {
-                    format!(
-                        "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
-                        target_path.display()
-                    )
-                });
-            }
-        };
-        if !cfg.dry_run_mode {
-            paths.ops.restorecon(&target_path).await;
-        }
-        let mut detail = format!("Saved {}", target_path.display());
-        if let Some((target_sig, sig_target, previous_sig)) = prepared_sig_tx {
-            let (sig_p, _) = match sign_wizard_profile_verified_in_target(
-                &paths,
-                &profile_name,
-                &target_path,
-                report.rendered_profile_toml.as_bytes(),
-                written_profile_id,
-                &safe_target,
-                &priv_key_path,
-                &sig_target,
-                &target_sig,
-                previous_sig.as_ref(),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    return Err(handle_direct_sign_failure(
-                        e,
-                        &profile_name,
-                        &target_path,
-                        &safe_target,
-                        previous_snapshot.as_ref(),
-                        written_profile_id,
-                        &audit_logger,
-                        &audit_actor,
-                    ));
-                }
-            };
-            detail.push_str(&format!(" (signed -> {})", sig_p.display()));
-        } else {
+            prepared_sig_tx,
+            &priv_key_path,
+            &audit_logger,
+            &audit_actor,
+        )
+        .await?;
+        if !has_sig_tx {
             let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
             if let Err(e) = secure_profiled::dry_run::remove_file_if_exists_with_root(
                 cfg.dry_run_root_opt(),
@@ -1099,171 +1139,187 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
 
 #[cfg(test)]
 mod f03c_cli_reporting_tests {
-    use super::handle_direct_sign_failure;
+    use super::execute_direct_wizard_save_and_sign;
     use secure_profiled::audit_log::{AuditActor, AuditLogger};
-    use secure_profiled::backends::SafeDirectFileTarget;
-    use secure_profiled::signing::{
-        generate_keypair, sig_path_for, sign_loaded_file_into_target_with_previous,
-        sign_profile_file, LoadedSignedFile, SignatureContext,
-    };
+    use secure_profiled::backends::{SafeDirectFileTarget, SystemPaths};
+    use secure_profiled::dry_run::DryRunRoot;
+    use secure_profiled::signing::{generate_keypair, sig_path_for, sign_profile_file};
+    use std::collections::HashMap;
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
     use tempfile::TempDir;
 
-    #[test]
-    fn cli_direct_sign_failure_distinguishes_typed_live_conflicts_and_generic_uncertain_outcome() {
+    type PostWriteAction = Box<dyn FnOnce(&Path) + Send>;
+
+    fn post_write_slots() -> &'static Mutex<HashMap<String, PostWriteAction>> {
+        static SLOTS: OnceLock<Mutex<HashMap<String, PostWriteAction>>> = OnceLock::new();
+        SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn arm_post_write_action<F: FnOnce(&Path) + Send + 'static>(name: &str, f: F) {
+        post_write_slots()
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), Box::new(f));
+    }
+
+    pub(super) fn take_post_write_action(name: &str) -> Option<PostWriteAction> {
+        post_write_slots().lock().unwrap().remove(name)
+    }
+
+    #[tokio::test]
+    async fn cli_joint_save_and_sign_covers_live_and_dry_run_typed_conflicts_and_generic_branch() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let _dr = DryRunRoot::create(root).unwrap();
         let state_dir = root.join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-        let priv_key = root.join("k.key");
-        let pub_key = root.join("k.pub");
+        let run_dir = root.join("run");
+        let etc_root = root.join("etc");
+        let prof_dir = etc_root.join("secure-profiled/profiles");
+        for d in [&state_dir, &run_dir, &prof_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let priv_key = etc_root.join("secure-profiled/signing.key");
+        let pub_key = etc_root.join("secure-profiled/admin.pub");
         generate_keypair(&priv_key, &pub_key).unwrap();
-        let audit_logger = AuditLogger::with_dry_run_root(state_dir.clone(), None);
+        let outside = root.join("outside-untouched");
+        fs::write(&outside, "outside-bytes").unwrap();
         let actor = AuditActor {
             user: "tester".to_string(),
             uid: 1000,
             source: "offline-cli".to_string(),
         };
 
-        // 1. Live symlink replacement of `.sig` after snapshot -> TYPED PreRenameLeafConflict branch.
-        let outside = root.join("outside-untouched");
-        fs::write(&outside, "outside-bytes").unwrap();
-        let sym_prof = root.join("cli-sym.toml");
-        let sym_sig = sig_path_for(&sym_prof);
-        let orig_sym = "[meta]\nname = \"cli-sym\"\ndescription = \"orig\"\n";
-        fs::write(&sym_prof, orig_sym).unwrap();
-        fs::set_permissions(&sym_prof, fs::Permissions::from_mode(0o640)).unwrap();
-        sign_profile_file(&sym_prof, &priv_key).unwrap();
-        let sym_target = SafeDirectFileTarget::open(&sym_prof, None).unwrap();
-        let sym_prev = sym_target.read_existing().unwrap();
-        let sym_sig_target = sym_target.sibling_target(sym_sig.clone()).unwrap();
-        let sym_sig_prev = sym_sig_target.read_existing().unwrap();
-        let updated_sym = b"[meta]\nname = \"cli-sym\"\ndescription = \"updated\"\n";
-        let sym_written_id = sym_target
-            .atomic_write_with_rollback_tracked(updated_sym, 0o640, None, sym_prev.as_ref())
-            .unwrap();
-        // External writer replaces `.sig` with symlink AFTER snapshot and profile write:
-        fs::remove_file(&sym_sig).unwrap();
-        symlink(&outside, &sym_sig).unwrap();
-        let sym_loaded = LoadedSignedFile::new(
-            sym_prof.clone(),
-            updated_sym.to_vec(),
-            SignatureContext::profile("cli-sym").unwrap(),
-        );
-        let raw_sym_err = sign_loaded_file_into_target_with_previous(
-            &sym_loaded,
-            &priv_key,
-            &sym_sig_target,
-            &sym_sig,
-            sym_sig_prev.as_ref(),
-        )
-        .expect_err("live symlink conflict must fail");
-        let sym_out = handle_direct_sign_failure(
-            raw_sym_err,
-            "cli-sym",
-            &sym_prof,
-            &sym_target,
-            sym_prev.as_ref(),
-            sym_written_id,
-            &audit_logger,
-            &actor,
-        );
-        let sym_msg = format!("{sym_out:#}");
-        assert!(
-            sym_msg.contains("concurrent signature conflict")
-                && sym_msg.contains("manual inspection required"),
-            "unexpected typed symlink CLI error: {sym_msg}"
-        );
-        assert_eq!(fs::read_to_string(&sym_prof).unwrap(), orig_sym);
-        assert_eq!(
-            fs::metadata(&sym_prof).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-        assert!(fs::symlink_metadata(&sym_sig)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside-bytes");
+        // Cover BOTH live (`dry_run_mode = false`) AND dry-run (`dry_run_mode = true`) through
+        // the EXACT production `execute_direct_wizard_save_and_sign` helper called by `run_wizard`!
+        for dry_run in [false, true] {
+            let mode_tag = if dry_run { "dr" } else { "live" };
+            let dr_opt = dry_run.then_some(root);
+            let paths = SystemPaths::live(
+                state_dir.clone(),
+                run_dir.clone(),
+                etc_root.clone(),
+                root.to_path_buf(),
+                dry_run,
+            );
+            let audit_logger =
+                AuditLogger::with_dry_run_root(state_dir.clone(), dr_opt.map(|p| p.to_path_buf()));
 
-        // 2. Live non-regular directory replacement of `.sig` -> TYPED PreRenameLeafConflict branch.
-        let dir_prof = root.join("cli-dir.toml");
-        let dir_sig = sig_path_for(&dir_prof);
-        let orig_dir = "[meta]\nname = \"cli-dir\"\ndescription = \"orig\"\n";
-        fs::write(&dir_prof, orig_dir).unwrap();
-        fs::set_permissions(&dir_prof, fs::Permissions::from_mode(0o640)).unwrap();
-        sign_profile_file(&dir_prof, &priv_key).unwrap();
-        let dir_target = SafeDirectFileTarget::open(&dir_prof, None).unwrap();
-        let dir_prev = dir_target.read_existing().unwrap();
-        let dir_sig_target = dir_target.sibling_target(dir_sig.clone()).unwrap();
-        let dir_sig_prev = dir_sig_target.read_existing().unwrap();
-        let updated_dir = b"[meta]\nname = \"cli-dir\"\ndescription = \"updated\"\n";
-        let dir_written_id = dir_target
-            .atomic_write_with_rollback_tracked(updated_dir, 0o640, None, dir_prev.as_ref())
-            .unwrap();
-        fs::remove_file(&dir_sig).unwrap();
-        fs::create_dir(&dir_sig).unwrap();
-        let dir_loaded = LoadedSignedFile::new(
-            dir_prof.clone(),
-            updated_dir.to_vec(),
-            SignatureContext::profile("cli-dir").unwrap(),
-        );
-        let raw_dir_err = sign_loaded_file_into_target_with_previous(
-            &dir_loaded,
-            &priv_key,
-            &dir_sig_target,
-            &dir_sig,
-            dir_sig_prev.as_ref(),
-        )
-        .expect_err("live non-regular dir conflict must fail");
-        let dir_out = handle_direct_sign_failure(
-            raw_dir_err,
-            "cli-dir",
-            &dir_prof,
-            &dir_target,
-            dir_prev.as_ref(),
-            dir_written_id,
-            &audit_logger,
-            &actor,
-        );
-        let dir_msg = format!("{dir_out:#}");
-        assert!(
-            dir_msg.contains("concurrent signature conflict")
-                && dir_msg.contains("manual inspection required"),
-            "unexpected typed dir CLI error: {dir_msg}"
-        );
-        assert_eq!(fs::read_to_string(&dir_prof).unwrap(), orig_dir);
-        assert!(fs::symlink_metadata(&dir_sig).unwrap().is_dir());
+            for replace_with_dir in [false, true] {
+                let kind_tag = if replace_with_dir { "dir" } else { "sym" };
+                let name = format!("cli-{mode_tag}-{kind_tag}");
+                let prof = prof_dir.join(format!("{name}.toml"));
+                let sig = sig_path_for(&prof);
+                let orig = format!("[meta]\nname = \"{name}\"\ndescription = \"orig\"\n");
+                let updated = format!("[meta]\nname = \"{name}\"\ndescription = \"updated\"\n");
+                fs::write(&prof, &orig).unwrap();
+                fs::set_permissions(&prof, fs::Permissions::from_mode(0o640)).unwrap();
+                sign_profile_file(&prof, &priv_key).unwrap();
 
-        // 3. Generic (non-typed) signing error -> GENERIC neutral uncertain-outcome branch.
-        let gen_prof = root.join("cli-gen.toml");
-        let orig_gen = "[meta]\nname = \"cli-gen\"\ndescription = \"orig\"\n";
+                let safe_target = SafeDirectFileTarget::open(&prof, dr_opt).unwrap();
+                let prev_prof = safe_target.read_existing().unwrap();
+                let sig_target = safe_target.sibling_target(sig.clone()).unwrap();
+                let prev_sig = sig_target.read_existing().unwrap();
+
+                let outside_c = outside.clone();
+                arm_post_write_action(&name, move |sig_path| {
+                    fs::remove_file(sig_path).unwrap();
+                    if replace_with_dir {
+                        fs::create_dir(sig_path).unwrap();
+                    } else {
+                        symlink(&outside_c, sig_path).unwrap();
+                    }
+                });
+
+                let err = execute_direct_wizard_save_and_sign(
+                    &paths,
+                    &name,
+                    &prof,
+                    updated.as_bytes(),
+                    dry_run,
+                    &safe_target,
+                    prev_prof.as_ref(),
+                    Some((sig.clone(), sig_target, prev_sig)),
+                    &priv_key,
+                    &audit_logger,
+                    &actor,
+                )
+                .await
+                .expect_err("F-03(c): joint CLI save/sign external replacement must fail");
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("concurrent signature conflict")
+                        && msg.contains("manual inspection required"),
+                    "F-03(c): unexpected typed CLI error for {name}: {msg}"
+                );
+                assert_eq!(fs::read_to_string(&prof).unwrap(), orig);
+                assert_eq!(
+                    fs::metadata(&prof).unwrap().permissions().mode() & 0o777,
+                    0o640
+                );
+                if replace_with_dir {
+                    assert!(fs::symlink_metadata(&sig).unwrap().is_dir());
+                } else {
+                    assert!(fs::symlink_metadata(&sig).unwrap().file_type().is_symlink());
+                    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside-bytes");
+                }
+            }
+        }
+
+        // Generic (non-typed) failure inside the real joint flow: remove signing key right after
+        // profile write so `sign_wizard_profile_verified_in_target` fails naturally with an
+        // untyped key-load error -> must hit neutral uncertain-outcome branch!
+        let gen_name = "cli-gen-real";
+        let gen_prof = prof_dir.join("cli-gen-real.toml");
+        let gen_sig = sig_path_for(&gen_prof);
+        let orig_gen = "[meta]\nname = \"cli-gen-real\"\ndescription = \"orig\"\n";
+        let updated_gen = "[meta]\nname = \"cli-gen-real\"\ndescription = \"updated\"\n";
         fs::write(&gen_prof, orig_gen).unwrap();
         fs::set_permissions(&gen_prof, fs::Permissions::from_mode(0o640)).unwrap();
+        sign_profile_file(&gen_prof, &priv_key).unwrap();
+        let orig_gen_sig = fs::read(&gen_sig).unwrap();
+
+        let missing_key_copy = root.join("temp-signing.key");
+        fs::copy(&priv_key, &missing_key_copy).unwrap();
+        fs::set_permissions(&missing_key_copy, fs::Permissions::from_mode(0o600)).unwrap();
+        let key_to_remove = missing_key_copy.clone();
+        arm_post_write_action(gen_name, move |_| {
+            fs::remove_file(&key_to_remove).unwrap();
+        });
         let gen_target = SafeDirectFileTarget::open(&gen_prof, None).unwrap();
         let gen_prev = gen_target.read_existing().unwrap();
-        let gen_written_id = gen_target
-            .atomic_write_with_rollback_tracked(
-                b"[meta]\nname = \"cli-gen\"\ndescription = \"updated\"\n",
-                0o640,
-                None,
-                gen_prev.as_ref(),
-            )
-            .unwrap();
-        let gen_out = handle_direct_sign_failure(
-            anyhow::anyhow!("injected generic post-sign error"),
-            "cli-gen",
+        let gen_sig_target = gen_target.sibling_target(gen_sig.clone()).unwrap();
+        let gen_sig_prev = gen_sig_target.read_existing().unwrap();
+        let live_paths = SystemPaths::live(
+            state_dir.clone(),
+            run_dir,
+            etc_root,
+            root.to_path_buf(),
+            false,
+        );
+        let live_audit = AuditLogger::with_dry_run_root(state_dir.clone(), None);
+        let gen_err = execute_direct_wizard_save_and_sign(
+            &live_paths,
+            gen_name,
             &gen_prof,
+            updated_gen.as_bytes(),
+            false,
             &gen_target,
             gen_prev.as_ref(),
-            gen_written_id,
-            &audit_logger,
+            Some((gen_sig.clone(), gen_sig_target, gen_sig_prev)),
+            &missing_key_copy,
+            &live_audit,
             &actor,
-        );
-        let gen_msg = format!("{gen_out:#}");
+        )
+        .await
+        .expect_err("F-03(c): missing signing key after write must fail");
+        let gen_msg = format!("{gen_err:#}");
         assert!(
             gen_msg.contains("signature outcome uncertain — verify final state"),
-            "unexpected generic CLI error: {gen_msg}"
+            "unexpected generic CLI joint error: {gen_msg}"
         );
         assert!(
             !gen_msg.contains("concurrent signature conflict")
@@ -1271,9 +1327,14 @@ mod f03c_cli_reporting_tests {
             "generic branch must use neutral uncertain-outcome wording: {gen_msg}"
         );
         assert_eq!(fs::read_to_string(&gen_prof).unwrap(), orig_gen);
+        assert_eq!(
+            fs::metadata(&gen_prof).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read(&gen_sig).unwrap(), orig_gen_sig);
 
         let audit_raw = fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
-        for name in ["cli-sym", "cli-dir"] {
+        for name in ["cli-live-sym", "cli-live-dir", "cli-dr-sym", "cli-dr-dir"] {
             assert!(
                 audit_raw.lines().any(|l| l.contains(name)
                     && l.contains("\"outcome\":\"failed\"")
@@ -1283,10 +1344,10 @@ mod f03c_cli_reporting_tests {
             );
         }
         assert!(
-            audit_raw.lines().any(|l| l.contains("cli-gen")
+            audit_raw.lines().any(|l| l.contains(gen_name)
                 && l.contains("\"outcome\":\"failed\"")
                 && l.contains("signature state may differ — manual inspection required")),
-            "missing generic uncertain-outcome audit for cli-gen: {audit_raw}"
+            "missing generic uncertain-outcome audit for {gen_name}: {audit_raw}"
         );
     }
 }

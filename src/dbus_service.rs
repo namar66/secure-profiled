@@ -553,6 +553,498 @@ impl SecureProfileService {
             },
         }
     }
+
+    async fn save_custom_profile_core(
+        &self,
+        actor: AuditActor,
+        profile_name: String,
+        toml_content: String,
+        sign_after_save: bool,
+        one_way_acknowledged: bool,
+    ) -> fdo::Result<String> {
+        let audit_early_fail = |mgr: &TransactionManager, detail: String| {
+            mgr.audit_logger().append(
+                &actor,
+                "wizard_save",
+                &profile_name,
+                None,
+                "failed",
+                Some(detail),
+            );
+        };
+        if toml_content.len() > 256 * 1024 {
+            let msg = "Profile TOML exceeds maximum allowed size (256 KiB)".to_string();
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
+        }
+        if let Err(e) = ProfileLoader::validate_profile_name(&profile_name) {
+            let msg = format!("{e:#}");
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
+        }
+        let parsed: Profile = match toml::from_str(&toml_content) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("Invalid profile TOML: {:#}", e);
+                audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+                return Err(fdo::Error::InvalidArgs(msg));
+            }
+        };
+        if parsed.meta.name != profile_name {
+            let msg = format!(
+                "Profile meta.name '{}' must match target profile name '{}'",
+                parsed.meta.name, profile_name
+            );
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
+        }
+        // Validate the merged candidate profile (including inherited parent settings) before disk write
+        if let Err(e) = self
+            .loader
+            .validate_candidate_profile(&profile_name, &toml_content)
+        {
+            let msg = format!("Candidate profile failed validation: {:#}", e);
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
+        }
+        let one_way_selections = one_way_sysctl_selections_for_profile(&parsed);
+        if !one_way_selections.is_empty() && !one_way_acknowledged {
+            let values = one_way_selections
+                .iter()
+                .map(|selection| format!("{}={}", selection.key, selection.value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = format!(
+                "Profile contains one-way sysctl values ({values}); explicit one-way acknowledgment is required"
+            );
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
+        }
+
+        // A profile in /etc shadows a vendor profile of the same name. Refuse that so a
+        // `sign`-authorized caller cannot silently replace a curated baseline (fail-closed on
+        // vendor metadata errors AND dangling vendor ancestors/symlinks).
+        if let Err(err) = check_vendor_profile_not_present(&self.cfg.profiles_dir, &profile_name) {
+            audit_early_fail(&*self.tx_manager.read().await, err.to_string());
+            return Err(err);
+        }
+
+        let target_path = self
+            .cfg
+            .etc_profiles_dir
+            .join(format!("{}.toml", profile_name));
+        if let Err(err) = self.ensure_dry_run_output_allowed("Profile", &target_path) {
+            audit_early_fail(&*self.tx_manager.read().await, err.to_string());
+            return Err(err);
+        }
+        let mut signed_note = String::new();
+
+        {
+            let _mut_guard = self.mutation_lock.lock().await;
+            let mgr = self.tx_manager.read().await;
+            let state = mgr.load_state().map_err(|e| {
+                let msg = format!(
+                    "Refusing to save profile because transaction state cannot be verified: {:#}",
+                    e
+                );
+                audit_early_fail(&mgr, msg.clone());
+                fdo::Error::Failed(msg)
+            })?;
+            // Overwriting any layer of the active or pending profile's inheritance chain
+            // would change what is currently enforced, not just a stored file.
+            // R6: fail closed if any configured root or chain layer cannot be verified.
+            let mut protected: Vec<String> = Vec::new();
+            if let Some(active) = state.active_profile.as_deref() {
+                let chain = self.loader.inheritance_chain_checked(active).map_err(|e| {
+                    let msg = format!(
+                        "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified: {:#}",
+                        profile_name, active, e
+                    );
+                    audit_early_fail(&mgr, msg.clone());
+                    fdo::Error::Failed(msg)
+                })?;
+                protected.extend(chain);
+            }
+            if let Some(pending) = state.pending_transaction.as_ref() {
+                let chain = self
+                    .loader
+                    .inheritance_chain_checked(&pending.target_profile)
+                    .map_err(|e| {
+                        let msg = format!(
+                            "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified: {:#}",
+                            profile_name, pending.target_profile, e
+                        );
+                        audit_early_fail(&mgr, msg.clone());
+                        fdo::Error::Failed(msg)
+                    })?;
+                protected.extend(chain);
+            }
+            if protected.iter().any(|n| n == &profile_name) {
+                let msg = format!(
+                    "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
+                    profile_name
+                );
+                audit_early_fail(&mgr, msg.clone());
+                return Err(fdo::Error::Failed(msg));
+            }
+
+            // N1: resolve signature target, signing key, and dry-run signature allowance BEFORE
+            // writing the profile so no post-write error can bypass `safe_target.rollback_if_unchanged(...)`.
+            let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
+            let precomputed_sig = if sign_after_save {
+                crate::signing::load_signing_key(&priv_p).map_err(|e| {
+                    let msg = format!(
+                        "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {:#}",
+                        e
+                    );
+                    audit_early_fail(&mgr, msg.clone());
+                    fdo::Error::Failed(msg)
+                })?;
+                let target_sig = detached_sig_target_strict(
+                    &target_path,
+                    &self.cfg.profiles_dir,
+                    &self.cfg.signatures_dir,
+                )
+                .map_err(|e| {
+                    let msg = format!("{e:#}");
+                    audit_early_fail(&mgr, msg.clone());
+                    fdo::Error::Failed(msg)
+                })?;
+                if let Err(err) = self.ensure_dry_run_output_allowed("Signature", &target_sig) {
+                    audit_early_fail(&mgr, err.to_string());
+                    return Err(err);
+                }
+                let create_sig_parents =
+                    should_create_sig_parents_checked(&target_sig, &self.cfg.signatures_dir)
+                        .map_err(|e| {
+                            let msg = format!("{e:#}");
+                            audit_early_fail(&mgr, msg.clone());
+                            fdo::Error::Failed(msg)
+                        })?;
+                Some((target_sig, create_sig_parents))
+            } else {
+                None
+            };
+
+            // R9: use descriptor-pinned, 4 MiB-bounded backup read and atomic write/rollback.
+            let safe_target = SafeDirectFileTarget::open(&target_path, self.cfg.dry_run_root_opt())
+                .map_err(|e| {
+                    let msg = format!(
+                        "Failed preparing safe write target '{}': {:#}",
+                        target_path.display(),
+                        e
+                    );
+                    audit_early_fail(&mgr, msg.clone());
+                    fdo::Error::Failed(msg)
+                })?;
+            let previous_snapshot = safe_target.read_existing().map_err(|e| {
+                let msg = format!(
+                    "Failed reading existing profile '{}': {:#}",
+                    target_path.display(),
+                    e
+                );
+                audit_early_fail(&mgr, msg.clone());
+                fdo::Error::Failed(msg)
+            })?;
+            // F-01 / F-03: prepare and snapshot the signature target BEFORE mutating the profile
+            // so profile + signature share one joint rollback transaction (using the same pinned
+            // parent FD for local sidecars in both live and dry-run modes).
+            let prepared_sig_tx = match precomputed_sig {
+                Some((target_sig, create_sig_parents)) => {
+                    let sig_target = if target_sig == sig_path_for(&target_path) {
+                        safe_target.sibling_target(target_sig.clone())
+                    } else if create_sig_parents {
+                        SafeDirectFileTarget::open(&target_sig, self.cfg.dry_run_root_opt())
+                    } else {
+                        SafeDirectFileTarget::open_existing_parent(
+                            &target_sig,
+                            self.cfg.dry_run_root_opt(),
+                        )
+                    }
+                    .map_err(|e| {
+                        let msg = format!(
+                            "Failed preparing safe signature target '{}': {:#}",
+                            target_sig.display(),
+                            e
+                        );
+                        audit_early_fail(&mgr, msg.clone());
+                        fdo::Error::Failed(msg)
+                    })?;
+                    let previous_sig = sig_target.read_existing().map_err(|e| {
+                        let msg = format!(
+                            "Failed reading existing signature '{}': {:#}",
+                            target_sig.display(),
+                            e
+                        );
+                        audit_early_fail(&mgr, msg.clone());
+                        fdo::Error::Failed(msg)
+                    })?;
+                    Some((target_sig, sig_target, previous_sig))
+                }
+                None => None,
+            };
+            let write_mode = previous_snapshot
+                .as_ref()
+                .map(|prev| prev.mode & 0o777)
+                .unwrap_or(0o644);
+            let written_profile_id = safe_target
+                .atomic_write_with_rollback_tracked(
+                    toml_content.as_bytes(),
+                    write_mode,
+                    None,
+                    previous_snapshot.as_ref(),
+                )
+                .map_err(|e| {
+                    let msg = format!("{e:#}");
+                    mgr.audit_logger().append(
+                        &actor,
+                        "wizard_save",
+                        &profile_name,
+                        None,
+                        "failed",
+                        Some(format!("Profile write failed: {}", msg)),
+                    );
+                    fdo::Error::Failed(msg)
+                })?;
+
+            if !self.cfg.dry_run_mode {
+                LiveSystemOps::default().restorecon(&target_path).await;
+            }
+
+            if let Some((target_sig, sig_target, previous_sig)) = prepared_sig_tx {
+                let loaded = safe_target.read_existing().and_then(|snap_opt| {
+                    let Some(snap) = snap_opt else {
+                        anyhow::bail!(
+                            "Written profile '{}' disappeared before signing",
+                            target_path.display()
+                        );
+                    };
+                    if (snap.dev, snap.ino) != written_profile_id {
+                        anyhow::bail!(
+                            "On-disk leaf identity (dev/ino) at '{}' changed before signing",
+                            target_path.display()
+                        );
+                    }
+                    if snap.content != toml_content.as_bytes() {
+                        anyhow::bail!(
+                            "On-disk content at '{}' changed before signing",
+                            target_path.display()
+                        );
+                    }
+                    SignatureContext::profile(&profile_name).map(|context| {
+                        LoadedSignedFile::new(
+                            target_path.clone(),
+                            toml_content.as_bytes().to_vec(),
+                            context,
+                        )
+                    })
+                });
+                let sig_path = match loaded.and_then(|l| {
+                    #[cfg(test)]
+                    if let Some(action) = dbus_test_hooks::take_sig_replace(&profile_name) {
+                        action(&target_sig);
+                    }
+                    #[cfg(test)]
+                    {
+                        if let Some(double_fault) =
+                            dbus_test_hooks::take_fail_next_sig_sync(&profile_name)
+                        {
+                            if double_fault {
+                                return crate::signing::sign_loaded_file_into_target_with_hooks(
+                                    &l,
+                                    &priv_p,
+                                    &sig_target,
+                                    &target_sig,
+                                    previous_sig.as_ref(),
+                                    |_| {
+                                        anyhow::bail!(
+                                            "injected D-Bus post-rename signature sync error"
+                                        )
+                                    },
+                                    |_| {
+                                        anyhow::bail!(
+                                            "injected D-Bus signature rollback sync error"
+                                        )
+                                    },
+                                )
+                                .map(|(p, _)| p);
+                            }
+                            return crate::signing::sign_loaded_file_into_target_with_sync_hook(
+                                &l,
+                                &priv_p,
+                                &sig_target,
+                                &target_sig,
+                                previous_sig.as_ref(),
+                                |_| {
+                                    anyhow::bail!("injected D-Bus post-rename signature sync error")
+                                },
+                            )
+                            .map(|(p, _)| p);
+                        }
+                    }
+                    sign_loaded_file_into_target_with_previous(
+                        &l,
+                        &priv_p,
+                        &sig_target,
+                        &target_sig,
+                        previous_sig.as_ref(),
+                    )
+                    .map(|(p, _)| p)
+                }) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let sig_rollback_failed = e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<crate::backends::PostRenameRollbackFailed>()
+                                .is_some()
+                        });
+                        let sig_pre_rename_conflict = e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<crate::backends::PreRenameLeafConflict>()
+                                .is_some()
+                        });
+                        let revert_err = safe_target
+                            .rollback_if_unchanged(
+                                previous_snapshot.as_ref(),
+                                Some(written_profile_id),
+                            )
+                            .err();
+                        let (audit_detail, err_msg) = match (
+                            sig_rollback_failed,
+                            sig_pre_rename_conflict,
+                            revert_err,
+                        ) {
+                            (false, false, None) => (
+                                format!(
+                                    "Signing failed after profile write (profile reverted; signature state may differ — manual inspection required): {:#}",
+                                    e
+                                ),
+                                format!(
+                                    "Signing failed; profile write reverted (verify signature state): {:#}",
+                                    e
+                                ),
+                            ),
+                            (false, true, None) => (
+                                format!(
+                                    "Signing failed due to concurrent signature conflict before rename (profile reverted; signature was NOT overwritten and may differ from previous snapshot — manual inspection required): {:#}",
+                                    e
+                                ),
+                                format!(
+                                    "Signing failed due to concurrent signature conflict (profile {} reverted; signature changed externally and was not reverted — manual inspection required): {:#}",
+                                    target_path.display(),
+                                    e
+                                ),
+                            ),
+                            (true, _, None) => (
+                                format!(
+                                    "Signing failed AND signature rollback failed (profile reverted, signature state may be inconsistent — manual inspection required): {:#}",
+                                    e
+                                ),
+                                format!(
+                                    "Signing failed AND signature rollback failed (profile {} reverted, signature state may be inconsistent — manual inspection required): {:#}",
+                                    target_path.display(),
+                                    e
+                                ),
+                            ),
+                            (_, _, Some(re)) => (
+                                format!(
+                                    "Signing failed after save AND profile revert failed (manual inspection required): {:#}; revert error: {:#}",
+                                    e, re
+                                ),
+                                format!(
+                                    "Signing failed ({:#}) AND reverting {} failed (manual inspection required): {:#}",
+                                    e,
+                                    target_path.display(),
+                                    re
+                                ),
+                            ),
+                        };
+                        mgr.audit_logger().append(
+                            &actor,
+                            "wizard_save",
+                            &profile_name,
+                            None,
+                            "failed",
+                            Some(audit_detail),
+                        );
+                        return Err(fdo::Error::Failed(err_msg));
+                    }
+                };
+                if !self.cfg.dry_run_mode {
+                    LiveSystemOps::default().restorecon(&sig_path).await;
+                }
+                signed_note = format!(" (signed -> {})", sig_path.display());
+            } else {
+                let stale_sig = sig_path_for(&target_path);
+                // F-03 / audit: check with `symlink_metadata` (not `exists()` which follows
+                // symlinks and misses dangling `.sig` symlinks) and NEVER log a `"success"` audit
+                // if removing a stale signature fails!
+                let stale_present = match std::fs::symlink_metadata(&stale_sig) {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        let msg = format!(
+                            "Saved unsigned profile {}, but checking stale signature {} failed (manual inspection required): {}",
+                            target_path.display(),
+                            stale_sig.display(),
+                            e
+                        );
+                        mgr.audit_logger().append(
+                            &actor,
+                            "wizard_save",
+                            &profile_name,
+                            None,
+                            "failed",
+                            Some(msg.clone()),
+                        );
+                        return Err(fdo::Error::Failed(msg));
+                    }
+                };
+                if stale_present {
+                    if let Err(e) = crate::dry_run::remove_file_with_root(
+                        self.cfg.dry_run_root_opt(),
+                        &stale_sig,
+                    ) {
+                        if !e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        }) {
+                            let msg = format!(
+                                "Saved unsigned profile {}, but removing stale signature {} failed (manual inspection required): {:#}",
+                                target_path.display(),
+                                stale_sig.display(),
+                                e
+                            );
+                            warn!(path = %stale_sig.display(), "{}", msg);
+                            mgr.audit_logger().append(
+                                &actor,
+                                "wizard_save",
+                                &profile_name,
+                                None,
+                                "failed",
+                                Some(msg.clone()),
+                            );
+                            return Err(fdo::Error::Failed(msg));
+                        }
+                    }
+                }
+            }
+
+            mgr.audit_logger().append(
+                &actor,
+                "wizard_save",
+                &profile_name,
+                None,
+                "success",
+                Some(format!("Saved {}{}", target_path.display(), signed_note)),
+            );
+        }
+
+        self.invalidate_read_caches().await;
+        self.emit_tx_event("profile_saved").await;
+        Ok(target_path.to_string_lossy().to_string())
+    }
 }
 
 #[interface(name = "io.github.namar66.SecureProfile1.Manager")]
@@ -1158,488 +1650,14 @@ impl SecureProfileService {
             }
         }
         let actor = self.caller_actor(&hdr).await?;
-        let audit_early_fail = |mgr: &TransactionManager, detail: String| {
-            mgr.audit_logger().append(
-                &actor,
-                "wizard_save",
-                &profile_name,
-                None,
-                "failed",
-                Some(detail),
-            );
-        };
-        if toml_content.len() > 256 * 1024 {
-            let msg = "Profile TOML exceeds maximum allowed size (256 KiB)".to_string();
-            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
-            return Err(fdo::Error::InvalidArgs(msg));
-        }
-        if let Err(e) = ProfileLoader::validate_profile_name(&profile_name) {
-            let msg = format!("{e:#}");
-            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
-            return Err(fdo::Error::InvalidArgs(msg));
-        }
-        let parsed: Profile = match toml::from_str(&toml_content) {
-            Ok(p) => p,
-            Err(e) => {
-                let msg = format!("Invalid profile TOML: {:#}", e);
-                audit_early_fail(&*self.tx_manager.read().await, msg.clone());
-                return Err(fdo::Error::InvalidArgs(msg));
-            }
-        };
-        if parsed.meta.name != profile_name {
-            let msg = format!(
-                "Profile meta.name '{}' must match target profile name '{}'",
-                parsed.meta.name, profile_name
-            );
-            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
-            return Err(fdo::Error::InvalidArgs(msg));
-        }
-        // Validate the merged candidate profile (including inherited parent settings) before disk write
-        if let Err(e) = self
-            .loader
-            .validate_candidate_profile(&profile_name, &toml_content)
-        {
-            let msg = format!("Candidate profile failed validation: {:#}", e);
-            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
-            return Err(fdo::Error::InvalidArgs(msg));
-        }
-        let one_way_selections = one_way_sysctl_selections_for_profile(&parsed);
-        if !one_way_selections.is_empty() && !one_way_acknowledged {
-            let values = one_way_selections
-                .iter()
-                .map(|selection| format!("{}={}", selection.key, selection.value))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let msg = format!(
-                "Profile contains one-way sysctl values ({values}); explicit one-way acknowledgment is required"
-            );
-            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
-            return Err(fdo::Error::InvalidArgs(msg));
-        }
-
-        // A profile in /etc shadows a vendor profile of the same name. Refuse that so a
-        // `sign`-authorized caller cannot silently replace a curated baseline (fail-closed on
-        // vendor metadata errors AND dangling vendor ancestors/symlinks).
-        if let Err(err) = check_vendor_profile_not_present(&self.cfg.profiles_dir, &profile_name) {
-            audit_early_fail(&*self.tx_manager.read().await, err.to_string());
-            return Err(err);
-        }
-
-        let target_path = self
-            .cfg
-            .etc_profiles_dir
-            .join(format!("{}.toml", profile_name));
-        if let Err(err) = self.ensure_dry_run_output_allowed("Profile", &target_path) {
-            audit_early_fail(&*self.tx_manager.read().await, err.to_string());
-            return Err(err);
-        }
-        let mut signed_note = String::new();
-
-        {
-            let _mut_guard = self.mutation_lock.lock().await;
-            let mgr = self.tx_manager.read().await;
-            let state = mgr.load_state().map_err(|e| {
-                let msg = format!(
-                    "Refusing to save profile because transaction state cannot be verified: {:#}",
-                    e
-                );
-                audit_early_fail(&mgr, msg.clone());
-                fdo::Error::Failed(msg)
-            })?;
-            // Overwriting any layer of the active or pending profile's inheritance chain
-            // would change what is currently enforced, not just a stored file.
-            // R6: fail closed if any configured root or chain layer cannot be verified.
-            let mut protected: Vec<String> = Vec::new();
-            if let Some(active) = state.active_profile.as_deref() {
-                let chain = self.loader.inheritance_chain_checked(active).map_err(|e| {
-                    let msg = format!(
-                        "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified: {:#}",
-                        profile_name, active, e
-                    );
-                    audit_early_fail(&mgr, msg.clone());
-                    fdo::Error::Failed(msg)
-                })?;
-                protected.extend(chain);
-            }
-            if let Some(pending) = state.pending_transaction.as_ref() {
-                let chain = self
-                    .loader
-                    .inheritance_chain_checked(&pending.target_profile)
-                    .map_err(|e| {
-                        let msg = format!(
-                            "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified: {:#}",
-                            profile_name, pending.target_profile, e
-                        );
-                        audit_early_fail(&mgr, msg.clone());
-                        fdo::Error::Failed(msg)
-                    })?;
-                protected.extend(chain);
-            }
-            if protected.iter().any(|n| n == &profile_name) {
-                let msg = format!(
-                    "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
-                    profile_name
-                );
-                audit_early_fail(&mgr, msg.clone());
-                return Err(fdo::Error::Failed(msg));
-            }
-
-            // N1: resolve signature target, signing key, and dry-run signature allowance BEFORE
-            // writing the profile so no post-write error can bypass `safe_target.rollback_if_unchanged(...)`.
-            let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
-            let precomputed_sig = if sign_after_save {
-                crate::signing::load_signing_key(&priv_p).map_err(|e| {
-                    let msg = format!(
-                        "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {:#}",
-                        e
-                    );
-                    audit_early_fail(&mgr, msg.clone());
-                    fdo::Error::Failed(msg)
-                })?;
-                let target_sig = detached_sig_target_strict(
-                    &target_path,
-                    &self.cfg.profiles_dir,
-                    &self.cfg.signatures_dir,
-                )
-                .map_err(|e| {
-                    let msg = format!("{e:#}");
-                    audit_early_fail(&mgr, msg.clone());
-                    fdo::Error::Failed(msg)
-                })?;
-                if let Err(err) = self.ensure_dry_run_output_allowed("Signature", &target_sig) {
-                    audit_early_fail(&mgr, err.to_string());
-                    return Err(err);
-                }
-                let create_sig_parents =
-                    should_create_sig_parents_checked(&target_sig, &self.cfg.signatures_dir)
-                        .map_err(|e| {
-                            let msg = format!("{e:#}");
-                            audit_early_fail(&mgr, msg.clone());
-                            fdo::Error::Failed(msg)
-                        })?;
-                Some((target_sig, create_sig_parents))
-            } else {
-                None
-            };
-
-            // R9: use descriptor-pinned, 4 MiB-bounded backup read and atomic write/rollback.
-            let safe_target = SafeDirectFileTarget::open(&target_path, self.cfg.dry_run_root_opt())
-                .map_err(|e| {
-                    let msg = format!(
-                        "Failed preparing safe write target '{}': {:#}",
-                        target_path.display(),
-                        e
-                    );
-                    audit_early_fail(&mgr, msg.clone());
-                    fdo::Error::Failed(msg)
-                })?;
-            let previous_snapshot = safe_target.read_existing().map_err(|e| {
-                let msg = format!(
-                    "Failed reading existing profile '{}': {:#}",
-                    target_path.display(),
-                    e
-                );
-                audit_early_fail(&mgr, msg.clone());
-                fdo::Error::Failed(msg)
-            })?;
-            // F-01 / F-03: prepare and snapshot the signature target BEFORE mutating the profile
-            // so profile + signature share one joint rollback transaction (using the same pinned
-            // parent FD for local sidecars in both live and dry-run modes).
-            let prepared_sig_tx = match precomputed_sig {
-                Some((target_sig, create_sig_parents)) => {
-                    let sig_target = if target_sig == sig_path_for(&target_path) {
-                        safe_target.sibling_target(target_sig.clone())
-                    } else if create_sig_parents {
-                        SafeDirectFileTarget::open(&target_sig, self.cfg.dry_run_root_opt())
-                    } else {
-                        SafeDirectFileTarget::open_existing_parent(
-                            &target_sig,
-                            self.cfg.dry_run_root_opt(),
-                        )
-                    }
-                    .map_err(|e| {
-                        let msg = format!(
-                            "Failed preparing safe signature target '{}': {:#}",
-                            target_sig.display(),
-                            e
-                        );
-                        audit_early_fail(&mgr, msg.clone());
-                        fdo::Error::Failed(msg)
-                    })?;
-                    let previous_sig = sig_target.read_existing().map_err(|e| {
-                        let msg = format!(
-                            "Failed reading existing signature '{}': {:#}",
-                            target_sig.display(),
-                            e
-                        );
-                        audit_early_fail(&mgr, msg.clone());
-                        fdo::Error::Failed(msg)
-                    })?;
-                    Some((target_sig, sig_target, previous_sig))
-                }
-                None => None,
-            };
-            let write_mode = previous_snapshot
-                .as_ref()
-                .map(|prev| prev.mode & 0o777)
-                .unwrap_or(0o644);
-            let written_profile_id = safe_target
-                .atomic_write_with_rollback_tracked(
-                    toml_content.as_bytes(),
-                    write_mode,
-                    None,
-                    previous_snapshot.as_ref(),
-                )
-                .map_err(|e| {
-                    let msg = format!("{e:#}");
-                    mgr.audit_logger().append(
-                        &actor,
-                        "wizard_save",
-                        &profile_name,
-                        None,
-                        "failed",
-                        Some(format!("Profile write failed: {}", msg)),
-                    );
-                    fdo::Error::Failed(msg)
-                })?;
-
-            if !self.cfg.dry_run_mode {
-                LiveSystemOps::default().restorecon(&target_path).await;
-            }
-
-            if let Some((target_sig, sig_target, previous_sig)) = prepared_sig_tx {
-                let loaded = safe_target.read_existing().and_then(|snap_opt| {
-                    let Some(snap) = snap_opt else {
-                        anyhow::bail!(
-                            "Written profile '{}' disappeared before signing",
-                            target_path.display()
-                        );
-                    };
-                    if (snap.dev, snap.ino) != written_profile_id {
-                        anyhow::bail!(
-                            "On-disk leaf identity (dev/ino) at '{}' changed before signing",
-                            target_path.display()
-                        );
-                    }
-                    if snap.content != toml_content.as_bytes() {
-                        anyhow::bail!(
-                            "On-disk content at '{}' changed before signing",
-                            target_path.display()
-                        );
-                    }
-                    SignatureContext::profile(&profile_name).map(|context| {
-                        LoadedSignedFile::new(
-                            target_path.clone(),
-                            toml_content.as_bytes().to_vec(),
-                            context,
-                        )
-                    })
-                });
-                let sig_path = match loaded.and_then(|l| {
-                    #[cfg(test)]
-                    if let Some(action) = dbus_test_hooks::take_sig_replace(&profile_name) {
-                        action(&target_sig);
-                    }
-                    #[cfg(test)]
-                    {
-                        if let Some(double_fault) =
-                            dbus_test_hooks::take_fail_next_sig_sync(&profile_name)
-                        {
-                            if double_fault {
-                                return crate::signing::sign_loaded_file_into_target_with_hooks(
-                                    &l,
-                                    &priv_p,
-                                    &sig_target,
-                                    &target_sig,
-                                    previous_sig.as_ref(),
-                                    |_| {
-                                        anyhow::bail!(
-                                            "injected D-Bus post-rename signature sync error"
-                                        )
-                                    },
-                                    |_| {
-                                        anyhow::bail!(
-                                            "injected D-Bus signature rollback sync error"
-                                        )
-                                    },
-                                )
-                                .map(|(p, _)| p);
-                            }
-                            return crate::signing::sign_loaded_file_into_target_with_sync_hook(
-                                &l,
-                                &priv_p,
-                                &sig_target,
-                                &target_sig,
-                                previous_sig.as_ref(),
-                                |_| {
-                                    anyhow::bail!("injected D-Bus post-rename signature sync error")
-                                },
-                            )
-                            .map(|(p, _)| p);
-                        }
-                    }
-                    sign_loaded_file_into_target_with_previous(
-                        &l,
-                        &priv_p,
-                        &sig_target,
-                        &target_sig,
-                        previous_sig.as_ref(),
-                    )
-                    .map(|(p, _)| p)
-                }) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let sig_rollback_failed = e.chain().any(|cause| {
-                            cause
-                                .downcast_ref::<crate::backends::PostRenameRollbackFailed>()
-                                .is_some()
-                        });
-                        let sig_pre_rename_conflict = e.chain().any(|cause| {
-                            cause
-                                .downcast_ref::<crate::backends::PreRenameLeafConflict>()
-                                .is_some()
-                        });
-                        let revert_err = safe_target
-                            .rollback_if_unchanged(
-                                previous_snapshot.as_ref(),
-                                Some(written_profile_id),
-                            )
-                            .err();
-                        let (audit_detail, err_msg) = match (
-                            sig_rollback_failed,
-                            sig_pre_rename_conflict,
-                            revert_err,
-                        ) {
-                            (false, false, None) => (
-                                format!(
-                                    "Signing failed after profile write (profile reverted; signature state may differ — manual inspection required): {:#}",
-                                    e
-                                ),
-                                format!(
-                                    "Signing failed; profile write reverted (verify signature state): {:#}",
-                                    e
-                                ),
-                            ),
-                            (false, true, None) => (
-                                format!(
-                                    "Signing failed due to concurrent signature conflict before rename (profile reverted; signature was NOT overwritten and may differ from previous snapshot — manual inspection required): {:#}",
-                                    e
-                                ),
-                                format!(
-                                    "Signing failed due to concurrent signature conflict (profile {} reverted; signature changed externally and was not reverted — manual inspection required): {:#}",
-                                    target_path.display(),
-                                    e
-                                ),
-                            ),
-                            (true, _, None) => (
-                                format!(
-                                    "Signing failed AND signature rollback failed (profile reverted, signature state may be inconsistent — manual inspection required): {:#}",
-                                    e
-                                ),
-                                format!(
-                                    "Signing failed AND signature rollback failed (profile {} reverted, signature state may be inconsistent — manual inspection required): {:#}",
-                                    target_path.display(),
-                                    e
-                                ),
-                            ),
-                            (_, _, Some(re)) => (
-                                format!(
-                                    "Signing failed after save AND profile revert failed (manual inspection required): {:#}; revert error: {:#}",
-                                    e, re
-                                ),
-                                format!(
-                                    "Signing failed ({:#}) AND reverting {} failed (manual inspection required): {:#}",
-                                    e,
-                                    target_path.display(),
-                                    re
-                                ),
-                            ),
-                        };
-                        mgr.audit_logger().append(
-                            &actor,
-                            "wizard_save",
-                            &profile_name,
-                            None,
-                            "failed",
-                            Some(audit_detail),
-                        );
-                        return Err(fdo::Error::Failed(err_msg));
-                    }
-                };
-                if !self.cfg.dry_run_mode {
-                    LiveSystemOps::default().restorecon(&sig_path).await;
-                }
-                signed_note = format!(" (signed -> {})", sig_path.display());
-            } else {
-                let stale_sig = sig_path_for(&target_path);
-                // F-03 / audit: check with `symlink_metadata` (not `exists()` which follows
-                // symlinks and misses dangling `.sig` symlinks) and NEVER log a `"success"` audit
-                // if removing a stale signature fails!
-                let stale_present = match std::fs::symlink_metadata(&stale_sig) {
-                    Ok(_) => true,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(e) => {
-                        let msg = format!(
-                            "Saved unsigned profile {}, but checking stale signature {} failed (manual inspection required): {}",
-                            target_path.display(),
-                            stale_sig.display(),
-                            e
-                        );
-                        mgr.audit_logger().append(
-                            &actor,
-                            "wizard_save",
-                            &profile_name,
-                            None,
-                            "failed",
-                            Some(msg.clone()),
-                        );
-                        return Err(fdo::Error::Failed(msg));
-                    }
-                };
-                if stale_present {
-                    if let Err(e) = crate::dry_run::remove_file_with_root(
-                        self.cfg.dry_run_root_opt(),
-                        &stale_sig,
-                    ) {
-                        if !e.chain().any(|cause| {
-                            cause
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                        }) {
-                            let msg = format!(
-                                "Saved unsigned profile {}, but removing stale signature {} failed (manual inspection required): {:#}",
-                                target_path.display(),
-                                stale_sig.display(),
-                                e
-                            );
-                            warn!(path = %stale_sig.display(), "{}", msg);
-                            mgr.audit_logger().append(
-                                &actor,
-                                "wizard_save",
-                                &profile_name,
-                                None,
-                                "failed",
-                                Some(msg.clone()),
-                            );
-                            return Err(fdo::Error::Failed(msg));
-                        }
-                    }
-                }
-            }
-
-            mgr.audit_logger().append(
-                &actor,
-                "wizard_save",
-                &profile_name,
-                None,
-                "success",
-                Some(format!("Saved {}{}", target_path.display(), signed_note)),
-            );
-        }
-
-        self.invalidate_read_caches().await;
-        self.emit_tx_event("profile_saved").await;
-        Ok(target_path.to_string_lossy().to_string())
+        self.save_custom_profile_core(
+            actor,
+            profile_name,
+            toml_content,
+            sign_after_save,
+            one_way_acknowledged,
+        )
+        .await
     }
 
     pub async fn apply_profile(
@@ -2354,24 +2372,71 @@ mod tests {
         }
     }
 
-    #[test]
-    fn f03c_live_joint_save_external_sig_symlink_and_dir_conflict() {
-        use crate::signing::{
-            generate_keypair, sig_path_for, sign_loaded_file_into_target_with_previous,
-            sign_profile_file, LoadedSignedFile, SignatureContext,
-        };
+    #[tokio::test]
+    async fn f03c_live_joint_save_external_sig_symlink_and_dir_conflict() {
+        use crate::signing::{generate_keypair, sig_path_for, sign_profile_file, SignaturePolicy};
+        use crate::{build_loader, build_tx_manager};
         use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::OnceLock;
 
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        let priv_key = root.join("live.key");
-        let pub_key = root.join("live.pub");
+        let vendor_dir = root.join("vendor");
+        let etc_root = root.join("etc");
+        let sp_etc = etc_root.join("secure-profiled");
+        let etc_prof = sp_etc.join("profiles");
+        let sigs_dir = sp_etc.join("signatures");
+        let trusted_keys = sp_etc.join("trusted-keys.d");
+        let vendor_keys = root.join("vendor-keys");
+        let state_dir = root.join("state");
+        let run_root = root.join("run");
+        for d in [
+            &vendor_dir,
+            &etc_prof,
+            &sigs_dir,
+            &trusted_keys,
+            &vendor_keys,
+            &state_dir,
+            &run_root,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let priv_key = sp_etc.join("signing.key");
+        let pub_key = trusted_keys.join("admin.pub");
         generate_keypair(&priv_key, &pub_key).unwrap();
+        // True Live-mode (`dry_run_mode: false` -> `dry_run_root_opt() == None`) service instance!
+        let cfg = AppConfig {
+            profiles_dir: vendor_dir,
+            etc_profiles_dir: etc_prof.clone(),
+            signatures_dir: sigs_dir,
+            trusted_keys_dir: trusted_keys,
+            vendor_trusted_keys_dir: vendor_keys,
+            state_dir: state_dir.clone(),
+            run_root,
+            etc_root,
+            dry_run_root: root.to_path_buf(),
+            dry_run_mode: false,
+            signature_policy: SignaturePolicy::Off,
+            ..AppConfig::default()
+        };
+        assert!(cfg.dry_run_root_opt().is_none());
+        let svc = SecureProfileService::new(
+            Arc::new(OnceLock::new()),
+            false,
+            cfg.clone(),
+            build_loader(&cfg),
+            Arc::new(RwLock::new(build_tx_manager(&cfg))),
+        );
+        let actor = AuditActor {
+            user: "tester".to_string(),
+            uid: 1000,
+            source: "dbus-test".to_string(),
+        };
         let outside = root.join("live-outside");
         std::fs::write(&outside, "live-untouched").unwrap();
 
         for (name, replace_with_dir) in [("live-sym", false), ("live-dir", true)] {
-            let prof = root.join(format!("{name}.toml"));
+            let prof = etc_prof.join(format!("{name}.toml"));
             let sig = sig_path_for(&prof);
             let orig = format!("[meta]\nname = \"{name}\"\ndescription = \"orig\"\n");
             let updated = format!("[meta]\nname = \"{name}\"\ndescription = \"updated\"\n");
@@ -2379,50 +2444,28 @@ mod tests {
             std::fs::set_permissions(&prof, std::fs::Permissions::from_mode(0o640)).unwrap();
             sign_profile_file(&prof, &priv_key).unwrap();
 
-            // True Live-mode (`dry_run_root = None`) target + pinned sibling signature target:
-            let prof_target = SafeDirectFileTarget::open(&prof, None).unwrap();
-            let prev_prof = prof_target.read_existing().unwrap();
-            let sig_target = prof_target.sibling_target(sig.clone()).unwrap();
-            let prev_sig = sig_target.read_existing().unwrap();
-            let written_id = prof_target
-                .atomic_write_with_rollback_tracked(
-                    updated.as_bytes(),
-                    0o640,
-                    None,
-                    prev_prof.as_ref(),
-                )
-                .unwrap();
+            let outside_c = outside.clone();
+            dbus_test_hooks::arm_sig_replace(name, move |sig_path| {
+                std::fs::remove_file(sig_path).unwrap();
+                if replace_with_dir {
+                    std::fs::create_dir(sig_path).unwrap();
+                } else {
+                    symlink(&outside_c, sig_path).unwrap();
+                }
+            });
 
-            // External writer replaces `.sig` after snapshot and profile write:
-            std::fs::remove_file(&sig).unwrap();
-            if replace_with_dir {
-                std::fs::create_dir(&sig).unwrap();
-            } else {
-                symlink(&outside, &sig).unwrap();
-            }
-
-            let loaded = LoadedSignedFile::new(
-                prof.clone(),
-                updated.into_bytes(),
-                SignatureContext::profile(name).unwrap(),
-            );
-            let sign_err = sign_loaded_file_into_target_with_previous(
-                &loaded,
-                &priv_key,
-                &sig_target,
-                &sig,
-                prev_sig.as_ref(),
-            )
-            .expect_err("F-03(c): live external sig replacement must fail");
+            // Exercises the exact production `save_custom_profile_core` joint write -> sign ->
+            // PreRenameLeafConflict -> rollback -> audit -> fdo::Error path in live mode!
+            let err = svc
+                .save_custom_profile_core(actor.clone(), name.to_string(), updated, true, false)
+                .await
+                .expect_err("F-03(c): live service joint save external sig replacement must fail");
+            let msg = err.to_string();
             assert!(
-                sign_err.chain().any(|c| c
-                    .downcast_ref::<crate::backends::PreRenameLeafConflict>()
-                    .is_some()),
-                "F-03(c): live error must carry typed PreRenameLeafConflict: {sign_err:#}"
+                msg.contains("concurrent signature conflict")
+                    && msg.contains("manual inspection required"),
+                "F-03(c): live service error must report conflict + manual inspection: {msg}"
             );
-            prof_target
-                .rollback_if_unchanged(prev_prof.as_ref(), Some(written_id))
-                .unwrap();
             assert_eq!(std::fs::read_to_string(&prof).unwrap(), orig);
             assert_eq!(
                 std::fs::metadata(&prof).unwrap().permissions().mode() & 0o777,
@@ -2437,6 +2480,17 @@ mod tests {
                     .is_symlink());
                 assert_eq!(std::fs::read_to_string(&outside).unwrap(), "live-untouched");
             }
+        }
+
+        let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+        for name in ["live-sym", "live-dir"] {
+            assert!(
+                audit_raw.lines().any(|l| l.contains(name)
+                    && l.contains("\"outcome\":\"failed\"")
+                    && l.contains("concurrent signature conflict")
+                    && l.contains("manual inspection required")),
+                "F-03(c): live service audit must record typed conflict + manual inspection for {name}: {audit_raw}"
+            );
         }
     }
 }
