@@ -403,20 +403,220 @@ pub fn detect_installed_wizard_units(etc_root: &std::path::Path) -> Vec<String> 
         .collect()
 }
 
+/// Validates that a wizard output path complies with `SafeDirectFileTarget` rules before
+/// running `build_wizard_profile` or live unit probing (R8-A: rejects `..` traversal components
+/// and missing/invalid file names).
+pub fn validate_wizard_output_path(target_path: &Path) -> Result<()> {
+    if target_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!(
+            "Refusing wizard output path '{}' containing '..'",
+            target_path.display()
+        );
+    }
+    let valid_name = target_path
+        .file_name()
+        .is_some_and(|n| !n.is_empty() && n != "." && n != "..");
+    if !valid_name {
+        bail!(
+            "Wizard output path '{}' has no valid file name",
+            target_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Validates that a wizard `--sign` output path is an unambiguous `<profile_name>.toml` file,
+/// contains no `..` traversal components, and is never an `overrides.d` / `*.d/` drop-in path
+/// (SEC-10 / D2 / R8-A).
+pub fn validate_wizard_sign_output_path(profile_name: &str, target_path: &Path) -> Result<()> {
+    crate::profile::ProfileLoader::validate_profile_name(profile_name)?;
+    validate_wizard_output_path(target_path)?;
+    if target_path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(s) if s == "overrides.d" || s.to_str().is_some_and(|n| n.ends_with(".d")))
+    }) {
+        bail!(
+            "Refusing to sign wizard profile '{}' at override-shaped path '{}'",
+            profile_name,
+            target_path.display()
+        );
+    }
+    let expected_name = format!("{}.toml", profile_name);
+    let actual_name = target_path.file_name().and_then(|s| s.to_str());
+    if actual_name != Some(expected_name.as_str()) {
+        bail!(
+            "Refusing to sign wizard profile '{}' at '{}' (output filename must be '{}')",
+            profile_name,
+            target_path.display(),
+            expected_name
+        );
+    }
+    Ok(())
+}
+
+/// Compatibility wizard signing helper that reads `target_path` from disk via pinned parent FD
+/// and writes a sidecar `.sig` without creating parent directories (`create_parents = false`).
+///
+/// Production CLI/D-Bus callers must use `sign_wizard_profile_verified_in_target` (or
+/// `sign_wizard_profile_verified` strictly for local sidecars) so post-write on-disk bytes are
+/// verified byte-for-byte against the validated profile buffer before signing (R2).
 pub async fn sign_wizard_profile(
     paths: &SystemPaths,
+    profile_name: &str,
     target_path: &Path,
     priv_key_path: &Path,
     target_sig: &Path,
 ) -> Result<PathBuf> {
-    let signature = crate::signing::sign_profile_to_sig_path_with_root(
+    validate_wizard_sign_output_path(profile_name, target_path)?;
+    let ctx = crate::signing::SignatureContext::profile(profile_name)?;
+    let signature = crate::signing::sign_file_with_context(
         target_path,
+        &ctx,
         priv_key_path,
         target_sig,
         paths.dry_run_root_opt(),
+        false,
     )?;
     relabel_if_selinux(paths, &signature).await;
     Ok(signature)
+}
+
+/// Verifies via `safe_target` that the descriptor-pinned file on disk still matches the exact
+/// validated `expected_toml` bytes (defending against post-write / `restorecon().await`
+/// substitution races, V2-2 / R2), then signs `expected_toml`.
+///
+/// Legacy central-signature caveat (F-02): when `target_sig` is NOT the local sidecar next to
+/// `target_path` (e.g. an explicit central `signatures_dir` target), this helper delegates to
+/// legacy `sign_loaded_file_with_key`, which passes `configured_central_sig_dir = None` and does
+/// NOT enforce the mandatory validated `OpenedSignatureDir` FD gate. For production and central
+/// targets, prefer `sign_wizard_profile_verified_in_target` with a pre-pinned `sig_target`.
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_wizard_profile_verified(
+    paths: &SystemPaths,
+    profile_name: &str,
+    target_path: &Path,
+    expected_toml: &[u8],
+    safe_target: &crate::backends::SafeDirectFileTarget,
+    priv_key_path: &Path,
+    target_sig: &Path,
+    create_parents: bool,
+) -> Result<PathBuf> {
+    validate_wizard_sign_output_path(profile_name, target_path)?;
+    let on_disk = safe_target.read_existing().with_context(|| {
+        format!(
+            "Failed verifying written profile '{}' before signing",
+            target_path.display()
+        )
+    })?;
+    let Some(snapshot) = on_disk else {
+        bail!(
+            "Refusing to sign wizard profile '{}': written file '{}' disappeared before signing",
+            profile_name,
+            target_path.display()
+        );
+    };
+    if snapshot.content != expected_toml {
+        bail!(
+            "Refusing to sign wizard profile '{}': on-disk content at '{}' does not match the validated profile bytes",
+            profile_name,
+            target_path.display()
+        );
+    }
+    let ctx = crate::signing::SignatureContext::profile(profile_name)?;
+    let loaded = crate::signing::LoadedSignedFile::new(
+        target_path.to_path_buf(),
+        expected_toml.to_vec(),
+        ctx,
+    );
+    // F-01: when writing a sidecar next to `target_path` (including relative or `./` path aliases),
+    // derive a sibling target directly from `safe_target`'s pinned parent FD so profile and
+    // signature land in the exact same parent directory generation.
+    let signature = if crate::signing::same_normalized_path(
+        target_sig,
+        &crate::signing::sig_path_for(target_path),
+    ) {
+        let sig_target = safe_target.sibling_target(target_sig.to_path_buf())?;
+        crate::signing::sign_loaded_file_into_target(
+            &loaded,
+            priv_key_path,
+            &sig_target,
+            target_sig,
+        )?
+    } else {
+        crate::signing::sign_loaded_file_with_key(
+            &loaded,
+            priv_key_path,
+            target_sig,
+            paths.dry_run_root_opt(),
+            create_parents,
+        )?
+    };
+    relabel_if_selinux(paths, &signature).await;
+    Ok(signature)
+}
+
+/// Like `sign_wizard_profile_verified`, writing the signature directly through a pre-pinned
+/// `sig_target` with a pre-captured `previous_sig` snapshot and verifying the written profile's
+/// leaf `(dev, ino)` identity before signing so profile + signature share one continuous leaf
+/// generation and clean rollback transaction (F-01, F-03).
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_wizard_profile_verified_in_target(
+    paths: &SystemPaths,
+    profile_name: &str,
+    target_path: &Path,
+    expected_toml: &[u8],
+    expected_written_leaf: (u64, u64),
+    safe_target: &crate::backends::SafeDirectFileTarget,
+    priv_key_path: &Path,
+    sig_target: &crate::backends::SafeDirectFileTarget,
+    target_sig: &Path,
+    previous_sig: Option<&crate::backends::PreviousFileSnapshot>,
+) -> Result<(PathBuf, (u64, u64))> {
+    validate_wizard_sign_output_path(profile_name, target_path)?;
+    let on_disk = safe_target.read_existing().with_context(|| {
+        format!(
+            "Failed verifying written profile '{}' before signing",
+            target_path.display()
+        )
+    })?;
+    let Some(snapshot) = on_disk else {
+        bail!(
+            "Refusing to sign wizard profile '{}': written file '{}' disappeared before signing",
+            profile_name,
+            target_path.display()
+        );
+    };
+    if (snapshot.dev, snapshot.ino) != expected_written_leaf {
+        bail!(
+            "Refusing to sign wizard profile '{}': on-disk leaf identity (dev/ino) at '{}' changed before signing",
+            profile_name,
+            target_path.display()
+        );
+    }
+    if snapshot.content != expected_toml {
+        bail!(
+            "Refusing to sign wizard profile '{}': on-disk content at '{}' does not match the validated profile bytes",
+            profile_name,
+            target_path.display()
+        );
+    }
+    let ctx = crate::signing::SignatureContext::profile(profile_name)?;
+    let loaded = crate::signing::LoadedSignedFile::new(
+        target_path.to_path_buf(),
+        expected_toml.to_vec(),
+        ctx,
+    );
+    let (signature, written_sig_id) = crate::signing::sign_loaded_file_into_target_with_previous(
+        &loaded,
+        priv_key_path,
+        sig_target,
+        target_sig,
+        previous_sig,
+    )?;
+    relabel_if_selinux(paths, &signature).await;
+    Ok((signature, written_sig_id))
 }
 
 pub async fn build_wizard_profile(

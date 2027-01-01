@@ -661,7 +661,7 @@ fn enforce_rejects_unsigned_dropins_and_untrusted_keys() {
     sign_profile_file(&base, &trusted_priv).unwrap();
     assert!(build_loader(&cfg).load_resolved("base").is_ok());
 
-    // An unsigned override drop-in must be rejected as well, then accepted once signed.
+    // An unsigned override drop-in must be rejected as well, then accepted once signed as v2.
     let dropin_dir = cfg.etc_profiles_dir.join("overrides.d/base.d");
     fs::create_dir_all(&dropin_dir).unwrap();
     let dropin = dropin_dir.join("10-local.toml");
@@ -670,7 +670,21 @@ fn enforce_rejects_unsigned_dropins_and_untrusted_keys() {
         build_loader(&cfg).load_resolved("base").is_err(),
         "unsigned drop-in accepted"
     );
-    sign_profile_file(&dropin, &trusted_priv).unwrap();
+    let override_ctx = secure_profiled::signing::SignatureContext::override_layer(
+        "base",
+        "10-local.toml",
+        secure_profiled::signing::SignatureOrigin::Etc,
+    )
+    .unwrap();
+    secure_profiled::signing::sign_file_with_context(
+        &dropin,
+        &override_ctx,
+        &trusted_priv,
+        &secure_profiled::signing::sig_path_for(&dropin),
+        None,
+        false,
+    )
+    .unwrap();
     assert!(build_loader(&cfg).load_resolved("base").is_ok());
 }
 
@@ -1269,7 +1283,7 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let safe_link = SafeDirectFileTarget::open(&link_target, None).unwrap();
     assert!(safe_link.read_existing().is_err());
     assert!(safe_link.atomic_write(b"overwritten", 0o600, None).is_err());
-    assert!(safe_link.rollback(None).is_err());
+    assert!(safe_link.rollback_if_unchanged(None, None).is_err());
     assert_eq!(fs::read(&secret).unwrap(), b"untouched-secret");
     assert!(fs::symlink_metadata(&link_target)
         .unwrap()
@@ -1318,7 +1332,9 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
         0o644
     );
 
-    safe_existing.rollback(Some(&snapshot)).unwrap();
+    safe_existing
+        .rollback_if_unchanged(Some(&snapshot), None)
+        .unwrap();
     let restored_meta = fs::metadata(&existing).unwrap();
     assert_eq!(fs::read(&existing).unwrap(), b"original-content");
     assert_eq!(restored_meta.permissions().mode() & 0o7777, 0o1600);
@@ -1335,7 +1351,7 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
         fs::metadata(&created).unwrap().permissions().mode() & 0o7777,
         0o640
     );
-    safe_new.rollback(None).unwrap();
+    safe_new.rollback_if_unchanged(None, None).unwrap();
     assert!(!created.exists());
 
     // 6. Dry-run mode refuses escapes/symlinks AND preserves content, full mode, UID and GID on rollback
@@ -1344,9 +1360,11 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let escaped_dry = SafeDirectFileTarget::open(
         std::path::Path::new("/etc/secure-profiled/profiles/escape.toml"),
         Some(dry_root.path()),
-    )
-    .unwrap();
-    assert!(escaped_dry.atomic_write(b"nope", 0o600, None).is_err());
+    );
+    assert!(
+        escaped_dry.is_err(),
+        "Dry-run SafeDirectFileTarget::open must fail fast when target escapes dry-run root"
+    );
 
     let dry_dir = dry_root.path().join("etc/secure-profiled/profiles");
     fs::create_dir_all(&dry_dir).unwrap();
@@ -1378,7 +1396,9 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
         0o644
     );
 
-    safe_dry_existing.rollback(Some(&dry_prev)).unwrap();
+    safe_dry_existing
+        .rollback_if_unchanged(Some(&dry_prev), None)
+        .unwrap();
     let dry_restored_meta = fs::metadata(&dry_existing).unwrap();
     assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-original");
     assert_eq!(dry_restored_meta.permissions().mode() & 0o7777, 0o1600);
@@ -1391,7 +1411,7 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let safe_dry_link = SafeDirectFileTarget::open(&dry_link, Some(dry_root.path())).unwrap();
     assert!(safe_dry_link.read_existing().is_err());
     assert!(safe_dry_link.atomic_write(b"nope", 0o600, None).is_err());
-    assert!(safe_dry_link.rollback(None).is_err());
+    assert!(safe_dry_link.rollback_if_unchanged(None, None).is_err());
     assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-original");
 
     // Dry-run newly created file is removed cleanly on rollback(None)
@@ -1399,6 +1419,6 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let safe_dry_new = SafeDirectFileTarget::open(&dry_new, Some(dry_root.path())).unwrap();
     assert!(safe_dry_new.read_existing().unwrap().is_none());
     safe_dry_new.atomic_write(b"dry-body", 0o600, None).unwrap();
-    safe_dry_new.rollback(None).unwrap();
+    safe_dry_new.rollback_if_unchanged(None, None).unwrap();
     assert!(safe_dry_new.read_existing().unwrap().is_none());
 }

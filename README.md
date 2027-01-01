@@ -277,12 +277,94 @@ sudo secureprofilectl sign desktop-gaming
 secureprofilectl verify desktop-gaming
 ```
 
-### Distribution / Image-Builder Workflow
+### Signature Format v2 & Migration from v1 (`SEC-10`)
+
+Newly created detached signatures use domain-separated **version 2** (`role`, `origin` for overrides, `target_profile`, `relative_layer`, and exact payload bytes) with the same Ed25519 keys (no key rotation required):
+
+- **Enforcement scope:** Cross-profile/cross-root override transplantation and unsigned/tampered layers are blocked **only under `--signature-policy enforce`** (the default policy is `warn`, which logs warnings and continues merging; `off` skips verification).
+- **Breaking change for local v1 `overrides.d` drop-ins under `enforce`:** Legacy `version = 1` signatures on `overrides.d/<profile>.d/*.toml` are rejected immediately in `enforce` mode. Re-sign local override drop-ins to v2:
+  ```bash
+  # If a drop-in filename contains spaces, control chars, or a leading '.', rename it first
+  # to match [a-zA-Z0-9._-]+.toml (without a leading '.' or '..'):
+  sudo secureprofilectl sign /etc/secure-profiled/profiles/overrides.d/<profile>.d/<layer>.toml
+  ```
+- **Legacy v1 whole profiles:** Whole-profile `.toml.sig` files signed with `version = 1` (including the 9 bundled vendor profiles until Phase 2 re-signing) remain temporarily accepted with deprecation warnings in logs, `secureprofilectl verify`, and `secureprofilectl repair`.
+- **Payload size ceiling (`4 MiB`):** Profile and override `.toml` files loaded or signed by `secure-profiled` are bounded to `4 MiB` (`MAX_SIGNED_PAYLOAD_BYTES`). Split any larger custom file into smaller profiles or drop-ins before signing.
+- **Out-of-root offline signing:** When signing a staged file outside managed profile directories with `--offline sign`, pass explicit context flags (`--profile-name <NAME>` or `--override-for <NAME> --layer <FILE.toml> --origin <etc|vendor>`) and optionally `--sig-out <PATH>` (parent directory must already exist).
+
+### Distribution / Image-Builder Workflow (Phase 2 Vendor v2 Re-Signing)
 
 Distributions shipping their own signed profiles inside an RPM or OSTree image can:
 1. Build with `-Dsignature_policy=enforce` so `enforce` is the compiled-in default.
 2. Ship their public signing key in `/usr/share/secure-profiled/trusted-keys.d/<vendor>.pub`.
-3. Install signed detached signatures alongside `/usr/lib/secure-profiled/profiles/*.toml` as `/usr/lib/secure-profiled/profiles/*.toml.sig` (while local administrators can still sign custom profiles in `/etc/secure-profiled/profiles/` using their own key in `/etc/secure-profiled/trusted-keys.d/`).
+3. Install signed detached v2 signatures alongside `/usr/lib/secure-profiled/profiles/*.toml` as `/usr/lib/secure-profiled/profiles/*.toml.sig` (while local administrators can still sign custom profiles in `/etc/secure-profiled/profiles/` using their own key in `/etc/secure-profiled/trusted-keys.d/`).
+
+Reproducible Phase 2 re-signing and machine verification for the 9 bundled vendor profiles (fail-fast subshell with isolated temporary state so host `/var/lib/secure-profiled` audit logs are untouched):
+
+```bash
+(
+  set -euo pipefail
+  REPO="/abs/path/to/secure-profiled"
+  PRIV_KEY="/abs/path/to/namar66-2026.key"
+  EMPTY_ETC="$(mktemp -d)"
+  EMPTY_SIGS="$(mktemp -d)"
+  EMPTY_STATE="$(mktemp -d)"
+  trap 'rm -rf "$EMPTY_ETC" "$EMPTY_SIGS" "$EMPTY_STATE"' EXIT
+
+  signed_count=0
+  for f in "$REPO"/profiles/*.toml; do
+    name="$(basename "$f" .toml)"
+    secureprofilectl --offline \
+      --state-dir "$EMPTY_STATE" \
+      sign "$f" \
+      --private-key "$PRIV_KEY" \
+      --profile-name "$name" \
+      --sig-out "${f}.sig"
+    test -f "${f}.sig"
+    signed_count=$((signed_count + 1))
+  done
+  test "$signed_count" -eq 9
+
+  sig_count="$(find "$REPO/profiles" -maxdepth 1 -type f -name '*.toml.sig' | wc -l)"
+  test "$sig_count" -eq 9
+
+  verified_count=0
+  for f in "$REPO"/profiles/*.toml; do
+    name="$(basename "$f" .toml)"
+    test -f "${f}.sig"
+    python3 -E -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    sig = json.load(fh)
+if (
+    sig.get("version") != 2
+    or sig.get("role") != "profile"
+    or "origin" in sig
+    or sig.get("target_profile") != sys.argv[2]
+    or sig.get("relative_layer") != sys.argv[2] + ".toml"
+):
+    raise SystemExit(f"Invalid v2 signature metadata in {sys.argv[1]}: {sig}")
+' "${f}.sig" "$name"
+    verify_json="$(secureprofilectl --offline \
+      --state-dir "$EMPTY_STATE" \
+      --profiles-dir "$REPO/profiles" \
+      --etc-profiles-dir "$EMPTY_ETC" \
+      --signatures-dir "$EMPTY_SIGS" \
+      --trusted-keys-dir "$REPO/keys" \
+      --vendor-trusted-keys-dir "$REPO/keys" \
+      --signature-policy enforce \
+      verify "$name" --json)"
+    python3 -E -c '
+import json, sys
+rep = json.loads(sys.argv[1])
+if rep.get("verified") is not True or "legacy_v1_files" not in rep or rep["legacy_v1_files"] != []:
+    raise SystemExit(f"Verification failed or legacy v1 remained: {rep}")
+' "$verify_json"
+    verified_count=$((verified_count + 1))
+  done
+  test "$verified_count" -eq 9
+)
+```
 
 ---
 

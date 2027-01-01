@@ -5,17 +5,67 @@ use zbus::Connection;
 
 use crate::SecureProfileManagerProxy;
 use secure_profiled::advisor::{
-    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile, suggest_profile,
-    AdvisorRole, AdvisorStrictness, WizardSpec,
+    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile_verified_in_target,
+    suggest_profile, validate_wizard_output_path, validate_wizard_sign_output_path, AdvisorRole,
+    AdvisorStrictness, WizardSpec,
 };
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::profile_review::one_way_sysctl_selections;
-use secure_profiled::signing::detached_sig_target;
+use secure_profiled::signing::{
+    check_vendor_profile_not_present, detached_sig_target_strict, path_is_inside_dir_normalized,
+    same_normalized_path, should_create_sig_parents_checked,
+};
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
 use super::is_dbus_unreachable_error;
+
+fn target_is_in_etc_profiles(
+    target_path: &std::path::Path,
+    etc_profiles_dir: &std::path::Path,
+) -> bool {
+    path_is_inside_dir_normalized(target_path, etc_profiles_dir)
+}
+
+fn check_direct_etc_overwrite_guards(
+    cfg: &AppConfig,
+    loader: &secure_profiled::profile::ProfileLoader,
+    profile_name: &str,
+) -> Result<()> {
+    let state = build_tx_manager(cfg)
+        .load_state()
+        .with_context(|| "Refusing to save profile because transaction state cannot be verified")?;
+    let mut protected = Vec::new();
+    if let Some(active) = state.active_profile.as_deref() {
+        protected.extend(loader.inheritance_chain_checked(active).with_context(|| {
+            format!(
+                "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified",
+                profile_name, active
+            )
+        })?);
+    }
+    if let Some(pending) = state.pending_transaction.as_ref() {
+        protected.extend(
+            loader
+                .inheritance_chain_checked(&pending.target_profile)
+                .with_context(|| {
+                    format!(
+                        "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified",
+                        profile_name, pending.target_profile
+                    )
+                })?,
+        );
+    }
+    if protected.iter().any(|name| name == profile_name) {
+        bail!(
+            "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
+            profile_name
+        );
+    }
+    check_vendor_profile_not_present(&cfg.profiles_dir, profile_name)?;
+    Ok(())
+}
 
 pub(crate) fn run_sysctl_catalog(category: Option<&str>, json: bool) -> Result<()> {
     use secure_profiled::sysctl_catalog::{sysctl_catalog_filtered, SysctlCategory};
@@ -107,6 +157,184 @@ pub(crate) fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
         "n" | "no" | "0" | "false" => Ok(false),
         _ => Ok(default_yes),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_direct_sign_failure(
+    e: anyhow::Error,
+    profile_name: &str,
+    target_path: &std::path::Path,
+    safe_target: &secure_profiled::backends::SafeDirectFileTarget,
+    previous_snapshot: Option<&secure_profiled::backends::PreviousFileSnapshot>,
+    written_profile_id: (u64, u64),
+    audit_logger: &AuditLogger,
+    audit_actor: &AuditActor,
+) -> anyhow::Error {
+    let sig_rollback_failed = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<secure_profiled::backends::PostRenameRollbackFailed>()
+            .is_some()
+    });
+    let sig_pre_rename_conflict = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<secure_profiled::backends::PreRenameLeafConflict>()
+            .is_some()
+    });
+    if let Err(re) = safe_target.rollback_if_unchanged(previous_snapshot, Some(written_profile_id))
+    {
+        audit_logger.append(
+            audit_actor,
+            "wizard_save",
+            profile_name,
+            None,
+            "failed",
+            Some(format!(
+                "Signing failed AND profile revert failed (manual inspection required): {:#}; revert error: {:#}",
+                e, re
+            )),
+        );
+        return e.context(format!(
+            "Signing failed and reverting {} also failed (manual inspection required): {:#}",
+            target_path.display(),
+            re
+        ));
+    }
+    if sig_rollback_failed {
+        audit_logger.append(
+            audit_actor,
+            "wizard_save",
+            profile_name,
+            None,
+            "failed",
+            Some(format!(
+                "Signing failed AND signature rollback failed (profile reverted, signature state may be inconsistent — manual inspection required): {:#}",
+                e
+            )),
+        );
+        return e.context(format!(
+            "Signing failed AND signature rollback failed (profile {} reverted, signature state may be inconsistent — manual inspection required)",
+            target_path.display()
+        ));
+    }
+    if sig_pre_rename_conflict {
+        audit_logger.append(
+            audit_actor,
+            "wizard_save",
+            profile_name,
+            None,
+            "failed",
+            Some(format!(
+                "Signing failed due to concurrent signature conflict before rename (profile reverted; signature was NOT overwritten and may differ from previous snapshot — manual inspection required): {:#}",
+                e
+            )),
+        );
+        return e.context(format!(
+            "Signing failed due to concurrent signature conflict (profile {} reverted; signature changed externally and was not reverted — manual inspection required)",
+            target_path.display()
+        ));
+    }
+    audit_logger.append(
+        audit_actor,
+        "wizard_save",
+        profile_name,
+        None,
+        "failed",
+        Some(format!(
+            "Signing failed after profile write (profile reverted; signature state may differ — manual inspection required): {:#}",
+            e
+        )),
+    );
+    e.context(format!(
+        "Signing failed; reverted profile {} (signature outcome uncertain — verify final state)",
+        target_path.display()
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_direct_wizard_save_and_sign(
+    paths: &SystemPaths,
+    profile_name: &str,
+    target_path: &std::path::Path,
+    rendered_toml: &[u8],
+    dry_run_mode: bool,
+    safe_target: &secure_profiled::backends::SafeDirectFileTarget,
+    previous_snapshot: Option<&secure_profiled::backends::PreviousFileSnapshot>,
+    prepared_sig_tx: Option<(
+        std::path::PathBuf,
+        secure_profiled::backends::SafeDirectFileTarget,
+        Option<secure_profiled::backends::PreviousFileSnapshot>,
+    )>,
+    priv_key_path: &std::path::Path,
+    audit_logger: &AuditLogger,
+    audit_actor: &AuditActor,
+) -> Result<String> {
+    let write_mode = previous_snapshot
+        .map(|prev| prev.mode & 0o777)
+        .unwrap_or(0o644);
+    let written_profile_id = match safe_target.atomic_write_with_rollback_tracked(
+        rendered_toml,
+        write_mode,
+        None,
+        previous_snapshot,
+    ) {
+        Ok(id) => id,
+        Err(e) => {
+            audit_logger.append(
+                audit_actor,
+                "wizard_save",
+                profile_name,
+                None,
+                "failed",
+                Some(format!("Profile write failed: {:#}", e)),
+            );
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
+                    target_path.display()
+                )
+            });
+        }
+    };
+    if !dry_run_mode {
+        paths.ops.restorecon(target_path).await;
+    }
+    let mut detail = format!("Saved {}", target_path.display());
+    if let Some((target_sig, sig_target, previous_sig)) = prepared_sig_tx {
+        #[cfg(test)]
+        if let Some(action) = f03c_cli_reporting_tests::take_post_write_action(profile_name) {
+            action(&target_sig);
+        }
+        let (sig_p, _) = match sign_wizard_profile_verified_in_target(
+            paths,
+            profile_name,
+            target_path,
+            rendered_toml,
+            written_profile_id,
+            safe_target,
+            priv_key_path,
+            &sig_target,
+            &target_sig,
+            previous_sig.as_ref(),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                return Err(handle_direct_sign_failure(
+                    e,
+                    profile_name,
+                    target_path,
+                    safe_target,
+                    previous_snapshot,
+                    written_profile_id,
+                    audit_logger,
+                    audit_actor,
+                ));
+            }
+        };
+        detail.push_str(&format!(" (signed -> {})", sig_p.display()));
+    }
+    Ok(detail)
 }
 
 pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Result<()> {
@@ -447,6 +675,154 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         }
     }
 
+    let canonical_etc_target = cfg.etc_profiles_dir.join(format!("{}.toml", profile_name));
+    let target_path = args.out.unwrap_or_else(|| canonical_etc_target.clone());
+    // R8 / R8-A: validate output path (including `..` denial) and resolve signing intent BEFORE
+    // `build_wizard_profile` (avoiding live `--probe` side effects on invalid output paths) and
+    // BEFORE both online D-Bus and direct writes.
+    validate_wizard_output_path(&target_path)?;
+
+    let priv_key_path = cfg.etc_root.join("secure-profiled/signing.key");
+    let key_accessible = if offline {
+        std::fs::File::open(&priv_key_path).is_ok()
+    } else {
+        priv_key_path.exists()
+    };
+    let should_sign = if args.sign {
+        true
+    } else if interactive && key_accessible {
+        prompt_yes_no(
+            "12. Sign generated profile with /etc/secure-profiled/signing.key?",
+            true,
+        )?
+    } else {
+        false
+    };
+    if should_sign {
+        validate_wizard_sign_output_path(&profile_name, &target_path)?;
+    }
+    // F-04: for BOTH signed AND unsigned wizard runs, any output path inside `etc_profiles_dir`
+    // (including nested `overrides.d/...` subdirectories) MUST match the exact canonical
+    // `<etc_profiles_dir>/<profile_name>.toml` target — preventing wrong-stem overwrites of
+    // active/vendor profiles and nested override bypasses before `build_wizard_profile()` / probe!
+    if target_is_in_etc_profiles(&target_path, &cfg.etc_profiles_dir)
+        && !same_normalized_path(&target_path, &canonical_etc_target)
+    {
+        bail!(
+            "Refusing wizard output '{}' inside '{}': managed profile output must be '{}' (matching --name '{}', not a different profile filename or nested overrides.d/ path)",
+            target_path.display(),
+            cfg.etc_profiles_dir.display(),
+            canonical_etc_target.display(),
+            profile_name
+        );
+    }
+    // N3 / R8-A / F-04: perform preflight BEFORE `build_wizard_profile()` / `--probe-units`.
+    // Compare normalized absolute paths so relative/`./` `--out` aliases cannot bypass daemon
+    // selection or direct `/etc/secure-profiled/profiles` active/pending/vendor guards.
+    let will_try_dbus = !offline && same_normalized_path(&target_path, &canonical_etc_target);
+    let mut daemon_preflight_done = false;
+    if will_try_dbus {
+        let conn_res = if cfg.dry_run_mode {
+            Connection::session().await
+        } else {
+            Connection::system().await
+        };
+        match conn_res {
+            Ok(c) => match SecureProfileManagerProxy::new(&c).await {
+                Ok(proxy) => match proxy
+                    .preflight_custom_profile_save(&profile_name, should_sign)
+                    .await
+                {
+                    Ok(_) => {
+                        daemon_preflight_done = true;
+                    }
+                    Err(e) if !is_dbus_unreachable_error(&e) => {
+                        return Err(anyhow::Error::from(e)).with_context(|| {
+                            format!(
+                                "D-Bus PreflightCustomProfileSave refused target '{}' before wizard build/probe",
+                                profile_name
+                            )
+                        });
+                    }
+                    Err(_) => {
+                        // Daemon unreachable; fall through to strict local direct preflight below.
+                    }
+                },
+                Err(e) if !is_dbus_unreachable_error(&e) => {
+                    return Err(anyhow::Error::from(e)).with_context(|| {
+                        format!(
+                            "D-Bus proxy initialization failed for '{}' before wizard build/probe; refusing direct fallback",
+                            profile_name
+                        )
+                    });
+                }
+                Err(_) => {
+                    // Daemon unreachable; fall through to strict local direct preflight below.
+                }
+            },
+            Err(e) if !is_dbus_unreachable_error(&e) => {
+                return Err(anyhow::Error::from(e)).with_context(|| {
+                    format!(
+                        "D-Bus connection failed with non-unreachable error for '{}' before wizard build/probe; refusing direct fallback",
+                        profile_name
+                    )
+                });
+            }
+            Err(_) => {
+                // Bus unreachable; fall through to strict local direct preflight below.
+            }
+        }
+    }
+    let (preflight_target, preflight_sig_target) = if daemon_preflight_done {
+        (None, None)
+    } else {
+        let target = secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing_opts(
+            &target_path,
+            cfg.dry_run_root_opt(),
+            false,
+        )
+        .with_context(|| {
+            format!(
+                "Wizard output path '{}' failed filesystem preflight",
+                target_path.display()
+            )
+        })?;
+        if target_is_in_etc_profiles(&target_path, &cfg.etc_profiles_dir) {
+            check_direct_etc_overwrite_guards(cfg, &loader, &profile_name)?;
+        }
+        let sig_target = if should_sign {
+            secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
+                "Refusing wizard build/save with --sign because signing key cannot be loaded"
+            })?;
+            // F-04 / F-01: preflight the direct signature target BEFORE `build_wizard_profile()` /
+            // `--probe-units` and RETAIN its pinned `SafeDirectFileTarget` into save so preflight
+            // and write share the exact same verified parent directory generation!
+            let preflight_sig =
+                detached_sig_target_strict(&target_path, &cfg.profiles_dir, &cfg.signatures_dir)?;
+            secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing(
+                &preflight_sig,
+                cfg.dry_run_root_opt(),
+            )
+            .with_context(|| {
+                format!(
+                    "Wizard signature output path '{}' failed filesystem preflight before build/probe",
+                    preflight_sig.display()
+                )
+            })?
+        } else {
+            None
+        };
+        (target, sig_target)
+    };
+    if cfg.dry_run_mode {
+        cfg.validate_dry_run_output_path(&target_path)?;
+        if should_sign {
+            let target_sig =
+                detached_sig_target_strict(&target_path, &cfg.profiles_dir, &cfg.signatures_dir)?;
+            cfg.validate_dry_run_output_path(&target_sig)?;
+        }
+    }
+
     let spec = WizardSpec {
         name: profile_name.clone(),
         description,
@@ -467,23 +843,6 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     };
 
     let report = build_wizard_profile(cfg, &paths, &spec).await?;
-
-    let priv_key_path = cfg.etc_root.join("secure-profiled/signing.key");
-    let key_accessible = if offline {
-        std::fs::File::open(&priv_key_path).is_ok()
-    } else {
-        priv_key_path.exists()
-    };
-    let should_sign = if args.sign {
-        true
-    } else if interactive && key_accessible {
-        prompt_yes_no(
-            "12. Sign generated profile with /etc/secure-profiled/signing.key?",
-            true,
-        )?
-    } else {
-        false
-    };
 
     let one_way_selections = one_way_sysctl_selections(&report.rendered_profile_toml)?;
     let one_way_acknowledged = if one_way_selections.is_empty() {
@@ -513,205 +872,245 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         }
     };
 
-    let target_path = args
-        .out
-        .unwrap_or_else(|| cfg.etc_profiles_dir.join(format!("{}.toml", profile_name)));
-    if cfg.dry_run_mode {
-        cfg.validate_dry_run_output_path(&target_path)?;
-        if should_sign {
-            let target_sig = secure_profiled::signing::detached_sig_target(
-                &target_path,
-                &cfg.profiles_dir,
-                &cfg.signatures_dir,
-            );
-            cfg.validate_dry_run_output_path(&target_sig)?;
-        }
-    }
-
-    let saved_via_dbus = if !offline && target_path.parent() == Some(cfg.etc_profiles_dir.as_path())
-    {
+    // F-04: maintain strict preflight-to-save channel consistency:
+    // - If daemon preflight succeeded (`daemon_preflight_done`), we MUST save via D-Bus; if the
+    //   daemon becomes unreachable after `build_wizard_profile()` / `--probe-units`, fail closed
+    //   instead of silently falling back to an un-preflighted direct write.
+    // - If daemon preflight was unreachable (`!daemon_preflight_done`), we already ran strict local
+    //   preflight before build/probe, so save directly via that preflighted target instead of
+    //   switching to an un-preflighted daemon save.
+    let saved_via_dbus = if daemon_preflight_done {
         let conn = if cfg.dry_run_mode {
             Connection::session().await
         } else {
             Connection::system().await
-        };
-        if let Ok(c) = conn {
-            if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
-                let save_result = if one_way_acknowledged {
-                    proxy
-                        .save_custom_profile_with_one_way_acknowledgment(
-                            &profile_name,
-                            &report.rendered_profile_toml,
-                            should_sign,
-                            true,
-                        )
-                        .await
-                } else {
-                    proxy
-                        .save_custom_profile(
-                            &profile_name,
-                            &report.rendered_profile_toml,
-                            should_sign,
-                        )
-                        .await
-                };
-                match save_result {
-                    Ok(saved) => {
-                        if !args.json {
-                            eprintln!("Saved profile via daemon to {}", saved);
-                        }
-                        true
-                    }
-                    Err(e) if !is_dbus_unreachable_error(&e) => {
-                        return Err(anyhow::Error::from(e)).with_context(|| {
-                            format!(
-                                "D-Bus SaveCustomProfile refused saving '{}'; not falling back to direct file write",
-                                profile_name
-                            )
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "Warning: secure-profiled D-Bus daemon is unreachable ({}); falling back to direct file write.",
-                            e
-                        );
-                        false
-                    }
-                }
-            } else {
-                false
-            }
+        }
+        .with_context(|| {
+            format!(
+                "D-Bus daemon became unreachable after PreflightCustomProfileSave for '{}'; refusing late direct fallback after build/probe (rerun with --offline to write directly)",
+                profile_name
+            )
+        })?;
+        let proxy = SecureProfileManagerProxy::new(&conn).await.with_context(|| {
+            format!(
+                "Failed reconnecting to secure-profiled D-Bus proxy after PreflightCustomProfileSave for '{}'",
+                profile_name
+            )
+        })?;
+        let save_result = if one_way_acknowledged {
+            proxy
+                .save_custom_profile_with_one_way_acknowledgment(
+                    &profile_name,
+                    &report.rendered_profile_toml,
+                    should_sign,
+                    true,
+                )
+                .await
         } else {
-            false
+            proxy
+                .save_custom_profile(&profile_name, &report.rendered_profile_toml, should_sign)
+                .await
+        };
+        match save_result {
+            Ok(saved) => {
+                if !args.json {
+                    eprintln!("Saved profile via daemon to {}", saved);
+                }
+                true
+            }
+            Err(e) if !is_dbus_unreachable_error(&e) => {
+                return Err(anyhow::Error::from(e)).with_context(|| {
+                    format!(
+                        "D-Bus SaveCustomProfile refused saving '{}'; not falling back to direct file write",
+                        profile_name
+                    )
+                });
+            }
+            Err(e) => {
+                return Err(anyhow::Error::from(e)).with_context(|| {
+                    format!(
+                        "D-Bus daemon became unreachable after PreflightCustomProfileSave and wizard build/probe for '{}'; refusing late direct fallback (rerun with --offline to write directly)",
+                        profile_name
+                    )
+                });
+            }
         }
     } else {
         false
     };
 
     if !saved_via_dbus {
-        if report.rendered_profile_toml.len() > 256 * 1024 {
-            bail!("Generated profile TOML exceeds maximum allowed size (256 KiB)");
-        }
-        build_loader(cfg)
-            .validate_candidate_profile(&profile_name, &report.rendered_profile_toml)
-            .with_context(|| {
-                format!(
-                    "Candidate profile '{}' failed validation before direct write",
-                    profile_name
-                )
-            })?;
-        let writing_into_etc_profiles =
-            target_path.parent() == Some(cfg.etc_profiles_dir.as_path());
-        if writing_into_etc_profiles {
-            let state = build_tx_manager(cfg).load_state().with_context(|| {
-                "Refusing to save profile because transaction state cannot be verified"
-            })?;
-            let mut protected = Vec::new();
-            if let Some(active) = state.active_profile.as_deref() {
-                protected.extend(loader.inheritance_chain(active));
-            }
-            if let Some(pending) = state.pending_transaction.as_ref() {
-                protected.extend(loader.inheritance_chain(&pending.target_profile));
-            }
-            if protected.iter().any(|name| name == &profile_name) {
-                bail!(
-                    "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
-                    profile_name
-                );
-            }
-        }
-        if writing_into_etc_profiles
-            && cfg
-                .profiles_dir
-                .join(format!("{}.toml", profile_name))
-                .exists()
-        {
-            bail!(
-                "Profile name '{}' belongs to a vendor profile and cannot be overridden",
-                profile_name
-            );
-        }
-        if should_sign {
-            secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
-                "Refusing to save profile with --sign because signing key cannot be loaded"
-            })?;
-        }
-        let safe_target = secure_profiled::backends::SafeDirectFileTarget::open(
-            &target_path,
-            cfg.dry_run_root_opt(),
-        )
-        .with_context(|| {
-            format!(
-                "Failed preparing safe direct write target {}",
-                target_path.display()
-            )
-        })?;
-        let previous_snapshot = safe_target.read_existing().with_context(|| {
-            format!("Failed reading existing profile {}", target_path.display())
-        })?;
-        let write_mode = previous_snapshot
-            .as_ref()
-            .map(|prev| prev.mode & 0o777)
-            .unwrap_or(0o644);
-        if let Err(e) =
-            safe_target.atomic_write(report.rendered_profile_toml.as_bytes(), write_mode, None)
-        {
-            return Err(e).with_context(|| {
-                format!(
-                    "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
-                    target_path.display()
-                )
-            });
-        }
-        if !cfg.dry_run_mode {
-            paths.ops.restorecon(&target_path).await;
-        }
-        let mut detail = format!("Saved {}", target_path.display());
-        if should_sign {
-            let target_sig =
-                detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
-            let sig_p = match sign_wizard_profile(&paths, &target_path, &priv_key_path, &target_sig)
-                .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    if let Err(re) = safe_target.rollback(previous_snapshot.as_ref()) {
-                        return Err(e).with_context(|| {
-                            format!(
-                                "Signing failed and reverting {} also failed: {}",
-                                target_path.display(),
-                                re
-                            )
-                        });
-                    }
-                    return Err(e).with_context(|| "Signing failed; reverted saved profile write");
-                }
-            };
-            detail.push_str(&format!(" (signed -> {})", sig_p.display()));
-        } else {
-            let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
-            if let Err(e) =
-                secure_profiled::dry_run::remove_file_with_root(cfg.dry_run_root_opt(), &stale_sig)
-            {
-                if !e.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                }) {
-                    eprintln!(
-                        "Warning: failed removing stale signature {}: {}",
-                        stale_sig.display(),
-                        e
-                    );
-                }
-            }
-        }
-        AuditLogger::with_dry_run_root(
+        let direct_transport = if offline { "offline-cli" } else { "direct-cli" };
+        let audit_logger = AuditLogger::with_dry_run_root(
             cfg.state_dir.clone(),
             cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
+        );
+        let audit_actor = AuditActor::current_process_async(direct_transport).await;
+        let prep_res = (|| -> Result<_> {
+            if report.rendered_profile_toml.len() > 256 * 1024 {
+                bail!("Generated profile TOML exceeds maximum allowed size (256 KiB)");
+            }
+            build_loader(cfg)
+                .validate_candidate_profile(&profile_name, &report.rendered_profile_toml)
+                .with_context(|| {
+                    format!(
+                        "Candidate profile '{}' failed validation before direct write",
+                        profile_name
+                    )
+                })?;
+            let writing_into_etc_profiles =
+                target_is_in_etc_profiles(&target_path, &cfg.etc_profiles_dir);
+            if writing_into_etc_profiles {
+                check_direct_etc_overwrite_guards(cfg, &loader, &profile_name)?;
+            }
+            // N1: resolve signature target and validate signing prerequisites BEFORE writing disk so
+            // no post-write error can bypass `safe_target.rollback_if_unchanged(...)`.
+            let precomputed_sig = if should_sign {
+                secure_profiled::advisor::validate_wizard_sign_output_path(
+                    &profile_name,
+                    &target_path,
+                )?;
+                secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
+                    "Refusing to save profile with --sign because signing key cannot be loaded"
+                })?;
+                let target_sig = detached_sig_target_strict(
+                    &target_path,
+                    &cfg.profiles_dir,
+                    &cfg.signatures_dir,
+                )?;
+                if cfg.dry_run_mode {
+                    cfg.validate_dry_run_output_path(&target_sig)?;
+                }
+                let create_sig_parents =
+                    should_create_sig_parents_checked(&target_sig, &cfg.signatures_dir)?;
+                Some((target_sig, create_sig_parents))
+            } else {
+                None
+            };
+            let safe_target = match preflight_target {
+                Some(target) => {
+                    // F-01: verify that the pinned parent directory was not moved/replaced during
+                    // `build_wizard_profile()` before writing profile + sidecar into it.
+                    target.verify_parent_unchanged().with_context(|| {
+                        format!(
+                            "Refusing direct wizard write for '{}': parent directory changed during build",
+                            target_path.display()
+                        )
+                    })?;
+                    target
+                }
+                None => secure_profiled::backends::SafeDirectFileTarget::open(
+                    &target_path,
+                    cfg.dry_run_root_opt(),
+                )
+                .with_context(|| {
+                    format!(
+                        "Failed preparing safe direct write target {}",
+                        target_path.display()
+                    )
+                })?,
+            };
+            let previous_snapshot = safe_target.read_existing().with_context(|| {
+                format!("Failed reading existing profile {}", target_path.display())
+            })?;
+            // F-01 / F-03: retain the preflight-pinned signature target when available (verifying
+            // its parent directory identity did not change during build/probe) or derive from the
+            // same pinned parent FD for local sidecars, and snapshot before mutating the profile.
+            let prepared_sig_tx = match precomputed_sig {
+                Some((target_sig, create_sig_parents)) => {
+                    let sig_target = if let Some(pinned_sig) = preflight_sig_target {
+                        pinned_sig.verify_parent_unchanged().with_context(|| {
+                            format!(
+                                "Refusing direct wizard signing for '{}': signature parent directory changed during build",
+                                target_sig.display()
+                            )
+                        })?;
+                        if target_sig == secure_profiled::signing::sig_path_for(&target_path) {
+                            safe_target.sibling_target(target_sig.clone())?
+                        } else {
+                            pinned_sig
+                        }
+                    } else if target_sig == secure_profiled::signing::sig_path_for(&target_path) {
+                        safe_target.sibling_target(target_sig.clone())?
+                    } else if create_sig_parents {
+                        secure_profiled::backends::SafeDirectFileTarget::open(
+                            &target_sig,
+                            cfg.dry_run_root_opt(),
+                        )?
+                    } else {
+                        secure_profiled::backends::SafeDirectFileTarget::open_existing_parent(
+                            &target_sig,
+                            cfg.dry_run_root_opt(),
+                        )?
+                    };
+                    let previous_sig = sig_target.read_existing().with_context(|| {
+                        format!("Failed reading existing signature {}", target_sig.display())
+                    })?;
+                    Some((target_sig, sig_target, previous_sig))
+                }
+                None => None,
+            };
+            Ok((safe_target, previous_snapshot, prepared_sig_tx))
+        })();
+        let (safe_target, previous_snapshot, prepared_sig_tx) = match prep_res {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                audit_logger.append(
+                    &audit_actor,
+                    "wizard_save",
+                    &profile_name,
+                    None,
+                    "failed",
+                    Some(format!("Direct save preparation failed: {:#}", e)),
+                );
+                return Err(e);
+            }
+        };
+        let has_sig_tx = prepared_sig_tx.is_some();
+        let detail = execute_direct_wizard_save_and_sign(
+            &paths,
+            &profile_name,
+            &target_path,
+            report.rendered_profile_toml.as_bytes(),
+            cfg.dry_run_mode,
+            &safe_target,
+            previous_snapshot.as_ref(),
+            prepared_sig_tx,
+            &priv_key_path,
+            &audit_logger,
+            &audit_actor,
         )
-        .append(
-            &AuditActor::current_process_async("offline-cli").await,
+        .await?;
+        if !has_sig_tx {
+            let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
+            if let Err(e) = secure_profiled::dry_run::remove_file_if_exists_with_root(
+                cfg.dry_run_root_opt(),
+                &stale_sig,
+            ) {
+                audit_logger.append(
+                    &audit_actor,
+                    "wizard_save",
+                    &profile_name,
+                    None,
+                    "failed",
+                    Some(format!(
+                        "Saved unsigned profile {}, but removing stale signature {} failed (manual inspection required): {:#}",
+                        target_path.display(),
+                        stale_sig.display(),
+                        e
+                    )),
+                );
+                return Err(e).with_context(|| {
+                    format!(
+                        "Saved unsigned profile {}, but failed removing stale signature {} (manual inspection required)",
+                        target_path.display(),
+                        stale_sig.display()
+                    )
+                });
+            }
+        }
+        audit_logger.append(
+            &audit_actor,
             "wizard_save",
             &profile_name,
             None,
@@ -736,4 +1135,219 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod f03c_cli_reporting_tests {
+    use super::execute_direct_wizard_save_and_sign;
+    use secure_profiled::audit_log::{AuditActor, AuditLogger};
+    use secure_profiled::backends::{SafeDirectFileTarget, SystemPaths};
+    use secure_profiled::dry_run::DryRunRoot;
+    use secure_profiled::signing::{generate_keypair, sig_path_for, sign_profile_file};
+    use std::collections::HashMap;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+    use tempfile::TempDir;
+
+    type PostWriteAction = Box<dyn FnOnce(&Path) + Send>;
+
+    fn post_write_slots() -> &'static Mutex<HashMap<String, PostWriteAction>> {
+        static SLOTS: OnceLock<Mutex<HashMap<String, PostWriteAction>>> = OnceLock::new();
+        SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn arm_post_write_action<F: FnOnce(&Path) + Send + 'static>(name: &str, f: F) {
+        post_write_slots()
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), Box::new(f));
+    }
+
+    pub(super) fn take_post_write_action(name: &str) -> Option<PostWriteAction> {
+        post_write_slots().lock().unwrap().remove(name)
+    }
+
+    #[tokio::test]
+    async fn cli_joint_save_and_sign_covers_live_and_dry_run_typed_conflicts_and_generic_branch() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let _dr = DryRunRoot::create(root).unwrap();
+        let state_dir = root.join("state");
+        let run_dir = root.join("run");
+        let etc_root = root.join("etc");
+        let prof_dir = etc_root.join("secure-profiled/profiles");
+        for d in [&state_dir, &run_dir, &prof_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let priv_key = etc_root.join("secure-profiled/signing.key");
+        let pub_key = etc_root.join("secure-profiled/admin.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+        let outside = root.join("outside-untouched");
+        fs::write(&outside, "outside-bytes").unwrap();
+        let actor = AuditActor {
+            user: "tester".to_string(),
+            uid: 1000,
+            source: "offline-cli".to_string(),
+        };
+
+        // Cover BOTH live (`dry_run_mode = false`) AND dry-run (`dry_run_mode = true`) through
+        // the EXACT production `execute_direct_wizard_save_and_sign` helper called by `run_wizard`!
+        for dry_run in [false, true] {
+            let mode_tag = if dry_run { "dr" } else { "live" };
+            let dr_opt = dry_run.then_some(root);
+            let paths = SystemPaths::live(
+                state_dir.clone(),
+                run_dir.clone(),
+                etc_root.clone(),
+                root.to_path_buf(),
+                dry_run,
+            );
+            let audit_logger =
+                AuditLogger::with_dry_run_root(state_dir.clone(), dr_opt.map(|p| p.to_path_buf()));
+
+            for replace_with_dir in [false, true] {
+                let kind_tag = if replace_with_dir { "dir" } else { "sym" };
+                let name = format!("cli-{mode_tag}-{kind_tag}");
+                let prof = prof_dir.join(format!("{name}.toml"));
+                let sig = sig_path_for(&prof);
+                let orig = format!("[meta]\nname = \"{name}\"\ndescription = \"orig\"\n");
+                let updated = format!("[meta]\nname = \"{name}\"\ndescription = \"updated\"\n");
+                fs::write(&prof, &orig).unwrap();
+                fs::set_permissions(&prof, fs::Permissions::from_mode(0o640)).unwrap();
+                sign_profile_file(&prof, &priv_key).unwrap();
+
+                let safe_target = SafeDirectFileTarget::open(&prof, dr_opt).unwrap();
+                let prev_prof = safe_target.read_existing().unwrap();
+                let sig_target = safe_target.sibling_target(sig.clone()).unwrap();
+                let prev_sig = sig_target.read_existing().unwrap();
+
+                let outside_c = outside.clone();
+                arm_post_write_action(&name, move |sig_path| {
+                    fs::remove_file(sig_path).unwrap();
+                    if replace_with_dir {
+                        fs::create_dir(sig_path).unwrap();
+                    } else {
+                        symlink(&outside_c, sig_path).unwrap();
+                    }
+                });
+
+                let err = execute_direct_wizard_save_and_sign(
+                    &paths,
+                    &name,
+                    &prof,
+                    updated.as_bytes(),
+                    dry_run,
+                    &safe_target,
+                    prev_prof.as_ref(),
+                    Some((sig.clone(), sig_target, prev_sig)),
+                    &priv_key,
+                    &audit_logger,
+                    &actor,
+                )
+                .await
+                .expect_err("F-03(c): joint CLI save/sign external replacement must fail");
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("concurrent signature conflict")
+                        && msg.contains("manual inspection required"),
+                    "F-03(c): unexpected typed CLI error for {name}: {msg}"
+                );
+                assert_eq!(fs::read_to_string(&prof).unwrap(), orig);
+                assert_eq!(
+                    fs::metadata(&prof).unwrap().permissions().mode() & 0o777,
+                    0o640
+                );
+                if replace_with_dir {
+                    assert!(fs::symlink_metadata(&sig).unwrap().is_dir());
+                } else {
+                    assert!(fs::symlink_metadata(&sig).unwrap().file_type().is_symlink());
+                    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside-bytes");
+                }
+            }
+        }
+
+        // Generic (non-typed) failure inside the real joint flow: remove signing key right after
+        // profile write so `sign_wizard_profile_verified_in_target` fails naturally with an
+        // untyped key-load error -> must hit neutral uncertain-outcome branch!
+        let gen_name = "cli-gen-real";
+        let gen_prof = prof_dir.join("cli-gen-real.toml");
+        let gen_sig = sig_path_for(&gen_prof);
+        let orig_gen = "[meta]\nname = \"cli-gen-real\"\ndescription = \"orig\"\n";
+        let updated_gen = "[meta]\nname = \"cli-gen-real\"\ndescription = \"updated\"\n";
+        fs::write(&gen_prof, orig_gen).unwrap();
+        fs::set_permissions(&gen_prof, fs::Permissions::from_mode(0o640)).unwrap();
+        sign_profile_file(&gen_prof, &priv_key).unwrap();
+        let orig_gen_sig = fs::read(&gen_sig).unwrap();
+
+        let missing_key_copy = root.join("temp-signing.key");
+        fs::copy(&priv_key, &missing_key_copy).unwrap();
+        fs::set_permissions(&missing_key_copy, fs::Permissions::from_mode(0o600)).unwrap();
+        let key_to_remove = missing_key_copy.clone();
+        arm_post_write_action(gen_name, move |_| {
+            fs::remove_file(&key_to_remove).unwrap();
+        });
+        let gen_target = SafeDirectFileTarget::open(&gen_prof, None).unwrap();
+        let gen_prev = gen_target.read_existing().unwrap();
+        let gen_sig_target = gen_target.sibling_target(gen_sig.clone()).unwrap();
+        let gen_sig_prev = gen_sig_target.read_existing().unwrap();
+        let live_paths = SystemPaths::live(
+            state_dir.clone(),
+            run_dir,
+            etc_root,
+            root.to_path_buf(),
+            false,
+        );
+        let live_audit = AuditLogger::with_dry_run_root(state_dir.clone(), None);
+        let gen_err = execute_direct_wizard_save_and_sign(
+            &live_paths,
+            gen_name,
+            &gen_prof,
+            updated_gen.as_bytes(),
+            false,
+            &gen_target,
+            gen_prev.as_ref(),
+            Some((gen_sig.clone(), gen_sig_target, gen_sig_prev)),
+            &missing_key_copy,
+            &live_audit,
+            &actor,
+        )
+        .await
+        .expect_err("F-03(c): missing signing key after write must fail");
+        let gen_msg = format!("{gen_err:#}");
+        assert!(
+            gen_msg.contains("signature outcome uncertain — verify final state"),
+            "unexpected generic CLI joint error: {gen_msg}"
+        );
+        assert!(
+            !gen_msg.contains("concurrent signature conflict")
+                && !gen_msg.contains("was not modified"),
+            "generic branch must use neutral uncertain-outcome wording: {gen_msg}"
+        );
+        assert_eq!(fs::read_to_string(&gen_prof).unwrap(), orig_gen);
+        assert_eq!(
+            fs::metadata(&gen_prof).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read(&gen_sig).unwrap(), orig_gen_sig);
+
+        let audit_raw = fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+        for name in ["cli-live-sym", "cli-live-dir", "cli-dr-sym", "cli-dr-dir"] {
+            assert!(
+                audit_raw.lines().any(|l| l.contains(name)
+                    && l.contains("\"outcome\":\"failed\"")
+                    && l.contains("concurrent signature conflict")
+                    && l.contains("manual inspection required")),
+                "missing typed conflict audit for {name}: {audit_raw}"
+            );
+        }
+        assert!(
+            audit_raw.lines().any(|l| l.contains(gen_name)
+                && l.contains("\"outcome\":\"failed\"")
+                && l.contains("signature state may differ — manual inspection required")),
+            "missing generic uncertain-outcome audit for {gen_name}: {audit_raw}"
+        );
+    }
 }

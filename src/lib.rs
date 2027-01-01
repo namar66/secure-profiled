@@ -250,8 +250,11 @@ pub fn build_loader_with_policy(
     cfg: &AppConfig,
     signature_policy: SignaturePolicy,
 ) -> ProfileLoader {
-    ProfileLoader::with_signing_and_sig_dirs(
-        vec![cfg.etc_profiles_dir.clone(), cfg.profiles_dir.clone()],
+    ProfileLoader::with_roots_and_signing(
+        vec![
+            signing::ProfileSearchRoot::etc(cfg.etc_profiles_dir.clone()),
+            signing::ProfileSearchRoot::vendor(cfg.profiles_dir.clone()),
+        ],
         vec![
             cfg.trusted_keys_dir.clone(),
             cfg.vendor_trusted_keys_dir.clone(),
@@ -259,7 +262,6 @@ pub fn build_loader_with_policy(
         vec![cfg.signatures_dir.clone()],
         signature_policy,
     )
-    .with_vendor_root(cfg.profiles_dir.clone())
 }
 
 pub fn build_tx_manager(cfg: &AppConfig) -> TransactionManager {

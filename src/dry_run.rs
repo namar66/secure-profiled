@@ -25,6 +25,36 @@ pub struct DryRunRoot {
     file: Arc<File>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DryRunFileSnapshot {
+    pub content: Vec<u8>,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Pre-rename leaf expectation for descriptor-pinned atomic writes (F-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpectedLeaf {
+    /// Unconditional overwrite (used only for explicit non-transactional writes or unguarded tests).
+    Any,
+    /// Target leaf was absent at snapshot time and must still be absent right before `renameat`.
+    Absent,
+    /// Target leaf existed at snapshot time and must still match `(dev, ino)` right before `renameat`.
+    Matches(u64, u64),
+}
+
+pub(crate) enum DryRunAtomicWriteError {
+    PreRename(anyhow::Error),
+    PostRenameSync {
+        error: anyhow::Error,
+        written_dev: u64,
+        written_ino: u64,
+    },
+}
+
 pub fn default_dry_run_root() -> PathBuf {
     default_dry_run_root_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), geteuid())
 }
@@ -295,10 +325,18 @@ impl DryRunRoot {
     }
 
     pub fn open_directory(&self, path: &Path) -> Result<File> {
+        self.open_or_create_directory(path, false)
+    }
+
+    pub(crate) fn open_or_create_directory(
+        &self,
+        path: &Path,
+        create_parents: bool,
+    ) -> Result<File> {
         self.validate_path(path)?;
         let relative = self.relative_path(path)?;
         let components = path_components(&relative)?;
-        self.open_dir(&components, false)
+        self.open_dir(&components, create_parents)
     }
 
     pub fn read_dir_names(&self, path: &Path) -> Result<Vec<OsString>> {
@@ -542,17 +580,48 @@ impl DryRunRoot {
         path: &Path,
         max_bytes: Option<u64>,
     ) -> Result<(Vec<u8>, u32, u32, u32)> {
-        let file = self.open_file(
-            path,
-            rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
-            0,
-            false,
-        )?;
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, false)?;
+        self.read_file_with_metadata_in_dir(&parent, &name, path, max_bytes)
+    }
+
+    pub(crate) fn read_file_with_metadata_in_dir(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<(Vec<u8>, u32, u32, u32)> {
+        let snap = self.read_file_snapshot_in_dir(parent, name, path, max_bytes)?;
+        Ok((snap.content, snap.mode, snap.uid, snap.gid))
+    }
+
+    pub(crate) fn read_file_snapshot_in_dir(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<DryRunFileSnapshot> {
+        let fd = openat2(
+            parent,
+            name,
+            rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW | rx::OFlags::NONBLOCK,
+            rx::Mode::empty(),
+            resolve_flags(),
+        )
+        .with_context(|| format!("Failed opening dry-run file '{}'", path.display()))?;
+        let file = File::from(fd);
         let meta = file.metadata()?;
-        if !meta.is_file() {
+        if !meta.file_type().is_file()
+            || meta.uid() != self.uid.as_raw()
+            || meta.permissions().mode() & 0o022 != 0
+        {
             bail!(
-                "Refusing to read non-regular dry-run file '{}'",
-                path.display()
+                "Dry-run file '{}' must be a regular file owned by UID {} and not group/world-writable",
+                path.display(),
+                self.uid.as_raw()
             );
         }
         if let Some(limit) = max_bytes {
@@ -568,6 +637,8 @@ impl DryRunRoot {
         let mode = meta.permissions().mode() & 0o7777;
         let uid = meta.uid();
         let gid = meta.gid();
+        let dev = meta.dev();
+        let ino = meta.ino();
         let mut content = Vec::new();
         if let Some(limit) = max_bytes {
             file.take(limit + 1).read_to_end(&mut content)?;
@@ -581,7 +652,14 @@ impl DryRunRoot {
             let mut file = file;
             file.read_to_end(&mut content)?;
         }
-        Ok((content, mode, uid, gid))
+        Ok(DryRunFileSnapshot {
+            content,
+            mode,
+            uid,
+            gid,
+            dev,
+            ino,
+        })
     }
 
     fn ensure_regular_or_missing(parent: &File, name: &OsStr, path: &Path) -> Result<()> {
@@ -589,14 +667,23 @@ impl DryRunRoot {
             Ok(st) => match rx::FileType::from_raw_mode(st.st_mode) {
                 rx::FileType::RegularFile => Ok(()),
                 rx::FileType::Symlink => {
-                    bail!("Refusing to read or overwrite symlink '{}'", path.display());
-                }
-                _ => {
-                    bail!(
-                        "Refusing to overwrite non-regular file '{}'",
+                    Err(anyhow::Error::new(crate::backends::PreRenameLeafConflict {
+                        target: path.to_path_buf(),
+                        detail: "target entry is now a symlink".to_string(),
+                    })
+                    .context(format!(
+                        "Refusing to read or overwrite symlink '{}'",
                         path.display()
-                    );
+                    )))
                 }
+                _ => Err(anyhow::Error::new(crate::backends::PreRenameLeafConflict {
+                    target: path.to_path_buf(),
+                    detail: "target entry is now a non-regular file".to_string(),
+                })
+                .context(format!(
+                    "Refusing to overwrite non-regular file '{}'",
+                    path.display()
+                ))),
             },
             Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(error) => Err(error.into()),
@@ -610,17 +697,73 @@ impl DryRunRoot {
         mode: Option<u32>,
         owner: Option<(u32, u32)>,
     ) -> Result<()> {
+        self.atomic_write_with_owner_and_create(path, content, mode, owner, true)
+    }
+
+    pub fn atomic_write_with_owner_and_create(
+        &self,
+        path: &Path,
+        content: &[u8],
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+        create_parents: bool,
+    ) -> Result<()> {
         self.validate_path(path)?;
         let (parent_components, name) = self.target_parts(path)?;
-        let parent = self.open_dir(&parent_components, true)?;
-        Self::ensure_regular_or_missing(&parent, &name, path)?;
+        let parent = self.open_dir(&parent_components, create_parents)?;
+        self.atomic_write_in_dir(&parent, &name, path, content, mode, owner)
+    }
+
+    pub(crate) fn atomic_write_in_dir(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+        content: &[u8],
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<()> {
+        self.atomic_write_in_dir_with_sync_hook(
+            parent,
+            name,
+            path,
+            content,
+            mode,
+            owner,
+            ExpectedLeaf::Any,
+            |dir| dir.sync_all().map_err(anyhow::Error::from),
+        )
+        .map(|_| ())
+        .map_err(|err| match err {
+            DryRunAtomicWriteError::PreRename(e) => e,
+            DryRunAtomicWriteError::PostRenameSync { error, .. } => error,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn atomic_write_in_dir_with_sync_hook<F>(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+        content: &[u8],
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+        expected_previous: ExpectedLeaf,
+        sync_parent: F,
+    ) -> std::result::Result<(u64, u64), DryRunAtomicWriteError>
+    where
+        F: FnOnce(&File) -> Result<()>,
+    {
+        Self::ensure_regular_or_missing(parent, name, path)
+            .map_err(DryRunAtomicWriteError::PreRename)?;
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut temp_name = OsString::from(".");
-        temp_name.push(&name);
+        temp_name.push(name);
         temp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
         let fd = openat2(
-            &parent,
+            parent,
             &temp_name,
             rx::OFlags::WRONLY
                 | rx::OFlags::CREATE
@@ -629,12 +772,13 @@ impl DryRunRoot {
                 | rx::OFlags::NOFOLLOW,
             rx::Mode::from_raw_mode(0o600),
             resolve_flags(),
-        )?;
+        )
+        .map_err(DryRunAtomicWriteError::PreRename)?;
         let mut file = File::from(fd);
-        let write_result = (|| -> Result<()> {
+        let write_result = (|| -> Result<(u64, u64)> {
             file.write_all(content)?;
+            let st = rx::fstat(&file)?;
             if let Some((uid, gid)) = owner {
-                let st = rx::fstat(&file)?;
                 let target_uid = (st.st_uid != uid).then(|| Uid::from_raw(uid));
                 let target_gid = (st.st_gid != gid).then(|| Gid::from_raw(gid));
                 if target_uid.is_some() || target_gid.is_some() {
@@ -644,34 +788,106 @@ impl DryRunRoot {
             let final_mode = mode.unwrap_or(0o644) & 0o7777;
             file.set_permissions(fs::Permissions::from_mode(final_mode))?;
             file.sync_all()?;
-            Ok(())
+            Ok((st.st_dev, st.st_ino))
         })();
-        if let Err(error) = write_result {
-            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
-            return Err(error);
+        let (written_dev, written_ino) = match write_result {
+            Ok(id) => id,
+            Err(error) => {
+                rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
+                return Err(DryRunAtomicWriteError::PreRename(error));
+            }
+        };
+        if let Err(error) = Self::ensure_regular_or_missing(parent, name, path) {
+            rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(DryRunAtomicWriteError::PreRename(error));
         }
-        if let Err(error) = Self::ensure_regular_or_missing(&parent, &name, path) {
-            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
-            return Err(error);
+        let match_err = match expected_previous {
+            ExpectedLeaf::Any => None,
+            ExpectedLeaf::Absent => match rx::statat(parent, name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => None,
+                Ok(_) => Some(anyhow::Error::new(crate::backends::PreRenameLeafConflict {
+                    target: path.to_path_buf(),
+                    detail: "target file was created concurrently after expected-absent snapshot"
+                        .to_string(),
+                })),
+                Err(err) => Some(anyhow::Error::from(err)),
+            },
+            ExpectedLeaf::Matches(prev_dev, prev_ino) => {
+                match rx::statat(parent, name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) if st.st_dev == prev_dev && st.st_ino == prev_ino => None,
+                    Ok(_) => Some(anyhow::Error::new(crate::backends::PreRenameLeafConflict {
+                        target: path.to_path_buf(),
+                        detail: "leaf file generation changed concurrently since snapshot"
+                            .to_string(),
+                    })),
+                    Err(rustix::io::Errno::NOENT) => {
+                        Some(anyhow::Error::new(crate::backends::PreRenameLeafConflict {
+                            target: path.to_path_buf(),
+                            detail: "snapshotted file vanished concurrently before rename"
+                                .to_string(),
+                        }))
+                    }
+                    Err(err) => Some(anyhow::Error::from(err)),
+                }
+            }
+        };
+        if let Some(error) = match_err {
+            rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(DryRunAtomicWriteError::PreRename(error));
         }
-        if let Err(error) = rx::renameat(&parent, &temp_name, &parent, &name) {
-            rx::unlinkat(&parent, &temp_name, rx::AtFlags::empty()).ok();
-            return Err(error.into());
+        if let Err(error) = rx::renameat(parent, &temp_name, parent, name) {
+            rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(DryRunAtomicWriteError::PreRename(error.into()));
         }
-        parent.sync_all()?;
-        Ok(())
+        if let Err(error) = sync_parent(parent) {
+            return Err(DryRunAtomicWriteError::PostRenameSync {
+                error,
+                written_dev,
+                written_ino,
+            });
+        }
+        Ok((written_dev, written_ino))
     }
 
     pub fn remove_regular_file(&self, path: &Path) -> Result<()> {
         self.validate_path(path)?;
         let (parent_components, name) = self.target_parts(path)?;
         let parent = self.open_dir(&parent_components, false)?;
-        Self::ensure_regular_or_missing(&parent, &name, path)?;
-        match rx::unlinkat(&parent, &name, rx::AtFlags::empty()) {
+        self.remove_regular_file_in_dir(&parent, &name, path)
+    }
+
+    pub(crate) fn remove_regular_file_in_dir(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+    ) -> Result<()> {
+        self.remove_regular_file_in_dir_with_sync_hook(parent, name, path, |dir| {
+            dir.sync_all().map_err(anyhow::Error::from)
+        })
+    }
+
+    pub(crate) fn remove_regular_file_in_dir_with_sync_hook<F>(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+        sync_parent: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&File) -> Result<()>,
+    {
+        Self::ensure_regular_or_missing(parent, name, path)?;
+        match rx::unlinkat(parent, name, rx::AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => {}
             Err(error) => return Err(error.into()),
         }
-        parent.sync_all().ok();
+        sync_parent(parent).with_context(|| {
+            format!(
+                "Failed syncing dry-run parent directory after removing '{}'",
+                path.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -943,10 +1159,7 @@ pub fn remove_file_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Res
     }
 }
 
-pub(crate) fn remove_file_if_exists_with_root(
-    root: Option<&Path>,
-    path: impl AsRef<Path>,
-) -> Result<()> {
+pub fn remove_file_if_exists_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Result<()> {
     match remove_file_with_root(root, path) {
         Ok(()) => Ok(()),
         Err(error) if is_not_found_error(&error) => Ok(()),

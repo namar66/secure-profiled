@@ -1,0 +1,6 @@
+[meta]
+name = "legacy-base"
+description = "Frozen legacy v1 profile fixture for SEC-10 migration compatibility tests"
+
+[kernel.sysctl]
+"kernel.kptr_restrict" = 2
