@@ -457,8 +457,7 @@ impl SafeDirectFileTarget {
     /// steps such as `build_wizard_profile()` / `--probe-units` (N3 / R8-A):
     /// - Rejects `..` traversal components and invalid file names.
     /// - Walks all existing ancestor/parent components with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
-    ///   (without calling `mkdirat`, so missing ancestors are permitted and non-root online callers
-    ///   can preflight `/etc/secure-profiled/profiles` without write permissions).
+    ///   (without calling `mkdirat`, so missing ancestors are permitted).
     /// - If the parent directory already exists, inspects the final entry with `SYMLINK_NOFOLLOW`
     ///   and rejects any existing symlink (valid or dangling) or non-regular file.
     /// - Returns `Ok(Some(Self))` pinned to the existing parent directory when the parent already
@@ -467,6 +466,19 @@ impl SafeDirectFileTarget {
     pub fn preflight_readonly_or_open_existing(
         target_path: &Path,
         dry_run_root: Option<&Path>,
+    ) -> Result<Option<Self>> {
+        Self::preflight_readonly_or_open_existing_opts(target_path, dry_run_root, false)
+    }
+
+    /// Like `preflight_readonly_or_open_existing`, with `allow_eacces = true` for unprivileged
+    /// online D-Bus clients (F-04): when the client lacks permission to traverse a root-owned
+    /// ancestor (`EACCES`/`EPERM`), defers filesystem validation to the privileged daemon rather
+    /// than aborting before Polkit/D-Bus authorization, while still failing fast on any
+    /// observable symlink or non-regular target.
+    pub fn preflight_readonly_or_open_existing_opts(
+        target_path: &Path,
+        dry_run_root: Option<&Path>,
+        allow_eacces: bool,
     ) -> Result<Option<Self>> {
         if target_path
             .components()
@@ -571,11 +583,23 @@ impl SafeDirectFileTarget {
             ) {
                 Ok(fd) => current = File::from(fd),
                 Err(Errno::NOENT) => return Ok(None),
+                Err(Errno::ACCESS | Errno::PERM) if allow_eacces => return Ok(None),
                 Err(err) => return Err(map_dir_open_error(err, component, target_path)),
             }
         }
 
-        ensure_target_not_symlink_or_special(&current, &file_name, target_path)?;
+        if let Err(err) = ensure_target_not_symlink_or_special(&current, &file_name, target_path) {
+            if allow_eacces
+                && err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<Errno>()
+                        .is_some_and(|e| matches!(*e, Errno::ACCESS | Errno::PERM))
+                })
+            {
+                return Ok(None);
+            }
+            return Err(err);
+        }
         Ok(Some(Self {
             inner: SafeTargetInner::Live {
                 parent_dir: current,
@@ -583,6 +607,131 @@ impl SafeDirectFileTarget {
                 target_path: target_path.to_path_buf(),
             },
         }))
+    }
+
+    /// Derives a sibling target (such as `<profile>.toml.sig`) anchored strictly on the EXACT SAME
+    /// pinned parent directory FD as `self`, preventing parent-generation drift between profile
+    /// writes and sidecar signature writes (F-01).
+    pub fn sibling_target(&self, sibling_path: PathBuf) -> Result<Self> {
+        let file_name = sibling_path
+            .file_name()
+            .filter(|n| !n.is_empty() && *n != OsStr::new(".") && *n != OsStr::new(".."))
+            .map(OsStr::to_os_string)
+            .with_context(|| {
+                format!(
+                    "Sibling target path '{}' has no valid file name",
+                    sibling_path.display()
+                )
+            })?;
+        match &self.inner {
+            SafeTargetInner::Live { parent_dir, .. } => Ok(Self {
+                inner: SafeTargetInner::Live {
+                    parent_dir: parent_dir.try_clone().with_context(|| {
+                        format!(
+                            "Failed cloning pinned parent descriptor for '{}'",
+                            sibling_path.display()
+                        )
+                    })?,
+                    file_name,
+                    target_path: sibling_path,
+                },
+            }),
+            SafeTargetInner::DryRun {
+                root,
+                pinned_parent: Some((parent_dir, _)),
+                ..
+            } => Ok(Self {
+                inner: SafeTargetInner::DryRun {
+                    root: crate::dry_run::DryRunRoot::open(root.path())?,
+                    target_path: sibling_path,
+                    pinned_parent: Some((
+                        parent_dir.try_clone().context(
+                            "Failed cloning pinned dry-run parent descriptor for sibling target",
+                        )?,
+                        file_name,
+                    )),
+                },
+            }),
+            SafeTargetInner::DryRun {
+                root,
+                pinned_parent: None,
+                ..
+            } => {
+                let dry_root = crate::dry_run::DryRunRoot::open(root.path())?;
+                let raw_parent = sibling_path.parent().unwrap_or_else(|| Path::new(""));
+                let parent = if raw_parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    raw_parent
+                };
+                let parent_dir = dry_root.open_directory(parent).with_context(|| {
+                    format!(
+                        "Failed pinning dry-run parent directory '{}' for '{}'",
+                        parent.display(),
+                        sibling_path.display()
+                    )
+                })?;
+                Ok(Self {
+                    inner: SafeTargetInner::DryRun {
+                        root: dry_root,
+                        target_path: sibling_path,
+                        pinned_parent: Some((parent_dir, file_name)),
+                    },
+                })
+            }
+        }
+    }
+
+    /// Verifies that the target's parent pathname still resolves to the exact same `(dev, ino)`
+    /// directory as the pinned parent FD (F-01: detects parent-directory replacement between
+    /// preflight and write/sign).
+    pub fn verify_parent_unchanged(&self) -> Result<()> {
+        let (parent_dir, target_path) = match &self.inner {
+            SafeTargetInner::Live {
+                parent_dir,
+                target_path,
+                ..
+            } => (parent_dir, target_path),
+            SafeTargetInner::DryRun {
+                pinned_parent: Some((parent_dir, _)),
+                target_path,
+                ..
+            } => (parent_dir, target_path),
+            SafeTargetInner::DryRun {
+                pinned_parent: None,
+                ..
+            } => return Ok(()),
+        };
+        let raw_parent = target_path.parent().unwrap_or_else(|| Path::new(""));
+        let parent_path = if raw_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            raw_parent
+        };
+        let pinned_meta = parent_dir.metadata().with_context(|| {
+            format!(
+                "Failed stating pinned parent directory for '{}'",
+                target_path.display()
+            )
+        })?;
+        let live_meta = fs::symlink_metadata(parent_path).with_context(|| {
+            format!(
+                "Parent directory '{}' for '{}' moved or vanished before write",
+                parent_path.display(),
+                target_path.display()
+            )
+        })?;
+        if !live_meta.is_dir()
+            || live_meta.dev() != pinned_meta.dev()
+            || live_meta.ino() != pinned_meta.ino()
+        {
+            bail!(
+                "Parent directory '{}' for '{}' changed identity (dev/ino) before write",
+                parent_path.display(),
+                target_path.display()
+            );
+        }
+        Ok(())
     }
 
     fn open_internal(
@@ -944,6 +1093,160 @@ impl SafeDirectFileTarget {
         }
     }
 
+    /// Atomically writes `content` and, if any post-rename error occurs (such as `parent_dir.sync_all()`
+    /// failing after `renameat` already exposed the new file), immediately rolls back to `previous`
+    /// before returning the error (F-03 / N1).
+    pub fn atomic_write_with_rollback(
+        &self,
+        content: &[u8],
+        mode: u32,
+        restore_owner: Option<(u32, u32)>,
+        previous: Option<&PreviousFileSnapshot>,
+    ) -> Result<()> {
+        self.atomic_write_with_sync_hook(content, mode, restore_owner, previous, |dir| {
+            dir.sync_all().map_err(anyhow::Error::from)
+        })
+    }
+
+    fn atomic_write_with_sync_hook<F>(
+        &self,
+        content: &[u8],
+        mode: u32,
+        restore_owner: Option<(u32, u32)>,
+        previous: Option<&PreviousFileSnapshot>,
+        sync_parent: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&File) -> Result<()>,
+    {
+        match &self.inner {
+            SafeTargetInner::DryRun { .. } => {
+                if let Err(err) = self.atomic_write(content, mode, restore_owner) {
+                    if let Err(rb_err) = self.rollback(previous) {
+                        return Err(err).with_context(|| {
+                            format!("Post-write rollback also failed: {}", rb_err)
+                        });
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            }
+            SafeTargetInner::Live {
+                parent_dir,
+                file_name,
+                target_path,
+            } => {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SAFE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+                ensure_target_not_symlink_or_special(parent_dir, file_name, target_path)?;
+
+                let seq = SAFE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let mut temp_name = OsString::from(".");
+                temp_name.push(file_name);
+                temp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+
+                let fd = rx::openat2(
+                    parent_dir,
+                    &temp_name,
+                    rx::OFlags::WRONLY
+                        | rx::OFlags::CREATE
+                        | rx::OFlags::EXCL
+                        | rx::OFlags::CLOEXEC
+                        | rx::OFlags::NOFOLLOW,
+                    rx::Mode::from_raw_mode(0o600),
+                    rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS,
+                )
+                .with_context(|| {
+                    format!(
+                        "Failed creating restrictive temp file for '{}'",
+                        target_path.display()
+                    )
+                })?;
+
+                let mut file = File::from(fd);
+                let write_res = (|| -> Result<()> {
+                    file.write_all(content)?;
+                    if let Some((uid, gid)) = restore_owner {
+                        let st = rx::fstat(&file).with_context(|| {
+                            format!(
+                                "Failed inspecting temp file for '{}'",
+                                target_path.display()
+                            )
+                        })?;
+                        let target_uid = (st.st_uid != uid).then(|| Uid::from_raw(uid));
+                        let target_gid = (st.st_gid != gid).then(|| Gid::from_raw(gid));
+                        if target_uid.is_some() || target_gid.is_some() {
+                            rx::fchown(&file, target_uid, target_gid).with_context(|| {
+                                format!(
+                                    "Failed restoring ownership {}:{} on '{}'",
+                                    uid,
+                                    gid,
+                                    target_path.display()
+                                )
+                            })?;
+                        }
+                    }
+                    file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+                        .with_context(|| {
+                            format!(
+                                "Failed setting permissions {:04o} on '{}'",
+                                mode & 0o7777,
+                                target_path.display()
+                            )
+                        })?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+
+                if let Err(err) = write_res {
+                    rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                    return Err(err);
+                }
+
+                if let Err(err) =
+                    ensure_target_not_symlink_or_special(parent_dir, file_name, target_path)
+                {
+                    rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                    return Err(err);
+                }
+
+                if let Err(err) = rx::renameat(parent_dir, &temp_name, parent_dir, file_name) {
+                    rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                    return Err(err).with_context(|| {
+                        format!("Failed renaming temp file into '{}'", target_path.display())
+                    });
+                }
+
+                // Post-rename: target is now mutated on disk; if syncing parent_dir fails, roll
+                // back to `previous` before surfacing the error (F-03).
+                if let Err(err) = sync_parent(parent_dir).with_context(|| {
+                    format!(
+                        "Failed syncing parent directory of '{}'",
+                        target_path.display()
+                    )
+                }) {
+                    if let Err(rb_err) = self.rollback(previous) {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Parent sync failed after rename and rollback of '{}' also failed: {}",
+                                target_path.display(),
+                                rb_err
+                            )
+                        });
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Parent sync failed after rename; reverted '{}'",
+                            target_path.display()
+                        )
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn rollback(&self, previous: Option<&PreviousFileSnapshot>) -> Result<()> {
         match previous {
             Some(prev) => self.atomic_write(&prev.content, prev.mode, Some((prev.uid, prev.gid))),
@@ -980,5 +1283,55 @@ impl SafeDirectFileTarget {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod f03_sync_rollback_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn post_rename_parent_sync_failure_rolls_back_existing_and_new_files() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Pre-existing file (0640): injected post-rename sync_all failure MUST restore
+        //    original bytes and mode 0640.
+        let existing = tmp.path().join("exist.toml");
+        fs::write(&existing, b"original-bytes").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o640)).unwrap();
+        let target_exist = SafeDirectFileTarget::open(&existing, None).unwrap();
+        let prev = target_exist.read_existing().unwrap();
+        let err = target_exist
+            .atomic_write_with_sync_hook(b"new-bytes", 0o640, None, prev.as_ref(), |_| {
+                bail!("injected post-rename parent sync error")
+            })
+            .expect_err("F-03: injected post-rename sync error must fail");
+        assert!(
+            format!("{err:#}").contains("Parent sync failed after rename; reverted"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"original-bytes");
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // 2. Brand-new file: injected post-rename sync_all failure MUST remove the renamed file.
+        let fresh = tmp.path().join("fresh.toml");
+        let target_fresh = SafeDirectFileTarget::open(&fresh, None).unwrap();
+        let err_fresh = target_fresh
+            .atomic_write_with_sync_hook(b"brand-new", 0o644, None, None, |_| {
+                bail!("injected post-rename parent sync error")
+            })
+            .expect_err("F-03: injected post-rename sync error must fail");
+        assert!(
+            format!("{err_fresh:#}").contains("Parent sync failed after rename; reverted"),
+            "unexpected error: {err_fresh:#}"
+        );
+        assert!(
+            !fresh.exists(),
+            "F-03: brand-new file must be unlinked when post-rename parent sync fails"
+        );
     }
 }

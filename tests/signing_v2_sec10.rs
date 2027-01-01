@@ -2443,6 +2443,44 @@ fn sec10_r4a_readme_phase2_script_enforces_checks_under_pythonoptimize() {
         !opt_sig_fail.status.success(),
         "R4-A: first Python check must fail under active `python3 -O`"
     );
+    assert!(
+        String::from_utf8_lossy(&opt_sig_fail.stderr).contains("Invalid v2 signature metadata"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&opt_sig_fail.stderr)
+    );
+
+    // Positive control under active `python3 -O`: valid v2 signature without `origin` and valid
+    // verification JSON both exit 0.
+    let good_sig = repo_copy.join("profiles/server-hardened.toml.sig");
+    let opt_sig_ok = Command::new("python3")
+        .args([
+            "-O",
+            "-c",
+            &py_snippets[0],
+            good_sig.to_str().unwrap(),
+            "server-hardened",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        opt_sig_ok.status.success(),
+        "R4-A positive control under `python3 -O` must succeed: {}",
+        String::from_utf8_lossy(&opt_sig_ok.stderr)
+    );
+    let opt_rep_ok = Command::new("python3")
+        .args([
+            "-O",
+            "-c",
+            &py_snippets[1],
+            r#"{"verified": true, "legacy_v1_files": []}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        opt_rep_ok.status.success(),
+        "R4-A positive verify control under `python3 -O` must succeed: {}",
+        String::from_utf8_lossy(&opt_rep_ok.stderr)
+    );
 
     for bad_verify_json in [
         r#"{"verified": false, "legacy_v1_files": []}"#,
@@ -2456,6 +2494,11 @@ fn sec10_r4a_readme_phase2_script_enforces_checks_under_pythonoptimize() {
         assert!(
             !opt_rep_fail.status.success(),
             "R4-A: second Python check must fail under active `python3 -O` for {bad_verify_json}"
+        );
+        let stderr = String::from_utf8_lossy(&opt_rep_fail.stderr);
+        assert!(
+            stderr.contains("Verification failed or legacy v1 remained"),
+            "R4-A: must hit explicit guard (not KeyError) for {bad_verify_json}; stderr={stderr}"
         );
     }
 }
@@ -2532,8 +2575,8 @@ fn sec10_r3b_dry_run_open_existing_parent_pins_read_write_and_rollback() {
     assert_eq!(fs::read(sub_old.join("a.toml")).unwrap(), b"original-A");
     assert_eq!(fs::read(sub.join("a.toml")).unwrap(), b"replacement-B");
 
-    // R3-B metadata security invariant: world/group-writable regular file (0666) inside the
-    // pinned dry-run parent MUST be refused by read_existing().
+    // R3-B metadata security invariant: world/group-writable regular file (0666) AND non-regular
+    // entries (directory) inside the pinned dry-run parent MUST be refused by read_existing().
     fs::set_permissions(sub_old.join("a.toml"), fs::Permissions::from_mode(0o666)).unwrap();
     let perm_err = target
         .read_existing()
@@ -2543,6 +2586,16 @@ fn sec10_r3b_dry_run_open_existing_parent_pins_read_write_and_rollback() {
         "unexpected error: {perm_err:#}"
     );
     fs::set_permissions(sub_old.join("a.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::remove_file(sub_old.join("a.toml")).unwrap();
+    fs::create_dir(sub_old.join("a.toml")).unwrap();
+    let nonreg_err = target
+        .read_existing()
+        .expect_err("R3-B: pinned dry-run read_existing must reject non-regular directory entry");
+    assert!(
+        format!("{nonreg_err:#}").contains("must be a regular file"),
+        "unexpected error: {nonreg_err:#}"
+    );
 }
 
 #[tokio::test]
@@ -2608,15 +2661,18 @@ async fn sec10_n1_signed_save_target_error_and_post_write_failure_rollback_clean
         .unwrap();
     let hdr = msg.header();
 
-    // 1. D-Bus SaveCustomProfile: pre-existing profile (0640) + symlink at `.toml.sig` causes
-    //    signing failure -> original bytes & mode 0640 MUST be restored!
+    // 1. D-Bus SaveCustomProfile (F-03 genuine post-write rollback): pre-existing profile (0640)
+    //    + a directory at `.toml.sig` passes pre-write dry-run path validation, writes the new
+    //    profile to disk, then fails during signing (`Refusing to overwrite non-regular file`),
+    //    genuinely triggering `safe_target.rollback(...)` (verified via audit log + restored bytes
+    //    & mode 0640)!
     let existing = etc_prof_dir.join("rb-exist.toml");
     let orig_bytes = "[meta]\nname = \"rb-exist\"\ndescription = \"original\"\n";
     fs::write(&existing, orig_bytes).unwrap();
     fs::set_permissions(&existing, fs::Permissions::from_mode(0o640)).unwrap();
-    symlink(root.join("victim.sig"), sig_path_for(&existing)).unwrap();
+    fs::create_dir(sig_path_for(&existing)).unwrap();
 
-    assert!(svc
+    let dbus_exist_err = svc
         .save_custom_profile(
             hdr.clone(),
             "rb-exist".to_string(),
@@ -2624,18 +2680,22 @@ async fn sec10_n1_signed_save_target_error_and_post_write_failure_rollback_clean
             true,
         )
         .await
-        .is_err());
+        .expect_err("F-03: post-write D-Bus signing failure must return Err");
+    assert!(
+        format!("{dbus_exist_err:#}").contains("profile write reverted"),
+        "F-03: must genuinely execute post-write rollback, got: {dbus_exist_err:#}"
+    );
     assert_eq!(fs::read_to_string(&existing).unwrap(), orig_bytes);
     assert_eq!(
         fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
         0o640
     );
 
-    // 2. D-Bus SaveCustomProfile: brand-new profile + symlink at `.toml.sig` -> newly written
-    //    profile MUST be removed by rollback!
+    // 2. D-Bus SaveCustomProfile (F-03 genuine post-write rollback on brand-new profile):
+    //    directory at `.toml.sig` lets atomic_write succeed and then forces rollback unlink!
     let fresh = etc_prof_dir.join("rb-fresh.toml");
-    symlink(root.join("victim2.sig"), sig_path_for(&fresh)).unwrap();
-    assert!(svc
+    fs::create_dir(sig_path_for(&fresh)).unwrap();
+    let dbus_fresh_err = svc
         .save_custom_profile(
             hdr.clone(),
             "rb-fresh".to_string(),
@@ -2643,10 +2703,19 @@ async fn sec10_n1_signed_save_target_error_and_post_write_failure_rollback_clean
             true,
         )
         .await
-        .is_err());
+        .expect_err("F-03: post-write D-Bus signing failure on fresh profile must return Err");
+    assert!(
+        format!("{dbus_fresh_err:#}").contains("profile write reverted"),
+        "F-03: must genuinely execute post-write rollback on fresh profile, got: {dbus_fresh_err:#}"
+    );
     assert!(
         !fresh.exists(),
-        "N1: brand-new D-Bus profile must be removed on signing failure"
+        "N1/F-03: brand-new D-Bus profile must be removed by post-write rollback"
+    );
+    let audit_raw = fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    assert!(
+        audit_raw.contains("Signing failed after save (reverted)"),
+        "F-03: audit log must prove post-write rollback ran: {audit_raw}"
     );
 
     // 3. D-Bus SaveCustomProfile: pre-write `detached_sig_target_strict` EACCES on vendor parent
@@ -3071,5 +3140,307 @@ fn sec10_n4_sig_dir_open_error_warns_under_warn_and_blocks_under_enforce() {
             .any(|w| w.contains("central signature directory")),
         "N4: expected sig_dir open warning in report.warnings: {:?}",
         warn_rep.warnings
+    );
+}
+
+#[tokio::test]
+async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let root = env._tmp.path();
+    let paths = SystemPaths::live(
+        env.cfg.state_dir.clone(),
+        env.cfg.run_root.clone(),
+        env.cfg.etc_root.clone(),
+        env.cfg.dry_run_root.clone(),
+        env.cfg.dry_run_mode,
+    );
+
+    // 1. Parent swap between preflight and write: verify_parent_unchanged() MUST fail closed.
+    let gen_dir = root.join("f01-parent");
+    let gen_old = root.join("f01-parent-old");
+    fs::create_dir_all(&gen_dir).unwrap();
+    let target = gen_dir.join("genprof.toml");
+    let pinned = SafeDirectFileTarget::preflight_readonly_or_open_existing(&target, None)
+        .unwrap()
+        .expect("existing parent must return pinned SafeDirectFileTarget");
+    assert!(pinned.verify_parent_unchanged().is_ok());
+
+    fs::rename(&gen_dir, &gen_old).unwrap();
+    fs::create_dir_all(&gen_dir).unwrap();
+    let swap_err = pinned
+        .verify_parent_unchanged()
+        .expect_err("F-01: parent swap between preflight and write must fail closed");
+    assert!(
+        format!("{swap_err:#}").contains("changed identity (dev/ino)"),
+        "unexpected error: {swap_err:#}"
+    );
+
+    // 2. Sibling sidecar write via `sign_wizard_profile_verified`: even if parent is swapped
+    //    between profile write and signing, BOTH profile AND `.toml.sig` land in the EXACT SAME
+    //    pinned parent directory FD (`gen_old`), never split across generations!
+    let content = b"[meta]\nname = \"genprof\"\ndescription = \"pinned-gen\"\n";
+    pinned.atomic_write(content, 0o644, None).unwrap();
+    let target_sig = sig_path_for(&target);
+    sign_wizard_profile_verified(
+        &paths,
+        "genprof",
+        &target,
+        content,
+        &pinned,
+        &env.priv_key,
+        &target_sig,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        gen_old.join("genprof.toml").exists() && gen_old.join("genprof.toml.sig").exists(),
+        "F-01: profile and sidecar signature must land in the exact same pinned parent generation"
+    );
+    assert!(
+        !gen_dir.join("genprof.toml").exists() && !gen_dir.join("genprof.toml.sig").exists(),
+        "F-01: replacement parent generation must receive neither profile nor signature"
+    );
+}
+
+#[tokio::test]
+async fn sec10_f02_unused_broken_signatures_dir_does_not_block_signing() {
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::RwLock;
+
+    let env = setup_env(SignaturePolicy::Off);
+    let root = env._tmp.path();
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+
+    // Create a broken/symlinked `signatures_dir` that `open_and_validate_sig_dirs` would reject.
+    let real_sigs = root.join("f02-real-sigs");
+    let broken_sigs = root.join("f02-sym-sigs");
+    fs::create_dir_all(&real_sigs).unwrap();
+    symlink(&real_sigs, &broken_sigs).unwrap();
+
+    // Prepare local /etc profile, vendor profile, and out-of-root staged profile.
+    let etc_prof = env.cfg.etc_profiles_dir.join("f02etc.toml");
+    fs::write(&etc_prof, "[meta]\nname = \"f02etc\"\n").unwrap();
+    let vendor_prof = env.cfg.profiles_dir.join("f02vend.toml");
+    fs::write(&vendor_prof, "[meta]\nname = \"f02vend\"\n").unwrap();
+    let staging = root.join("f02-staging");
+    fs::create_dir_all(&staging).unwrap();
+    let out_of_root = staging.join("f02stage.toml");
+    fs::write(&out_of_root, "[meta]\nname = \"f02stage\"\n").unwrap();
+    let explicit_out_sig = staging.join("f02vend-explicit.toml.sig");
+
+    // 1. CLI offline signing under both `off` and `warn` policies for:
+    //    - local /etc sidecar by path,
+    //    - local /etc sidecar by profile name,
+    //    - out-of-root file,
+    //    - vendor file with explicit `--sig-out` (not targeting signatures_dir).
+    for policy_str in ["off", "warn"] {
+        let base_args = [
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            policy_str,
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            broken_sigs.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            env.cfg.etc_root.to_str().unwrap(),
+        ];
+
+        for extra in [
+            vec![
+                "sign",
+                etc_prof.to_str().unwrap(),
+                "--private-key",
+                env.priv_key.to_str().unwrap(),
+            ],
+            vec![
+                "sign",
+                "f02etc",
+                "--private-key",
+                env.priv_key.to_str().unwrap(),
+            ],
+            vec![
+                "sign",
+                out_of_root.to_str().unwrap(),
+                "--private-key",
+                env.priv_key.to_str().unwrap(),
+                "--profile-name",
+                "f02stage",
+            ],
+            vec![
+                "sign",
+                vendor_prof.to_str().unwrap(),
+                "--private-key",
+                env.priv_key.to_str().unwrap(),
+                "--sig-out",
+                explicit_out_sig.to_str().unwrap(),
+            ],
+        ] {
+            let out = Command::new(ctl)
+                .args(base_args)
+                .args(&extra)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "F-02 (policy={policy_str}, args={extra:?}): unused broken signatures_dir must NOT block signing; stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // 2. D-Bus SignProfile signing local /etc profile by path AND by profile name must NOT fail
+    //    on an unreadable (`chmod 0000`) unused `signatures_dir`!
+    if rustix::process::geteuid().as_raw() != 0 {
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let _dry_root = DryRunRoot::create(root).unwrap();
+        let dbus_key_dir = env.cfg.etc_root.join("secure-profiled");
+        fs::create_dir_all(&dbus_key_dir).unwrap();
+        let dbus_priv_key = dbus_key_dir.join("signing.key");
+        fs::copy(&env.priv_key, &dbus_priv_key).unwrap();
+        fs::set_permissions(&dbus_priv_key, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&real_sigs, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut dbus_cfg = env.cfg.clone();
+        dbus_cfg.signatures_dir = real_sigs.clone();
+        dbus_cfg.dry_run_root = root.to_path_buf();
+        dbus_cfg.dry_run_mode = true;
+        dbus_cfg.signature_policy = SignaturePolicy::Warn;
+        let svc = SecureProfileService::new(
+            Arc::new(OnceLock::new()),
+            true,
+            dbus_cfg.clone(),
+            build_loader(&dbus_cfg),
+            Arc::new(RwLock::new(build_tx_manager(&dbus_cfg))),
+        );
+        let msg = zbus::message::Message::method_call(OBJECT_PATH, "SignProfile")
+            .build(&())
+            .unwrap();
+        let hdr = msg.header();
+        let r1 = svc
+            .sign_profile(
+                hdr.clone(),
+                etc_prof.to_string_lossy().to_string(),
+                dbus_priv_key.to_string_lossy().to_string(),
+            )
+            .await;
+        let r2 = svc
+            .sign_profile(
+                hdr.clone(),
+                "f02etc".to_string(),
+                dbus_priv_key.to_string_lossy().to_string(),
+            )
+            .await;
+        fs::set_permissions(&real_sigs, fs::Permissions::from_mode(0o700)).unwrap();
+        r1.expect(
+            "F-02: D-Bus SignProfile by path for /etc sidecar must ignore unused EACCES signatures_dir",
+        );
+        r2.expect(
+            "F-02: D-Bus SignProfile by name for /etc sidecar must ignore unused EACCES signatures_dir",
+        );
+    }
+}
+
+#[test]
+fn sec10_f04_online_preflight_tolerates_client_eacces_while_direct_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // 1. Observable symlink is STILL rejected fast even with `allow_eacces = true` (online mode).
+    let real_file = root.join("real.toml");
+    fs::write(&real_file, "[meta]\nname = \"x\"\n").unwrap();
+    let sym_file = root.join("sym.toml");
+    symlink(&real_file, &sym_file).unwrap();
+    assert!(
+        SafeDirectFileTarget::preflight_readonly_or_open_existing_opts(&sym_file, None, true)
+            .is_err(),
+        "F-04: observable final symlink must still fail fast in online mode"
+    );
+
+    // 2. Unreadable root-owned ancestor (simulated with chmod 0000 when non-root):
+    //    online mode (`allow_eacces = true`) returns Ok(None) so Polkit/D-Bus can proceed to
+    //    the privileged daemon, while direct/offline mode (`allow_eacces = false`) fails closed!
+    if rustix::process::geteuid().as_raw() != 0 {
+        let locked = root.join("root-only-etc");
+        let nested = locked.join("profiles");
+        fs::create_dir_all(&nested).unwrap();
+        let target = nested.join("custom.toml");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let online_res =
+            SafeDirectFileTarget::preflight_readonly_or_open_existing_opts(&target, None, true);
+        let direct_res =
+            SafeDirectFileTarget::preflight_readonly_or_open_existing_opts(&target, None, false);
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            online_res.unwrap().is_none(),
+            "F-04: online D-Bus preflight must tolerate client-side EACCES on daemon-owned ancestor"
+        );
+        assert!(
+            direct_res.is_err(),
+            "F-04: direct/offline preflight must still fail closed on EACCES"
+        );
+    }
+}
+
+#[test]
+fn sec10_f06_from_opened_root_nested_override_compat_read_and_write() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let etc_dir = &env.cfg.etc_profiles_dir;
+    let ov_dir = etc_dir.join("overrides.d/nestp.d");
+    fs::create_dir_all(&ov_dir).unwrap();
+    let rel = PathBuf::from("overrides.d/nestp.d/10-compat.toml");
+    let full = etc_dir.join(&rel);
+    let payload = b"[kernel.sysctl]\n\"kernel.kptr_restrict\" = 2\n";
+    fs::write(&full, payload).unwrap();
+
+    let opened = open_and_validate_profile_roots(&[ProfileSearchRoot::etc(etc_dir)]).unwrap();
+    let ctx =
+        SignatureContext::override_layer("nestp", "10-compat.toml", SignatureOrigin::Etc).unwrap();
+
+    // Construct directly via legacy public `LoadedSignedFile::from_opened_root` with nested rel_path!
+    let loaded =
+        LoadedSignedFile::from_opened_root(&opened[0], rel, full.clone(), payload.to_vec(), ctx);
+
+    let sig_target = sig_path_for(&full);
+    sign_loaded_file_with_key(&loaded, &env.priv_key, &sig_target, None, false).unwrap();
+
+    assert!(
+        ov_dir.join("10-compat.toml.sig").exists(),
+        "F-06: nested from_opened_root must write sidecar inside overrides.d/nestp.d/"
+    );
+    assert!(
+        !etc_dir.join("10-compat.toml.sig").exists(),
+        "F-06: nested from_opened_root must NEVER write sidecar into root/"
+    );
+
+    let rep = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+        "nestp",
+        std::slice::from_ref(&loaded),
+        SignaturePolicy::Enforce,
+        std::slice::from_ref(&env.cfg.trusted_keys_dir),
+        &[],
+        &[],
+        Some(&env.cfg.profiles_dir),
+    )
+    .unwrap();
+    assert!(
+        rep.verified,
+        "F-06: nested from_opened_root must verify sidecar inside overrides.d/nestp.d/"
     );
 }

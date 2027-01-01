@@ -345,7 +345,8 @@ pub struct VerifiedSignature {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PinnedRootLocation {
-    pub(crate) leaf_parent_fd: std::sync::Arc<fs::File>,
+    pub(crate) root_dir_fd: std::sync::Arc<fs::File>,
+    pub(crate) leaf_parent_fd: Option<std::sync::Arc<fs::File>>,
     pub(crate) root_canonical_path: PathBuf,
     pub(crate) root_origin: SignatureOrigin,
     pub(crate) rel_path: PathBuf,
@@ -377,6 +378,10 @@ impl LoadedSignedFile {
         }
     }
 
+    /// Constructs a root-pinned `LoadedSignedFile` for either top-level (`<name>.toml`) or nested
+    /// (`overrides.d/<profile>.d/<layer>.toml`) `rel_path` (F-06 compat: pins the nested leaf
+    /// parent FD beneath `root.dir_fd` when present, or falls back to full `rel_path` beneath
+    /// `root.dir_fd` so nested paths never address `root/<basename>.sig`).
     pub fn from_opened_root(
         root: &OpenedProfileRoot,
         rel_path: PathBuf,
@@ -384,14 +389,37 @@ impl LoadedSignedFile {
         bytes: Vec<u8>,
         context: SignatureContext,
     ) -> Self {
-        Self::from_opened_root_with_parent(
-            root,
-            std::sync::Arc::clone(&root.dir_fd),
-            rel_path,
+        let rel_parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
+        let leaf_parent_fd = if rel_parent.as_os_str().is_empty() {
+            Some(std::sync::Arc::clone(&root.dir_fd))
+        } else if validate_relative_subpath(rel_parent).is_ok() {
+            rx::openat2(
+                &*root.dir_fd,
+                rel_parent,
+                rx::OFlags::RDONLY
+                    | rx::OFlags::DIRECTORY
+                    | rx::OFlags::CLOEXEC
+                    | rx::OFlags::NOFOLLOW,
+                rx::Mode::empty(),
+                rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS,
+            )
+            .ok()
+            .map(|fd| std::sync::Arc::new(fs::File::from(fd)))
+        } else {
+            None
+        };
+        Self {
             path,
             bytes,
             context,
-        )
+            pinned: Some(PinnedRootLocation {
+                root_dir_fd: std::sync::Arc::clone(&root.dir_fd),
+                leaf_parent_fd,
+                root_canonical_path: root.canonical_path.clone(),
+                root_origin: root.origin,
+                rel_path,
+            }),
+        }
     }
 
     pub fn from_opened_root_with_parent(
@@ -407,7 +435,8 @@ impl LoadedSignedFile {
             bytes,
             context,
             pinned: Some(PinnedRootLocation {
-                leaf_parent_fd,
+                root_dir_fd: std::sync::Arc::clone(&root.dir_fd),
+                leaf_parent_fd: Some(leaf_parent_fd),
                 root_canonical_path: root.canonical_path.clone(),
                 root_origin: root.origin,
                 rel_path,
@@ -1705,11 +1734,11 @@ pub fn should_create_sig_parents(target_sig: &Path, signatures_dir: &Path) -> bo
 ///   dry-run mode.
 /// - When `create_parents == true` (used by production CLI/D-Bus/wizard callers strictly for the
 ///   managed `signatures_dir` such as `/etc/secure-profiled/signatures/` via
-///   `should_create_sig_parents`, and by the compatibility helper `sign_profile_to_sig_path*`
-///   when writing to a separate signatures directory): creates missing components via
-///   `SafeDirectFileTarget::open`, which walks component-by-component with
-///   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (never following symlinks, restrictive
-///   `0600` temp file, `fsync`, atomic `renameat`).
+///   `should_create_sig_parents`, and by the legacy compatibility helper
+///   `sign_profile_to_sig_path_with_root` whenever `sig_file.parent() != toml_path.parent()`):
+///   creates missing components via `SafeDirectFileTarget::open`, which walks
+///   component-by-component with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (never following
+///   symlinks, restrictive `0600` temp file, `fsync`, atomic `renameat`).
 pub fn write_detached_signature_safe(
     sig_file: &Path,
     detached: &DetachedSignature,
@@ -1745,10 +1774,40 @@ fn write_detached_signature_in_pinned_root(
             sig_file.display()
         );
     }
-    let parent_fd = pinned
-        .leaf_parent_fd
-        .try_clone()
-        .context("Failed cloning pinned leaf parent descriptor for signature write")?;
+    let parent_fd = match pinned.leaf_parent_fd {
+        Some(ref leaf_fd) => leaf_fd
+            .try_clone()
+            .context("Failed cloning pinned leaf parent descriptor for signature write")?,
+        None => {
+            let rel_parent = pinned.rel_path.parent().unwrap_or_else(|| Path::new(""));
+            if rel_parent.as_os_str().is_empty() {
+                pinned
+                    .root_dir_fd
+                    .try_clone()
+                    .context("Failed cloning pinned root descriptor for signature write")?
+            } else {
+                validate_relative_subpath(rel_parent)?;
+                let fd = rx::openat2(
+                    &*pinned.root_dir_fd,
+                    rel_parent,
+                    rx::OFlags::RDONLY
+                        | rx::OFlags::DIRECTORY
+                        | rx::OFlags::CLOEXEC
+                        | rx::OFlags::NOFOLLOW,
+                    rx::Mode::empty(),
+                    rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS,
+                )
+                .with_context(|| {
+                    format!(
+                        "Failed opening nested parent '{}' beneath pinned root for '{}'",
+                        rel_parent.display(),
+                        sig_file.display()
+                    )
+                })?;
+                fs::File::from(fd)
+            }
+        }
+    };
     let mut sig_name = pinned
         .rel_path
         .file_name()
@@ -1767,6 +1826,32 @@ fn write_detached_signature_in_pinned_root(
         sig_file.to_path_buf(),
     );
     target
+        .atomic_write_default_mode(json.as_bytes())
+        .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
+    Ok(sig_file.to_path_buf())
+}
+
+/// Validates and signs `loaded` and atomically writes the detached v2 signature directly through
+/// an already-pinned `SafeDirectFileTarget` (such as `profile_target.sibling_target(...)`),
+/// guaranteeing that profile and sidecar signature land in the exact same parent directory
+/// generation (F-01).
+pub fn sign_loaded_file_into_target(
+    loaded: &LoadedSignedFile,
+    priv_key_path: &Path,
+    sig_target: &crate::backends::SafeDirectFileTarget,
+    sig_file: &Path,
+) -> Result<PathBuf> {
+    if sig_file.extension().and_then(|s| s.to_str()) != Some("sig") {
+        bail!(
+            "Refusing signature output '{}' without '.sig' extension",
+            sig_file.display()
+        );
+    }
+    validate_toml_bytes_for_context(&loaded.context, &loaded.bytes, &loaded.path)?;
+    let sk = load_signing_key(priv_key_path)?;
+    let detached = sign_payload_with_context(&loaded.context, &loaded.bytes, &sk)?;
+    let json = serde_json::to_string_pretty(&detached)? + "\n";
+    sig_target
         .atomic_write_default_mode(json.as_bytes())
         .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
     Ok(sig_file.to_path_buf())
@@ -2539,7 +2624,18 @@ fn verify_loaded_file_signature(
         })?;
         let mut local_sig_name = fname.to_os_string();
         local_sig_name.push(".sig");
+        let mut rel_sig_os = pinned.rel_path.as_os_str().to_os_string();
+        rel_sig_os.push(".sig");
+        let rel_sig = PathBuf::from(rel_sig_os);
         let local_sig_display = sig_path_for(&loaded.path);
+        let read_local_sidecar = || -> Result<Option<String>> {
+            match pinned.leaf_parent_fd {
+                Some(ref leaf_fd) => {
+                    read_sig_beneath_dir_fd(leaf_fd, Path::new(&local_sig_name), &local_sig_display)
+                }
+                None => read_sig_beneath_dir_fd(&pinned.root_dir_fd, &rel_sig, &local_sig_display),
+            }
+        };
 
         // N2: for a root-pinned file, captured `root_origin` is authoritative — never
         // re-canonicalize live `vendor_root` (a post-open `vendor -> etc` symlink swap must
@@ -2559,11 +2655,7 @@ fn verify_loaded_file_signature(
                     trusted_keys,
                 );
             }
-            if let Some(raw_sig) = read_sig_beneath_dir_fd(
-                &pinned.leaf_parent_fd,
-                Path::new(&local_sig_name),
-                &local_sig_display,
-            )? {
+            if let Some(raw_sig) = read_local_sidecar()? {
                 return verify_detached_signature_json_for_context(
                     &loaded.context,
                     &loaded.path,
@@ -2579,11 +2671,7 @@ fn verify_loaded_file_signature(
             );
         }
 
-        if let Some(raw_sig) = read_sig_beneath_dir_fd(
-            &pinned.leaf_parent_fd,
-            Path::new(&local_sig_name),
-            &local_sig_display,
-        )? {
+        if let Some(raw_sig) = read_local_sidecar()? {
             return verify_detached_signature_json_for_context(
                 &loaded.context,
                 &loaded.path,
@@ -2693,8 +2781,11 @@ pub fn enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
     )
 }
 
+/// Public warning-preserving variant of `enforce_policy_on_loaded_contexts_with_opened_sig_dirs`
+/// so callers using `open_and_validate_sig_dirs_for_policy` preserve `Warn`-mode `sig_dir` open
+/// warnings and `verified = false` semantics (N4).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
+pub fn enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
     profile_name: &str,
     files: &[LoadedSignedFile],
     policy: SignaturePolicy,
@@ -3196,7 +3287,9 @@ mod descriptor_tests {
         .unwrap();
 
         let opened_sig_dirs = open_and_validate_sig_dirs(std::slice::from_ref(&sigs_dir)).unwrap();
-        let pipeline_res = open_and_validate_profile_roots_with_hook(
+        let payload_read_ran = std::sync::atomic::AtomicBool::new(false);
+        let verifier_ran = std::sync::atomic::AtomicBool::new(false);
+        let pipeline_err = open_and_validate_profile_roots_with_hook(
             &[ProfileSearchRoot::vendor(&vendor_v)],
             |path, _fd| {
                 if path == vendor_v {
@@ -3205,7 +3298,9 @@ mod descriptor_tests {
             },
         )
         .and_then(|roots| {
+            payload_read_ran.store(true, std::sync::atomic::Ordering::SeqCst);
             let loaded = open_managed_toml_from_opened_roots(&v_toml, &roots)?;
+            verifier_ran.store(true, std::sync::atomic::Ordering::SeqCst);
             enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
                 "p",
                 std::slice::from_ref(&loaded),
@@ -3215,11 +3310,62 @@ mod descriptor_tests {
                 std::slice::from_ref(&sigs_dir),
                 Some(&vendor_v),
             )
-        });
+        })
+        .expect_err("R5-A: loader/verifier pipeline must fail closed on openat->read_link rename");
         assert!(
-            pipeline_res.is_err(),
-            "R5-A: loader/verifier pipeline must fail closed on openat->read_link rename"
+            format!("{pipeline_err:#}").contains("moved or changed canonical path during open"),
+            "F-05: must fail specifically on early root identity check, got: {pipeline_err:#}"
         );
+        assert!(
+            !payload_read_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "F-05: payload read must never run after root identity mismatch"
+        );
+        assert!(
+            !verifier_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "F-05: verifier fallback must never run after root identity mismatch"
+        );
+
+        // Case 4b (F-05 control run): WITHOUT any invalid central signature (only valid trusted
+        // local sidecar, so regressing the early identity abort would falsely return Ok!).
+        let vendor_ctrl = root.join("r5a-ctrl");
+        let vendor_ctrl1 = root.join("r5a-ctrl-moved");
+        fs::create_dir_all(&vendor_ctrl).unwrap();
+        let ctrl_toml = vendor_ctrl.join("p.toml");
+        fs::write(&ctrl_toml, payload).unwrap();
+        sign_profile_file(&ctrl_toml, &priv_key).unwrap();
+        let ctrl_read_ran = std::sync::atomic::AtomicBool::new(false);
+        let ctrl_verify_ran = std::sync::atomic::AtomicBool::new(false);
+        let ctrl_err = open_and_validate_profile_roots_with_hook(
+            &[ProfileSearchRoot::vendor(&vendor_ctrl)],
+            |path, _fd| {
+                if path == vendor_ctrl {
+                    fs::rename(&vendor_ctrl, &vendor_ctrl1).unwrap();
+                }
+            },
+        )
+        .and_then(|roots| {
+            ctrl_read_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            let loaded = open_managed_toml_from_opened_roots(&ctrl_toml, &roots)?;
+            ctrl_verify_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+                "p",
+                std::slice::from_ref(&loaded),
+                SignaturePolicy::Enforce,
+                std::slice::from_ref(&keys_dir),
+                &[],
+                &[],
+                Some(&vendor_ctrl),
+            )
+        })
+        .expect_err(
+            "F-05 control run: must still fail on root identity mismatch without bad central sig",
+        );
+        assert!(
+            format!("{ctrl_err:#}").contains("moved or changed canonical path during open"),
+            "F-05 control run: unexpected error: {ctrl_err:#}"
+        );
+        assert!(!ctrl_read_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctrl_verify_ran.load(std::sync::atomic::Ordering::SeqCst));
 
         // Case 5: Standalone (dev, ino) / non-dir recheck identity unit check
         assert!(verify_opened_root_recheck_identity(&vendor_v, 10, 20, true, 10, 20).is_ok());

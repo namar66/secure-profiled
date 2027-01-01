@@ -15,8 +15,8 @@ use crate::signing::{
     detached_sig_target_for_loaded, detached_sig_target_strict, generate_keypair_with_root,
     open_and_read_beneath_opened_root, open_and_validate_profile_roots, open_and_validate_sig_dirs,
     open_managed_toml_with_context, should_create_sig_parents, sig_path_for,
-    sign_loaded_file_with_key, sign_loaded_file_with_opened_sig_dir, LoadedSignedFile,
-    OpenedProfileRoot, ProfileSearchRoot, SignatureContext,
+    sign_loaded_file_into_target, sign_loaded_file_with_key, sign_loaded_file_with_opened_sig_dir,
+    LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot, SignatureContext,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -717,12 +717,6 @@ impl SecureProfileService {
         let actor = self.caller_actor(&hdr).await?;
         let sig_path = {
             let _mut_guard = self.mutation_lock.lock().await;
-            let opened_sig_dirs = if self.cfg.dry_run_root_opt().is_none() {
-                open_and_validate_sig_dirs(std::slice::from_ref(&self.cfg.signatures_dir))
-                    .map_err(|e| fdo::Error::Failed(e.to_string()))?
-            } else {
-                Vec::new()
-            };
             let loaded = if candidate.is_absolute() {
                 open_managed_toml_with_context(
                     &candidate,
@@ -766,6 +760,13 @@ impl SecureProfileService {
             let create_sig_parents =
                 should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
             self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
+            // F-02: open central `signatures_dir` FD ONLY when writing a central signature.
+            let opened_sig_dirs = if self.cfg.dry_run_root_opt().is_none() && create_sig_parents {
+                open_and_validate_sig_dirs(std::slice::from_ref(&self.cfg.signatures_dir))
+                    .map_err(|e| fdo::Error::Failed(e.to_string()))?
+            } else {
+                Vec::new()
+            };
             let sig_path = sign_loaded_file_with_opened_sig_dir(
                 &loaded,
                 &priv_p,
@@ -1078,7 +1079,12 @@ impl SecureProfileService {
                 .map(|prev| prev.mode & 0o777)
                 .unwrap_or(0o644);
             safe_target
-                .atomic_write(toml_content.as_bytes(), write_mode, None)
+                .atomic_write_with_rollback(
+                    toml_content.as_bytes(),
+                    write_mode,
+                    None,
+                    previous_snapshot.as_ref(),
+                )
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
 
             if !self.cfg.dry_run_mode {
@@ -1108,13 +1114,18 @@ impl SecureProfileService {
                     })
                 });
                 let sig_path = match loaded.and_then(|l| {
-                    sign_loaded_file_with_key(
-                        &l,
-                        &priv_p,
-                        &target_sig,
-                        self.cfg.dry_run_root_opt(),
-                        create_sig_parents,
-                    )
+                    if target_sig == sig_path_for(&target_path) {
+                        let sig_target = safe_target.sibling_target(target_sig.clone())?;
+                        sign_loaded_file_into_target(&l, &priv_p, &sig_target, &target_sig)
+                    } else {
+                        sign_loaded_file_with_key(
+                            &l,
+                            &priv_p,
+                            &target_sig,
+                            self.cfg.dry_run_root_opt(),
+                            create_sig_parents,
+                        )
+                    }
                 }) {
                     Ok(p) => p,
                     Err(e) => {

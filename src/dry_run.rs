@@ -558,7 +558,7 @@ impl DryRunRoot {
         let fd = openat2(
             parent,
             name,
-            rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
+            rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW | rx::OFlags::NONBLOCK,
             rx::Mode::empty(),
             resolve_flags(),
         )

@@ -524,13 +524,26 @@ pub async fn sign_wizard_profile_verified(
         expected_toml.to_vec(),
         ctx,
     );
-    let signature = crate::signing::sign_loaded_file_with_key(
-        &loaded,
-        priv_key_path,
-        target_sig,
-        paths.dry_run_root_opt(),
-        create_parents,
-    )?;
+    // F-01: when writing a sidecar next to `target_path`, derive a sibling target directly from
+    // `safe_target`'s pinned parent FD so profile and signature are guaranteed to land in the
+    // exact same parent directory generation.
+    let signature = if target_sig == crate::signing::sig_path_for(target_path) {
+        let sig_target = safe_target.sibling_target(target_sig.to_path_buf())?;
+        crate::signing::sign_loaded_file_into_target(
+            &loaded,
+            priv_key_path,
+            &sig_target,
+            target_sig,
+        )?
+    } else {
+        crate::signing::sign_loaded_file_with_key(
+            &loaded,
+            priv_key_path,
+            target_sig,
+            paths.dry_run_root_opt(),
+            create_parents,
+        )?
+    };
     relabel_if_selinux(paths, &signature).await;
     Ok(signature)
 }

@@ -474,13 +474,17 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     if should_sign {
         validate_wizard_sign_output_path(&profile_name, &target_path)?;
     }
-    // N3 / R8-A: perform read-only filesystem preflight (parent symlinks, existing final symlink
-    // or non-regular target) BEFORE `build_wizard_profile()` / `--probe-units` on both online
-    // D-Bus and direct/offline paths, retaining the pinned target when the parent already exists.
+    // N3 / R8-A / F-04: perform read-only filesystem preflight (parent symlinks, existing final
+    // symlink or non-regular target) BEFORE `build_wizard_profile()` / `--probe-units`.
+    // On the online D-Bus path (`will_try_dbus`), tolerate client-side `EACCES`/`EPERM` on
+    // root-owned ancestors so an unprivileged Polkit-authorized client is not blocked before
+    // calling the privileged daemon (which independently enforces `SafeDirectFileTarget::open`).
+    let will_try_dbus = !offline && target_path == canonical_etc_target;
     let preflight_target =
-        secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing(
+        secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing_opts(
             &target_path,
             cfg.dry_run_root_opt(),
+            will_try_dbus,
         )
         .with_context(|| {
             format!(
@@ -683,7 +687,17 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             None
         };
         let safe_target = match preflight_target {
-            Some(target) => target,
+            Some(target) => {
+                // F-01: verify that the pinned parent directory was not moved/replaced during
+                // `build_wizard_profile()` before writing profile + sidecar into it.
+                target.verify_parent_unchanged().with_context(|| {
+                    format!(
+                        "Refusing direct wizard write for '{}': parent directory changed during build",
+                        target_path.display()
+                    )
+                })?;
+                target
+            }
             None => secure_profiled::backends::SafeDirectFileTarget::open(
                 &target_path,
                 cfg.dry_run_root_opt(),
@@ -702,9 +716,12 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             .as_ref()
             .map(|prev| prev.mode & 0o777)
             .unwrap_or(0o644);
-        if let Err(e) =
-            safe_target.atomic_write(report.rendered_profile_toml.as_bytes(), write_mode, None)
-        {
+        if let Err(e) = safe_target.atomic_write_with_rollback(
+            report.rendered_profile_toml.as_bytes(),
+            write_mode,
+            None,
+            previous_snapshot.as_ref(),
+        ) {
             return Err(e).with_context(|| {
                 format!(
                     "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
