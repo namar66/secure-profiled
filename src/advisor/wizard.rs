@@ -484,8 +484,13 @@ pub async fn sign_wizard_profile(
 
 /// Verifies via `safe_target` that the descriptor-pinned file on disk still matches the exact
 /// validated `expected_toml` bytes (defending against post-write / `restorecon().await`
-/// substitution races, V2-2 / R2), then signs `expected_toml` directly via
-/// `sign_loaded_file_with_key`.
+/// substitution races, V2-2 / R2), then signs `expected_toml`.
+///
+/// Legacy central-signature caveat (F-02): when `target_sig` is NOT the local sidecar next to
+/// `target_path` (e.g. an explicit central `signatures_dir` target), this helper delegates to
+/// legacy `sign_loaded_file_with_key`, which passes `configured_central_sig_dir = None` and does
+/// NOT enforce the mandatory validated `OpenedSignatureDir` FD gate. For production and central
+/// targets, prefer `sign_wizard_profile_verified_in_target` with a pre-pinned `sig_target`.
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_wizard_profile_verified(
     paths: &SystemPaths,

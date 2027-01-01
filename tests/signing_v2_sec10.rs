@@ -4749,13 +4749,15 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
     let root = env._tmp.path();
     let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
 
-    // 1. F-02(a): after opening a validated `OpenedSignatureDir` FD for `orig_sigs`, replacing
-    //    a symlink alias `alias_sigs` with a brand-new real directory `alias_sigs` (B) MUST fail
-    //    closed inside `sign_loaded_file_with_central_sig_dir` instead of falling back to
-    //    `write_detached_signature_safe` and writing into B!
+    // 1. F-02(a): create a REAL symlink alias `alias_sigs -> orig_sigs`, classify it as central
+    //    and open a validated `OpenedSignatureDir` FD for `orig_sigs`, then replace the symlink
+    //    `alias_sigs` with a brand-new real directory B and attempt signing through the SAME
+    //    `alias_sigs/...` path -> MUST fail closed with `"Refusing unpinned fallback"` and write
+    //    neither into replacement B nor into `orig_sigs`!
     let orig_sigs = root.join("r10-orig-sigs");
     let alias_sigs = root.join("r10-alias-sigs");
     fs::create_dir_all(&orig_sigs).unwrap();
+    symlink(&orig_sigs, &alias_sigs).unwrap();
     let opened_osd = open_and_validate_sig_dirs(std::slice::from_ref(&orig_sigs)).unwrap();
     let named_prof = env.cfg.etc_profiles_dir.join("r10-swap.toml");
     fs::write(&named_prof, "[meta]\nname = \"r10-swap\"\n").unwrap();
@@ -4763,9 +4765,16 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
         open_and_validate_profile_roots(&[ProfileSearchRoot::etc(&env.cfg.etc_profiles_dir)])
             .unwrap();
     let loaded = open_managed_toml_from_opened_roots(&named_prof, &opened_roots).unwrap();
-    // Simulate post-open alias replacement: target now points at a separate directory `alias_sigs` (B).
-    fs::create_dir_all(&alias_sigs).unwrap();
     let swapped_sig_path = alias_sigs.join("r10-swap.toml.sig");
+    // Before swap, `alias_sigs` is classified as central (physical alias to `orig_sigs`).
+    assert!(secure_profiled::signing::targets_central_sig_dir_checked(
+        &swapped_sig_path,
+        &orig_sigs
+    )
+    .unwrap());
+    // Replace symlink `alias_sigs` with a brand-new real directory B!
+    fs::remove_file(&alias_sigs).unwrap();
+    fs::create_dir_all(&alias_sigs).unwrap();
     let swap_err = sign_loaded_file_with_central_sig_dir(
         &loaded,
         &env.priv_key,
@@ -4790,7 +4799,7 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
     );
 
     // 2. F-03(c): replacing `.sig` with a symlink after snapshot MUST return typed
-    //    `PreRenameLeafConflict` in both live and dry-run modes so joint save/sign NEVER reports
+    //    `PreRenameLeafConflict` in BOTH live AND dry-run modes so joint save/sign NEVER reports
     //    a false-clean revert of both profile and signature.
     let live_sig = root.join("r10-live-sym.toml.sig");
     let live_prof = root.join("r10-live-sym.toml");
@@ -4804,7 +4813,7 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
     symlink(&outside, &live_sig).unwrap();
     let live_err = live_target
         .atomic_write_with_rollback_tracked(b"new-sig", 0o644, None, live_prev.as_ref())
-        .expect_err("F-03(c): symlinked sig after snapshot must fail");
+        .expect_err("F-03(c): live symlinked sig after snapshot must fail");
     assert!(
         live_err
             .chain()
@@ -4813,17 +4822,18 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
     );
     assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
 
-    // 3. Direct unsigned dry-run CLI wizard with ABSENT stale `.toml.sig` MUST succeed cleanly
-    //    (dual-type `Errno::NOENT` handling via `remove_file_if_exists_with_root`), writing the
-    //    profile and recording `"outcome":"success"` in audit.jsonl (no regression!).
+    // 3. Direct unsigned dry-run CLI wizard (`--session-bus` + `--dry-run-root` + `--etc-root`
+    //    so `dry_run_mode == true` and `dry_run_root_opt() == Some(dr_root)`, truly exercising
+    //    `DryRunRoot::remove_file` / `rustix::io::Errno::NOENT` hermetically against host `/etc`)!
     let dr_tmp = TempDir::new().unwrap();
     let dr_root = dr_tmp.path();
     fs::set_permissions(dr_root, fs::Permissions::from_mode(0o700)).unwrap();
     let _dr = DryRunRoot::create(dr_root).unwrap();
-    let dr_etc_prof = dr_root.join("etc/secure-profiled/profiles");
+    let dr_etc_root = dr_root.join("etc");
+    let dr_etc_prof = dr_etc_root.join("secure-profiled/profiles");
     let dr_vendor = dr_root.join("vendor");
-    let dr_sigs = dr_root.join("etc/secure-profiled/signatures");
-    let dr_keys = dr_root.join("etc/secure-profiled/trusted-keys.d");
+    let dr_sigs = dr_etc_root.join("secure-profiled/signatures");
+    let dr_keys = dr_etc_root.join("secure-profiled/trusted-keys.d");
     let dr_state = dr_root.join("state");
     let dr_run = dr_root.join("run");
     for d in [
@@ -4836,6 +4846,24 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
     ] {
         fs::create_dir_all(d).unwrap();
     }
+    // Also exercise dry-run symlink replacement `.sig` -> `PreRenameLeafConflict`!
+    let dr_sym_sig = dr_etc_prof.join("r10-dr-sym.toml.sig");
+    fs::write(&dr_sym_sig, "{\"version\":2}\n").unwrap();
+    let dr_sym_target = SafeDirectFileTarget::open(&dr_sym_sig, Some(dr_root)).unwrap();
+    let dr_sym_prev = dr_sym_target.read_existing().unwrap();
+    fs::remove_file(&dr_sym_sig).unwrap();
+    symlink(&outside, &dr_sym_sig).unwrap();
+    let dr_sym_err = dr_sym_target
+        .atomic_write_with_rollback_tracked(b"new-dr-sig", 0o644, None, dr_sym_prev.as_ref())
+        .expect_err("F-03(c): dry-run symlinked sig after snapshot must fail");
+    assert!(
+        dr_sym_err
+            .chain()
+            .any(|c| c.downcast_ref::<PreRenameLeafConflict>().is_some()),
+        "F-03(c): dry-run symlink conflict must carry PreRenameLeafConflict: {dr_sym_err:#}"
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+
     let dr_out_prof = dr_etc_prof.join("r10-dr-unsigned.toml");
     let dr_absent_sig = dr_etc_prof.join("r10-dr-unsigned.toml.sig");
     fs::write(
@@ -4848,8 +4876,11 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
         .args([
             "--offline",
             "--no-watchdog",
+            "--session-bus",
             "--dry-run-root",
             dr_root.to_str().unwrap(),
+            "--etc-root",
+            dr_etc_root.to_str().unwrap(),
             "--signature-policy",
             "off",
             "--facts-export",

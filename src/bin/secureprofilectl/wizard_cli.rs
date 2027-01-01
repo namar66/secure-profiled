@@ -1020,7 +1020,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                     );
                     return Err(e).with_context(|| {
                         format!(
-                            "Signing failed; reverted profile {} (signature was not modified by this attempt — verify signature state)",
+                            "Signing failed; reverted profile {} (signature outcome uncertain — verify final state)",
                             target_path.display()
                         )
                     });

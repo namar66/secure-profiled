@@ -3487,14 +3487,56 @@ pub fn enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
     Ok(report)
 }
 
+/// Verifies that the live pathname's parent directory still resolves (without following symlinks)
+/// to the exact same `(dev, ino)` directory as the pinned `parent_fd` (F-01 / F-06: detects a
+/// `P -> P-old` + replacement `Q` parent swap that an old-FD-only leaf check would miss).
+fn verify_live_parent_matches_pinned_fd(path: &Path, parent_fd: &fs::File) -> Result<()> {
+    let raw_parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let parent_path = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let pinned_meta = parent_fd.metadata().with_context(|| {
+        format!(
+            "Failed stating pinned parent directory for '{}'",
+            path.display()
+        )
+    })?;
+    let live_meta = fs::symlink_metadata(parent_path).with_context(|| {
+        format!(
+            "Parent directory '{}' for '{}' moved or vanished during verification",
+            parent_path.display(),
+            path.display()
+        )
+    })?;
+    if !live_meta.is_dir()
+        || live_meta.file_type().is_symlink()
+        || live_meta.dev() != pinned_meta.dev()
+        || live_meta.ino() != pinned_meta.ino()
+    {
+        bail!(
+            "Parent directory '{}' for '{}' changed identity (dev/ino) during verification",
+            parent_path.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Profile-only compatibility wrapper (refuses override paths; prefer `verify_payload_signature_for_context`).
 ///
-/// Captures the pinned parent FD and `(dev, ino)` on read and verifies leaf continuity before
-/// returning a successful verification result (F-01 / F-06).
+/// Captures the pinned parent FD and `(dev, ino)` on read, runs verification, and checks both
+/// live parent directory identity (`P -> P-old` / `Q` swap detection) and leaf `(dev, ino)` +
+/// exact byte continuity before returning success (F-01 / F-06).
+///
+/// Note: POSIX does not provide an atomic cross-syscall verify+recheck; this closes non-atomic
+/// stale-generation mismatches with a best-effort post-verify check.
 pub fn verify_file_signature(toml_path: &Path, trusted_keys: &[TrustedKey]) -> Result<String> {
     let (parent_fd, file_name, payload, leaf_dev, leaf_ino) =
         open_out_of_root_toml_single_read_with_parent(toml_path)?;
     let key_id = verify_payload_signature(toml_path, &payload, trusted_keys)?;
+    verify_live_parent_matches_pinned_fd(toml_path, &parent_fd)?;
     verify_pinned_payload_leaf_unchanged(
         &parent_fd, &file_name, leaf_dev, leaf_ino, &payload, toml_path,
     )?;
@@ -3548,8 +3590,9 @@ pub fn verify_payload_signature_with_dirs_and_vendor_root(
 
 /// Profile-only compatibility wrapper; prefer `enforce_policy_on_loaded_contexts`.
 ///
-/// Captures the pinned parent FD and `(dev, ino)` on read for every file and verifies leaf
-/// continuity before returning (F-01 / F-06).
+/// Captures the pinned parent FD and `(dev, ino)` on read for every file and verifies both live
+/// parent directory identity and leaf `(dev, ino)` + exact byte continuity before returning
+/// (F-01 / F-06).
 pub fn enforce_policy_on_files(
     profile_name: &str,
     files: &[PathBuf],
@@ -3570,12 +3613,16 @@ pub fn enforce_policy_on_files(
     }
     let report = enforce_policy_on_loaded(profile_name, &loaded, policy, trusted_key_dirs)?;
     for (p, parent_fd, file_name, leaf_dev, leaf_ino, bytes) in &pinned_reads {
+        verify_live_parent_matches_pinned_fd(p, parent_fd)?;
         verify_pinned_payload_leaf_unchanged(parent_fd, file_name, *leaf_dev, *leaf_ino, bytes, p)?;
     }
     Ok(report)
 }
 
-/// Profile-only compatibility wrapper; prefer `enforce_policy_on_loaded_contexts`.
+/// Legacy compatibility wrapper — constructs unpinned `LoadedSignedFile::new` (`pinned = None`)
+/// and does NOT provide live-path or leaf `(dev, ino)` continuity against concurrent replacement.
+/// Do NOT rely on this wrapper when concurrent file/directory replacement is in threat scope;
+/// prefer `enforce_policy_on_loaded_contexts` with root-pinned `LoadedSignedFile` values.
 pub fn enforce_policy_on_loaded(
     profile_name: &str,
     files: &[(PathBuf, Vec<u8>)],
@@ -3585,7 +3632,9 @@ pub fn enforce_policy_on_loaded(
     enforce_policy_on_loaded_with_sig_dirs(profile_name, files, policy, trusted_key_dirs, &[])
 }
 
-/// Profile-only compatibility wrapper; prefer `enforce_policy_on_loaded_contexts`.
+/// Legacy compatibility wrapper — constructs unpinned `LoadedSignedFile::new` (`pinned = None`)
+/// and does NOT provide live-path or leaf `(dev, ino)` continuity against concurrent replacement.
+/// Prefer `enforce_policy_on_loaded_contexts` with root-pinned `LoadedSignedFile` values.
 pub fn enforce_policy_on_loaded_with_sig_dirs(
     profile_name: &str,
     files: &[(PathBuf, Vec<u8>)],
@@ -3603,7 +3652,9 @@ pub fn enforce_policy_on_loaded_with_sig_dirs(
     )
 }
 
-/// Profile-only compatibility wrapper; prefer `enforce_policy_on_loaded_contexts`.
+/// Legacy compatibility wrapper — constructs unpinned `LoadedSignedFile::new` (`pinned = None`)
+/// and does NOT provide live-path or leaf `(dev, ino)` continuity against concurrent replacement.
+/// Prefer `enforce_policy_on_loaded_contexts` with root-pinned `LoadedSignedFile` values.
 pub fn enforce_policy_on_loaded_with_sig_dirs_and_vendor_root(
     profile_name: &str,
     files: &[(PathBuf, Vec<u8>)],
@@ -4499,6 +4550,69 @@ mod descriptor_tests {
         )
         .unwrap();
         assert!(rep.verified);
+
+        // Parent-swap detection (`P -> P-old` + replacement `Q` at same pathname):
+        // old-FD leaf check alone would miss this, so `verify_live_parent_matches_pinned_fd`
+        // must fail closed!
+        let parent_dir = tmp.path().join("compat-parent");
+        let parent_old = tmp.path().join("compat-parent-old");
+        fs::create_dir_all(&parent_dir).unwrap();
+        let p_swap = parent_dir.join("compat-swap.toml");
+        fs::write(&p_swap, "[meta]\nname = \"compat-swap\"\n").unwrap();
+        sign_profile_file(&p_swap, &priv_key).unwrap();
+        let (pinned_parent, fname, bytes, ldev, lino) =
+            open_out_of_root_toml_single_read_with_parent(&p_swap).unwrap();
+
+        fs::rename(&parent_dir, &parent_old).unwrap();
+        fs::create_dir_all(&parent_dir).unwrap();
+        let swap_err = verify_live_parent_matches_pinned_fd(&p_swap, &pinned_parent)
+            .expect_err("F-01/F-06: parent swap P -> P-old + Q MUST fail closed");
+        assert!(
+            format!("{swap_err:#}").contains("changed identity (dev/ino) during verification"),
+            "unexpected parent-swap error: {swap_err:#}"
+        );
+
+        // Restore `parent_dir` and verify leaf replacement + in-place mutation checks fail closed.
+        fs::remove_dir_all(&parent_dir).unwrap();
+        fs::rename(&parent_old, &parent_dir).unwrap();
+        verify_live_parent_matches_pinned_fd(&p_swap, &pinned_parent).unwrap();
+
+        // Same-inode in-place mutation:
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&p_swap)
+                .unwrap();
+            f.write_all(b"[meta]\nname = \"compat-swap\"\ndescription = \"inplace\"\n")
+                .unwrap();
+        }
+        let inplace_err = verify_pinned_payload_leaf_unchanged(
+            &pinned_parent,
+            &fname,
+            ldev,
+            lino,
+            &bytes,
+            &p_swap,
+        )
+        .expect_err("F-01/F-06: same-inode in-place mutation must fail closed");
+        assert!(format!("{inplace_err:#}").contains("content changed in place"));
+
+        // Leaf inode replacement:
+        let tmp_repl = parent_dir.join(".repl.tmp");
+        fs::write(&tmp_repl, &bytes).unwrap();
+        fs::rename(&tmp_repl, &p_swap).unwrap();
+        let repl_err = verify_pinned_payload_leaf_unchanged(
+            &pinned_parent,
+            &fname,
+            ldev,
+            lino,
+            &bytes,
+            &p_swap,
+        )
+        .expect_err("F-01/F-06: leaf inode replacement must fail closed");
+        assert!(format!("{repl_err:#}").contains("changed identity (dev/ino)"));
     }
 }
 
