@@ -459,8 +459,9 @@ pub fn validate_wizard_sign_output_path(profile_name: &str, target_path: &Path) 
 /// Compatibility wizard signing helper that reads `target_path` from disk via pinned parent FD
 /// and writes a sidecar `.sig` without creating parent directories (`create_parents = false`).
 ///
-/// Production CLI/D-Bus callers must use `sign_wizard_profile_verified` so post-write on-disk
-/// bytes are verified byte-for-byte against the validated profile buffer before signing (R2).
+/// Production CLI/D-Bus callers must use `sign_wizard_profile_verified_in_target` (or
+/// `sign_wizard_profile_verified` strictly for local sidecars) so post-write on-disk bytes are
+/// verified byte-for-byte against the validated profile buffer before signing (R2).
 pub async fn sign_wizard_profile(
     paths: &SystemPaths,
     profile_name: &str,
@@ -529,10 +530,13 @@ pub async fn sign_wizard_profile_verified(
         expected_toml.to_vec(),
         ctx,
     );
-    // F-01: when writing a sidecar next to `target_path`, derive a sibling target directly from
-    // `safe_target`'s pinned parent FD so profile and signature are guaranteed to land in the
-    // exact same parent directory generation.
-    let signature = if target_sig == crate::signing::sig_path_for(target_path) {
+    // F-01: when writing a sidecar next to `target_path` (including relative or `./` path aliases),
+    // derive a sibling target directly from `safe_target`'s pinned parent FD so profile and
+    // signature land in the exact same parent directory generation.
+    let signature = if crate::signing::same_normalized_path(
+        target_sig,
+        &crate::signing::sig_path_for(target_path),
+    ) {
         let sig_target = safe_target.sibling_target(target_sig.to_path_buf())?;
         crate::signing::sign_loaded_file_into_target(
             &loaded,

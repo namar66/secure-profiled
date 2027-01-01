@@ -4928,4 +4928,57 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
             .any(|l| l.contains("r10-dr-unsigned") && l.contains("\"outcome\":\"failed\"")),
         "absent stale .sig must NOT record failed audit: {dr_audit}"
     );
+    assert!(!dr_absent_sig.exists());
+}
+
+#[tokio::test]
+async fn sec10_r11_aliased_sidecar_uses_pinned_sibling_fd_on_parent_swap() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let root = env._tmp.path();
+    let prof_dir = root.join("r11-profiles");
+    let prof_old = root.join("r11-profiles-old");
+    fs::create_dir_all(&prof_dir).unwrap();
+
+    let target_path = prof_dir.join("relp.toml");
+    let payload = b"[meta]\nname = \"relp\"\ndescription = \"pinned-payload\"\n";
+    fs::write(&target_path, payload).unwrap();
+
+    let safe_target = SafeDirectFileTarget::open(&target_path, None).unwrap();
+    // Simulate parent swap `P -> P-old` + replacement directory `Q` at the original pathname:
+    fs::rename(&prof_dir, &prof_old).unwrap();
+    fs::create_dir_all(&prof_dir).unwrap();
+
+    // Non-lexically-equal `./` alias of the exact same sidecar path (`prof_dir/./relp.toml.sig`).
+    // Previously `target_sig == sig_path_for(target_path)` returned `false` and fell back to
+    // legacy pathname write into replacement `Q`; with `same_normalized_path()`, it MUST use the
+    // pinned sibling FD and write ONLY into `P-old`!
+    let aliased_sig = prof_dir.join(".").join("relp.toml.sig");
+    let paths = SystemPaths::live(
+        env.cfg.state_dir.clone(),
+        env.cfg.run_root.clone(),
+        env.cfg.etc_root.clone(),
+        env.cfg.dry_run_root.clone(),
+        false,
+    );
+    sign_wizard_profile_verified(
+        &paths,
+        "relp",
+        &target_path,
+        payload,
+        &safe_target,
+        &env.priv_key,
+        &aliased_sig,
+        false,
+    )
+    .await
+    .expect("F-01: aliased local sidecar must sign through pinned sibling FD");
+
+    assert!(
+        prof_old.join("relp.toml.sig").exists(),
+        "F-01: signature MUST land inside pinned original parent P-old"
+    );
+    assert!(
+        !prof_dir.join("relp.toml.sig").exists(),
+        "F-01: replacement directory Q must NEVER receive signature via legacy pathname fallback"
+    );
 }

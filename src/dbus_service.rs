@@ -1437,6 +1437,10 @@ impl SecureProfileService {
                 });
                 let sig_path = match loaded.and_then(|l| {
                     #[cfg(test)]
+                    if let Some(action) = dbus_test_hooks::take_sig_replace(&profile_name) {
+                        action(&target_sig);
+                    }
+                    #[cfg(test)]
                     {
                         if let Some(double_fault) =
                             dbus_test_hooks::take_fail_next_sig_sync(&profile_name)
@@ -2202,17 +2206,183 @@ mod tests {
             "F-03: audit log must NOT emit unqualified clean reverted on double fault: {audit_raw}"
         );
     }
+
+    #[tokio::test]
+    async fn f03c_dbus_joint_save_external_sig_symlink_and_dir_conflict_reports_manual_inspection()
+    {
+        use crate::dry_run::DryRunRoot;
+        use crate::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+        use crate::{build_loader, build_tx_manager};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::OnceLock;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _dry = DryRunRoot::create(tmp.path()).unwrap();
+        let root = tmp.path();
+
+        let vendor_dir = root.join("vendor");
+        let etc_root = root.join("etc");
+        let sp_etc = etc_root.join("secure-profiled");
+        let etc_prof = sp_etc.join("profiles");
+        let sigs_dir = sp_etc.join("signatures");
+        let trusted_keys = sp_etc.join("trusted-keys.d");
+        let vendor_keys = root.join("vendor-keys");
+        let state_dir = root.join("state");
+        let run_root = root.join("run");
+        for d in [
+            &vendor_dir,
+            &etc_prof,
+            &sigs_dir,
+            &trusted_keys,
+            &vendor_keys,
+            &state_dir,
+            &run_root,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let priv_key = sp_etc.join("signing.key");
+        let pub_key = trusted_keys.join("admin.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+        let cfg = AppConfig {
+            profiles_dir: vendor_dir,
+            etc_profiles_dir: etc_prof.clone(),
+            signatures_dir: sigs_dir,
+            trusted_keys_dir: trusted_keys,
+            vendor_trusted_keys_dir: vendor_keys,
+            state_dir: state_dir.clone(),
+            run_root,
+            etc_root,
+            dry_run_root: root.to_path_buf(),
+            dry_run_mode: true,
+            signature_policy: SignaturePolicy::Off,
+            ..AppConfig::default()
+        };
+        let svc = SecureProfileService::new(
+            Arc::new(OnceLock::new()),
+            true,
+            cfg.clone(),
+            build_loader(&cfg),
+            Arc::new(RwLock::new(build_tx_manager(&cfg))),
+        );
+        let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+            .build(&())
+            .unwrap();
+        let hdr = msg.header();
+
+        // 1. External symlink replacement of `.sig` after snapshot in joint dry-run save/sign:
+        let outside = root.join("outside-target");
+        std::fs::write(&outside, "untouched-outside").unwrap();
+        let sym_prof = etc_prof.join("f03c-sym.toml");
+        let sym_sig = sig_path_for(&sym_prof);
+        let orig_sym_toml = "[meta]\nname = \"f03c-sym\"\ndescription = \"orig\"\n";
+        std::fs::write(&sym_prof, orig_sym_toml).unwrap();
+        std::fs::set_permissions(&sym_prof, std::fs::Permissions::from_mode(0o640)).unwrap();
+        sign_profile_file(&sym_prof, &priv_key).unwrap();
+        let outside_c = outside.clone();
+        dbus_test_hooks::arm_sig_replace("f03c-sym", move |sig_path| {
+            std::fs::remove_file(sig_path).unwrap();
+            symlink(&outside_c, sig_path).unwrap();
+        });
+        let sym_err = svc
+            .save_custom_profile(
+                hdr.clone(),
+                "f03c-sym".to_string(),
+                "[meta]\nname = \"f03c-sym\"\ndescription = \"updated\"\n".to_string(),
+                true,
+            )
+            .await
+            .expect_err("F-03(c): symlinked sig during joint save/sign must fail");
+        let sym_msg = sym_err.to_string();
+        assert!(
+            sym_msg.contains("concurrent signature conflict")
+                && sym_msg.contains("manual inspection required"),
+            "F-03(c): D-Bus error must report conflict + manual inspection: {sym_msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&sym_prof).unwrap(), orig_sym_toml);
+        assert_eq!(
+            std::fs::metadata(&sym_prof).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(std::fs::symlink_metadata(&sym_sig)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "untouched-outside"
+        );
+
+        // 2. External non-regular directory replacement of `.sig` after snapshot:
+        let dir_prof = etc_prof.join("f03c-dir.toml");
+        let dir_sig = sig_path_for(&dir_prof);
+        let orig_dir_toml = "[meta]\nname = \"f03c-dir\"\ndescription = \"orig\"\n";
+        std::fs::write(&dir_prof, orig_dir_toml).unwrap();
+        std::fs::set_permissions(&dir_prof, std::fs::Permissions::from_mode(0o640)).unwrap();
+        sign_profile_file(&dir_prof, &priv_key).unwrap();
+        dbus_test_hooks::arm_sig_replace("f03c-dir", move |sig_path| {
+            std::fs::remove_file(sig_path).unwrap();
+            std::fs::create_dir(sig_path).unwrap();
+        });
+        let dir_err = svc
+            .save_custom_profile(
+                hdr,
+                "f03c-dir".to_string(),
+                "[meta]\nname = \"f03c-dir\"\ndescription = \"updated\"\n".to_string(),
+                true,
+            )
+            .await
+            .expect_err("F-03(c): directory replacing sig during joint save/sign must fail");
+        let dir_msg = dir_err.to_string();
+        assert!(
+            dir_msg.contains("concurrent signature conflict")
+                && dir_msg.contains("manual inspection required"),
+            "F-03(c): D-Bus error must report conflict + manual inspection: {dir_msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&dir_prof).unwrap(), orig_dir_toml);
+        assert!(std::fs::symlink_metadata(&dir_sig).unwrap().is_dir());
+
+        let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+        for name in ["f03c-sym", "f03c-dir"] {
+            assert!(
+                audit_raw.lines().any(|l| l.contains(name)
+                    && l.contains("\"outcome\":\"failed\"")
+                    && l.contains("concurrent signature conflict")
+                    && l.contains("manual inspection required")),
+                "F-03(c): audit log must record typed conflict + manual inspection for {name}: {audit_raw}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod dbus_test_hooks {
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::{Mutex, OnceLock};
+
+    type ReplaceAction = Box<dyn FnOnce(&Path) + Send>;
 
     // Keyed by profile_name so parallel tokio tests never steal each other's fault injection!
     fn slots() -> &'static Mutex<HashMap<String, bool>> {
         static SLOTS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
         SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn replace_slots() -> &'static Mutex<HashMap<String, ReplaceAction>> {
+        static SLOTS: OnceLock<Mutex<HashMap<String, ReplaceAction>>> = OnceLock::new();
+        SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn arm_sig_replace<F: FnOnce(&Path) + Send + 'static>(profile_name: &str, f: F) {
+        replace_slots()
+            .lock()
+            .unwrap()
+            .insert(profile_name.to_string(), Box::new(f));
+    }
+
+    pub(crate) fn take_sig_replace(profile_name: &str) -> Option<ReplaceAction> {
+        replace_slots().lock().unwrap().remove(profile_name)
     }
 
     pub(crate) fn arm_fail_next_sig_sync(profile_name: &str) {

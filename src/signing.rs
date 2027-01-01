@@ -2646,9 +2646,9 @@ pub fn sign_profile_to_sig_path(
 /// Uses `create_parents = false` for sidecars next to `toml_path`, and `create_parents = true`
 /// whenever `sig_file.parent() != toml_path.parent()` (broader compatibility rule for legacy/test
 /// callers writing into a not-yet-created external signatures directory). In-tree production
-/// CLI/D-Bus/wizard code never calls this helper; it uses `sign_loaded_file_with_key` /
-/// `sign_loaded_file_with_opened_sig_dir` / `sign_file_with_context` with explicit
-/// `should_create_sig_parents(&target_sig, &cfg.signatures_dir)` or `false`.
+/// CLI/D-Bus/wizard code never calls this helper; it uses `sign_loaded_file_with_central_sig_dir`
+/// / `sign_file_with_context_and_central_sig_dir` / `sign_wizard_profile_verified_in_target` with
+/// explicit `should_create_sig_parents_checked(&target_sig, &cfg.signatures_dir)` or `false`.
 pub fn sign_profile_to_sig_path_with_root(
     toml_path: &Path,
     priv_key_path: &Path,
@@ -3535,6 +3535,8 @@ fn verify_live_parent_matches_pinned_fd(path: &Path, parent_fd: &fs::File) -> Re
 pub fn verify_file_signature(toml_path: &Path, trusted_keys: &[TrustedKey]) -> Result<String> {
     let (parent_fd, file_name, payload, leaf_dev, leaf_ino) =
         open_out_of_root_toml_single_read_with_parent(toml_path)?;
+    #[cfg(test)]
+    r5a_test_hooks::invoke_compat_verify_hook(toml_path);
     let key_id = verify_payload_signature(toml_path, &payload, trusted_keys)?;
     verify_live_parent_matches_pinned_fd(toml_path, &parent_fd)?;
     verify_pinned_payload_leaf_unchanged(
@@ -3608,6 +3610,8 @@ pub fn enforce_policy_on_files(
         let (parent_fd, file_name, bytes, leaf_dev, leaf_ino) =
             open_out_of_root_toml_single_read_with_parent(p)
                 .with_context(|| format!("Failed reading {}", p.display()))?;
+        #[cfg(test)]
+        r5a_test_hooks::invoke_compat_verify_hook(p);
         loaded.push((p.clone(), bytes.clone()));
         pinned_reads.push((p.clone(), parent_fd, file_name, leaf_dev, leaf_ino, bytes));
     }
@@ -4551,68 +4555,128 @@ mod descriptor_tests {
         .unwrap();
         assert!(rep.verified);
 
-        // Parent-swap detection (`P -> P-old` + replacement `Q` at same pathname):
-        // old-FD leaf check alone would miss this, so `verify_live_parent_matches_pinned_fd`
-        // must fail closed!
+        // Wrapper-level attack tests directly invoking PUBLIC `verify_file_signature()` AND
+        // `enforce_policy_on_files()` via `#[cfg(test)]` post-read hook (would FAIL if wrapper
+        // post-checks were removed!):
+        //
+        // (a) Parent swap `P -> P-old` + replacement `Q` containing malicious `B` + copy of valid `S(A)`.
         let parent_dir = tmp.path().join("compat-parent");
         let parent_old = tmp.path().join("compat-parent-old");
         fs::create_dir_all(&parent_dir).unwrap();
         let p_swap = parent_dir.join("compat-swap.toml");
-        fs::write(&p_swap, "[meta]\nname = \"compat-swap\"\n").unwrap();
+        let s_swap = sig_path_for(&p_swap);
+        let payload_a = b"[meta]\nname = \"compat-swap\"\ndescription = \"A\"\n";
+        let payload_b = b"[meta]\nname = \"compat-swap\"\ndescription = \"B-malicious\"\n";
+        fs::write(&p_swap, payload_a).unwrap();
         sign_profile_file(&p_swap, &priv_key).unwrap();
-        let (pinned_parent, fname, bytes, ldev, lino) =
-            open_out_of_root_toml_single_read_with_parent(&p_swap).unwrap();
+        let sig_a = fs::read(&s_swap).unwrap();
 
-        fs::rename(&parent_dir, &parent_old).unwrap();
-        fs::create_dir_all(&parent_dir).unwrap();
-        let swap_err = verify_live_parent_matches_pinned_fd(&p_swap, &pinned_parent)
-            .expect_err("F-01/F-06: parent swap P -> P-old + Q MUST fail closed");
-        assert!(
-            format!("{swap_err:#}").contains("changed identity (dev/ino) during verification"),
-            "unexpected parent-swap error: {swap_err:#}"
-        );
+        let run_parent_swap = |mode: &str| {
+            if parent_old.exists() {
+                fs::remove_dir_all(&parent_old).unwrap();
+            }
+            if parent_dir.exists() {
+                fs::remove_dir_all(&parent_dir).unwrap();
+            }
+            fs::create_dir_all(&parent_dir).unwrap();
+            fs::write(&p_swap, payload_a).unwrap();
+            fs::write(&s_swap, &sig_a).unwrap();
 
-        // Restore `parent_dir` and verify leaf replacement + in-place mutation checks fail closed.
-        fs::remove_dir_all(&parent_dir).unwrap();
-        fs::rename(&parent_old, &parent_dir).unwrap();
-        verify_live_parent_matches_pinned_fd(&p_swap, &pinned_parent).unwrap();
+            let p_c = p_swap.clone();
+            let dir_c = parent_dir.clone();
+            let old_c = parent_old.clone();
+            let sig_c = sig_a.clone();
+            let _guard = r5a_test_hooks::install_compat_verify_hook(p_swap.clone(), move || {
+                fs::rename(&dir_c, &old_c).unwrap();
+                fs::create_dir_all(&dir_c).unwrap();
+                fs::write(&p_c, payload_b).unwrap();
+                fs::write(sig_path_for(&p_c), &sig_c).unwrap();
+            });
+            let err = if mode == "single" {
+                verify_file_signature(&p_swap, &trusted)
+                    .expect_err("F-01/F-06: verify_file_signature must reject parent swap Q/B+S(A)")
+            } else {
+                enforce_policy_on_files(
+                    "compat-swap",
+                    std::slice::from_ref(&p_swap),
+                    SignaturePolicy::Enforce,
+                    std::slice::from_ref(&keys_dir),
+                )
+                .expect_err("F-01/F-06: enforce_policy_on_files must reject parent swap Q/B+S(A)")
+            };
+            assert!(
+                format!("{err:#}").contains("changed identity (dev/ino) during verification"),
+                "unexpected wrapper ({mode}) parent-swap error: {err:#}"
+            );
+            assert_eq!(fs::read(&p_swap).unwrap(), payload_b);
+        };
+        run_parent_swap("single");
+        run_parent_swap("enforce");
 
-        // Same-inode in-place mutation:
-        {
-            use std::io::Write;
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&p_swap)
-                .unwrap();
-            f.write_all(b"[meta]\nname = \"compat-swap\"\ndescription = \"inplace\"\n")
-                .unwrap();
-        }
-        let inplace_err = verify_pinned_payload_leaf_unchanged(
-            &pinned_parent,
-            &fname,
-            ldev,
-            lino,
-            &bytes,
-            &p_swap,
-        )
-        .expect_err("F-01/F-06: same-inode in-place mutation must fail closed");
-        assert!(format!("{inplace_err:#}").contains("content changed in place"));
+        // (b) Same-inode in-place mutation directly through public wrappers:
+        let run_inplace = |mode: &str| {
+            fs::write(&p_swap, payload_a).unwrap();
+            fs::write(&s_swap, &sig_a).unwrap();
+            let p_c = p_swap.clone();
+            let _guard = r5a_test_hooks::install_compat_verify_hook(p_swap.clone(), move || {
+                use std::io::Write;
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&p_c)
+                    .unwrap();
+                f.write_all(payload_b).unwrap();
+            });
+            let err = if mode == "single" {
+                verify_file_signature(&p_swap, &trusted)
+                    .expect_err("F-01/F-06: verify_file_signature must detect in-place mutation")
+            } else {
+                enforce_policy_on_files(
+                    "compat-swap",
+                    std::slice::from_ref(&p_swap),
+                    SignaturePolicy::Enforce,
+                    std::slice::from_ref(&keys_dir),
+                )
+                .expect_err("F-01/F-06: enforce_policy_on_files must detect in-place mutation")
+            };
+            assert!(
+                format!("{err:#}").contains("content changed in place"),
+                "unexpected wrapper ({mode}) in-place error: {err:#}"
+            );
+        };
+        run_inplace("single");
+        run_inplace("enforce");
 
-        // Leaf inode replacement:
-        let tmp_repl = parent_dir.join(".repl.tmp");
-        fs::write(&tmp_repl, &bytes).unwrap();
-        fs::rename(&tmp_repl, &p_swap).unwrap();
-        let repl_err = verify_pinned_payload_leaf_unchanged(
-            &pinned_parent,
-            &fname,
-            ldev,
-            lino,
-            &bytes,
-            &p_swap,
-        )
-        .expect_err("F-01/F-06: leaf inode replacement must fail closed");
-        assert!(format!("{repl_err:#}").contains("changed identity (dev/ino)"));
+        // (c) Leaf inode replacement directly through public wrappers:
+        let run_leaf_replace = |mode: &str| {
+            fs::write(&p_swap, payload_a).unwrap();
+            fs::write(&s_swap, &sig_a).unwrap();
+            let p_c = p_swap.clone();
+            let tmp_c = parent_dir.join(".repl.tmp");
+            let _guard = r5a_test_hooks::install_compat_verify_hook(p_swap.clone(), move || {
+                fs::write(&tmp_c, payload_a).unwrap();
+                fs::rename(&tmp_c, &p_c).unwrap();
+            });
+            let err = if mode == "single" {
+                verify_file_signature(&p_swap, &trusted).expect_err(
+                    "F-01/F-06: verify_file_signature must detect leaf inode replacement",
+                )
+            } else {
+                enforce_policy_on_files(
+                    "compat-swap",
+                    std::slice::from_ref(&p_swap),
+                    SignaturePolicy::Enforce,
+                    std::slice::from_ref(&keys_dir),
+                )
+                .expect_err("F-01/F-06: enforce_policy_on_files must detect leaf inode replacement")
+            };
+            assert!(
+                format!("{err:#}").contains("changed identity (dev/ino)"),
+                "unexpected wrapper ({mode}) leaf-replace error: {err:#}"
+            );
+        };
+        run_leaf_replace("single");
+        run_leaf_replace("enforce");
     }
 }
 
@@ -4626,6 +4690,7 @@ mod r5a_test_hooks {
         static RENAME_HOOK: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
         static OOR_SWAP_HOOK: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
         static SIG_DIR_VANISH_HOOK: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+        static COMPAT_VERIFY_HOOK: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
         static PAYLOAD_READS: Cell<usize> = const { Cell::new(0) };
         static VERIFIER_CALLS: Cell<usize> = const { Cell::new(0) };
     }
@@ -4637,8 +4702,30 @@ mod r5a_test_hooks {
             RENAME_HOOK.with(|slot| *slot.borrow_mut() = None);
             OOR_SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
             SIG_DIR_VANISH_HOOK.with(|slot| *slot.borrow_mut() = None);
+            COMPAT_VERIFY_HOOK.with(|slot| *slot.borrow_mut() = None);
             PAYLOAD_READS.with(|c| c.set(0));
             VERIFIER_CALLS.with(|c| c.set(0));
+        }
+    }
+
+    pub(crate) fn install_compat_verify_hook<F: FnOnce() + 'static>(
+        path: PathBuf,
+        f: F,
+    ) -> HookGuard {
+        COMPAT_VERIFY_HOOK.with(|slot| *slot.borrow_mut() = Some((path, Box::new(f))));
+        HookGuard
+    }
+
+    pub(crate) fn invoke_compat_verify_hook(path: &Path) {
+        let cb = COMPAT_VERIFY_HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.as_ref().is_some_and(|(p, _)| p == path) {
+                return guard.take().map(|(_, f)| f);
+            }
+            None
+        });
+        if let Some(f) = cb {
+            f();
         }
     }
 
