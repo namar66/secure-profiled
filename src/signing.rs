@@ -4686,11 +4686,13 @@ mod r5a_test_hooks {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    type CompatVerifyHook = (PathBuf, Box<dyn FnOnce()>);
+
     thread_local! {
         static RENAME_HOOK: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
         static OOR_SWAP_HOOK: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
         static SIG_DIR_VANISH_HOOK: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
-        static COMPAT_VERIFY_HOOK: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
+        static COMPAT_VERIFY_HOOK: RefCell<Option<CompatVerifyHook>> = const { RefCell::new(None) };
         static PAYLOAD_READS: Cell<usize> = const { Cell::new(0) };
         static VERIFIER_CALLS: Cell<usize> = const { Cell::new(0) };
     }
