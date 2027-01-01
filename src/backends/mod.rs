@@ -465,14 +465,22 @@ fn ensure_target_not_symlink_or_special(
     match rx::statat(parent_dir, file_name, rx::AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => match rx::FileType::from_raw_mode(st.st_mode) {
             rx::FileType::RegularFile => Ok(()),
-            rx::FileType::Symlink => bail!(
+            rx::FileType::Symlink => Err(anyhow::Error::new(PreRenameLeafConflict {
+                target: target_path.to_path_buf(),
+                detail: "target entry is now a symlink".to_string(),
+            })
+            .context(format!(
                 "Refusing to read or overwrite symlink '{}'",
                 target_path.display()
-            ),
-            _ => bail!(
+            ))),
+            _ => Err(anyhow::Error::new(PreRenameLeafConflict {
+                target: target_path.to_path_buf(),
+                detail: "target entry is now a non-regular file".to_string(),
+            })
+            .context(format!(
                 "Refusing to overwrite non-regular file '{}'",
                 target_path.display()
-            ),
+            ))),
         },
         Err(Errno::NOENT) => Ok(()),
         Err(err) => Err(err).with_context(|| {

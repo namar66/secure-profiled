@@ -1507,8 +1507,14 @@ impl SecureProfileService {
                             revert_err,
                         ) {
                             (false, false, None) => (
-                                format!("Signing failed after save (reverted): {:#}", e),
-                                format!("Signing failed; profile write reverted: {:#}", e),
+                                format!(
+                                    "Signing failed after profile write (profile reverted; signature state may differ — manual inspection required): {:#}",
+                                    e
+                                ),
+                                format!(
+                                    "Signing failed; profile write reverted (verify signature state): {:#}",
+                                    e
+                                ),
                             ),
                             (false, true, None) => (
                                 format!(
@@ -1961,7 +1967,7 @@ mod tests {
             "F-03: new signature must be removed (no orphan sig)"
         );
         let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
-        assert!(audit_raw.contains("Signing failed after save (reverted)"));
+        assert!(audit_raw.contains("Signing failed after profile write (profile reverted"));
     }
 
     #[test]

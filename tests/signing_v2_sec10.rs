@@ -4341,7 +4341,6 @@ async fn sec10_r9_central_aliases_vendor_ancestor_and_prerename_conflict_audit()
             "--run-root",
             env.cfg.run_root.to_str().unwrap(),
             "sign",
-            "--file",
             oor_toml.to_str().unwrap(),
             "--profile-name",
             "r9-oor",
@@ -4352,9 +4351,14 @@ async fn sec10_r9_central_aliases_vendor_ancestor_and_prerename_conflict_audit()
         ])
         .output()
         .unwrap();
+    let trav_stderr = String::from_utf8_lossy(&out_trav.stderr);
     assert!(
         !out_trav.status.success(),
         "F-02: '..' in --signatures-dir MUST fail closed instead of bypassing central FD gate"
+    );
+    assert!(
+        trav_stderr.contains("cannot be normalized") || trav_stderr.contains("'..'"),
+        "F-02: expected real normalization rejection (not clap parse error), got stderr: {trav_stderr}"
     );
     assert!(
         !sig_traversal_out.exists(),
@@ -4387,7 +4391,6 @@ async fn sec10_r9_central_aliases_vendor_ancestor_and_prerename_conflict_audit()
             "--run-root",
             env.cfg.run_root.to_str().unwrap(),
             "sign",
-            "--file",
             oor_toml.to_str().unwrap(),
             "--profile-name",
             "r9-oor",
@@ -4398,9 +4401,14 @@ async fn sec10_r9_central_aliases_vendor_ancestor_and_prerename_conflict_audit()
         ])
         .output()
         .unwrap();
+    let alias_stderr = String::from_utf8_lossy(&out_alias.stderr);
     assert!(
         !out_alias.status.success(),
         "F-02: symlinked --signatures-dir aliasing physical --sig-out parent MUST fail closed"
+    );
+    assert!(
+        alias_stderr.contains("symlink") || alias_stderr.contains("signature directory"),
+        "F-02: expected real symlinked central-dir rejection (not clap parse error), got stderr: {alias_stderr}"
     );
     assert!(
         !sig_alias_out.exists(),
@@ -4732,5 +4740,161 @@ async fn sec10_r9_central_aliases_vendor_ancestor_and_prerename_conflict_audit()
     assert!(
         fs::symlink_metadata(&stale_reg_sig).is_err(),
         "unsigned daemon save must unlink regular stale .sig file"
+    );
+}
+
+#[test]
+fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let root = env._tmp.path();
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+
+    // 1. F-02(a): after opening a validated `OpenedSignatureDir` FD for `orig_sigs`, replacing
+    //    a symlink alias `alias_sigs` with a brand-new real directory `alias_sigs` (B) MUST fail
+    //    closed inside `sign_loaded_file_with_central_sig_dir` instead of falling back to
+    //    `write_detached_signature_safe` and writing into B!
+    let orig_sigs = root.join("r10-orig-sigs");
+    let alias_sigs = root.join("r10-alias-sigs");
+    fs::create_dir_all(&orig_sigs).unwrap();
+    let opened_osd = open_and_validate_sig_dirs(std::slice::from_ref(&orig_sigs)).unwrap();
+    let named_prof = env.cfg.etc_profiles_dir.join("r10-swap.toml");
+    fs::write(&named_prof, "[meta]\nname = \"r10-swap\"\n").unwrap();
+    let opened_roots =
+        open_and_validate_profile_roots(&[ProfileSearchRoot::etc(&env.cfg.etc_profiles_dir)])
+            .unwrap();
+    let loaded = open_managed_toml_from_opened_roots(&named_prof, &opened_roots).unwrap();
+    // Simulate post-open alias replacement: target now points at a separate directory `alias_sigs` (B).
+    fs::create_dir_all(&alias_sigs).unwrap();
+    let swapped_sig_path = alias_sigs.join("r10-swap.toml.sig");
+    let swap_err = sign_loaded_file_with_central_sig_dir(
+        &loaded,
+        &env.priv_key,
+        &swapped_sig_path,
+        opened_osd.first(),
+        Some(&orig_sigs),
+        None,
+        false,
+    )
+    .expect_err("F-02: post-open alias swap with Some(osd) must NEVER fall back to unpinned write");
+    assert!(
+        format!("{swap_err:#}").contains("Refusing unpinned fallback"),
+        "unexpected alias-swap error: {swap_err:#}"
+    );
+    assert!(
+        !swapped_sig_path.exists(),
+        "F-02: replacement directory B must NOT receive signature via unpinned fallback"
+    );
+    assert!(
+        !orig_sigs.join("r10-swap.toml.sig").exists(),
+        "F-02: mismatched alias target must fail closed without writing"
+    );
+
+    // 2. F-03(c): replacing `.sig` with a symlink after snapshot MUST return typed
+    //    `PreRenameLeafConflict` in both live and dry-run modes so joint save/sign NEVER reports
+    //    a false-clean revert of both profile and signature.
+    let live_sig = root.join("r10-live-sym.toml.sig");
+    let live_prof = root.join("r10-live-sym.toml");
+    let outside = root.join("r10-outside");
+    fs::write(&live_prof, "[meta]\nname = \"r10-live-sym\"\n").unwrap();
+    fs::write(&live_sig, "{\"version\":2}\n").unwrap();
+    fs::write(&outside, "untouched").unwrap();
+    let live_target = SafeDirectFileTarget::open(&live_sig, None).unwrap();
+    let live_prev = live_target.read_existing().unwrap();
+    fs::remove_file(&live_sig).unwrap();
+    symlink(&outside, &live_sig).unwrap();
+    let live_err = live_target
+        .atomic_write_with_rollback_tracked(b"new-sig", 0o644, None, live_prev.as_ref())
+        .expect_err("F-03(c): symlinked sig after snapshot must fail");
+    assert!(
+        live_err
+            .chain()
+            .any(|c| c.downcast_ref::<PreRenameLeafConflict>().is_some()),
+        "F-03(c): live symlink conflict must carry PreRenameLeafConflict: {live_err:#}"
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+
+    // 3. Direct unsigned dry-run CLI wizard with ABSENT stale `.toml.sig` MUST succeed cleanly
+    //    (dual-type `Errno::NOENT` handling via `remove_file_if_exists_with_root`), writing the
+    //    profile and recording `"outcome":"success"` in audit.jsonl (no regression!).
+    let dr_tmp = TempDir::new().unwrap();
+    let dr_root = dr_tmp.path();
+    fs::set_permissions(dr_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let _dr = DryRunRoot::create(dr_root).unwrap();
+    let dr_etc_prof = dr_root.join("etc/secure-profiled/profiles");
+    let dr_vendor = dr_root.join("vendor");
+    let dr_sigs = dr_root.join("etc/secure-profiled/signatures");
+    let dr_keys = dr_root.join("etc/secure-profiled/trusted-keys.d");
+    let dr_state = dr_root.join("state");
+    let dr_run = dr_root.join("run");
+    for d in [
+        &dr_etc_prof,
+        &dr_vendor,
+        &dr_sigs,
+        &dr_keys,
+        &dr_state,
+        &dr_run,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let dr_out_prof = dr_etc_prof.join("r10-dr-unsigned.toml");
+    let dr_absent_sig = dr_etc_prof.join("r10-dr-unsigned.toml.sig");
+    fs::write(
+        dr_vendor.join("base.toml"),
+        "[meta]\nname = \"base\"\ndescription = \"base\"\n",
+    )
+    .unwrap();
+    assert!(!dr_absent_sig.exists());
+    let dr_wiz = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--dry-run-root",
+            dr_root.to_str().unwrap(),
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            dr_vendor.to_str().unwrap(),
+            "--etc-profiles-dir",
+            dr_etc_prof.to_str().unwrap(),
+            "--signatures-dir",
+            dr_sigs.to_str().unwrap(),
+            "--trusted-keys-dir",
+            dr_keys.to_str().unwrap(),
+            "--state-dir",
+            dr_state.to_str().unwrap(),
+            "--run-root",
+            dr_run.to_str().unwrap(),
+            "wizard",
+            "--non-interactive",
+            "--name",
+            "r10-dr-unsigned",
+            "--role",
+            "server",
+            "--acknowledge-one-way",
+            "--out",
+            dr_out_prof.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dr_wiz.status.success(),
+        "direct unsigned dry-run wizard with absent stale .sig must succeed; stderr={}",
+        String::from_utf8_lossy(&dr_wiz.stderr)
+    );
+    assert!(dr_out_prof.exists());
+    let dr_audit = fs::read_to_string(dr_state.join("audit.jsonl")).unwrap();
+    assert!(
+        dr_audit.lines().any(|l| l.contains("r10-dr-unsigned")
+            && l.contains("\"action\":\"wizard_save\"")
+            && l.contains("\"outcome\":\"success\"")),
+        "direct unsigned dry-run wizard must record success audit: {dr_audit}"
+    );
+    assert!(
+        !dr_audit
+            .lines()
+            .any(|l| l.contains("r10-dr-unsigned") && l.contains("\"outcome\":\"failed\"")),
+        "absent stale .sig must NOT record failed audit: {dr_audit}"
     );
 }

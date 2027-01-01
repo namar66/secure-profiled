@@ -1013,44 +1013,46 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                         &profile_name,
                         None,
                         "failed",
-                        Some(format!("Signing failed after save (reverted): {:#}", e)),
-                    );
-                    return Err(e)
-                        .with_context(|| "Signing failed; reverted saved profile and signature");
-                }
-            };
-            detail.push_str(&format!(" (signed -> {})", sig_p.display()));
-        } else {
-            let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
-            if let Err(e) =
-                secure_profiled::dry_run::remove_file_with_root(cfg.dry_run_root_opt(), &stale_sig)
-            {
-                if !e.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                }) {
-                    audit_logger.append(
-                        &audit_actor,
-                        "wizard_save",
-                        &profile_name,
-                        None,
-                        "failed",
                         Some(format!(
-                            "Saved unsigned profile {}, but removing stale signature {} failed (manual inspection required): {:#}",
-                            target_path.display(),
-                            stale_sig.display(),
+                            "Signing failed after profile write (profile reverted; signature state may differ — manual inspection required): {:#}",
                             e
                         )),
                     );
                     return Err(e).with_context(|| {
                         format!(
-                            "Saved unsigned profile {}, but failed removing stale signature {} (manual inspection required)",
-                            target_path.display(),
-                            stale_sig.display()
+                            "Signing failed; reverted profile {} (signature was not modified by this attempt — verify signature state)",
+                            target_path.display()
                         )
                     });
                 }
+            };
+            detail.push_str(&format!(" (signed -> {})", sig_p.display()));
+        } else {
+            let stale_sig = secure_profiled::signing::sig_path_for(&target_path);
+            if let Err(e) = secure_profiled::dry_run::remove_file_if_exists_with_root(
+                cfg.dry_run_root_opt(),
+                &stale_sig,
+            ) {
+                audit_logger.append(
+                    &audit_actor,
+                    "wizard_save",
+                    &profile_name,
+                    None,
+                    "failed",
+                    Some(format!(
+                        "Saved unsigned profile {}, but removing stale signature {} failed (manual inspection required): {:#}",
+                        target_path.display(),
+                        stale_sig.display(),
+                        e
+                    )),
+                );
+                return Err(e).with_context(|| {
+                    format!(
+                        "Saved unsigned profile {}, but failed removing stale signature {} (manual inspection required)",
+                        target_path.display(),
+                        stale_sig.display()
+                    )
+                });
             }
         }
         audit_logger.append(

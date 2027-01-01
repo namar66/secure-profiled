@@ -2052,13 +2052,36 @@ pub fn targets_central_sig_dir_checked(target_sig: &Path, signatures_dir: &Path)
     if norm_parent == norm_sig_dir {
         return Ok(true);
     }
-    // Physical alias check: if both directories resolve on disk (following symlinks on either
-    // configured `signatures_dir` or `target_sig`'s parent) to the exact same `(dev, ino)`,
-    // classify as central so the strict `open_and_validate_sig_dirs` no-symlink FD gate runs!
-    if let (Ok(parent_meta), Ok(sig_meta)) =
-        (fs::metadata(&norm_parent), fs::metadata(&norm_sig_dir))
-    {
-        if parent_meta.dev() == sig_meta.dev() && parent_meta.ino() == sig_meta.ino() {
+    // Physical alias check: if both directories exist on disk (following symlinks on either
+    // configured `signatures_dir` or `target_sig`'s parent), compare `(dev, ino)` so symlink
+    // aliases like `--signatures-dir link` vs `--sig-out real/x.sig` are classified as central.
+    // Non-`NotFound` metadata errors (such as `EACCES`) MUST fail closed as `Err`, never `Ok(false)`.
+    let parent_meta = match fs::metadata(&norm_parent) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(anyhow::Error::from(e)).with_context(|| {
+                format!(
+                    "Failed inspecting signature output parent '{}' for central-directory classification",
+                    norm_parent.display()
+                )
+            });
+        }
+    };
+    let sig_meta = match fs::metadata(&norm_sig_dir) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(anyhow::Error::from(e)).with_context(|| {
+                format!(
+                    "Failed inspecting central signatures directory '{}' for classification",
+                    norm_sig_dir.display()
+                )
+            });
+        }
+    };
+    if let (Some(pm), Some(sm)) = (parent_meta, sig_meta) {
+        if pm.dev() == sm.dev() && pm.ino() == sm.ino() {
             return Ok(true);
         }
     }
@@ -2378,12 +2401,9 @@ fn write_detached_signature_in_opened_sig_dir(
     Ok(sig_file.to_path_buf())
 }
 
-/// Validates and signs an already-read `LoadedSignedFile` (single-read bytes) and writes the v2
-/// detached signature safely.
-///
-/// When `loaded` carries a pinned `OpenedProfileRoot` identity and `sig_file` is the live local
-/// sidecar next to `loaded.path`, the write is anchored directly on `pinned.leaf_parent_fd` so
-/// post-open root or override-parent renames/symlinks cannot redirect signer output (C1, R5-B).
+/// Legacy compatibility wrapper — passes `configured_central_sig_dir = None` and does NOT enforce
+/// the mandatory central `OpenedSignatureDir` FD gate for non-local explicit central outputs.
+/// Prefer `sign_loaded_file_with_central_sig_dir` for all production and security-sensitive callers.
 pub fn sign_loaded_file_with_key(
     loaded: &LoadedSignedFile,
     priv_key_path: &Path,
@@ -2402,8 +2422,9 @@ pub fn sign_loaded_file_with_key(
     )
 }
 
-/// Like `sign_loaded_file_with_key`, additionally anchoring live central signature writes inside an
-/// already-opened `OpenedSignatureDir` FD when `sig_file` resides directly inside it (R5-B).
+/// Legacy compatibility wrapper — passes `configured_central_sig_dir = None` and does NOT enforce
+/// the mandatory central `OpenedSignatureDir` FD gate when `opened_sig_dir = None`.
+/// Prefer `sign_loaded_file_with_central_sig_dir` for all production and security-sensitive callers.
 pub fn sign_loaded_file_with_opened_sig_dir(
     loaded: &LoadedSignedFile,
     priv_key_path: &Path,
@@ -2428,6 +2449,10 @@ pub fn sign_loaded_file_with_opened_sig_dir(
 /// targets that central directory in live mode with `create_parents == false` (F-02 / R5-B), and
 /// verifying that a root-pinned payload leaf's `(dev, ino)` and content have not changed since
 /// read before writing the detached signature (F-01 / F-06).
+///
+/// Once the caller supplies `opened_sig_dir = Some(osd)`, this helper NEVER falls back to unpinned
+/// pathname opening (`write_detached_signature_safe`): if `sig_file` no longer matches `osd` (e.g.
+/// due to a post-open alias replacement), it fails closed immediately.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_loaded_file_with_central_sig_dir(
     loaded: &LoadedSignedFile,
@@ -2464,6 +2489,11 @@ pub fn sign_loaded_file_with_central_sig_dir(
             if targets_central_sig_dir_checked(sig_file, &osd.logical_path)? {
                 return write_detached_signature_in_opened_sig_dir(osd, sig_file, &detached);
             }
+            bail!(
+                "Refusing unpinned fallback: opened central signature directory '{}' no longer matches target '{}'",
+                osd.logical_path.display(),
+                sig_file.display()
+            );
         }
     }
     write_detached_signature_safe(sig_file, &detached, dry_run_root, create_parents)
@@ -3458,9 +3488,17 @@ pub fn enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
 }
 
 /// Profile-only compatibility wrapper (refuses override paths; prefer `verify_payload_signature_for_context`).
+///
+/// Captures the pinned parent FD and `(dev, ino)` on read and verifies leaf continuity before
+/// returning a successful verification result (F-01 / F-06).
 pub fn verify_file_signature(toml_path: &Path, trusted_keys: &[TrustedKey]) -> Result<String> {
-    let payload = open_out_of_root_toml_single_read(toml_path)?;
-    verify_payload_signature(toml_path, &payload, trusted_keys)
+    let (parent_fd, file_name, payload, leaf_dev, leaf_ino) =
+        open_out_of_root_toml_single_read_with_parent(toml_path)?;
+    let key_id = verify_payload_signature(toml_path, &payload, trusted_keys)?;
+    verify_pinned_payload_leaf_unchanged(
+        &parent_fd, &file_name, leaf_dev, leaf_ino, &payload, toml_path,
+    )?;
+    Ok(key_id)
 }
 
 /// Profile-only compatibility wrapper (refuses override paths; prefer `verify_payload_signature_for_context`).
@@ -3509,6 +3547,9 @@ pub fn verify_payload_signature_with_dirs_and_vendor_root(
 }
 
 /// Profile-only compatibility wrapper; prefer `enforce_policy_on_loaded_contexts`.
+///
+/// Captures the pinned parent FD and `(dev, ino)` on read for every file and verifies leaf
+/// continuity before returning (F-01 / F-06).
 pub fn enforce_policy_on_files(
     profile_name: &str,
     files: &[PathBuf],
@@ -3518,15 +3559,20 @@ pub fn enforce_policy_on_files(
     if policy == SignaturePolicy::Off {
         return enforce_policy_on_loaded(profile_name, &[], policy, trusted_key_dirs);
     }
-    let loaded = files
-        .iter()
-        .map(|p| {
-            open_out_of_root_toml_single_read(p)
-                .map(|bytes| (p.clone(), bytes))
-                .with_context(|| format!("Failed reading {}", p.display()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    enforce_policy_on_loaded(profile_name, &loaded, policy, trusted_key_dirs)
+    let mut pinned_reads = Vec::with_capacity(files.len());
+    let mut loaded = Vec::with_capacity(files.len());
+    for p in files {
+        let (parent_fd, file_name, bytes, leaf_dev, leaf_ino) =
+            open_out_of_root_toml_single_read_with_parent(p)
+                .with_context(|| format!("Failed reading {}", p.display()))?;
+        loaded.push((p.clone(), bytes.clone()));
+        pinned_reads.push((p.clone(), parent_fd, file_name, leaf_dev, leaf_ino, bytes));
+    }
+    let report = enforce_policy_on_loaded(profile_name, &loaded, policy, trusted_key_dirs)?;
+    for (p, parent_fd, file_name, leaf_dev, leaf_ino, bytes) in &pinned_reads {
+        verify_pinned_payload_leaf_unchanged(parent_fd, file_name, *leaf_dev, *leaf_ino, bytes, p)?;
+    }
+    Ok(report)
 }
 
 /// Profile-only compatibility wrapper; prefer `enforce_policy_on_loaded_contexts`.
@@ -4400,6 +4446,59 @@ mod descriptor_tests {
         let absent_root = tmp.path().join("truly-absent/profiles");
         check_vendor_profile_not_present(&absent_root, "fresh")
             .expect("genuine absent vendor root must return Ok(())");
+    }
+
+    #[test]
+    fn f02_central_classification_propagates_eacces_metadata_error() {
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let blocked = tmp.path().join("blocked-dir");
+        let real = tmp.path().join("real-central");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        let link_inside_blocked = blocked.join("link");
+        symlink(&real, &link_inside_blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let target_sig = real.join("p.toml.sig");
+        let res = targets_central_sig_dir_checked(&target_sig, &link_inside_blocked);
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err =
+            res.expect_err("F-02: EACCES metadata error must fail closed as Err, not Ok(false)");
+        assert!(
+            format!("{err:#}").contains("Failed inspecting central signatures directory"),
+            "unexpected metadata EACCES error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn f01_f06_compat_verify_file_and_enforce_policy_on_files_pin_and_verify() {
+        let tmp = TempDir::new().unwrap();
+        let keys_dir = tmp.path().join("keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+        let priv_key = tmp.path().join("k.key");
+        let pub_key = keys_dir.join("k.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+        let trusted = load_trusted_keys(std::slice::from_ref(&keys_dir)).unwrap();
+
+        let p = tmp.path().join("compat.toml");
+        fs::write(&p, "[meta]\nname = \"compat\"\n").unwrap();
+        sign_profile_file(&p, &priv_key).unwrap();
+
+        let kid = verify_file_signature(&p, &trusted).unwrap();
+        assert!(!kid.is_empty());
+
+        let rep = enforce_policy_on_files(
+            "compat",
+            std::slice::from_ref(&p),
+            SignaturePolicy::Enforce,
+            std::slice::from_ref(&keys_dir),
+        )
+        .unwrap();
+        assert!(rep.verified);
     }
 }
 

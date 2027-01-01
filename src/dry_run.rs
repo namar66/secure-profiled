@@ -667,14 +667,23 @@ impl DryRunRoot {
             Ok(st) => match rx::FileType::from_raw_mode(st.st_mode) {
                 rx::FileType::RegularFile => Ok(()),
                 rx::FileType::Symlink => {
-                    bail!("Refusing to read or overwrite symlink '{}'", path.display());
-                }
-                _ => {
-                    bail!(
-                        "Refusing to overwrite non-regular file '{}'",
+                    Err(anyhow::Error::new(crate::backends::PreRenameLeafConflict {
+                        target: path.to_path_buf(),
+                        detail: "target entry is now a symlink".to_string(),
+                    })
+                    .context(format!(
+                        "Refusing to read or overwrite symlink '{}'",
                         path.display()
-                    );
+                    )))
                 }
+                _ => Err(anyhow::Error::new(crate::backends::PreRenameLeafConflict {
+                    target: path.to_path_buf(),
+                    detail: "target entry is now a non-regular file".to_string(),
+                })
+                .context(format!(
+                    "Refusing to overwrite non-regular file '{}'",
+                    path.display()
+                ))),
             },
             Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(error) => Err(error.into()),
@@ -1150,10 +1159,7 @@ pub fn remove_file_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Res
     }
 }
 
-pub(crate) fn remove_file_if_exists_with_root(
-    root: Option<&Path>,
-    path: impl AsRef<Path>,
-) -> Result<()> {
+pub fn remove_file_if_exists_with_root(root: Option<&Path>, path: impl AsRef<Path>) -> Result<()> {
     match remove_file_with_root(root, path) {
         Ok(()) => Ok(()),
         Err(error) if is_not_found_error(&error) => Ok(()),
