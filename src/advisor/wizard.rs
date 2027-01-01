@@ -549,14 +549,16 @@ pub async fn sign_wizard_profile_verified(
 }
 
 /// Like `sign_wizard_profile_verified`, writing the signature directly through a pre-pinned
-/// `sig_target` with a pre-captured `previous_sig` snapshot so profile + signature share a single
-/// clean rollback transaction on any post-rename `sync_all` or signing error (F-01, F-03).
+/// `sig_target` with a pre-captured `previous_sig` snapshot and verifying the written profile's
+/// leaf `(dev, ino)` identity before signing so profile + signature share one continuous leaf
+/// generation and clean rollback transaction (F-01, F-03).
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_wizard_profile_verified_in_target(
     paths: &SystemPaths,
     profile_name: &str,
     target_path: &Path,
     expected_toml: &[u8],
+    expected_written_leaf: (u64, u64),
     safe_target: &crate::backends::SafeDirectFileTarget,
     priv_key_path: &Path,
     sig_target: &crate::backends::SafeDirectFileTarget,
@@ -577,6 +579,13 @@ pub async fn sign_wizard_profile_verified_in_target(
             target_path.display()
         );
     };
+    if (snapshot.dev, snapshot.ino) != expected_written_leaf {
+        bail!(
+            "Refusing to sign wizard profile '{}': on-disk leaf identity (dev/ino) at '{}' changed before signing",
+            profile_name,
+            target_path.display()
+        );
+    }
     if snapshot.content != expected_toml {
         bail!(
             "Refusing to sign wizard profile '{}': on-disk content at '{}' does not match the validated profile bytes",

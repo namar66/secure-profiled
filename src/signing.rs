@@ -379,21 +379,22 @@ impl LoadedSignedFile {
     }
 
     /// Constructs a root-pinned `LoadedSignedFile` for either top-level (`<name>.toml`) or nested
-    /// (`overrides.d/<profile>.d/<layer>.toml`) `rel_path` (F-06 compat: pins the nested leaf
-    /// parent FD beneath `root.dir_fd` when present, or falls back to full `rel_path` beneath
-    /// `root.dir_fd` so nested paths never address `root/<basename>.sig`).
+    /// (`overrides.d/<profile>.d/<layer>.toml`) `rel_path` (F-06: fails closed on any nested
+    /// `openat2` error such as symlink/EACCES/missing parent instead of silently dropping the
+    /// error to `None`).
     pub fn from_opened_root(
         root: &OpenedProfileRoot,
         rel_path: PathBuf,
         path: PathBuf,
         bytes: Vec<u8>,
         context: SignatureContext,
-    ) -> Self {
+    ) -> Result<Self> {
         let rel_parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
         let leaf_parent_fd = if rel_parent.as_os_str().is_empty() {
             Some(std::sync::Arc::clone(&root.dir_fd))
-        } else if validate_relative_subpath(rel_parent).is_ok() {
-            rx::openat2(
+        } else {
+            validate_relative_subpath(rel_parent)?;
+            let fd = rx::openat2(
                 &*root.dir_fd,
                 rel_parent,
                 rx::OFlags::RDONLY
@@ -403,12 +404,17 @@ impl LoadedSignedFile {
                 rx::Mode::empty(),
                 rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS,
             )
-            .ok()
-            .map(|fd| std::sync::Arc::new(fs::File::from(fd)))
-        } else {
-            None
+            .with_context(|| {
+                format!(
+                    "Failed pinning nested parent '{}' beneath opened root '{}' for '{}'",
+                    rel_parent.display(),
+                    root.logical_path.display(),
+                    path.display()
+                )
+            })?;
+            Some(std::sync::Arc::new(fs::File::from(fd)))
         };
-        Self {
+        Ok(Self {
             path,
             bytes,
             context,
@@ -419,7 +425,7 @@ impl LoadedSignedFile {
                 root_origin: root.origin,
                 rel_path,
             }),
-        }
+        })
     }
 
     pub fn from_opened_root_with_parent(
@@ -931,13 +937,16 @@ fn normalize_nonexistent_root_path(path: &Path) -> Result<PathBuf> {
 pub struct OpenedSignatureDir {
     pub logical_path: PathBuf,
     pub dir_fd: std::sync::Arc<fs::File>,
+    pub dev: u64,
+    pub ino: u64,
 }
 
 /// Opens and pins all existing central `sig_dirs` up front using
-/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` and performs post-open `(dev, ino)` identity
+/// verification against `dir` (F-02 / R5-A parity).
 ///
-/// Missing directories (`ENOENT`) are skipped as optional; symlinked directories or non-`ENOENT`
-/// errors (e.g. `EACCES`) fail closed immediately.
+/// Missing directories (`ENOENT`) are skipped as optional; symlinked directories, concurrent
+/// directory swaps during open, or non-`ENOENT` errors (e.g. `EACCES`) fail closed immediately.
 pub fn open_and_validate_sig_dirs(sig_dirs: &[PathBuf]) -> Result<Vec<OpenedSignatureDir>> {
     let (opened, _) = open_and_validate_sig_dirs_for_policy(sig_dirs, SignaturePolicy::Enforce)?;
     Ok(opened)
@@ -945,7 +954,7 @@ pub fn open_and_validate_sig_dirs(sig_dirs: &[PathBuf]) -> Result<Vec<OpenedSign
 
 /// Policy-aware up-front central `sig_dirs` opener (N4):
 /// - `Off`: returns empty without touching disk.
-/// - `Enforce`: fails closed on any non-`ENOENT` error (e.g. `EACCES`, symlink).
+/// - `Enforce`: fails closed on any non-`ENOENT` error (e.g. `EACCES`, symlink, identity swap).
 /// - `Warn`: records non-`ENOENT` open errors as warnings (preserving `Warn`'s documented
 ///   non-blocking behavior) while still pinning all accessible signature directories.
 pub fn open_and_validate_sig_dirs_for_policy(
@@ -958,11 +967,45 @@ pub fn open_and_validate_sig_dirs_for_policy(
     let mut opened = Vec::new();
     let mut warnings = Vec::new();
     for dir in sig_dirs {
-        match crate::backends::open_existing_parent_dir_nofollow(dir, dir) {
-            Ok(fd) => opened.push(OpenedSignatureDir {
+        let open_res = (|| -> Result<OpenedSignatureDir> {
+            let fd = crate::backends::open_existing_parent_dir_nofollow(dir, dir)?;
+            let meta = fd.metadata().with_context(|| {
+                format!(
+                    "Failed stating opened central signature directory '{}'",
+                    dir.display()
+                )
+            })?;
+            if !meta.is_dir() {
+                bail!(
+                    "Central signature directory '{}' is not a directory",
+                    dir.display()
+                );
+            }
+            let re_meta = fs::symlink_metadata(dir).with_context(|| {
+                format!(
+                    "Central signature directory '{}' moved or vanished during open",
+                    dir.display()
+                )
+            })?;
+            if !re_meta.is_dir()
+                || re_meta.file_type().is_symlink()
+                || re_meta.dev() != meta.dev()
+                || re_meta.ino() != meta.ino()
+            {
+                bail!(
+                    "Central signature directory '{}' changed directory identity during open",
+                    dir.display()
+                );
+            }
+            Ok(OpenedSignatureDir {
                 logical_path: dir.clone(),
                 dir_fd: std::sync::Arc::new(fd),
-            }),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        })();
+        match open_res {
+            Ok(osd) => opened.push(osd),
             Err(err) => {
                 let is_not_found = err.chain().any(|cause| {
                     cause
@@ -1740,13 +1783,15 @@ pub fn sign_payload_with_context(
 
 /// Returns `true` only when `target_sig` is placed directly inside `signatures_dir` (e.g.
 /// `/etc/secure-profiled/signatures/`, which may not yet exist on first local re-sign of a
-/// vendor profile). Sidecar `.toml.sig` files next to an existing `.toml` file always return
-/// `false` so `SafeDirectFileTarget::open_existing_parent` never calls `mkdirat` (C2).
+/// vendor profile). Uses normalized absolute logical path comparison (F-02 / F-04).
 pub fn should_create_sig_parents(target_sig: &Path, signatures_dir: &Path) -> bool {
-    target_sig.parent() == Some(signatures_dir)
+    targets_central_sig_dir(target_sig, signatures_dir)
 }
 
-fn same_normalized_path(a: &Path, b: &Path) -> bool {
+/// Compares two paths after logical absolute normalization (resolving relative paths against CWD
+/// and stripping `.` components, without following symlinks) so relative/`./` path aliases match
+/// consistently across CLI/wizard/central-signature checks (F-01, F-02, F-04).
+pub fn same_normalized_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -2097,6 +2142,28 @@ pub fn sign_file_with_context(
     dry_run_root: Option<&Path>,
     create_parents: bool,
 ) -> Result<PathBuf> {
+    sign_file_with_context_and_opened_sig_dir(
+        toml_path,
+        ctx,
+        priv_key_path,
+        sig_file,
+        None,
+        dry_run_root,
+        create_parents,
+    )
+}
+
+/// Like `sign_file_with_context`, additionally accepting an up-front pinned `OpenedSignatureDir`
+/// FD when an out-of-root `--sig-out` targets the central `signatures_dir` (F-02 / R5-B).
+pub fn sign_file_with_context_and_opened_sig_dir(
+    toml_path: &Path,
+    ctx: &SignatureContext,
+    priv_key_path: &Path,
+    sig_file: &Path,
+    opened_sig_dir: Option<&OpenedSignatureDir>,
+    dry_run_root: Option<&Path>,
+    create_parents: bool,
+) -> Result<PathBuf> {
     ctx.validate()?;
     let (parent_fd, file_name, bytes) = open_out_of_root_toml_single_read_with_parent(toml_path)?;
     #[cfg(test)]
@@ -2112,10 +2179,11 @@ pub fn sign_file_with_context(
         );
         return sign_loaded_file_into_target(&loaded, priv_key_path, &sig_target, sig_file);
     }
-    sign_loaded_file_with_key(
+    sign_loaded_file_with_opened_sig_dir(
         &loaded,
         priv_key_path,
         sig_file,
+        opened_sig_dir,
         dry_run_root,
         create_parents,
     )
@@ -2920,37 +2988,9 @@ pub fn enforce_policy_on_loaded_contexts(
 }
 
 /// Enforces the signature policy using already-pinned `OpenedSignatureDir` descriptors captured
-/// before payload reads so central `signatures_dir` renames cannot hide higher-priority central
-/// signatures (C1, R5-B).
-///
-/// NOTE (N4): This 7-argument helper assumes `opened_sig_dirs` was opened under `Enforce` with no
-/// open warnings. Callers using `open_and_validate_sig_dirs_for_policy(..., Warn)` MUST call
-/// `enforce_policy_on_loaded_contexts_with_sig_dir_warnings` so `Warn`-mode `sig_dir` open
-/// warnings are preserved and `report.verified` stays `false`.
-pub fn enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
-    profile_name: &str,
-    files: &[LoadedSignedFile],
-    policy: SignaturePolicy,
-    trusted_key_dirs: &[PathBuf],
-    opened_sig_dirs: &[OpenedSignatureDir],
-    sig_dirs: &[PathBuf],
-    vendor_root: Option<&Path>,
-) -> Result<VerificationReport> {
-    enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
-        profile_name,
-        files,
-        policy,
-        trusted_key_dirs,
-        opened_sig_dirs,
-        &[],
-        sig_dirs,
-        vendor_root,
-    )
-}
-
-/// Public warning-preserving variant of `enforce_policy_on_loaded_contexts_with_opened_sig_dirs`
-/// so callers using `open_and_validate_sig_dirs_for_policy` preserve `Warn`-mode `sig_dir` open
-/// warnings and `verified = false` semantics (N4).
+/// before payload reads AND explicitly preserves `Warn`-mode `sig_dir` open warnings so
+/// `report.verified` stays `false` whenever any central signature directory failed to open (C1,
+/// R5-B, N4).
 #[allow(clippy::too_many_arguments)]
 pub fn enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
     profile_name: &str,
@@ -3468,12 +3508,13 @@ mod descriptor_tests {
             payload_read_ran.store(true, std::sync::atomic::Ordering::SeqCst);
             let loaded = open_managed_toml_from_opened_roots(&v_toml, &roots)?;
             verifier_ran.store(true, std::sync::atomic::Ordering::SeqCst);
-            enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+            enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
                 "p",
                 std::slice::from_ref(&loaded),
                 SignaturePolicy::Enforce,
                 std::slice::from_ref(&keys_dir),
                 &opened_sig_dirs,
+                &[],
                 std::slice::from_ref(&sigs_dir),
                 Some(&vendor_v),
             )

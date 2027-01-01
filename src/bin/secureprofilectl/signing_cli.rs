@@ -8,8 +8,9 @@ use secure_profiled::signing::{
     detached_sig_target_for_loaded, generate_keypair_with_root, open_and_read_beneath_opened_root,
     open_and_validate_profile_roots, open_and_validate_sig_dirs,
     open_managed_toml_from_opened_roots, should_create_sig_parents, sig_path_for,
-    sign_file_with_context, sign_loaded_file_with_opened_sig_dir, targets_central_sig_dir,
-    LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot, SignatureContext, SignatureOrigin,
+    sign_file_with_context_and_opened_sig_dir, sign_loaded_file_with_opened_sig_dir,
+    targets_central_sig_dir, LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot,
+    SignatureContext, SignatureOrigin,
 };
 use secure_profiled::{build_loader, AppConfig};
 
@@ -190,11 +191,21 @@ pub(crate) async fn run_sign(
                 if cfg.dry_run_mode {
                     cfg.validate_dry_run_output_path(&target_sig)?;
                 }
-                let sig_p = sign_file_with_context(
+                // F-02 / R5-B: if an out-of-root `--sig-out` explicitly targets `cfg.signatures_dir`,
+                // open and pin `OpenedSignatureDir` up front just like managed paths!
+                let uses_central_sig_dir =
+                    targets_central_sig_dir(&target_sig, &cfg.signatures_dir);
+                let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
+                    open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?
+                } else {
+                    Vec::new()
+                };
+                let sig_p = sign_file_with_context_and_opened_sig_dir(
                     &candidate,
                     &ctx,
                     args.private_key,
                     &target_sig,
+                    opened_sig_dirs.first(),
                     cfg.dry_run_root_opt(),
                     create_parents,
                 )?;
@@ -232,7 +243,7 @@ pub(crate) async fn run_sign(
                 path.clone(),
                 bytes,
                 ctx.clone(),
-            );
+            )?;
             let (target_sig, create_parents) = match args.sig_out {
                 Some(out) => (out.to_path_buf(), false),
                 None => {

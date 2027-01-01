@@ -1,5 +1,4 @@
 use crate::signing::{
-    enforce_policy_on_loaded_contexts_with_opened_sig_dirs,
     enforce_policy_on_loaded_contexts_with_sig_dir_warnings, list_override_filenames_beneath_root,
     list_profile_names_beneath_root, open_and_read_beneath_opened_root,
     open_and_read_beneath_opened_root_pinned, open_and_validate_profile_roots,
@@ -781,12 +780,13 @@ impl ProfileLoader {
             None,
             &mut loaded_files,
         )?;
-        enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+        enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
             name,
             &loaded_files,
             SignaturePolicy::Enforce,
             &self.trusted_key_dirs,
             &opened_sig_dirs,
+            &[],
             &self.signature_dirs,
             self.vendor_root.as_deref(),
         )
@@ -1118,7 +1118,7 @@ impl ProfileLoader {
             path,
             bytes,
             SignatureContext::profile(name)?,
-        ));
+        )?);
 
         let parent_name = child_val
             .get("meta")

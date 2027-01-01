@@ -10,7 +10,7 @@ use secure_profiled::repair::{run_repair, CheckHealth, RepairOptions};
 use secure_profiled::signing::{
     build_v2_transcript, detached_sig_target, detached_sig_target_for_loaded,
     detached_sig_target_strict, enforce_policy_on_loaded_contexts,
-    enforce_policy_on_loaded_contexts_with_opened_sig_dirs, generate_keypair, key_fingerprint,
+    enforce_policy_on_loaded_contexts_with_sig_dir_warnings, generate_keypair, key_fingerprint,
     load_signing_key, load_trusted_keys, located_sig_name, located_sig_name_strict,
     open_and_read_beneath_opened_root, open_and_validate_profile_roots, open_and_validate_sig_dirs,
     open_managed_toml_from_opened_roots, open_managed_toml_with_context,
@@ -2105,12 +2105,13 @@ fn sec10_r5b_pinned_sig_dir_and_pinned_signer_output_resist_swaps() {
     fs::rename(&sig_dir, &sig_dir_old).unwrap();
     fs::create_dir_all(&sig_dir).unwrap();
 
-    let err = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+    let err = enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
         "cent",
         std::slice::from_ref(&loaded),
         SignaturePolicy::Enforce,
         std::slice::from_ref(&env.cfg.trusted_keys_dir),
         &opened_sig_dirs,
+        &[],
         std::slice::from_ref(&sig_dir),
         Some(&vendor_dir),
     )
@@ -2196,11 +2197,12 @@ fn sec10_r5b_pinned_sig_dir_and_pinned_signer_output_resist_swaps() {
         !ov_dir.join("10-pin.toml.sig").exists(),
         "R5-B: replacement nested override dir must NOT receive signer output"
     );
-    let ov_verify = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+    let ov_verify = enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
         "localp",
         std::slice::from_ref(&loaded_ov),
         SignaturePolicy::Enforce,
         std::slice::from_ref(&env.cfg.trusted_keys_dir),
+        &[],
         &[],
         &[],
         Some(&vendor_other),
@@ -2924,12 +2926,13 @@ fn sec10_n2_post_open_vendor_to_etc_swap_never_reclassifies_etc_file() {
     symlink(&etc_dir, &vendor_dir).unwrap();
 
     // 1. Verifier MUST preserve Etc local-first precedence and FAIL CLOSED on invalid local sidecar.
-    let err = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+    let err = enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
         "etcprof",
         std::slice::from_ref(&loaded),
         SignaturePolicy::Enforce,
         std::slice::from_ref(&env.cfg.trusted_keys_dir),
         &opened_sig_dirs,
+        &[],
         std::slice::from_ref(&sig_dir),
         Some(&vendor_dir),
     )
@@ -3209,7 +3212,9 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
         .expect("existing parent must return pinned SafeDirectFileTarget");
     let sig_target2 = pinned2.sibling_target(target2_sig.clone()).unwrap();
     let content = b"[meta]\nname = \"genprof2\"\ndescription = \"pinned-gen\"\n";
-    pinned2.atomic_write(content, 0o644, None).unwrap();
+    let written_id2 = pinned2
+        .atomic_write_with_rollback_tracked(content, 0o644, None, None)
+        .unwrap();
     // Swap parent AFTER profile write and BEFORE signing!
     fs::rename(&gen2_dir, &gen2_old).unwrap();
     fs::create_dir_all(&gen2_dir).unwrap();
@@ -3218,6 +3223,7 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
         "genprof2",
         &target2,
         content,
+        written_id2,
         &pinned2,
         &env.priv_key,
         &sig_target2,
@@ -3226,6 +3232,26 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
     )
     .await
     .unwrap();
+    // Pre-sign leaf `(dev, ino)` continuity guard: even with identical content, a mismatched
+    // expected `(dev, ino)` MUST be refused before signing!
+    let leaf_mismatch_err = sign_wizard_profile_verified_in_target(
+        &paths,
+        "genprof2",
+        &target2,
+        content,
+        (written_id2.0, written_id2.1.wrapping_add(1)),
+        &pinned2,
+        &env.priv_key,
+        &sig_target2,
+        &target2_sig,
+        None,
+    )
+    .await
+    .expect_err("F-01: pre-sign leaf (dev, ino) mismatch must fail closed");
+    assert!(
+        format!("{leaf_mismatch_err:#}").contains("leaf identity (dev/ino)"),
+        "unexpected leaf mismatch error: {leaf_mismatch_err:#}"
+    );
     assert!(
         gen2_old.join("genprof2.toml").exists() && gen2_old.join("genprof2.toml.sig").exists(),
         "F-01: profile and sidecar signature must land in the exact same pinned parent generation"
@@ -3252,7 +3278,9 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
     assert!(dr_pinned.verify_parent_unchanged().is_ok());
 
     let dr_content = b"[meta]\nname = \"drprof\"\ndescription = \"dry-run-pinned\"\n";
-    dr_pinned.atomic_write(dr_content, 0o644, None).unwrap();
+    let dr_written_id = dr_pinned
+        .atomic_write_with_rollback_tracked(dr_content, 0o644, None, None)
+        .unwrap();
     // Swap dry-run parent directory BETWEEN profile write and sibling sidecar write!
     fs::rename(&dr_parent, &dr_parent_old).unwrap();
     fs::create_dir_all(&dr_parent).unwrap();
@@ -3273,6 +3301,7 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
         "drprof",
         &dr_target,
         dr_content,
+        dr_written_id,
         &dr_pinned,
         &env.priv_key,
         &dr_sig_target,
@@ -3611,6 +3640,49 @@ async fn sec10_f02_unused_broken_signatures_dir_does_not_block_signing() {
         !swap_sigs.join("explicit-pinned.toml.sig").exists(),
         "F-02 / R5-B: replacement signatures_dir must not receive the pinned explicit central signature"
     );
+
+    //    d) Out-of-root CLI input with explicit `--sig-out` targeting broken/symlinked
+    //       `signatures_dir` MUST also invoke `open_and_validate_sig_dirs` and fail closed!
+    let oor_central_sig = broken_sigs.join("oor-central.toml.sig");
+    let oor_central_out = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "enforce",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            broken_sigs.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            env.cfg.etc_root.to_str().unwrap(),
+            "sign",
+            out_of_root.to_str().unwrap(),
+            "--profile-name",
+            "f02stage",
+            "--private-key",
+            env.priv_key.to_str().unwrap(),
+            "--sig-out",
+            oor_central_sig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !oor_central_out.status.success(),
+        "F-02 / R5-B: out-of-root explicit --sig-out inside symlinked signatures_dir must fail closed"
+    );
 }
 
 #[tokio::test]
@@ -3773,9 +3845,24 @@ async fn sec10_f04_online_preflight_tolerates_client_eacces_while_direct_fails_c
         d_etc_prof.join("goodtarget.toml")
     );
 
-    // Fail-closed vendor metadata check (`try_exists()`): if daemon's `profiles_dir` returns
-    // `EACCES`, `preflight_custom_profile_save` MUST fail closed instead of treating EACCES as
-    // "vendor profile does not exist"!
+    // Fail-closed vendor metadata check (`symlink_metadata`):
+    // a) if daemon's `profiles_dir` returns `EACCES`, `preflight_custom_profile_save` MUST fail
+    //    closed;
+    // b) if daemon's `profiles_dir` contains a dangling vendor symlink, `preflight_custom_profile_save`
+    //    MUST ALSO fail closed (refuse vendor shadow)!
+    symlink(
+        d_root.join("nonexistent-target.toml"),
+        d_cfg.profiles_dir.join("danglingvend.toml"),
+    )
+    .unwrap();
+    let dangling_err = svc
+        .preflight_custom_profile_save(hdr.clone(), "danglingvend".to_string(), false)
+        .await
+        .expect_err("F-04: dangling vendor symlink must fail closed in preflight");
+    assert!(
+        format!("{dangling_err:#}").contains("belongs to a vendor profile"),
+        "unexpected dangling vendor error: {dangling_err:#}"
+    );
     if rustix::process::geteuid().as_raw() != 0 {
         fs::set_permissions(&d_cfg.profiles_dir, fs::Permissions::from_mode(0o000)).unwrap();
         let vendor_eacces = svc
@@ -3791,6 +3878,82 @@ async fn sec10_f04_online_preflight_tolerates_client_eacces_while_direct_fails_c
             "unexpected vendor EACCES error: {err:#}"
         );
     }
+
+    // 4. Relative `--out profiles/vendname.toml` alias (F-04): from CWD `<etc_root>/secure-profiled`,
+    //    `--out profiles/vendname.toml` resolves to `etc_profiles_dir/vendname.toml` and MUST NOT
+    //    bypass direct vendor/active overwrite guards!
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+    let alias_env = setup_env(SignaturePolicy::Off);
+    fs::write(
+        alias_env.cfg.profiles_dir.join("vendname.toml"),
+        "[meta]\nname = \"vendname\"\ndescription = \"vendor\"\n",
+    )
+    .unwrap();
+    let etc_parent = alias_env
+        .cfg
+        .etc_profiles_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let rel_dir_name = alias_env
+        .cfg
+        .etc_profiles_dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let rel_out = format!("{rel_dir_name}/vendname.toml");
+    let alias_out = Command::new(ctl)
+        .current_dir(&etc_parent)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            alias_env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            alias_env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            alias_env.cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            alias_env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            alias_env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            alias_env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            alias_env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            alias_env.cfg.etc_root.to_str().unwrap(),
+            "wizard",
+            "--name",
+            "vendname",
+            "--role",
+            "server",
+            "--acknowledge-one-way",
+            "--out",
+            &rel_out,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !alias_out.status.success(),
+        "F-04: relative --out alias must NOT bypass direct vendor overwrite guard; stderr={}",
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&alias_out.stderr).contains("belongs to a vendor profile"),
+        "F-04: expected vendor guard error for relative --out alias, got: {}",
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
+    assert!(!alias_env
+        .cfg
+        .etc_profiles_dir
+        .join("vendname.toml")
+        .exists());
 }
 
 #[test]
@@ -3808,9 +3971,10 @@ fn sec10_f06_from_opened_root_nested_override_compat_read_and_write() {
     let ctx =
         SignatureContext::override_layer("nestp", "10-compat.toml", SignatureOrigin::Etc).unwrap();
 
-    // 1. Construct directly via legacy public `LoadedSignedFile::from_opened_root` with nested rel_path!
+    // 1. Construct directly via `LoadedSignedFile::from_opened_root` with nested rel_path!
     let loaded =
-        LoadedSignedFile::from_opened_root(&opened[0], rel, full.clone(), payload.to_vec(), ctx);
+        LoadedSignedFile::from_opened_root(&opened[0], rel, full.clone(), payload.to_vec(), ctx)
+            .unwrap();
 
     let sig_target = sig_path_for(&full);
     sign_loaded_file_with_key(&loaded, &env.priv_key, &sig_target, None, false).unwrap();
@@ -3824,11 +3988,12 @@ fn sec10_f06_from_opened_root_nested_override_compat_read_and_write() {
         "F-06: nested from_opened_root must NEVER write sidecar into root/"
     );
 
-    let rep = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+    let rep = enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
         "nestp",
         std::slice::from_ref(&loaded),
         SignaturePolicy::Enforce,
         std::slice::from_ref(&env.cfg.trusted_keys_dir),
+        &[],
         &[],
         &[],
         Some(&env.cfg.profiles_dir),
@@ -3839,9 +4004,9 @@ fn sec10_f06_from_opened_root_nested_override_compat_read_and_write() {
         "F-06: nested from_opened_root must verify sidecar inside overrides.d/nestp.d/"
     );
 
-    // 2. Fallback / symlink failure semantics: when `overrides.d/symp.d` is a symlink,
-    //    `from_opened_root` does NOT pin it and both signer and verifier fail closed (no symlink
-    //    traversal and no mis-pinning to `root/10-sym.toml.sig`).
+    // 2. Fail-closed constructor semantics (F-06): when `overrides.d/symp.d` is a symlink (or
+    //    missing), `LoadedSignedFile::from_opened_root` fails closed IMMEDIATELY at construction
+    //    time instead of dropping the error to `None`!
     let sym_outside = env._tmp.path().join("f06-outside-ov");
     fs::create_dir_all(&sym_outside).unwrap();
     symlink(&sym_outside, etc_dir.join("overrides.d/symp.d")).unwrap();
@@ -3849,38 +4014,17 @@ fn sec10_f06_from_opened_root_nested_override_compat_read_and_write() {
     let sym_full = etc_dir.join(&sym_rel);
     let sym_ctx =
         SignatureContext::override_layer("symp", "10-sym.toml", SignatureOrigin::Etc).unwrap();
-    let sym_loaded = LoadedSignedFile::from_opened_root(
+    let sym_err = LoadedSignedFile::from_opened_root(
         &opened[0],
         sym_rel,
-        sym_full.clone(),
+        sym_full,
         payload.to_vec(),
         sym_ctx,
-    );
+    )
+    .expect_err("F-06: symlinked nested parent must fail closed immediately in from_opened_root");
     assert!(
-        sign_loaded_file_with_key(
-            &sym_loaded,
-            &env.priv_key,
-            &sig_path_for(&sym_full),
-            None,
-            false
-        )
-        .is_err(),
-        "F-06: symlinked nested parent must fail closed on write"
-    );
-    assert!(!etc_dir.join("10-sym.toml.sig").exists());
-    assert!(!sym_outside.join("10-sym.toml.sig").exists());
-    assert!(
-        enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
-            "symp",
-            std::slice::from_ref(&sym_loaded),
-            SignaturePolicy::Enforce,
-            std::slice::from_ref(&env.cfg.trusted_keys_dir),
-            &[],
-            &[],
-            Some(&env.cfg.profiles_dir),
-        )
-        .is_err(),
-        "F-06: symlinked nested parent must fail closed on verify"
+        format!("{sym_err:#}").contains("Failed pinning nested parent"),
+        "unexpected F-06 symlink error: {sym_err:#}"
     );
 
     // 3. Vendor nested override constructed via `from_opened_root` follows central-first precedence.
@@ -3899,18 +4043,20 @@ fn sec10_f06_from_opened_root_nested_override_compat_read_and_write() {
         v_full.clone(),
         payload.to_vec(),
         v_ctx,
-    );
+    )
+    .unwrap();
     let v_central_sig =
         detached_sig_target_for_loaded(&v_loaded, vend_dir, &env.cfg.signatures_dir).unwrap();
     sign_loaded_file_with_key(&v_loaded, &env.priv_key, &v_central_sig, None, true).unwrap();
     let opened_sigs =
         open_and_validate_sig_dirs(std::slice::from_ref(&env.cfg.signatures_dir)).unwrap();
-    let v_rep = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+    let v_rep = enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
         "vnest",
         std::slice::from_ref(&v_loaded),
         SignaturePolicy::Enforce,
         std::slice::from_ref(&env.cfg.trusted_keys_dir),
         &opened_sigs,
+        &[],
         std::slice::from_ref(&env.cfg.signatures_dir),
         Some(vend_dir),
     )

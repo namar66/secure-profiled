@@ -13,10 +13,88 @@ use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::profile_review::one_way_sysctl_selections;
-use secure_profiled::signing::{detached_sig_target_strict, should_create_sig_parents};
+use secure_profiled::signing::{
+    detached_sig_target_strict, same_normalized_path, should_create_sig_parents,
+};
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
 use super::is_dbus_unreachable_error;
+
+fn target_is_in_etc_profiles(
+    target_path: &std::path::Path,
+    etc_profiles_dir: &std::path::Path,
+) -> bool {
+    match target_path.parent() {
+        Some(parent) => {
+            let effective_parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            same_normalized_path(effective_parent, etc_profiles_dir)
+        }
+        None => false,
+    }
+}
+
+fn check_vendor_profile_not_present(
+    profiles_dir: &std::path::Path,
+    profile_name: &str,
+) -> Result<()> {
+    let vendor_candidate = profiles_dir.join(format!("{}.toml", profile_name));
+    match std::fs::symlink_metadata(&vendor_candidate) {
+        Ok(_) => bail!(
+            "Profile name '{}' belongs to a vendor profile and cannot be overridden",
+            profile_name
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => bail!(
+            "Refusing to save profile '{}' because vendor profile directory '{}' could not be verified: {}",
+            profile_name,
+            profiles_dir.display(),
+            e
+        ),
+    }
+}
+
+fn check_direct_etc_overwrite_guards(
+    cfg: &AppConfig,
+    loader: &secure_profiled::profile::ProfileLoader,
+    profile_name: &str,
+) -> Result<()> {
+    let state = build_tx_manager(cfg)
+        .load_state()
+        .with_context(|| "Refusing to save profile because transaction state cannot be verified")?;
+    let mut protected = Vec::new();
+    if let Some(active) = state.active_profile.as_deref() {
+        protected.extend(loader.inheritance_chain_checked(active).with_context(|| {
+            format!(
+                "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified",
+                profile_name, active
+            )
+        })?);
+    }
+    if let Some(pending) = state.pending_transaction.as_ref() {
+        protected.extend(
+            loader
+                .inheritance_chain_checked(&pending.target_profile)
+                .with_context(|| {
+                    format!(
+                        "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified",
+                        profile_name, pending.target_profile
+                    )
+                })?,
+        );
+    }
+    if protected.iter().any(|name| name == profile_name) {
+        bail!(
+            "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
+            profile_name
+        );
+    }
+    check_vendor_profile_not_present(&cfg.profiles_dir, profile_name)?;
+    Ok(())
+}
 
 pub(crate) fn run_sysctl_catalog(category: Option<&str>, json: bool) -> Result<()> {
     use secure_profiled::sysctl_catalog::{sysctl_catalog_filtered, SysctlCategory};
@@ -475,13 +553,9 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         validate_wizard_sign_output_path(&profile_name, &target_path)?;
     }
     // N3 / R8-A / F-04: perform preflight BEFORE `build_wizard_profile()` / `--probe-units`.
-    // When targeting the online D-Bus daemon (`will_try_dbus`), first ask the daemon to preflight
-    // its OWN target, Polkit authorization, vendor shadow, active/pending protection, and signing
-    // key via read-only `PreflightCustomProfileSave` — so client/daemon config or mount-namespace
-    // mismatches and client-side `EACCES` on root-owned ancestors are handled against the real
-    // daemon target before any probe side effects run. Only if the daemon is unreachable do we
-    // fall back to strict local direct preflight (`allow_eacces = false`).
-    let will_try_dbus = !offline && target_path == canonical_etc_target;
+    // Compare normalized absolute paths so relative/`./` `--out` aliases cannot bypass daemon
+    // selection or direct `/etc/secure-profiled/profiles` active/pending/vendor guards.
+    let will_try_dbus = !offline && same_normalized_path(&target_path, &canonical_etc_target);
     let mut daemon_preflight_done = false;
     if will_try_dbus {
         let conn = if cfg.dry_run_mode {
@@ -516,7 +590,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     let preflight_target = if daemon_preflight_done {
         None
     } else {
-        secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing_opts(
+        let target = secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing_opts(
             &target_path,
             cfg.dry_run_root_opt(),
             false,
@@ -526,7 +600,16 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                 "Wizard output path '{}' failed filesystem preflight",
                 target_path.display()
             )
-        })?
+        })?;
+        if target_is_in_etc_profiles(&target_path, &cfg.etc_profiles_dir) {
+            check_direct_etc_overwrite_guards(cfg, &loader, &profile_name)?;
+        }
+        if should_sign {
+            secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
+                "Refusing wizard build/save with --sign because signing key cannot be loaded"
+            })?;
+        }
+        target
     };
     if cfg.dry_run_mode {
         cfg.validate_dry_run_output_path(&target_path)?;
@@ -666,49 +749,9 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                 )
             })?;
         let writing_into_etc_profiles =
-            target_path.parent() == Some(cfg.etc_profiles_dir.as_path());
+            target_is_in_etc_profiles(&target_path, &cfg.etc_profiles_dir);
         if writing_into_etc_profiles {
-            let state = build_tx_manager(cfg).load_state().with_context(|| {
-                "Refusing to save profile because transaction state cannot be verified"
-            })?;
-            let mut protected = Vec::new();
-            if let Some(active) = state.active_profile.as_deref() {
-                protected.extend(loader.inheritance_chain_checked(active).with_context(|| {
-                    format!(
-                        "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified",
-                        profile_name, active
-                    )
-                })?);
-            }
-            if let Some(pending) = state.pending_transaction.as_ref() {
-                protected.extend(
-                    loader
-                        .inheritance_chain_checked(&pending.target_profile)
-                        .with_context(|| {
-                            format!(
-                                "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified",
-                                profile_name, pending.target_profile
-                            )
-                        })?,
-                );
-            }
-            if protected.iter().any(|name| name == &profile_name) {
-                bail!(
-                    "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
-                    profile_name
-                );
-            }
-        }
-        if writing_into_etc_profiles
-            && cfg
-                .profiles_dir
-                .join(format!("{}.toml", profile_name))
-                .exists()
-        {
-            bail!(
-                "Profile name '{}' belongs to a vendor profile and cannot be overridden",
-                profile_name
-            );
+            check_direct_etc_overwrite_guards(cfg, &loader, &profile_name)?;
         }
         // N1: resolve signature target and validate signing prerequisites BEFORE writing disk so
         // no post-write error can bypass `safe_target.rollback(...)`.
@@ -812,6 +855,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                 &profile_name,
                 &target_path,
                 report.rendered_profile_toml.as_bytes(),
+                written_profile_id,
                 &safe_target,
                 &priv_key_path,
                 &sig_target,

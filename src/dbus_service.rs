@@ -47,6 +47,28 @@ const MANUAL_DRIFT_CHECK_COOLDOWN: std::time::Duration = std::time::Duration::fr
 const MANUAL_REPAIR_SCAN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const READ_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
+fn check_vendor_profile_not_present(
+    profiles_dir: &Path,
+    profile_name: &str,
+) -> Result<(), fdo::Error> {
+    let vendor_candidate = profiles_dir.join(format!("{}.toml", profile_name));
+    // F-04: use `symlink_metadata` (not `exists` or `try_exists`) so BOTH `EACCES` AND dangling
+    // vendor symlinks fail closed instead of returning `false`.
+    match std::fs::symlink_metadata(&vendor_candidate) {
+        Ok(_) => Err(fdo::Error::InvalidArgs(format!(
+            "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
+            profile_name
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fdo::Error::Failed(format!(
+            "Refusing operation for profile '{}' because vendor profile directory '{}' could not be verified: {}",
+            profile_name,
+            profiles_dir.display(),
+            e
+        ))),
+    }
+}
+
 fn check_key_parent_confined(
     path: &Path,
     expected_dir: &Path,
@@ -477,6 +499,7 @@ impl SecureProfileService {
                 )));
             };
             LoadedSignedFile::from_opened_root(found_root, rel, path, bytes, ctx)
+                .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?
         };
 
         let target_sig = detached_sig_target_for_loaded(
@@ -484,7 +507,7 @@ impl SecureProfileService {
             &self.cfg.profiles_dir,
             &self.cfg.signatures_dir,
         )
-        .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
         let create_sig_parents = should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
         self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
         // F-02 / R5-B: open central `signatures_dir` FD whenever `target_sig` targets
@@ -492,7 +515,7 @@ impl SecureProfileService {
         let uses_central_sig_dir = targets_central_sig_dir(&target_sig, &self.cfg.signatures_dir);
         let opened_sig_dirs = if self.cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
             open_and_validate_sig_dirs(std::slice::from_ref(&self.cfg.signatures_dir))
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?
         } else {
             Vec::new()
         };
@@ -504,7 +527,7 @@ impl SecureProfileService {
             self.cfg.dry_run_root_opt(),
             create_sig_parents,
         )
-        .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
         Ok((sig_path, loaded))
     }
 }
@@ -786,7 +809,20 @@ impl SecureProfileService {
         let actor = self.caller_actor(&hdr).await?;
         let sig_path = {
             let _mut_guard = self.mutation_lock.lock().await;
-            let (sig_path, loaded) = self.sign_profile_core(&profile_or_path, &priv_p)?;
+            let (sig_path, loaded) = match self.sign_profile_core(&profile_or_path, &priv_p) {
+                Ok(ok) => ok,
+                Err(err) => {
+                    self.tx_manager.read().await.audit_logger().append(
+                        &actor,
+                        "sign",
+                        &profile_or_path,
+                        None,
+                        "failed",
+                        Some(format!("Signing failed: {}", err)),
+                    );
+                    return Err(err);
+                }
+            };
             if !self.cfg.dry_run_mode {
                 LiveSystemOps::default().restorecon(&sig_path).await;
             }
@@ -916,24 +952,7 @@ impl SecureProfileService {
         }
         ProfileLoader::validate_profile_name(&profile_name)
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
-        let vendor_candidate = self.cfg.profiles_dir.join(format!("{}.toml", profile_name));
-        match vendor_candidate.try_exists() {
-            Ok(true) => {
-                return Err(fdo::Error::InvalidArgs(format!(
-                    "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
-                    profile_name
-                )));
-            }
-            Ok(false) => {}
-            Err(e) => {
-                return Err(fdo::Error::Failed(format!(
-                    "Refusing to preflight profile '{}' because vendor profile directory '{}' could not be verified: {}",
-                    profile_name,
-                    self.cfg.profiles_dir.display(),
-                    e
-                )));
-            }
-        }
+        check_vendor_profile_not_present(&self.cfg.profiles_dir, &profile_name)?;
         let target_path = self
             .cfg
             .etc_profiles_dir
@@ -1103,25 +1122,8 @@ impl SecureProfileService {
 
         // A profile in /etc shadows a vendor profile of the same name. Refuse that so a
         // `sign`-authorized caller cannot silently replace a curated baseline (fail-closed on
-        // vendor metadata errors via `try_exists()`).
-        let vendor_candidate = self.cfg.profiles_dir.join(format!("{}.toml", profile_name));
-        match vendor_candidate.try_exists() {
-            Ok(true) => {
-                return Err(fdo::Error::InvalidArgs(format!(
-                    "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
-                    profile_name
-                )));
-            }
-            Ok(false) => {}
-            Err(e) => {
-                return Err(fdo::Error::Failed(format!(
-                    "Refusing to save profile '{}' because vendor profile directory '{}' could not be verified: {}",
-                    profile_name,
-                    self.cfg.profiles_dir.display(),
-                    e
-                )));
-            }
-        }
+        // vendor metadata errors AND dangling vendor symlinks via `symlink_metadata`).
+        check_vendor_profile_not_present(&self.cfg.profiles_dir, &profile_name)?;
 
         let actor = self.caller_actor(&hdr).await?;
 
@@ -1265,7 +1267,18 @@ impl SecureProfileService {
                     None,
                     previous_snapshot.as_ref(),
                 )
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+                .map_err(|e| {
+                    let msg = format!("{e:#}");
+                    mgr.audit_logger().append(
+                        &actor,
+                        "wizard_save",
+                        &profile_name,
+                        None,
+                        "failed",
+                        Some(format!("Profile write failed: {}", msg)),
+                    );
+                    fdo::Error::Failed(msg)
+                })?;
 
             if !self.cfg.dry_run_mode {
                 LiveSystemOps::default().restorecon(&target_path).await;
@@ -1279,6 +1292,12 @@ impl SecureProfileService {
                             target_path.display()
                         );
                     };
+                    if (snap.dev, snap.ino) != written_profile_id {
+                        anyhow::bail!(
+                            "On-disk leaf identity (dev/ino) at '{}' changed before signing",
+                            target_path.display()
+                        );
+                    }
                     if snap.content != toml_content.as_bytes() {
                         anyhow::bail!(
                             "On-disk content at '{}' changed before signing",
@@ -1912,10 +1931,14 @@ mod tests {
         // Double fault: BOTH post-rename signature sync AND signature rollback sync fail!
         // D-Bus client error AND audit.jsonl MUST preserve the full cause chain and MUST NOT
         // claim an unqualified clean `"Signing failed after save (reverted)"`.
+        // 1. Brand-new double fault: BOTH post-rename signature sync AND signature rollback sync
+        //    fail! Verify full error chain, NO clean reverted claim, AND final on-disk state.
+        let df_prof = etc_prof.join("double-fault.toml");
+        let df_sig = sig_path_for(&df_prof);
         dbus_test_hooks::arm_fail_next_sig_sync_double_fault("double-fault");
         let err = svc
             .save_custom_profile(
-                hdr,
+                hdr.clone(),
                 "double-fault".to_string(),
                 "[meta]\nname = \"double-fault\"\n".to_string(),
                 true,
@@ -1937,6 +1960,47 @@ mod tests {
             !err_str.contains("Signing failed; profile write reverted"),
             "F-03: double fault must NEVER falsely claim clean reverted: {err_str}"
         );
+        assert!(
+            !df_prof.exists(),
+            "F-03 double fault: brand-new profile must still be unlinked by profile rollback"
+        );
+        assert!(
+            !df_sig.exists(),
+            "F-03 double fault: unlinked signature stays absent even though rollback parent sync failed"
+        );
+
+        // 2. Pre-existing profile (0640) + pre-existing signature double fault:
+        let df_exist = etc_prof.join("double-fault-exist.toml");
+        let df_exist_sig = sig_path_for(&df_exist);
+        let orig_body = "[meta]\nname = \"double-fault-exist\"\ndescription = \"orig\"\n";
+        std::fs::write(&df_exist, orig_body).unwrap();
+        std::fs::set_permissions(&df_exist, std::fs::Permissions::from_mode(0o640)).unwrap();
+        crate::signing::sign_profile_file(&df_exist, &priv_key).unwrap();
+        let orig_sig = std::fs::read(&df_exist_sig).unwrap();
+        dbus_test_hooks::arm_fail_next_sig_sync_double_fault("double-fault-exist");
+        let err_exist = svc
+            .save_custom_profile(
+                hdr,
+                "double-fault-exist".to_string(),
+                "[meta]\nname = \"double-fault-exist\"\ndescription = \"mutated\"\n".to_string(),
+                true,
+            )
+            .await
+            .expect_err("F-03 pre-existing double fault must fail");
+        let err_exist_str = format!("{err_exist:#}");
+        assert!(
+            err_exist_str.contains("signature rollback failed")
+                && err_exist_str.contains("manual inspection required")
+                && err_exist_str.contains("injected D-Bus signature rollback sync error"),
+            "unexpected pre-existing double-fault error: {err_exist_str}"
+        );
+        assert_eq!(std::fs::read_to_string(&df_exist).unwrap(), orig_body);
+        assert_eq!(
+            std::fs::metadata(&df_exist).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(std::fs::read(&df_exist_sig).unwrap(), orig_sig);
+
         let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
         assert!(
             audit_raw.contains("Signing failed AND signature rollback failed")
