@@ -311,6 +311,30 @@ impl std::error::Error for PostRenameRollbackFailed {
     }
 }
 
+/// Typed error marker returned when a pre-rename leaf identity check (`ExpectedLeaf::Absent` or
+/// `ExpectedLeaf::Matches(dev, ino)`) detects concurrent modification, creation, or removal of
+/// the target file between snapshot and `renameat` (F-03). Callers in joint profile+signature
+/// transactions check for this marker so a pre-rename signature conflict is NEVER misreported as
+/// a clean revert of both profile and signature.
+#[derive(Debug)]
+pub struct PreRenameLeafConflict {
+    pub target: PathBuf,
+    pub detail: String,
+}
+
+impl std::fmt::Display for PreRenameLeafConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Refusing to overwrite '{}': {}",
+            self.target.display(),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for PreRenameLeafConflict {}
+
 enum SafeTargetInner {
     DryRun {
         root: crate::dry_run::DryRunRoot,
@@ -1198,6 +1222,9 @@ impl SafeDirectFileTarget {
         F1: FnOnce(&File) -> Result<()>,
         F2: FnOnce(&File) -> Result<()>,
     {
+        let expected_leaf = previous.map_or(crate::dry_run::ExpectedLeaf::Absent, |p| {
+            crate::dry_run::ExpectedLeaf::Matches(p.dev, p.ino)
+        });
         match &self.inner {
             SafeTargetInner::DryRun {
                 root,
@@ -1212,7 +1239,7 @@ impl SafeDirectFileTarget {
                     content,
                     Some(mode & 0o7777),
                     restore_owner,
-                    previous.map(|p| (p.dev, p.ino)),
+                    expected_leaf,
                     sync_parent,
                 ) {
                     Ok(written_id) => Ok(written_id),
@@ -1332,30 +1359,44 @@ impl SafeDirectFileTarget {
                     return Err(err);
                 }
 
-                // F-03: if overwriting a snapshotted file, verify right before `renameat` that the
-                // leaf `(dev, ino)` still matches the captured snapshot (best-effort pre-rename
-                // guard against overwriting a concurrent writer's newer generation).
-                if let Some(prev) = previous {
-                    let match_err = match rx::statat(
-                        parent_dir,
-                        file_name,
-                        rx::AtFlags::SYMLINK_NOFOLLOW,
-                    ) {
-                        Ok(st) if st.st_dev == prev.dev && st.st_ino == prev.ino => None,
-                        Ok(_) => Some(anyhow::anyhow!(
-                            "Refusing to overwrite '{}': leaf file generation changed concurrently since snapshot",
-                            target_path.display()
-                        )),
-                        Err(Errno::NOENT) => Some(anyhow::anyhow!(
-                            "Refusing to overwrite '{}': snapshotted file vanished concurrently before rename",
-                            target_path.display()
-                        )),
-                        Err(err) => Some(anyhow::Error::from(err)),
-                    };
-                    if let Some(err) = match_err {
-                        rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
-                        return Err(err);
+                // F-03: verify right before `renameat` that the leaf still matches the captured
+                // expectation (`Absent` for brand-new target, or exact `(dev, ino)` for an
+                // existing snapshotted file). Under the best-effort POSIX threat model, this guards
+                // against clobbering concurrent generations while acknowledging POSIX lacks an
+                // atomic conditional `renameat` syscall against out-of-band root writers.
+                let match_err = match expected_leaf {
+                    crate::dry_run::ExpectedLeaf::Any => None,
+                    crate::dry_run::ExpectedLeaf::Absent => {
+                        match rx::statat(parent_dir, file_name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+                            Err(Errno::NOENT) => None,
+                            Ok(_) => Some(anyhow::Error::new(PreRenameLeafConflict {
+                                target: target_path.clone(),
+                                detail: "target file was created concurrently after expected-absent snapshot"
+                                    .to_string(),
+                            })),
+                            Err(err) => Some(anyhow::Error::from(err)),
+                        }
                     }
+                    crate::dry_run::ExpectedLeaf::Matches(prev_dev, prev_ino) => {
+                        match rx::statat(parent_dir, file_name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(st) if st.st_dev == prev_dev && st.st_ino == prev_ino => None,
+                            Ok(_) => Some(anyhow::Error::new(PreRenameLeafConflict {
+                                target: target_path.clone(),
+                                detail: "leaf file generation changed concurrently since snapshot"
+                                    .to_string(),
+                            })),
+                            Err(Errno::NOENT) => Some(anyhow::Error::new(PreRenameLeafConflict {
+                                target: target_path.clone(),
+                                detail: "snapshotted file vanished concurrently before rename"
+                                    .to_string(),
+                            })),
+                            Err(err) => Some(anyhow::Error::from(err)),
+                        }
+                    }
+                };
+                if let Some(err) = match_err {
+                    rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                    return Err(err);
                 }
 
                 if let Err(err) = rx::renameat(parent_dir, &temp_name, parent_dir, file_name) {
@@ -1396,19 +1437,15 @@ impl SafeDirectFileTarget {
         }
     }
 
-    pub fn rollback(&self, previous: Option<&PreviousFileSnapshot>) -> Result<()> {
-        self.rollback_if_unchanged(previous, None)
-    }
-
-    /// Rolls back the target to `previous`, optionally verifying that the current leaf file still
-    /// matches `expected_current = Some((dev, ino))` so a concurrent writer's newer file
-    /// generation is not overwritten or deleted (F-03). Propagates parent directory sync errors
-    /// for both restored and unlinked targets.
+    /// Rolls back the target to `previous`, verifying that the current leaf file still matches
+    /// `expected_current = Some((dev, ino))` (both upfront AND right before `renameat` on restore)
+    /// so a concurrent writer's newer file generation is not overwritten or deleted (F-03).
+    /// Propagates parent directory sync errors for both restored and unlinked targets.
     ///
-    /// Threat-model scope: POSIX/Linux does not provide an atomic `renameat_if_inode_matches` or
-    /// `unlinkat_if_inode_matches` syscall, so leaf `(dev, ino)` checking is serialized within the
-    /// daemon mutation lock and provides best-effort detection against concurrent writers outside
-    /// the daemon lock (uncooperating concurrent root/same-UID directory writers are out of scope).
+    /// Threat-model scope (confirmed best-effort POSIX model): POSIX/Linux does not provide an
+    /// atomic `renameat_if_inode_matches` or `unlinkat_if_inode_matches` syscall, so leaf
+    /// `(dev, ino)` checking is serialized within the daemon mutation lock and provides
+    /// best-effort detection against concurrent writers outside the daemon lock.
     pub fn rollback_if_unchanged(
         &self,
         previous: Option<&PreviousFileSnapshot>,
@@ -1486,8 +1523,13 @@ impl SafeDirectFileTarget {
 
         match previous {
             Some(prev) => {
-                // Restore previous bytes/mode/owner with custom sync hook so rollback sync failures
-                // are always propagated and never silently swallowed.
+                let restore_expected = expected_current
+                    .map_or(crate::dry_run::ExpectedLeaf::Any, |(d, i)| {
+                        crate::dry_run::ExpectedLeaf::Matches(d, i)
+                    });
+                // Restore previous bytes/mode/owner with custom sync hook and pre-rename leaf
+                // identity recheck so rollback sync failures and concurrent generations are never
+                // silently swallowed.
                 match &self.inner {
                     SafeTargetInner::DryRun {
                         root,
@@ -1502,7 +1544,7 @@ impl SafeDirectFileTarget {
                             &prev.content,
                             Some(prev.mode & 0o7777),
                             Some((prev.uid, prev.gid)),
-                            None,
+                            restore_expected,
                             sync_parent,
                         )
                         .map(|_| ())
@@ -1518,13 +1560,20 @@ impl SafeDirectFileTarget {
                         file_name,
                         target_path,
                     } => {
-                        self.atomic_write(&prev.content, prev.mode, Some((prev.uid, prev.gid)))?;
-                        // Also allow deterministic rollback sync-hook verification in tests.
-                        sync_parent(parent_dir).with_context(|| {
+                        Self::live_atomic_write_in_dir(
+                            parent_dir,
+                            file_name,
+                            target_path,
+                            &prev.content,
+                            prev.mode,
+                            Some((prev.uid, prev.gid)),
+                            restore_expected,
+                            sync_parent,
+                        )
+                        .with_context(|| {
                             format!(
-                                "Failed syncing parent directory during rollback restore of '{}' ({})",
-                                target_path.display(),
-                                file_name.to_string_lossy()
+                                "Failed restoring previous state of '{}' during rollback",
+                                target_path.display()
                             )
                         })?;
                         Ok(())
@@ -1570,6 +1619,148 @@ impl SafeDirectFileTarget {
                 }
             },
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn live_atomic_write_in_dir<F>(
+        parent_dir: &File,
+        file_name: &OsStr,
+        target_path: &Path,
+        content: &[u8],
+        mode: u32,
+        restore_owner: Option<(u32, u32)>,
+        expected_leaf: crate::dry_run::ExpectedLeaf,
+        sync_parent: F,
+    ) -> Result<(u64, u64)>
+    where
+        F: FnOnce(&File) -> Result<()>,
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static ROLLBACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        ensure_target_not_symlink_or_special(parent_dir, file_name, target_path)?;
+
+        let seq = ROLLBACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(".rb.tmp.{}.{}", std::process::id(), seq));
+
+        let fd = rx::openat2(
+            parent_dir,
+            &temp_name,
+            rx::OFlags::WRONLY
+                | rx::OFlags::CREATE
+                | rx::OFlags::EXCL
+                | rx::OFlags::CLOEXEC
+                | rx::OFlags::NOFOLLOW,
+            rx::Mode::from_raw_mode(0o600),
+            rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS,
+        )
+        .with_context(|| {
+            format!(
+                "Failed creating restrictive temp file for '{}'",
+                target_path.display()
+            )
+        })?;
+
+        let mut file = File::from(fd);
+        let write_res = (|| -> Result<(u64, u64)> {
+            file.write_all(content)?;
+            let st = rx::fstat(&file).with_context(|| {
+                format!(
+                    "Failed inspecting temp file for '{}'",
+                    target_path.display()
+                )
+            })?;
+            if let Some((uid, gid)) = restore_owner {
+                let target_uid = (st.st_uid != uid).then(|| Uid::from_raw(uid));
+                let target_gid = (st.st_gid != gid).then(|| Gid::from_raw(gid));
+                if target_uid.is_some() || target_gid.is_some() {
+                    rx::fchown(&file, target_uid, target_gid).with_context(|| {
+                        format!(
+                            "Failed restoring ownership {}:{} on '{}'",
+                            uid,
+                            gid,
+                            target_path.display()
+                        )
+                    })?;
+                }
+            }
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+                .with_context(|| {
+                    format!(
+                        "Failed setting permissions {:04o} on '{}'",
+                        mode & 0o7777,
+                        target_path.display()
+                    )
+                })?;
+            file.sync_all()?;
+            Ok((st.st_dev, st.st_ino))
+        })();
+
+        let (written_dev, written_ino) = match write_res {
+            Ok(id) => id,
+            Err(err) => {
+                rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = ensure_target_not_symlink_or_special(parent_dir, file_name, target_path) {
+            rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(err);
+        }
+
+        let match_err = match expected_leaf {
+            crate::dry_run::ExpectedLeaf::Any => None,
+            crate::dry_run::ExpectedLeaf::Absent => {
+                match rx::statat(parent_dir, file_name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => None,
+                    Ok(_) => Some(anyhow::Error::new(PreRenameLeafConflict {
+                        target: target_path.to_path_buf(),
+                        detail:
+                            "target file was created concurrently after expected-absent snapshot"
+                                .to_string(),
+                    })),
+                    Err(err) => Some(anyhow::Error::from(err)),
+                }
+            }
+            crate::dry_run::ExpectedLeaf::Matches(exp_dev, exp_ino) => {
+                match rx::statat(parent_dir, file_name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) if st.st_dev == exp_dev && st.st_ino == exp_ino => None,
+                    Ok(_) => Some(anyhow::Error::new(PreRenameLeafConflict {
+                        target: target_path.to_path_buf(),
+                        detail: "leaf file generation changed concurrently before restore rename"
+                            .to_string(),
+                    })),
+                    Err(Errno::NOENT) => Some(anyhow::Error::new(PreRenameLeafConflict {
+                        target: target_path.to_path_buf(),
+                        detail: "written leaf vanished concurrently before restore rename"
+                            .to_string(),
+                    })),
+                    Err(err) => Some(anyhow::Error::from(err)),
+                }
+            }
+        };
+        if let Some(err) = match_err {
+            rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(err);
+        }
+
+        if let Err(err) = rx::renameat(parent_dir, &temp_name, parent_dir, file_name) {
+            rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+            return Err(err).with_context(|| {
+                format!("Failed renaming temp file into '{}'", target_path.display())
+            });
+        }
+
+        sync_parent(parent_dir).with_context(|| {
+            format!(
+                "Failed syncing parent directory of '{}'",
+                target_path.display()
+            )
+        })?;
+        Ok((written_dev, written_ino))
     }
 }
 
@@ -1784,6 +1975,11 @@ mod f03_sync_rollback_tests {
             .atomic_write_with_rollback_tracked(b"v3-stale", 0o644, None, prev.as_ref())
             .expect_err("F-03: snapshot-to-rename leaf replacement must refuse overwrite");
         assert!(
+            err.chain()
+                .any(|c| c.downcast_ref::<PreRenameLeafConflict>().is_some()),
+            "F-03: pre-rename conflict must attach typed PreRenameLeafConflict: {err:#}"
+        );
+        assert!(
             format!("{err:#}").contains("leaf file generation changed concurrently since snapshot"),
             "unexpected snapshot-to-rename error: {err:#}"
         );
@@ -1791,6 +1987,61 @@ mod f03_sync_rollback_tests {
             fs::read(&p).unwrap(),
             b"v2-concurrent",
             "concurrent writer's file must remain untouched"
+        );
+    }
+
+    #[test]
+    fn expected_absent_concurrent_creation_refuses_overwrite_live_and_dry_run() {
+        // Live mode: target did not exist at snapshot time (`previous = None`), then another
+        // writer creates a regular file before `renameat` -> must refuse with typed
+        // `PreRenameLeafConflict` and preserve concurrent writer's file + mode.
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("brand-new.toml");
+        let target = SafeDirectFileTarget::open(&p, None).unwrap();
+        assert!(target.read_existing().unwrap().is_none());
+
+        fs::write(&p, b"created-by-other").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let err = target
+            .atomic_write_with_rollback_tracked(b"stale-create", 0o644, None, None)
+            .expect_err("F-03: expected-absent write must refuse overwriting newly created file");
+        assert!(
+            err.chain()
+                .any(|c| c.downcast_ref::<PreRenameLeafConflict>().is_some()),
+            "expected typed PreRenameLeafConflict, got: {err:#}"
+        );
+        assert_eq!(fs::read(&p).unwrap(), b"created-by-other");
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // Dry-run mode parity: same expected-absent guard must fire before `renameat`.
+        let dry_root = TempDir::new().unwrap();
+        fs::set_permissions(dry_root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let dry_p = dry_root
+            .path()
+            .join("etc/secure-profiled/profiles/new.toml");
+        let dry_target = SafeDirectFileTarget::open(&dry_p, Some(dry_root.path())).unwrap();
+        assert!(dry_target.read_existing().unwrap().is_none());
+
+        fs::write(&dry_p, b"dry-created-by-other").unwrap();
+        fs::set_permissions(&dry_p, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let dry_err = dry_target
+            .atomic_write_with_rollback_tracked(b"dry-stale-create", 0o644, None, None)
+            .expect_err("F-03: dry-run expected-absent write must refuse clobbering");
+        assert!(
+            dry_err
+                .chain()
+                .any(|c| c.downcast_ref::<PreRenameLeafConflict>().is_some()),
+            "expected typed PreRenameLeafConflict in dry-run, got: {dry_err:#}"
+        );
+        assert_eq!(fs::read(&dry_p).unwrap(), b"dry-created-by-other");
+        assert_eq!(
+            fs::metadata(&dry_p).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }

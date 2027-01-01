@@ -1649,9 +1649,26 @@ fn online_pending_reboot_auto_confirm_error(
     )
 }
 
+fn is_unreachable_io_error(io: &std::io::Error) -> bool {
+    matches!(
+        io.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::AddrNotAvailable
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
 pub(crate) fn is_dbus_unreachable_error(err: &zbus::Error) -> bool {
     match err {
-        zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _) => true,
+        zbus::Error::InputOutput(io) | zbus::Error::Connection(io, _) => {
+            is_unreachable_io_error(io)
+        }
         zbus::Error::FDO(source) => matches!(
             source.as_ref(),
             zbus::fdo::Error::ServiceUnknown(_)
@@ -1679,8 +1696,37 @@ fn is_anyhow_dbus_unreachable_error(err: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod wizard_args_tests {
-    use super::{confirm_one_way_apply, Cli, Commands};
+    use super::{confirm_one_way_apply, is_dbus_unreachable_error, Cli, Commands};
     use clap::Parser;
+
+    #[test]
+    fn dbus_unreachable_classifier_rejects_permission_denied_io_and_connection_errors() {
+        let perm_io = zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "EACCES on system bus socket",
+        )));
+        assert!(
+            !is_dbus_unreachable_error(&perm_io),
+            "PermissionDenied InputOutput must NOT be classified as unreachable"
+        );
+
+        let refused_io = zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "ECONNREFUSED",
+        )));
+        assert!(is_dbus_unreachable_error(&refused_io));
+
+        let not_found_io = zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "ENOENT bus socket",
+        )));
+        assert!(is_dbus_unreachable_error(&not_found_io));
+
+        let fdo_denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            "Polkit denied".to_string(),
+        )));
+        assert!(!is_dbus_unreachable_error(&fdo_denied));
+    }
 
     #[test]
     fn one_way_acknowledgment_is_a_wizard_subcommand_flag() {

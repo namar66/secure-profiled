@@ -704,6 +704,8 @@ impl ProfileLoader {
             let dropin_path = read.path;
             let bytes = read.bytes;
             let leaf_parent_fd = read.leaf_parent_fd;
+            let leaf_dev = read.leaf_dev;
+            let leaf_ino = read.leaf_ino;
             if let Some(ref mut target_val) = merged_value {
                 let raw = std::str::from_utf8(&bytes).with_context(|| {
                     format!("Override {} is not valid UTF-8", dropin_path.display())
@@ -730,6 +732,8 @@ impl ProfileLoader {
             loaded_files.push(LoadedSignedFile::from_opened_root_with_parent(
                 root,
                 leaf_parent_fd,
+                leaf_dev,
+                leaf_ino,
                 rel,
                 dropin_path,
                 bytes,
@@ -1097,6 +1101,8 @@ impl ProfileLoader {
         let path = pinned_read.path;
         let bytes = pinned_read.bytes;
         let leaf_parent_fd = pinned_read.leaf_parent_fd;
+        let leaf_dev = pinned_read.leaf_dev;
+        let leaf_ino = pinned_read.leaf_ino;
 
         // Read once from open FD: the bytes that get parsed are the exact bytes verified.
         let raw = std::str::from_utf8(&bytes)
@@ -1118,6 +1124,8 @@ impl ProfileLoader {
         loaded_files.push(LoadedSignedFile::from_opened_root_with_parent(
             found_root,
             leaf_parent_fd,
+            leaf_dev,
+            leaf_ino,
             rel,
             path,
             bytes,

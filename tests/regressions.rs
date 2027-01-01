@@ -1283,7 +1283,7 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let safe_link = SafeDirectFileTarget::open(&link_target, None).unwrap();
     assert!(safe_link.read_existing().is_err());
     assert!(safe_link.atomic_write(b"overwritten", 0o600, None).is_err());
-    assert!(safe_link.rollback(None).is_err());
+    assert!(safe_link.rollback_if_unchanged(None, None).is_err());
     assert_eq!(fs::read(&secret).unwrap(), b"untouched-secret");
     assert!(fs::symlink_metadata(&link_target)
         .unwrap()
@@ -1332,7 +1332,9 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
         0o644
     );
 
-    safe_existing.rollback(Some(&snapshot)).unwrap();
+    safe_existing
+        .rollback_if_unchanged(Some(&snapshot), None)
+        .unwrap();
     let restored_meta = fs::metadata(&existing).unwrap();
     assert_eq!(fs::read(&existing).unwrap(), b"original-content");
     assert_eq!(restored_meta.permissions().mode() & 0o7777, 0o1600);
@@ -1349,7 +1351,7 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
         fs::metadata(&created).unwrap().permissions().mode() & 0o7777,
         0o640
     );
-    safe_new.rollback(None).unwrap();
+    safe_new.rollback_if_unchanged(None, None).unwrap();
     assert!(!created.exists());
 
     // 6. Dry-run mode refuses escapes/symlinks AND preserves content, full mode, UID and GID on rollback
@@ -1394,7 +1396,9 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
         0o644
     );
 
-    safe_dry_existing.rollback(Some(&dry_prev)).unwrap();
+    safe_dry_existing
+        .rollback_if_unchanged(Some(&dry_prev), None)
+        .unwrap();
     let dry_restored_meta = fs::metadata(&dry_existing).unwrap();
     assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-original");
     assert_eq!(dry_restored_meta.permissions().mode() & 0o7777, 0o1600);
@@ -1407,7 +1411,7 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let safe_dry_link = SafeDirectFileTarget::open(&dry_link, Some(dry_root.path())).unwrap();
     assert!(safe_dry_link.read_existing().is_err());
     assert!(safe_dry_link.atomic_write(b"nope", 0o600, None).is_err());
-    assert!(safe_dry_link.rollback(None).is_err());
+    assert!(safe_dry_link.rollback_if_unchanged(None, None).is_err());
     assert_eq!(fs::read(&dry_existing).unwrap(), b"dry-original");
 
     // Dry-run newly created file is removed cleanly on rollback(None)
@@ -1415,6 +1419,6 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let safe_dry_new = SafeDirectFileTarget::open(&dry_new, Some(dry_root.path())).unwrap();
     assert!(safe_dry_new.read_existing().unwrap().is_none());
     safe_dry_new.atomic_write(b"dry-body", 0o600, None).unwrap();
-    safe_dry_new.rollback(None).unwrap();
+    safe_dry_new.rollback_if_unchanged(None, None).unwrap();
     assert!(safe_dry_new.read_existing().unwrap().is_none());
 }

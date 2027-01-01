@@ -12,12 +12,13 @@ use crate::profile_review::{
 };
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
+    check_vendor_profile_not_present as check_vendor_profile_not_present_core,
     detached_sig_target_for_loaded, detached_sig_target_strict, generate_keypair_with_root,
     open_and_read_beneath_opened_root_pinned, open_and_validate_profile_roots,
-    open_and_validate_sig_dirs, open_managed_toml_with_context, should_create_sig_parents,
-    sig_path_for, sign_loaded_file_into_target_with_previous, sign_loaded_file_with_opened_sig_dir,
-    targets_central_sig_dir, LoadedSignedFile, OpenedProfileRoot, PinnedReadFile,
-    ProfileSearchRoot, SignatureContext,
+    open_and_validate_sig_dirs, open_managed_toml_with_context, should_create_sig_parents_checked,
+    sig_path_for, sign_loaded_file_into_target_with_previous,
+    sign_loaded_file_with_central_sig_dir, targets_central_sig_dir_checked, LoadedSignedFile,
+    OpenedProfileRoot, PinnedReadFile, ProfileSearchRoot, SignatureContext,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -51,45 +52,14 @@ fn check_vendor_profile_not_present(
     profiles_dir: &Path,
     profile_name: &str,
 ) -> Result<(), fdo::Error> {
-    // F-04: verify `profiles_dir` itself first so a dangling symlink on the vendor root or an
-    // unreadable ancestor fails closed instead of producing `NotFound => Ok(())`.
-    match std::fs::symlink_metadata(profiles_dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if std::fs::metadata(profiles_dir).is_err() {
-                return Err(fdo::Error::Failed(format!(
-                    "Refusing operation for profile '{}' because vendor profile directory '{}' is a dangling or unreadable symlink",
-                    profile_name,
-                    profiles_dir.display()
-                )));
-            }
+    check_vendor_profile_not_present_core(profiles_dir, profile_name).map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.contains("belongs to a vendor profile") {
+            fdo::Error::InvalidArgs(msg)
+        } else {
+            fdo::Error::Failed(msg)
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(fdo::Error::Failed(format!(
-                "Refusing operation for profile '{}' because vendor profile directory '{}' could not be verified: {}",
-                profile_name,
-                profiles_dir.display(),
-                e
-            )));
-        }
-    }
-    let vendor_candidate = profiles_dir.join(format!("{}.toml", profile_name));
-    // F-04: use `symlink_metadata` (not `exists` or `try_exists`) so BOTH `EACCES` AND dangling
-    // vendor symlinks fail closed instead of returning `false`.
-    match std::fs::symlink_metadata(&vendor_candidate) {
-        Ok(_) => Err(fdo::Error::InvalidArgs(format!(
-            "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
-            profile_name
-        ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(fdo::Error::Failed(format!(
-            "Refusing operation for profile '{}' because vendor profile directory '{}' could not be verified: {}",
-            profile_name,
-            profiles_dir.display(),
-            e
-        ))),
-    }
+    })
 }
 
 fn check_key_parent_confined(
@@ -524,6 +494,8 @@ impl SecureProfileService {
             LoadedSignedFile::from_opened_root_with_parent(
                 found_root,
                 pinned_read.leaf_parent_fd,
+                pinned_read.leaf_dev,
+                pinned_read.leaf_ino,
                 rel,
                 pinned_read.path,
                 pinned_read.bytes,
@@ -537,27 +509,49 @@ impl SecureProfileService {
             &self.cfg.signatures_dir,
         )
         .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
-        let create_sig_parents = should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
+        let create_sig_parents =
+            should_create_sig_parents_checked(&target_sig, &self.cfg.signatures_dir)
+                .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
         self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
-        // F-02 / R5-B: open central `signatures_dir` FD whenever `target_sig` targets
-        // `cfg.signatures_dir` (independent of `create_parents`).
-        let uses_central_sig_dir = targets_central_sig_dir(&target_sig, &self.cfg.signatures_dir);
+        // F-02 / R5-B: fail-closed central classification & pinned central FD enforcement.
+        let uses_central_sig_dir =
+            targets_central_sig_dir_checked(&target_sig, &self.cfg.signatures_dir)
+                .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
         let opened_sig_dirs = if self.cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
             open_and_validate_sig_dirs(std::slice::from_ref(&self.cfg.signatures_dir))
                 .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?
         } else {
             Vec::new()
         };
-        let sig_path = sign_loaded_file_with_opened_sig_dir(
+        let sig_path = sign_loaded_file_with_central_sig_dir(
             &loaded,
             priv_p,
             &target_sig,
             opened_sig_dirs.first(),
+            Some(&self.cfg.signatures_dir),
             self.cfg.dry_run_root_opt(),
             create_sig_parents,
         )
         .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
         Ok((sig_path, loaded))
+    }
+
+    async fn best_effort_caller_actor(&self, hdr: &Header<'_>) -> AuditActor {
+        match self.caller_actor(hdr).await {
+            Ok(actor) => actor,
+            Err(_) => AuditActor {
+                user: hdr
+                    .sender()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                uid: u32::MAX,
+                source: if self.session_bus {
+                    "session-bus".to_string()
+                } else {
+                    "dbus".to_string()
+                },
+            },
+        }
     }
 }
 
@@ -823,16 +817,41 @@ impl SecureProfileService {
         self.ensure_persistent_mutation_allowed()?;
         if !self.session_bus {
             let sender = hdr.sender().map(|s| s.as_str());
-            check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_SIGN, true)
-                .await
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+            if let Err(e) =
+                check_bus_caller_authorized(self.bus_conn()?, sender, POLKIT_ACTION_SIGN, true)
+                    .await
+            {
+                let actor = self.best_effort_caller_actor(&hdr).await;
+                self.tx_manager.read().await.audit_logger().append(
+                    &actor,
+                    "sign",
+                    &profile_or_path,
+                    None,
+                    "denied",
+                    Some(format!("Polkit authorization denied: {:#}", e)),
+                );
+                return Err(fdo::Error::AccessDenied(format!("{e:#}")));
+            }
         }
         let default_priv_dir = self.cfg.etc_root.join("secure-profiled");
         let priv_p = if private_key_path.is_empty() {
             default_priv_dir.join("signing.key")
         } else {
             let p = PathBuf::from(private_key_path);
-            check_key_parent_confined(&p, default_priv_dir.as_path(), "Private key", false)?;
+            if let Err(err) =
+                check_key_parent_confined(&p, default_priv_dir.as_path(), "Private key", false)
+            {
+                let actor = self.best_effort_caller_actor(&hdr).await;
+                self.tx_manager.read().await.audit_logger().append(
+                    &actor,
+                    "sign",
+                    &profile_or_path,
+                    None,
+                    "failed",
+                    Some(format!("Signing key path rejected: {}", err)),
+                );
+                return Err(err);
+            }
             p
         };
         let actor = self.caller_actor(&hdr).await?;
@@ -975,12 +994,23 @@ impl SecureProfileService {
             } else {
                 POLKIT_ACTION_WIZARD
             };
-            check_bus_caller_authorized(self.bus_conn()?, sender, required_action, true)
-                .await
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+            if let Err(e) =
+                check_bus_caller_authorized(self.bus_conn()?, sender, required_action, true).await
+            {
+                let actor = self.best_effort_caller_actor(&hdr).await;
+                self.tx_manager.read().await.audit_logger().append(
+                    &actor,
+                    "wizard_preflight",
+                    &profile_name,
+                    None,
+                    "denied",
+                    Some(format!("Polkit authorization denied: {:#}", e)),
+                );
+                return Err(fdo::Error::AccessDenied(format!("{e:#}")));
+            }
         }
         ProfileLoader::validate_profile_name(&profile_name)
-            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+            .map_err(|e| fdo::Error::InvalidArgs(format!("{e:#}")))?;
         check_vendor_profile_not_present(&self.cfg.profiles_dir, &profile_name)?;
         let target_path = self
             .cfg
@@ -991,7 +1021,7 @@ impl SecureProfileService {
         let mgr = self.tx_manager.read().await;
         let state = mgr.load_state().map_err(|e| {
             fdo::Error::Failed(format!(
-                "Refusing to save profile because transaction state cannot be verified: {}",
+                "Refusing to save profile because transaction state cannot be verified: {:#}",
                 e
             ))
         })?;
@@ -999,7 +1029,7 @@ impl SecureProfileService {
         if let Some(active) = state.active_profile.as_deref() {
             let chain = self.loader.inheritance_chain_checked(active).map_err(|e| {
                 fdo::Error::Failed(format!(
-                    "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified: {}",
+                    "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified: {:#}",
                     profile_name, active, e
                 ))
             })?;
@@ -1011,7 +1041,7 @@ impl SecureProfileService {
                 .inheritance_chain_checked(&pending.target_profile)
                 .map_err(|e| {
                     fdo::Error::Failed(format!(
-                        "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified: {}",
+                        "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified: {:#}",
                         profile_name, pending.target_profile, e
                     ))
                 })?;
@@ -1028,7 +1058,7 @@ impl SecureProfileService {
             let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
             crate::signing::load_signing_key(&priv_p).map_err(|e| {
                 fdo::Error::Failed(format!(
-                    "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {}",
+                    "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {:#}",
                     e
                 ))
             })?;
@@ -1037,7 +1067,7 @@ impl SecureProfileService {
                 &self.cfg.profiles_dir,
                 &self.cfg.signatures_dir,
             )
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
             self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
             SafeDirectFileTarget::preflight_readonly_or_open_existing(
                 &target_sig,
@@ -1045,7 +1075,7 @@ impl SecureProfileService {
             )
             .map_err(|e| {
                 fdo::Error::Failed(format!(
-                    "Daemon signature target '{}' failed filesystem preflight: {}",
+                    "Daemon signature target '{}' failed filesystem preflight: {:#}",
                     target_sig.display(),
                     e
                 ))
@@ -1058,7 +1088,7 @@ impl SecureProfileService {
         )
         .map_err(|e| {
             fdo::Error::Failed(format!(
-                "Daemon profile target '{}' failed filesystem preflight: {}",
+                "Daemon profile target '{}' failed filesystem preflight: {:#}",
                 target_path.display(),
                 e
             ))
@@ -1112,31 +1142,67 @@ impl SecureProfileService {
             } else {
                 POLKIT_ACTION_WIZARD
             };
-            check_bus_caller_authorized(self.bus_conn()?, sender, required_action, true)
-                .await
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+            if let Err(e) =
+                check_bus_caller_authorized(self.bus_conn()?, sender, required_action, true).await
+            {
+                let actor = self.best_effort_caller_actor(&hdr).await;
+                self.tx_manager.read().await.audit_logger().append(
+                    &actor,
+                    "wizard_save",
+                    &profile_name,
+                    None,
+                    "denied",
+                    Some(format!("Polkit authorization denied: {:#}", e)),
+                );
+                return Err(fdo::Error::AccessDenied(format!("{e:#}")));
+            }
         }
+        let actor = self.caller_actor(&hdr).await?;
+        let audit_early_fail = |mgr: &TransactionManager, detail: String| {
+            mgr.audit_logger().append(
+                &actor,
+                "wizard_save",
+                &profile_name,
+                None,
+                "failed",
+                Some(detail),
+            );
+        };
         if toml_content.len() > 256 * 1024 {
-            return Err(fdo::Error::InvalidArgs(
-                "Profile TOML exceeds maximum allowed size (256 KiB)".to_string(),
-            ));
+            let msg = "Profile TOML exceeds maximum allowed size (256 KiB)".to_string();
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
         }
-        ProfileLoader::validate_profile_name(&profile_name)
-            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
-        let parsed: Profile = toml::from_str(&toml_content)
-            .map_err(|e| fdo::Error::InvalidArgs(format!("Invalid profile TOML: {}", e)))?;
+        if let Err(e) = ProfileLoader::validate_profile_name(&profile_name) {
+            let msg = format!("{e:#}");
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
+        }
+        let parsed: Profile = match toml::from_str(&toml_content) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("Invalid profile TOML: {:#}", e);
+                audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+                return Err(fdo::Error::InvalidArgs(msg));
+            }
+        };
         if parsed.meta.name != profile_name {
-            return Err(fdo::Error::InvalidArgs(format!(
+            let msg = format!(
                 "Profile meta.name '{}' must match target profile name '{}'",
                 parsed.meta.name, profile_name
-            )));
+            );
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
         }
         // Validate the merged candidate profile (including inherited parent settings) before disk write
-        self.loader
+        if let Err(e) = self
+            .loader
             .validate_candidate_profile(&profile_name, &toml_content)
-            .map_err(|e| {
-                fdo::Error::InvalidArgs(format!("Candidate profile failed validation: {}", e))
-            })?;
+        {
+            let msg = format!("Candidate profile failed validation: {:#}", e);
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
+        }
         let one_way_selections = one_way_sysctl_selections_for_profile(&parsed);
         if !one_way_selections.is_empty() && !one_way_acknowledged {
             let values = one_way_selections
@@ -1144,33 +1210,41 @@ impl SecureProfileService {
                 .map(|selection| format!("{}={}", selection.key, selection.value))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(fdo::Error::InvalidArgs(format!(
+            let msg = format!(
                 "Profile contains one-way sysctl values ({values}); explicit one-way acknowledgment is required"
-            )));
+            );
+            audit_early_fail(&*self.tx_manager.read().await, msg.clone());
+            return Err(fdo::Error::InvalidArgs(msg));
         }
 
         // A profile in /etc shadows a vendor profile of the same name. Refuse that so a
         // `sign`-authorized caller cannot silently replace a curated baseline (fail-closed on
-        // vendor metadata errors AND dangling vendor symlinks via `symlink_metadata`).
-        check_vendor_profile_not_present(&self.cfg.profiles_dir, &profile_name)?;
-
-        let actor = self.caller_actor(&hdr).await?;
+        // vendor metadata errors AND dangling vendor ancestors/symlinks).
+        if let Err(err) = check_vendor_profile_not_present(&self.cfg.profiles_dir, &profile_name) {
+            audit_early_fail(&*self.tx_manager.read().await, err.to_string());
+            return Err(err);
+        }
 
         let target_path = self
             .cfg
             .etc_profiles_dir
             .join(format!("{}.toml", profile_name));
-        self.ensure_dry_run_output_allowed("Profile", &target_path)?;
+        if let Err(err) = self.ensure_dry_run_output_allowed("Profile", &target_path) {
+            audit_early_fail(&*self.tx_manager.read().await, err.to_string());
+            return Err(err);
+        }
         let mut signed_note = String::new();
 
         {
             let _mut_guard = self.mutation_lock.lock().await;
             let mgr = self.tx_manager.read().await;
             let state = mgr.load_state().map_err(|e| {
-                fdo::Error::Failed(format!(
-                    "Refusing to save profile because transaction state cannot be verified: {}",
+                let msg = format!(
+                    "Refusing to save profile because transaction state cannot be verified: {:#}",
                     e
-                ))
+                );
+                audit_early_fail(&mgr, msg.clone());
+                fdo::Error::Failed(msg)
             })?;
             // Overwriting any layer of the active or pending profile's inheritance chain
             // would change what is currently enforced, not just a stored file.
@@ -1178,10 +1252,12 @@ impl SecureProfileService {
             let mut protected: Vec<String> = Vec::new();
             if let Some(active) = state.active_profile.as_deref() {
                 let chain = self.loader.inheritance_chain_checked(active).map_err(|e| {
-                    fdo::Error::Failed(format!(
-                        "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified: {}",
+                    let msg = format!(
+                        "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified: {:#}",
                         profile_name, active, e
-                    ))
+                    );
+                    audit_early_fail(&mgr, msg.clone());
+                    fdo::Error::Failed(msg)
                 })?;
                 protected.extend(chain);
             }
@@ -1190,47 +1266,57 @@ impl SecureProfileService {
                     .loader
                     .inheritance_chain_checked(&pending.target_profile)
                     .map_err(|e| {
-                        fdo::Error::Failed(format!(
-                            "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified: {}",
+                        let msg = format!(
+                            "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified: {:#}",
                             profile_name, pending.target_profile, e
-                        ))
+                        );
+                        audit_early_fail(&mgr, msg.clone());
+                        fdo::Error::Failed(msg)
                     })?;
                 protected.extend(chain);
             }
             if protected.iter().any(|n| n == &profile_name) {
-                return Err(fdo::Error::Failed(format!(
+                let msg = format!(
                     "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
                     profile_name
-                )));
+                );
+                audit_early_fail(&mgr, msg.clone());
+                return Err(fdo::Error::Failed(msg));
             }
 
             // N1: resolve signature target, signing key, and dry-run signature allowance BEFORE
-            // writing the profile so no post-write error can bypass `safe_target.rollback(...)`.
+            // writing the profile so no post-write error can bypass `safe_target.rollback_if_unchanged(...)`.
             let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
             let precomputed_sig = if sign_after_save {
                 crate::signing::load_signing_key(&priv_p).map_err(|e| {
-                    mgr.audit_logger().append(
-                        &actor,
-                        "wizard_save",
-                        &profile_name,
-                        None,
-                        "failed",
-                        Some(format!("Signing key unavailable before save: {:#}", e)),
-                    );
-                    fdo::Error::Failed(format!(
+                    let msg = format!(
                         "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {:#}",
                         e
-                    ))
+                    );
+                    audit_early_fail(&mgr, msg.clone());
+                    fdo::Error::Failed(msg)
                 })?;
                 let target_sig = detached_sig_target_strict(
                     &target_path,
                     &self.cfg.profiles_dir,
                     &self.cfg.signatures_dir,
                 )
-                .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
-                self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
+                .map_err(|e| {
+                    let msg = format!("{e:#}");
+                    audit_early_fail(&mgr, msg.clone());
+                    fdo::Error::Failed(msg)
+                })?;
+                if let Err(err) = self.ensure_dry_run_output_allowed("Signature", &target_sig) {
+                    audit_early_fail(&mgr, err.to_string());
+                    return Err(err);
+                }
                 let create_sig_parents =
-                    should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
+                    should_create_sig_parents_checked(&target_sig, &self.cfg.signatures_dir)
+                        .map_err(|e| {
+                            let msg = format!("{e:#}");
+                            audit_early_fail(&mgr, msg.clone());
+                            fdo::Error::Failed(msg)
+                        })?;
                 Some((target_sig, create_sig_parents))
             } else {
                 None
@@ -1239,18 +1325,22 @@ impl SecureProfileService {
             // R9: use descriptor-pinned, 4 MiB-bounded backup read and atomic write/rollback.
             let safe_target = SafeDirectFileTarget::open(&target_path, self.cfg.dry_run_root_opt())
                 .map_err(|e| {
-                    fdo::Error::Failed(format!(
+                    let msg = format!(
                         "Failed preparing safe write target '{}': {:#}",
                         target_path.display(),
                         e
-                    ))
+                    );
+                    audit_early_fail(&mgr, msg.clone());
+                    fdo::Error::Failed(msg)
                 })?;
             let previous_snapshot = safe_target.read_existing().map_err(|e| {
-                fdo::Error::Failed(format!(
+                let msg = format!(
                     "Failed reading existing profile '{}': {:#}",
                     target_path.display(),
                     e
-                ))
+                );
+                audit_early_fail(&mgr, msg.clone());
+                fdo::Error::Failed(msg)
             })?;
             // F-01 / F-03: prepare and snapshot the signature target BEFORE mutating the profile
             // so profile + signature share one joint rollback transaction (using the same pinned
@@ -1268,18 +1358,22 @@ impl SecureProfileService {
                         )
                     }
                     .map_err(|e| {
-                        fdo::Error::Failed(format!(
+                        let msg = format!(
                             "Failed preparing safe signature target '{}': {:#}",
                             target_sig.display(),
                             e
-                        ))
+                        );
+                        audit_early_fail(&mgr, msg.clone());
+                        fdo::Error::Failed(msg)
                     })?;
                     let previous_sig = sig_target.read_existing().map_err(|e| {
-                        fdo::Error::Failed(format!(
+                        let msg = format!(
                             "Failed reading existing signature '{}': {:#}",
                             target_sig.display(),
                             e
-                        ))
+                        );
+                        audit_early_fail(&mgr, msg.clone());
+                        fdo::Error::Failed(msg)
                     })?;
                     Some((target_sig, sig_target, previous_sig))
                 }
@@ -1396,18 +1490,38 @@ impl SecureProfileService {
                                 .downcast_ref::<crate::backends::PostRenameRollbackFailed>()
                                 .is_some()
                         });
+                        let sig_pre_rename_conflict = e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<crate::backends::PreRenameLeafConflict>()
+                                .is_some()
+                        });
                         let revert_err = safe_target
                             .rollback_if_unchanged(
                                 previous_snapshot.as_ref(),
                                 Some(written_profile_id),
                             )
                             .err();
-                        let (audit_detail, err_msg) = match (sig_rollback_failed, revert_err) {
-                            (false, None) => (
+                        let (audit_detail, err_msg) = match (
+                            sig_rollback_failed,
+                            sig_pre_rename_conflict,
+                            revert_err,
+                        ) {
+                            (false, false, None) => (
                                 format!("Signing failed after save (reverted): {:#}", e),
                                 format!("Signing failed; profile write reverted: {:#}", e),
                             ),
-                            (true, None) => (
+                            (false, true, None) => (
+                                format!(
+                                    "Signing failed due to concurrent signature conflict before rename (profile reverted; signature was NOT overwritten and may differ from previous snapshot — manual inspection required): {:#}",
+                                    e
+                                ),
+                                format!(
+                                    "Signing failed due to concurrent signature conflict (profile {} reverted; signature changed externally and was not reverted — manual inspection required): {:#}",
+                                    target_path.display(),
+                                    e
+                                ),
+                            ),
+                            (true, _, None) => (
                                 format!(
                                     "Signing failed AND signature rollback failed (profile reverted, signature state may be inconsistent — manual inspection required): {:#}",
                                     e
@@ -1418,7 +1532,7 @@ impl SecureProfileService {
                                     e
                                 ),
                             ),
-                            (_, Some(re)) => (
+                            (_, _, Some(re)) => (
                                 format!(
                                     "Signing failed after save AND profile revert failed (manual inspection required): {:#}; revert error: {:#}",
                                     e, re
@@ -1448,16 +1562,57 @@ impl SecureProfileService {
                 signed_note = format!(" (signed -> {})", sig_path.display());
             } else {
                 let stale_sig = sig_path_for(&target_path);
-                if stale_sig.exists() {
+                // F-03 / audit: check with `symlink_metadata` (not `exists()` which follows
+                // symlinks and misses dangling `.sig` symlinks) and NEVER log a `"success"` audit
+                // if removing a stale signature fails!
+                let stale_present = match std::fs::symlink_metadata(&stale_sig) {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        let msg = format!(
+                            "Saved unsigned profile {}, but checking stale signature {} failed (manual inspection required): {}",
+                            target_path.display(),
+                            stale_sig.display(),
+                            e
+                        );
+                        mgr.audit_logger().append(
+                            &actor,
+                            "wizard_save",
+                            &profile_name,
+                            None,
+                            "failed",
+                            Some(msg.clone()),
+                        );
+                        return Err(fdo::Error::Failed(msg));
+                    }
+                };
+                if stale_present {
                     if let Err(e) = crate::dry_run::remove_file_with_root(
                         self.cfg.dry_run_root_opt(),
                         &stale_sig,
                     ) {
-                        warn!(
-                            path = %stale_sig.display(),
-                            "Failed removing stale signature file after unsigned profile save: {}",
-                            e
-                        );
+                        if !e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        }) {
+                            let msg = format!(
+                                "Saved unsigned profile {}, but removing stale signature {} failed (manual inspection required): {:#}",
+                                target_path.display(),
+                                stale_sig.display(),
+                                e
+                            );
+                            warn!(path = %stale_sig.display(), "{}", msg);
+                            mgr.audit_logger().append(
+                                &actor,
+                                "wizard_save",
+                                &profile_name,
+                                None,
+                                "failed",
+                                Some(msg.clone()),
+                            );
+                            return Err(fdo::Error::Failed(msg));
+                        }
                     }
                 }
             }

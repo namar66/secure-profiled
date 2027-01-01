@@ -3,7 +3,7 @@ use secure_profiled::advisor::{
     sign_wizard_profile_verified, sign_wizard_profile_verified_in_target,
     validate_wizard_output_path, validate_wizard_sign_output_path,
 };
-use secure_profiled::backends::{SafeDirectFileTarget, SystemPaths};
+use secure_profiled::backends::{PreRenameLeafConflict, SafeDirectFileTarget, SystemPaths};
 use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
 use secure_profiled::dry_run::DryRunRoot;
 use secure_profiled::repair::{run_repair, CheckHealth, RepairOptions};
@@ -16,11 +16,12 @@ use secure_profiled::signing::{
     open_managed_toml_from_opened_roots, open_managed_toml_with_context,
     open_out_of_root_parent_dir, open_out_of_root_toml_single_read,
     read_out_of_root_toml_from_parent, resolve_detached_sig_file_with_vendor_root, sig_path_for,
-    sign_file_with_context, sign_loaded_file_with_key, sign_loaded_file_with_opened_sig_dir,
-    sign_payload_with_context, sign_profile_file, targets_central_sig_dir,
-    verify_detached_signature_for_context, verify_payload_signature, DetachedSignature,
-    LoadedSignedFile, ProfileSearchRoot, SignatureContext, SignatureOrigin, SignaturePolicy,
-    SignatureRole, MAX_SIGNED_PAYLOAD_BYTES,
+    sign_file_with_context, sign_loaded_file_into_target_with_previous,
+    sign_loaded_file_with_central_sig_dir, sign_loaded_file_with_key,
+    sign_loaded_file_with_opened_sig_dir, sign_payload_with_context, sign_profile_file,
+    targets_central_sig_dir, verify_detached_signature_for_context, verify_payload_signature,
+    DetachedSignature, LoadedSignedFile, ProfileSearchRoot, SignatureContext, SignatureOrigin,
+    SignaturePolicy, SignatureRole, MAX_SIGNED_PAYLOAD_BYTES,
 };
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 use sha2::{Digest, Sha256};
@@ -2575,7 +2576,7 @@ fn sec10_r3b_dry_run_open_existing_parent_pins_read_write_and_rollback() {
     assert_eq!(fs::read(sub_old.join("a.toml")).unwrap(), b"updated-A");
     assert_eq!(fs::read(sub.join("a.toml")).unwrap(), b"replacement-B");
 
-    target.rollback(Some(&prev)).unwrap();
+    target.rollback_if_unchanged(Some(&prev), None).unwrap();
     assert_eq!(fs::read(sub_old.join("a.toml")).unwrap(), b"original-A");
     assert_eq!(fs::read(sub.join("a.toml")).unwrap(), b"replacement-B");
 
@@ -3832,7 +3833,8 @@ async fn sec10_f04_online_preflight_tolerates_client_eacces_while_direct_fails_c
         assert!(dr_direct.is_err());
     }
 
-    // 3. Real daemon-side `PreflightCustomProfileSave` RPC (F-04):
+    // 3. In-process daemon service method test for `PreflightCustomProfileSave` (wire D-Bus
+    //    deferred to `TODO-bet1-test.md` section 1.4) (F-04):
     //    Validates the DAEMON's OWN target before client `build_wizard_profile()` / `--probe-units`!
     //    a) Config/namespace mismatch: client's view is clean, but daemon's `etc_profiles_dir`
     //       contains a symlinked target -> daemon preflight MUST fail closed BEFORE probe runs!
@@ -4296,5 +4298,439 @@ fn sec10_f06_from_opened_root_nested_override_compat_read_and_write() {
     assert!(
         v_rep.verified,
         "F-06: vendor nested override via from_opened_root must verify central signature"
+    );
+}
+
+#[tokio::test]
+async fn sec10_r9_central_aliases_vendor_ancestor_and_prerename_conflict_audit() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::RwLock;
+
+    let env = setup_env(SignaturePolicy::Enforce);
+    let root = env._tmp.path();
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+
+    // 1. F-02: `--signatures-dir "$T/a/../central"` + `--sig-out "$T/central/x.sig"` MUST fail
+    //    closed (never fall open to `uses_central_sig_dir = false`!).
+    let central_real = root.join("r9-central-real");
+    fs::create_dir_all(&central_real).unwrap();
+    fs::create_dir_all(root.join("r9-a")).unwrap();
+    let traversal_sigs = root.join("r9-a/../r9-central-real");
+    let oor_toml = root.join("r9-oor.toml");
+    fs::write(&oor_toml, "[meta]\nname = \"r9-oor\"\n").unwrap();
+    let sig_traversal_out = central_real.join("r9-oor.toml.sig");
+    let out_trav = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "enforce",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            traversal_sigs.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "sign",
+            "--file",
+            oor_toml.to_str().unwrap(),
+            "--profile-name",
+            "r9-oor",
+            "--private-key",
+            env.priv_key.to_str().unwrap(),
+            "--sig-out",
+            sig_traversal_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_trav.status.success(),
+        "F-02: '..' in --signatures-dir MUST fail closed instead of bypassing central FD gate"
+    );
+    assert!(
+        !sig_traversal_out.exists(),
+        "F-02: signature must not be written when --signatures-dir contains '..'"
+    );
+
+    // 2. F-02: physical symlink alias (`--signatures-dir link` -> `real`, `--sig-out real/x.sig`)
+    //    MUST classify as central and fail closed via `open_and_validate_sig_dirs`!
+    let link_sigs = root.join("r9-central-link");
+    symlink(&central_real, &link_sigs).unwrap();
+    let sig_alias_out = central_real.join("r9-alias.toml.sig");
+    let out_alias = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "enforce",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            link_sigs.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "sign",
+            "--file",
+            oor_toml.to_str().unwrap(),
+            "--profile-name",
+            "r9-oor",
+            "--private-key",
+            env.priv_key.to_str().unwrap(),
+            "--sig-out",
+            sig_alias_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_alias.status.success(),
+        "F-02: symlinked --signatures-dir aliasing physical --sig-out parent MUST fail closed"
+    );
+    assert!(
+        !sig_alias_out.exists(),
+        "F-02: signature must not be written when symlinked --signatures-dir aliases --sig-out"
+    );
+
+    // 3. F-02: profile-name CLI branch with missing central `signatures_dir` + explicit `--sig-out`
+    //    AND direct helper API refusal (`opened_sig_dir = None`, `create_parents = false`).
+    let named_prof = env.cfg.etc_profiles_dir.join("r9-named.toml");
+    fs::write(&named_prof, "[meta]\nname = \"r9-named\"\n").unwrap();
+    let missing_central = root.join("r9-missing-central");
+    let missing_sig_out = missing_central.join("r9-named.toml.sig");
+    let out_named = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "enforce",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            missing_central.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "sign",
+            "r9-named",
+            "--private-key",
+            env.priv_key.to_str().unwrap(),
+            "--sig-out",
+            missing_sig_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_named.status.success(),
+        "F-02: profile-name CLI branch must fail closed when explicit central sig dir is missing"
+    );
+    let opened_roots =
+        open_and_validate_profile_roots(&[ProfileSearchRoot::etc(&env.cfg.etc_profiles_dir)])
+            .unwrap();
+    let loaded_named = open_managed_toml_from_opened_roots(&named_prof, &opened_roots).unwrap();
+    let helper_err = sign_loaded_file_with_central_sig_dir(
+        &loaded_named,
+        &env.priv_key,
+        &central_real.join("r9-helper.toml.sig"),
+        None,
+        Some(&central_real),
+        None,
+        false,
+    )
+    .expect_err(
+        "F-02: helper API must refuse live explicit central write without OpenedSignatureDir",
+    );
+    assert!(
+        format!("{helper_err:#}").contains("Refusing unpinned live central signature write"),
+        "unexpected helper error: {helper_err:#}"
+    );
+    assert!(!central_real.join("r9-helper.toml.sig").exists());
+
+    // 4. F-04: dangling vendor ANCESTOR (`/tmp/.../dangling-anc/profiles`) MUST fail closed in
+    //    BOTH offline CLI wizard AND in-process daemon preflight/save (recording failure audit)!
+    let dangling_anc = root.join("r9-dangling-vendor-anc");
+    symlink(root.join("r9-nonexistent-vendor-target"), &dangling_anc).unwrap();
+    let nested_vendor_dir = dangling_anc.join("profiles");
+    let wiz_out = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            nested_vendor_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            env.cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "wizard",
+            "--non-interactive",
+            "--name",
+            "r9-dangling-test",
+            "--role",
+            "server",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !wiz_out.status.success(),
+        "F-04: offline CLI wizard must fail closed on dangling vendor ancestor symlink"
+    );
+    let wiz_stderr = String::from_utf8_lossy(&wiz_out.stderr);
+    assert!(
+        wiz_stderr.contains("dangling or unreadable symlink"),
+        "unexpected dangling vendor ancestor CLI stderr: {wiz_stderr}"
+    );
+    assert!(!env
+        .cfg
+        .etc_profiles_dir
+        .join("r9-dangling-test.toml")
+        .exists());
+
+    // In-process daemon service test for dangling vendor ancestor + failure audit + dangling stale sig cleanup.
+    let d_tmp = TempDir::new().unwrap();
+    let d_root = d_tmp.path().to_path_buf();
+    fs::set_permissions(&d_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let _dr = DryRunRoot::create(&d_root).unwrap();
+    let d_etc_root = d_root.join("etc");
+    let d_sp_etc = d_etc_root.join("secure-profiled");
+    let d_etc_prof = d_sp_etc.join("profiles");
+    let d_sigs = d_sp_etc.join("signatures");
+    let d_keys = d_sp_etc.join("trusted-keys.d");
+    let d_vkeys = d_root.join("vkeys");
+    let d_state = d_root.join("state");
+    let d_run = d_root.join("run");
+    for d in [&d_etc_prof, &d_sigs, &d_keys, &d_vkeys, &d_state, &d_run] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let d_cfg_dangling = AppConfig {
+        etc_root: d_etc_root.clone(),
+        profiles_dir: nested_vendor_dir.clone(),
+        etc_profiles_dir: d_etc_prof.clone(),
+        signatures_dir: d_sigs.clone(),
+        trusted_keys_dir: d_keys.clone(),
+        vendor_trusted_keys_dir: d_vkeys.clone(),
+        state_dir: d_state.clone(),
+        run_root: d_run.clone(),
+        dry_run_mode: true,
+        dry_run_root: d_root.clone(),
+        enable_watchdog: false,
+        signature_policy: SignaturePolicy::Off,
+        ..AppConfig::default()
+    };
+    let svc_dangling = SecureProfileService::new(
+        Arc::new(OnceLock::new()),
+        true,
+        d_cfg_dangling.clone(),
+        build_loader(&d_cfg_dangling),
+        Arc::new(RwLock::new(build_tx_manager(&d_cfg_dangling))),
+    );
+    let dummy_msg = zbus::message::Message::method_call(OBJECT_PATH, "PreflightCustomProfileSave")
+        .build(&())
+        .unwrap();
+    let hdr = dummy_msg.header();
+    let pf_err = svc_dangling
+        .preflight_custom_profile_save(hdr.clone(), "r9-dangling-d".to_string(), false)
+        .await
+        .expect_err("F-04: daemon preflight must fail closed on dangling vendor ancestor");
+    assert!(
+        pf_err
+            .to_string()
+            .contains("dangling or unreadable symlink"),
+        "unexpected daemon dangling ancestor error: {pf_err}"
+    );
+    let save_err = svc_dangling
+        .save_custom_profile(
+            hdr.clone(),
+            "r9-dangling-d".to_string(),
+            "[meta]\nname = \"r9-dangling-d\"\n".to_string(),
+            false,
+        )
+        .await
+        .expect_err("F-04: daemon save must fail closed on dangling vendor ancestor");
+    assert!(
+        save_err
+            .to_string()
+            .contains("dangling or unreadable symlink"),
+        "unexpected daemon save dangling ancestor error: {save_err}"
+    );
+    let audit_log_path = d_state.join("audit.jsonl");
+    let audit_contents = fs::read_to_string(&audit_log_path).unwrap();
+    assert!(
+        audit_contents.contains("\"action\":\"wizard_save\"")
+            && audit_contents.contains("\"outcome\":\"failed\"")
+            && audit_contents.contains("r9-dangling-d"),
+        "F-03/audit: early daemon save failure must append structured failed audit record, got: {audit_contents}"
+    );
+
+    // 5. F-03: pre-rename signature conflict returns typed `PreRenameLeafConflict`, profile rolls
+    //    back cleanly preserving bytes + mode + uid/gid, while concurrent signature `S2` stays intact!
+    let p_path = env.cfg.etc_profiles_dir.join("r9-conflict.toml");
+    let s_path = sig_path_for(&p_path);
+    fs::write(
+        &p_path,
+        "[meta]\nname = \"r9-conflict\"\ndescription = \"P0\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&p_path, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::write(&s_path, "{\"version\":2,\"sig\":\"S0\"}\n").unwrap();
+    let orig_meta = fs::metadata(&p_path).unwrap();
+
+    let p_target = SafeDirectFileTarget::open(&p_path, None).unwrap();
+    let p_prev = p_target.read_existing().unwrap();
+    let s_target = p_target.sibling_target(s_path.clone()).unwrap();
+    let s_prev = s_target.read_existing().unwrap();
+
+    let p1_bytes = b"[meta]\nname = \"r9-conflict\"\ndescription = \"P1\"\n";
+    let written_p_id = p_target
+        .atomic_write_with_rollback_tracked(p1_bytes, 0o640, None, p_prev.as_ref())
+        .unwrap();
+    // Concurrent external writer replaces signature `S0` with brand-new inode `S2` BEFORE sign rename!
+    let s2_tmp = env.cfg.etc_profiles_dir.join(".r9-s2.tmp");
+    fs::write(&s2_tmp, "{\"version\":2,\"sig\":\"S2-concurrent\"}\n").unwrap();
+    fs::rename(&s2_tmp, &s_path).unwrap();
+
+    let loaded_p1 = LoadedSignedFile::new(
+        p_path.clone(),
+        p1_bytes.to_vec(),
+        SignatureContext::profile("r9-conflict").unwrap(),
+    );
+    let sign_err = sign_loaded_file_into_target_with_previous(
+        &loaded_p1,
+        &env.priv_key,
+        &s_target,
+        &s_path,
+        s_prev.as_ref(),
+    )
+    .expect_err("F-03: pre-rename signature leaf conflict must fail");
+    assert!(
+        sign_err
+            .chain()
+            .any(|c| c.downcast_ref::<PreRenameLeafConflict>().is_some()),
+        "F-03: pre-rename signature conflict must attach PreRenameLeafConflict marker: {sign_err:#}"
+    );
+    p_target
+        .rollback_if_unchanged(p_prev.as_ref(), Some(written_p_id))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&p_path).unwrap(),
+        "[meta]\nname = \"r9-conflict\"\ndescription = \"P0\"\n"
+    );
+    let restored_meta = fs::metadata(&p_path).unwrap();
+    assert_eq!(restored_meta.permissions().mode() & 0o777, 0o640);
+    assert_eq!(restored_meta.uid(), orig_meta.uid());
+    assert_eq!(restored_meta.gid(), orig_meta.gid());
+    assert_eq!(
+        fs::read_to_string(&s_path).unwrap(),
+        "{\"version\":2,\"sig\":\"S2-concurrent\"}\n",
+        "F-03: concurrent signature S2 must remain untouched when pre-rename conflict aborts signing"
+    );
+
+    // 6. Unsigned daemon save detects a dangling `.toml.sig` symlink via `symlink_metadata`
+    //    (unlike `exists()` which misses dangling symlinks!): because `DryRunRoot::remove_file`
+    //    refuses symlinks, save MUST return an error and record a `"failed"` audit entry (NEVER
+    //    a `"success"` audit entry when stale-sig cleanup fails!), whereas a regular stale `.sig`
+    //    is removed cleanly with `"success"`.
+    let d_vendor_ok = d_root.join("vendor-ok");
+    fs::create_dir_all(&d_vendor_ok).unwrap();
+    let d_cfg_ok = AppConfig {
+        etc_root: d_etc_root,
+        profiles_dir: d_vendor_ok,
+        etc_profiles_dir: d_etc_prof.clone(),
+        signatures_dir: d_sigs,
+        trusted_keys_dir: d_keys,
+        vendor_trusted_keys_dir: d_vkeys,
+        state_dir: d_state.clone(),
+        run_root: d_run,
+        dry_run_mode: true,
+        dry_run_root: d_root,
+        enable_watchdog: false,
+        signature_policy: SignaturePolicy::Off,
+        ..AppConfig::default()
+    };
+    let svc_ok = SecureProfileService::new(
+        Arc::new(OnceLock::new()),
+        true,
+        d_cfg_ok.clone(),
+        build_loader(&d_cfg_ok),
+        Arc::new(RwLock::new(build_tx_manager(&d_cfg_ok))),
+    );
+    let stale_dangling_sig = d_etc_prof.join("r9-stale-sym.toml.sig");
+    symlink(root.join("no-such-sig-target"), &stale_dangling_sig).unwrap();
+    assert!(fs::symlink_metadata(&stale_dangling_sig).is_ok());
+    let sym_stale_err = svc_ok
+        .save_custom_profile(
+            hdr.clone(),
+            "r9-stale-sym".to_string(),
+            "[meta]\nname = \"r9-stale-sym\"\n".to_string(),
+            false,
+        )
+        .await
+        .expect_err("unsigned daemon save must fail (not audit success) when dangling stale .sig symlink cannot be removed");
+    assert!(
+        sym_stale_err
+            .to_string()
+            .contains("removing stale signature"),
+        "unexpected dangling stale-sig error: {sym_stale_err}"
+    );
+    let audit_after_sym = fs::read_to_string(d_state.join("audit.jsonl")).unwrap();
+    assert!(
+        audit_after_sym.lines().any(|l| l.contains("r9-stale-sym")
+            && l.contains("\"outcome\":\"failed\"")
+            && l.contains("removing stale signature")),
+        "stale-sig cleanup failure must log failed audit: {audit_after_sym}"
+    );
+    assert!(
+        !audit_after_sym
+            .lines()
+            .any(|l| l.contains("r9-stale-sym") && l.contains("\"outcome\":\"success\"")),
+        "stale-sig cleanup failure must NEVER log success audit: {audit_after_sym}"
+    );
+
+    // Regular stale `.toml.sig` IS cleanly removed on unsigned daemon save.
+    let stale_reg_sig = d_etc_prof.join("r9-stale-reg.toml.sig");
+    fs::write(&stale_reg_sig, "{\"version\":2}\n").unwrap();
+    svc_ok
+        .save_custom_profile(
+            hdr,
+            "r9-stale-reg".to_string(),
+            "[meta]\nname = \"r9-stale-reg\"\n".to_string(),
+            false,
+        )
+        .await
+        .expect("unsigned daemon save should remove regular stale .sig file");
+    assert!(
+        fs::symlink_metadata(&stale_reg_sig).is_err(),
+        "unsigned daemon save must unlink regular stale .sig file"
     );
 }
