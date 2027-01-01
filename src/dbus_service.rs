@@ -2353,6 +2353,92 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn f03c_live_joint_save_external_sig_symlink_and_dir_conflict() {
+        use crate::signing::{
+            generate_keypair, sig_path_for, sign_loaded_file_into_target_with_previous,
+            sign_profile_file, LoadedSignedFile, SignatureContext,
+        };
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let priv_key = root.join("live.key");
+        let pub_key = root.join("live.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+        let outside = root.join("live-outside");
+        std::fs::write(&outside, "live-untouched").unwrap();
+
+        for (name, replace_with_dir) in [("live-sym", false), ("live-dir", true)] {
+            let prof = root.join(format!("{name}.toml"));
+            let sig = sig_path_for(&prof);
+            let orig = format!("[meta]\nname = \"{name}\"\ndescription = \"orig\"\n");
+            let updated = format!("[meta]\nname = \"{name}\"\ndescription = \"updated\"\n");
+            std::fs::write(&prof, &orig).unwrap();
+            std::fs::set_permissions(&prof, std::fs::Permissions::from_mode(0o640)).unwrap();
+            sign_profile_file(&prof, &priv_key).unwrap();
+
+            // True Live-mode (`dry_run_root = None`) target + pinned sibling signature target:
+            let prof_target = SafeDirectFileTarget::open(&prof, None).unwrap();
+            let prev_prof = prof_target.read_existing().unwrap();
+            let sig_target = prof_target.sibling_target(sig.clone()).unwrap();
+            let prev_sig = sig_target.read_existing().unwrap();
+            let written_id = prof_target
+                .atomic_write_with_rollback_tracked(
+                    updated.as_bytes(),
+                    0o640,
+                    None,
+                    prev_prof.as_ref(),
+                )
+                .unwrap();
+
+            // External writer replaces `.sig` after snapshot and profile write:
+            std::fs::remove_file(&sig).unwrap();
+            if replace_with_dir {
+                std::fs::create_dir(&sig).unwrap();
+            } else {
+                symlink(&outside, &sig).unwrap();
+            }
+
+            let loaded = LoadedSignedFile::new(
+                prof.clone(),
+                updated.into_bytes(),
+                SignatureContext::profile(name).unwrap(),
+            );
+            let sign_err = sign_loaded_file_into_target_with_previous(
+                &loaded,
+                &priv_key,
+                &sig_target,
+                &sig,
+                prev_sig.as_ref(),
+            )
+            .expect_err("F-03(c): live external sig replacement must fail");
+            assert!(
+                sign_err.chain().any(|c| c
+                    .downcast_ref::<crate::backends::PreRenameLeafConflict>()
+                    .is_some()),
+                "F-03(c): live error must carry typed PreRenameLeafConflict: {sign_err:#}"
+            );
+            prof_target
+                .rollback_if_unchanged(prev_prof.as_ref(), Some(written_id))
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&prof).unwrap(), orig);
+            assert_eq!(
+                std::fs::metadata(&prof).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            if replace_with_dir {
+                assert!(std::fs::symlink_metadata(&sig).unwrap().is_dir());
+            } else {
+                assert!(std::fs::symlink_metadata(&sig)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert_eq!(std::fs::read_to_string(&outside).unwrap(), "live-untouched");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

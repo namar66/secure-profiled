@@ -159,6 +159,97 @@ pub(crate) fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_direct_sign_failure(
+    e: anyhow::Error,
+    profile_name: &str,
+    target_path: &std::path::Path,
+    safe_target: &secure_profiled::backends::SafeDirectFileTarget,
+    previous_snapshot: Option<&secure_profiled::backends::PreviousFileSnapshot>,
+    written_profile_id: (u64, u64),
+    audit_logger: &AuditLogger,
+    audit_actor: &AuditActor,
+) -> anyhow::Error {
+    let sig_rollback_failed = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<secure_profiled::backends::PostRenameRollbackFailed>()
+            .is_some()
+    });
+    let sig_pre_rename_conflict = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<secure_profiled::backends::PreRenameLeafConflict>()
+            .is_some()
+    });
+    if let Err(re) = safe_target.rollback_if_unchanged(previous_snapshot, Some(written_profile_id))
+    {
+        audit_logger.append(
+            audit_actor,
+            "wizard_save",
+            profile_name,
+            None,
+            "failed",
+            Some(format!(
+                "Signing failed AND profile revert failed (manual inspection required): {:#}; revert error: {:#}",
+                e, re
+            )),
+        );
+        return e.context(format!(
+            "Signing failed and reverting {} also failed (manual inspection required): {:#}",
+            target_path.display(),
+            re
+        ));
+    }
+    if sig_rollback_failed {
+        audit_logger.append(
+            audit_actor,
+            "wizard_save",
+            profile_name,
+            None,
+            "failed",
+            Some(format!(
+                "Signing failed AND signature rollback failed (profile reverted, signature state may be inconsistent — manual inspection required): {:#}",
+                e
+            )),
+        );
+        return e.context(format!(
+            "Signing failed AND signature rollback failed (profile {} reverted, signature state may be inconsistent — manual inspection required)",
+            target_path.display()
+        ));
+    }
+    if sig_pre_rename_conflict {
+        audit_logger.append(
+            audit_actor,
+            "wizard_save",
+            profile_name,
+            None,
+            "failed",
+            Some(format!(
+                "Signing failed due to concurrent signature conflict before rename (profile reverted; signature was NOT overwritten and may differ from previous snapshot — manual inspection required): {:#}",
+                e
+            )),
+        );
+        return e.context(format!(
+            "Signing failed due to concurrent signature conflict (profile {} reverted; signature changed externally and was not reverted — manual inspection required)",
+            target_path.display()
+        ));
+    }
+    audit_logger.append(
+        audit_actor,
+        "wizard_save",
+        profile_name,
+        None,
+        "failed",
+        Some(format!(
+            "Signing failed after profile write (profile reverted; signature state may differ — manual inspection required): {:#}",
+            e
+        )),
+    );
+    e.context(format!(
+        "Signing failed; reverted profile {} (signature outcome uncertain — verify final state)",
+        target_path.display()
+    ))
+}
+
 pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliArgs) -> Result<()> {
     let paths = SystemPaths::live(
         cfg.state_dir.clone(),
@@ -937,93 +1028,16 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             {
                 Ok(res) => res,
                 Err(e) => {
-                    let sig_rollback_failed = e.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<secure_profiled::backends::PostRenameRollbackFailed>()
-                            .is_some()
-                    });
-                    let sig_pre_rename_conflict = e.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<secure_profiled::backends::PreRenameLeafConflict>()
-                            .is_some()
-                    });
-                    if let Err(re) = safe_target
-                        .rollback_if_unchanged(previous_snapshot.as_ref(), Some(written_profile_id))
-                    {
-                        audit_logger.append(
-                            &audit_actor,
-                            "wizard_save",
-                            &profile_name,
-                            None,
-                            "failed",
-                            Some(format!(
-                                "Signing failed AND profile revert failed (manual inspection required): {:#}; revert error: {:#}",
-                                e, re
-                            )),
-                        );
-                        return Err(e).with_context(|| {
-                            format!(
-                                "Signing failed and reverting {} also failed (manual inspection required): {:#}",
-                                target_path.display(),
-                                re
-                            )
-                        });
-                    }
-                    if sig_rollback_failed {
-                        audit_logger.append(
-                            &audit_actor,
-                            "wizard_save",
-                            &profile_name,
-                            None,
-                            "failed",
-                            Some(format!(
-                                "Signing failed AND signature rollback failed (profile reverted, signature state may be inconsistent — manual inspection required): {:#}",
-                                e
-                            )),
-                        );
-                        return Err(e).with_context(|| {
-                            format!(
-                                "Signing failed AND signature rollback failed (profile {} reverted, signature state may be inconsistent — manual inspection required)",
-                                target_path.display()
-                            )
-                        });
-                    }
-                    if sig_pre_rename_conflict {
-                        audit_logger.append(
-                            &audit_actor,
-                            "wizard_save",
-                            &profile_name,
-                            None,
-                            "failed",
-                            Some(format!(
-                                "Signing failed due to concurrent signature conflict before rename (profile reverted; signature was NOT overwritten and may differ from previous snapshot — manual inspection required): {:#}",
-                                e
-                            )),
-                        );
-                        return Err(e).with_context(|| {
-                            format!(
-                                "Signing failed due to concurrent signature conflict (profile {} reverted; signature changed externally and was not reverted — manual inspection required)",
-                                target_path.display()
-                            )
-                        });
-                    }
-                    audit_logger.append(
-                        &audit_actor,
-                        "wizard_save",
+                    return Err(handle_direct_sign_failure(
+                        e,
                         &profile_name,
-                        None,
-                        "failed",
-                        Some(format!(
-                            "Signing failed after profile write (profile reverted; signature state may differ — manual inspection required): {:#}",
-                            e
-                        )),
-                    );
-                    return Err(e).with_context(|| {
-                        format!(
-                            "Signing failed; reverted profile {} (signature outcome uncertain — verify final state)",
-                            target_path.display()
-                        )
-                    });
+                        &target_path,
+                        &safe_target,
+                        previous_snapshot.as_ref(),
+                        written_profile_id,
+                        &audit_logger,
+                        &audit_actor,
+                    ));
                 }
             };
             detail.push_str(&format!(" (signed -> {})", sig_p.display()));
@@ -1081,4 +1095,198 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod f03c_cli_reporting_tests {
+    use super::handle_direct_sign_failure;
+    use secure_profiled::audit_log::{AuditActor, AuditLogger};
+    use secure_profiled::backends::SafeDirectFileTarget;
+    use secure_profiled::signing::{
+        generate_keypair, sig_path_for, sign_loaded_file_into_target_with_previous,
+        sign_profile_file, LoadedSignedFile, SignatureContext,
+    };
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tempfile::TempDir;
+
+    #[test]
+    fn cli_direct_sign_failure_distinguishes_typed_live_conflicts_and_generic_uncertain_outcome() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let state_dir = root.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let priv_key = root.join("k.key");
+        let pub_key = root.join("k.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+        let audit_logger = AuditLogger::with_dry_run_root(state_dir.clone(), None);
+        let actor = AuditActor {
+            user: "tester".to_string(),
+            uid: 1000,
+            source: "offline-cli".to_string(),
+        };
+
+        // 1. Live symlink replacement of `.sig` after snapshot -> TYPED PreRenameLeafConflict branch.
+        let outside = root.join("outside-untouched");
+        fs::write(&outside, "outside-bytes").unwrap();
+        let sym_prof = root.join("cli-sym.toml");
+        let sym_sig = sig_path_for(&sym_prof);
+        let orig_sym = "[meta]\nname = \"cli-sym\"\ndescription = \"orig\"\n";
+        fs::write(&sym_prof, orig_sym).unwrap();
+        fs::set_permissions(&sym_prof, fs::Permissions::from_mode(0o640)).unwrap();
+        sign_profile_file(&sym_prof, &priv_key).unwrap();
+        let sym_target = SafeDirectFileTarget::open(&sym_prof, None).unwrap();
+        let sym_prev = sym_target.read_existing().unwrap();
+        let sym_sig_target = sym_target.sibling_target(sym_sig.clone()).unwrap();
+        let sym_sig_prev = sym_sig_target.read_existing().unwrap();
+        let updated_sym = b"[meta]\nname = \"cli-sym\"\ndescription = \"updated\"\n";
+        let sym_written_id = sym_target
+            .atomic_write_with_rollback_tracked(updated_sym, 0o640, None, sym_prev.as_ref())
+            .unwrap();
+        // External writer replaces `.sig` with symlink AFTER snapshot and profile write:
+        fs::remove_file(&sym_sig).unwrap();
+        symlink(&outside, &sym_sig).unwrap();
+        let sym_loaded = LoadedSignedFile::new(
+            sym_prof.clone(),
+            updated_sym.to_vec(),
+            SignatureContext::profile("cli-sym").unwrap(),
+        );
+        let raw_sym_err = sign_loaded_file_into_target_with_previous(
+            &sym_loaded,
+            &priv_key,
+            &sym_sig_target,
+            &sym_sig,
+            sym_sig_prev.as_ref(),
+        )
+        .expect_err("live symlink conflict must fail");
+        let sym_out = handle_direct_sign_failure(
+            raw_sym_err,
+            "cli-sym",
+            &sym_prof,
+            &sym_target,
+            sym_prev.as_ref(),
+            sym_written_id,
+            &audit_logger,
+            &actor,
+        );
+        let sym_msg = format!("{sym_out:#}");
+        assert!(
+            sym_msg.contains("concurrent signature conflict")
+                && sym_msg.contains("manual inspection required"),
+            "unexpected typed symlink CLI error: {sym_msg}"
+        );
+        assert_eq!(fs::read_to_string(&sym_prof).unwrap(), orig_sym);
+        assert_eq!(
+            fs::metadata(&sym_prof).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(fs::symlink_metadata(&sym_sig)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside-bytes");
+
+        // 2. Live non-regular directory replacement of `.sig` -> TYPED PreRenameLeafConflict branch.
+        let dir_prof = root.join("cli-dir.toml");
+        let dir_sig = sig_path_for(&dir_prof);
+        let orig_dir = "[meta]\nname = \"cli-dir\"\ndescription = \"orig\"\n";
+        fs::write(&dir_prof, orig_dir).unwrap();
+        fs::set_permissions(&dir_prof, fs::Permissions::from_mode(0o640)).unwrap();
+        sign_profile_file(&dir_prof, &priv_key).unwrap();
+        let dir_target = SafeDirectFileTarget::open(&dir_prof, None).unwrap();
+        let dir_prev = dir_target.read_existing().unwrap();
+        let dir_sig_target = dir_target.sibling_target(dir_sig.clone()).unwrap();
+        let dir_sig_prev = dir_sig_target.read_existing().unwrap();
+        let updated_dir = b"[meta]\nname = \"cli-dir\"\ndescription = \"updated\"\n";
+        let dir_written_id = dir_target
+            .atomic_write_with_rollback_tracked(updated_dir, 0o640, None, dir_prev.as_ref())
+            .unwrap();
+        fs::remove_file(&dir_sig).unwrap();
+        fs::create_dir(&dir_sig).unwrap();
+        let dir_loaded = LoadedSignedFile::new(
+            dir_prof.clone(),
+            updated_dir.to_vec(),
+            SignatureContext::profile("cli-dir").unwrap(),
+        );
+        let raw_dir_err = sign_loaded_file_into_target_with_previous(
+            &dir_loaded,
+            &priv_key,
+            &dir_sig_target,
+            &dir_sig,
+            dir_sig_prev.as_ref(),
+        )
+        .expect_err("live non-regular dir conflict must fail");
+        let dir_out = handle_direct_sign_failure(
+            raw_dir_err,
+            "cli-dir",
+            &dir_prof,
+            &dir_target,
+            dir_prev.as_ref(),
+            dir_written_id,
+            &audit_logger,
+            &actor,
+        );
+        let dir_msg = format!("{dir_out:#}");
+        assert!(
+            dir_msg.contains("concurrent signature conflict")
+                && dir_msg.contains("manual inspection required"),
+            "unexpected typed dir CLI error: {dir_msg}"
+        );
+        assert_eq!(fs::read_to_string(&dir_prof).unwrap(), orig_dir);
+        assert!(fs::symlink_metadata(&dir_sig).unwrap().is_dir());
+
+        // 3. Generic (non-typed) signing error -> GENERIC neutral uncertain-outcome branch.
+        let gen_prof = root.join("cli-gen.toml");
+        let orig_gen = "[meta]\nname = \"cli-gen\"\ndescription = \"orig\"\n";
+        fs::write(&gen_prof, orig_gen).unwrap();
+        fs::set_permissions(&gen_prof, fs::Permissions::from_mode(0o640)).unwrap();
+        let gen_target = SafeDirectFileTarget::open(&gen_prof, None).unwrap();
+        let gen_prev = gen_target.read_existing().unwrap();
+        let gen_written_id = gen_target
+            .atomic_write_with_rollback_tracked(
+                b"[meta]\nname = \"cli-gen\"\ndescription = \"updated\"\n",
+                0o640,
+                None,
+                gen_prev.as_ref(),
+            )
+            .unwrap();
+        let gen_out = handle_direct_sign_failure(
+            anyhow::anyhow!("injected generic post-sign error"),
+            "cli-gen",
+            &gen_prof,
+            &gen_target,
+            gen_prev.as_ref(),
+            gen_written_id,
+            &audit_logger,
+            &actor,
+        );
+        let gen_msg = format!("{gen_out:#}");
+        assert!(
+            gen_msg.contains("signature outcome uncertain — verify final state"),
+            "unexpected generic CLI error: {gen_msg}"
+        );
+        assert!(
+            !gen_msg.contains("concurrent signature conflict")
+                && !gen_msg.contains("was not modified"),
+            "generic branch must use neutral uncertain-outcome wording: {gen_msg}"
+        );
+        assert_eq!(fs::read_to_string(&gen_prof).unwrap(), orig_gen);
+
+        let audit_raw = fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+        for name in ["cli-sym", "cli-dir"] {
+            assert!(
+                audit_raw.lines().any(|l| l.contains(name)
+                    && l.contains("\"outcome\":\"failed\"")
+                    && l.contains("concurrent signature conflict")
+                    && l.contains("manual inspection required")),
+                "missing typed conflict audit for {name}: {audit_raw}"
+            );
+        }
+        assert!(
+            audit_raw.lines().any(|l| l.contains("cli-gen")
+                && l.contains("\"outcome\":\"failed\"")
+                && l.contains("signature state may differ — manual inspection required")),
+            "missing generic uncertain-outcome audit for cli-gen: {audit_raw}"
+        );
+    }
 }

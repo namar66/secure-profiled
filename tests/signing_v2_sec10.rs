@@ -4933,13 +4933,54 @@ fn sec10_r10_central_alias_swap_no_fallback_and_unsigned_dry_run_noent() {
 
 #[tokio::test]
 async fn sec10_r11_aliased_sidecar_uses_pinned_sibling_fd_on_parent_swap() {
-    let env = setup_env(SignaturePolicy::Enforce);
-    let root = env._tmp.path();
+    // Isolate process-wide CWD inside a subprocess so this test never races with parallel tests.
+    let child_root = std::env::var_os("SEC10_R11_RELATIVE_CHILD_ROOT");
+    let Some(root_os) = child_root else {
+        let env = setup_env(SignaturePolicy::Enforce);
+        let root = env._tmp.path();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sec10_r11_aliased_sidecar_uses_pinned_sibling_fd_on_parent_swap",
+                "--nocapture",
+            ])
+            .current_dir(root)
+            .env("SEC10_R11_RELATIVE_CHILD_ROOT", root)
+            .env("SEC10_R11_PRIV_KEY", &env.priv_key)
+            .env("SEC10_R11_KEYS_DIR", &env.cfg.trusted_keys_dir)
+            .status()
+            .expect("failed spawning isolated relative-alias subprocess");
+        assert!(
+            status.success(),
+            "F-01: isolated relative-alias subprocess failed with {status}"
+        );
+        return;
+    };
+
+    let root = PathBuf::from(root_os);
+    let priv_key = PathBuf::from(std::env::var_os("SEC10_R11_PRIV_KEY").unwrap());
+    let keys_dir = PathBuf::from(std::env::var_os("SEC10_R11_KEYS_DIR").unwrap());
     let prof_dir = root.join("r11-profiles");
     let prof_old = root.join("r11-profiles-old");
     fs::create_dir_all(&prof_dir).unwrap();
 
+    // Exact original regression shape:
+    //   CWD         = <root>
+    //   target_path = <root>/r11-profiles/relp.toml   (absolute)
+    //   target_sig  = r11-profiles/relp.toml.sig      (genuinely RELATIVE!)
+    // Old lexical `target_sig == sig_path_for(target_path)` evaluated to `false` here and fell
+    // back to legacy pathname open into replacement directory Q; `same_normalized_path()` MUST
+    // resolve both to the same absolute path and write strictly through the pinned sibling FD!
     let target_path = prof_dir.join("relp.toml");
+    let rel_target_sig = PathBuf::from("r11-profiles/relp.toml.sig");
+    assert!(target_path.is_absolute());
+    assert!(rel_target_sig.is_relative());
+    assert_ne!(
+        rel_target_sig,
+        sig_path_for(&target_path),
+        "sanity: old lexical Path equality MUST be false for relative alias vs absolute sidecar"
+    );
+
     let payload = b"[meta]\nname = \"relp\"\ndescription = \"pinned-payload\"\n";
     fs::write(&target_path, payload).unwrap();
 
@@ -4948,16 +4989,11 @@ async fn sec10_r11_aliased_sidecar_uses_pinned_sibling_fd_on_parent_swap() {
     fs::rename(&prof_dir, &prof_old).unwrap();
     fs::create_dir_all(&prof_dir).unwrap();
 
-    // Non-lexically-equal `./` alias of the exact same sidecar path (`prof_dir/./relp.toml.sig`).
-    // Previously `target_sig == sig_path_for(target_path)` returned `false` and fell back to
-    // legacy pathname write into replacement `Q`; with `same_normalized_path()`, it MUST use the
-    // pinned sibling FD and write ONLY into `P-old`!
-    let aliased_sig = prof_dir.join(".").join("relp.toml.sig");
     let paths = SystemPaths::live(
-        env.cfg.state_dir.clone(),
-        env.cfg.run_root.clone(),
-        env.cfg.etc_root.clone(),
-        env.cfg.dry_run_root.clone(),
+        root.join("state"),
+        root.join("run"),
+        root.join("etc"),
+        root.clone(),
         false,
     );
     sign_wizard_profile_verified(
@@ -4966,19 +5002,26 @@ async fn sec10_r11_aliased_sidecar_uses_pinned_sibling_fd_on_parent_swap() {
         &target_path,
         payload,
         &safe_target,
-        &env.priv_key,
-        &aliased_sig,
+        &priv_key,
+        &rel_target_sig,
         false,
     )
     .await
-    .expect("F-01: aliased local sidecar must sign through pinned sibling FD");
+    .expect("F-01: relative local sidecar must sign through pinned sibling FD");
 
+    let old_prof = prof_old.join("relp.toml");
+    let old_sig = prof_old.join("relp.toml.sig");
     assert!(
-        prof_old.join("relp.toml.sig").exists(),
+        old_sig.exists(),
         "F-01: signature MUST land inside pinned original parent P-old"
     );
     assert!(
         !prof_dir.join("relp.toml.sig").exists(),
         "F-01: replacement directory Q must NEVER receive signature via legacy pathname fallback"
     );
+    let trusted = load_trusted_keys(std::slice::from_ref(&keys_dir)).unwrap();
+    let key_id = secure_profiled::signing::verify_file_signature(&old_prof, &trusted).expect(
+        "F-01: signature written into P-old must be cryptographically valid for P-old/relp.toml",
+    );
+    assert!(!key_id.is_empty());
 }
