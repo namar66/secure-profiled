@@ -3,8 +3,8 @@ use crate::signing::{
     list_profile_names_beneath_root, open_and_read_beneath_opened_root,
     open_and_read_beneath_opened_root_pinned, open_and_validate_profile_roots,
     open_and_validate_sig_dirs, open_and_validate_sig_dirs_for_policy, LoadedSignedFile,
-    OpenedProfileRoot, ProfileSearchRoot, SignatureContext, SignatureOrigin, SignaturePolicy,
-    VerificationReport,
+    OpenedProfileRoot, PinnedReadFile, ProfileSearchRoot, SignatureContext, SignatureOrigin,
+    SignaturePolicy, VerificationReport,
 };
 use crate::validation::{validate_profile, validate_profile_for_load};
 use anyhow::{bail, Context, Result};
@@ -1084,16 +1084,19 @@ impl ProfileLoader {
         visited.push(name.to_string());
 
         let rel = PathBuf::from(format!("{}.toml", name));
-        let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
+        let mut found: Option<(&OpenedProfileRoot, PinnedReadFile)> = None;
         for root in opened_roots {
-            if let Some((path, bytes)) = open_and_read_beneath_opened_root(root, &rel)? {
-                found = Some((root, path, bytes));
+            if let Some(pinned_read) = open_and_read_beneath_opened_root_pinned(root, &rel)? {
+                found = Some((root, pinned_read));
                 break;
             }
         }
-        let Some((found_root, path, bytes)) = found else {
+        let Some((found_root, pinned_read)) = found else {
             bail!("Profile '{}' not found in search directories", name);
         };
+        let path = pinned_read.path;
+        let bytes = pinned_read.bytes;
+        let leaf_parent_fd = pinned_read.leaf_parent_fd;
 
         // Read once from open FD: the bytes that get parsed are the exact bytes verified.
         let raw = std::str::from_utf8(&bytes)
@@ -1112,13 +1115,14 @@ impl ProfileLoader {
                 name
             );
         }
-        loaded_files.push(LoadedSignedFile::from_opened_root(
+        loaded_files.push(LoadedSignedFile::from_opened_root_with_parent(
             found_root,
+            leaf_parent_fd,
             rel,
             path,
             bytes,
             SignatureContext::profile(name)?,
-        )?);
+        ));
 
         let parent_name = child_val
             .get("meta")

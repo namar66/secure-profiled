@@ -952,11 +952,13 @@ pub fn open_and_validate_sig_dirs(sig_dirs: &[PathBuf]) -> Result<Vec<OpenedSign
     Ok(opened)
 }
 
-/// Policy-aware up-front central `sig_dirs` opener (N4):
+/// Policy-aware up-front central `sig_dirs` opener (N4, F-02):
 /// - `Off`: returns empty without touching disk.
-/// - `Enforce`: fails closed on any non-`ENOENT` error (e.g. `EACCES`, symlink, identity swap).
-/// - `Warn`: records non-`ENOENT` open errors as warnings (preserving `Warn`'s documented
-///   non-blocking behavior) while still pinning all accessible signature directories.
+/// - `Enforce`: skips only an initial missing directory (`ENOENT` on open); ANY non-`ENOENT` open
+///   error OR ANY post-open recheck error (including `ENOENT` if the directory vanished right after
+///   open!) fails closed immediately.
+/// - `Warn`: records non-`ENOENT` open errors and ALL post-open recheck errors (including post-open
+///   vanish) as warnings (preserving `Warn`'s non-blocking behavior with `verified = false`).
 pub fn open_and_validate_sig_dirs_for_policy(
     sig_dirs: &[PathBuf],
     policy: SignaturePolicy,
@@ -967,8 +969,41 @@ pub fn open_and_validate_sig_dirs_for_policy(
     let mut opened = Vec::new();
     let mut warnings = Vec::new();
     for dir in sig_dirs {
-        let open_res = (|| -> Result<OpenedSignatureDir> {
-            let fd = crate::backends::open_existing_parent_dir_nofollow(dir, dir)?;
+        // Step 1: initial open. ONLY an `ENOENT` here is an optional absent directory.
+        let fd = match crate::backends::open_existing_parent_dir_nofollow(dir, dir) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let is_not_found = err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<Errno>()
+                        .is_some_and(|e| *e == Errno::NOENT)
+                        || cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                });
+                if is_not_found {
+                    continue;
+                }
+                let wrapped = err.context(format!(
+                    "Failed opening central signature directory '{}'",
+                    dir.display()
+                ));
+                if policy == SignaturePolicy::Enforce {
+                    return Err(wrapped);
+                }
+                let msg = format!("{:#}", wrapped);
+                warn!("{}", msg);
+                warnings.push(msg);
+                continue;
+            }
+        };
+
+        #[cfg(test)]
+        r5a_test_hooks::invoke_sig_dir_post_open_hook(dir);
+
+        // Step 2: post-open identity recheck. ANY error here (including `ENOENT` from a post-open
+        // rename/removal!) is a real identity violation and MUST NEVER be silently skipped.
+        let recheck_res = (|| -> Result<OpenedSignatureDir> {
             let meta = fd.metadata().with_context(|| {
                 format!(
                     "Failed stating opened central signature directory '{}'",
@@ -1004,22 +1039,11 @@ pub fn open_and_validate_sig_dirs_for_policy(
                 ino: meta.ino(),
             })
         })();
-        match open_res {
+        match recheck_res {
             Ok(osd) => opened.push(osd),
             Err(err) => {
-                let is_not_found = err.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<Errno>()
-                        .is_some_and(|e| *e == Errno::NOENT)
-                        || cause
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                });
-                if is_not_found {
-                    continue;
-                }
                 let wrapped = err.context(format!(
-                    "Failed opening central signature directory '{}'",
+                    "Failed validating central signature directory '{}'",
                     dir.display()
                 ));
                 if policy == SignaturePolicy::Enforce {
@@ -1798,6 +1822,18 @@ pub fn same_normalized_path(a: &Path, b: &Path) -> bool {
     match (normalize_logical_abs_path(a), normalize_logical_abs_path(b)) {
         (Ok(na), Ok(nb)) => na == nb,
         _ => false,
+    }
+}
+
+/// Returns `true` if `candidate` (after logical absolute normalization without following symlinks)
+/// resides anywhere beneath `dir` (direct child OR nested subdirectory such as `overrides.d/...`).
+pub fn path_is_inside_dir_normalized(candidate: &Path, dir: &Path) -> bool {
+    match (
+        normalize_logical_abs_path(candidate),
+        normalize_logical_abs_path(dir),
+    ) {
+        (Ok(nc), Ok(nd)) => nc.starts_with(&nd),
+        _ => candidate.starts_with(dir),
     }
 }
 
@@ -3805,6 +3841,51 @@ mod descriptor_tests {
             "F-01: replacement parent generation must NOT receive signature for old payload"
         );
     }
+
+    #[test]
+    fn f02_central_sig_dir_post_open_vanish_fails_enforce_and_warns_warn() {
+        let tmp = TempDir::new().unwrap();
+        let sig_dir = tmp.path().join("central-sigs");
+        let sig_dir_moved = tmp.path().join("central-sigs-moved");
+        fs::create_dir_all(&sig_dir).unwrap();
+
+        // 1. Under Enforce: directory vanishes AFTER open and BEFORE symlink_metadata recheck!
+        //    MUST FAIL CLOSED (NEVER treated as optional missing ENOENT!).
+        {
+            let _guard =
+                r5a_test_hooks::install_sig_dir_vanish_hook(sig_dir.clone(), sig_dir_moved.clone());
+            let err = open_and_validate_sig_dirs_for_policy(
+                std::slice::from_ref(&sig_dir),
+                SignaturePolicy::Enforce,
+            )
+            .expect_err("F-02: post-open central sig_dir vanish MUST fail closed under Enforce");
+            assert!(
+                format!("{err:#}").contains("moved or vanished during open"),
+                "unexpected post-open vanish error: {err:#}"
+            );
+        }
+
+        // 2. Under Warn: directory vanishes AFTER open -> MUST record a non-empty warning
+        //    (so `enforce_policy_on_loaded_contexts_with_sig_dir_warnings` reports verified=false)!
+        fs::rename(&sig_dir_moved, &sig_dir).unwrap();
+        {
+            let _guard =
+                r5a_test_hooks::install_sig_dir_vanish_hook(sig_dir.clone(), sig_dir_moved.clone());
+            let (opened, warnings) = open_and_validate_sig_dirs_for_policy(
+                std::slice::from_ref(&sig_dir),
+                SignaturePolicy::Warn,
+            )
+            .expect("Warn mode must remain non-blocking while recording post-open vanish warning");
+            assert!(opened.is_empty());
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("moved or vanished during open")),
+                "F-02: Warn mode must record post-open vanish warning, got: {:?}",
+                warnings
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3816,6 +3897,7 @@ mod r5a_test_hooks {
     thread_local! {
         static RENAME_HOOK: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
         static OOR_SWAP_HOOK: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
+        static SIG_DIR_VANISH_HOOK: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
         static PAYLOAD_READS: Cell<usize> = const { Cell::new(0) };
         static VERIFIER_CALLS: Cell<usize> = const { Cell::new(0) };
     }
@@ -3826,8 +3908,27 @@ mod r5a_test_hooks {
         fn drop(&mut self) {
             RENAME_HOOK.with(|slot| *slot.borrow_mut() = None);
             OOR_SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
+            SIG_DIR_VANISH_HOOK.with(|slot| *slot.borrow_mut() = None);
             PAYLOAD_READS.with(|c| c.set(0));
             VERIFIER_CALLS.with(|c| c.set(0));
+        }
+    }
+
+    pub(crate) fn install_sig_dir_vanish_hook(dir_from: PathBuf, dir_to: PathBuf) -> HookGuard {
+        SIG_DIR_VANISH_HOOK.with(|slot| *slot.borrow_mut() = Some((dir_from, dir_to)));
+        HookGuard
+    }
+
+    pub(crate) fn invoke_sig_dir_post_open_hook(dir: &Path) {
+        let pair = SIG_DIR_VANISH_HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.as_ref().is_some_and(|(from, _)| from == dir) {
+                return guard.take();
+            }
+            None
+        });
+        if let Some((from, to)) = pair {
+            fs::rename(from, to).expect("test sig_dir vanish hook failed");
         }
     }
 

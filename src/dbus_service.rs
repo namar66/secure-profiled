@@ -13,11 +13,11 @@ use crate::profile_review::{
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
     detached_sig_target_for_loaded, detached_sig_target_strict, generate_keypair_with_root,
-    open_and_read_beneath_opened_root, open_and_validate_profile_roots, open_and_validate_sig_dirs,
-    open_managed_toml_with_context, should_create_sig_parents, sig_path_for,
-    sign_loaded_file_into_target_with_previous, sign_loaded_file_with_opened_sig_dir,
-    targets_central_sig_dir, LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot,
-    SignatureContext,
+    open_and_read_beneath_opened_root_pinned, open_and_validate_profile_roots,
+    open_and_validate_sig_dirs, open_managed_toml_with_context, should_create_sig_parents,
+    sig_path_for, sign_loaded_file_into_target_with_previous, sign_loaded_file_with_opened_sig_dir,
+    targets_central_sig_dir, LoadedSignedFile, OpenedProfileRoot, PinnedReadFile,
+    ProfileSearchRoot, SignatureContext,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -51,6 +51,29 @@ fn check_vendor_profile_not_present(
     profiles_dir: &Path,
     profile_name: &str,
 ) -> Result<(), fdo::Error> {
+    // F-04: verify `profiles_dir` itself first so a dangling symlink on the vendor root or an
+    // unreadable ancestor fails closed instead of producing `NotFound => Ok(())`.
+    match std::fs::symlink_metadata(profiles_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::metadata(profiles_dir).is_err() {
+                return Err(fdo::Error::Failed(format!(
+                    "Refusing operation for profile '{}' because vendor profile directory '{}' is a dangling or unreadable symlink",
+                    profile_name,
+                    profiles_dir.display()
+                )));
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(fdo::Error::Failed(format!(
+                "Refusing operation for profile '{}' because vendor profile directory '{}' could not be verified: {}",
+                profile_name,
+                profiles_dir.display(),
+                e
+            )));
+        }
+    }
     let vendor_candidate = profiles_dir.join(format!("{}.toml", profile_name));
     // F-04: use `symlink_metadata` (not `exists` or `try_exists`) so BOTH `EACCES` AND dangling
     // vendor symlinks fail closed instead of returning `false`.
@@ -473,33 +496,39 @@ impl SecureProfileService {
                 &self.cfg.etc_profiles_dir,
                 &self.cfg.profiles_dir,
             )
-            .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?
+            .map_err(|e| fdo::Error::AccessDenied(format!("{e:#}")))?
         } else {
             let ctx = SignatureContext::profile(profile_or_path)
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+                .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
             let opened_roots = open_and_validate_profile_roots(&[
                 ProfileSearchRoot::etc(&self.cfg.etc_profiles_dir),
                 ProfileSearchRoot::vendor(&self.cfg.profiles_dir),
             ])
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
             let rel = PathBuf::from(format!("{}.toml", profile_or_path));
-            let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
+            let mut found: Option<(&OpenedProfileRoot, PinnedReadFile)> = None;
             for root in &opened_roots {
-                if let Some((path, bytes)) = open_and_read_beneath_opened_root(root, &rel)
-                    .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                if let Some(pinned_read) = open_and_read_beneath_opened_root_pinned(root, &rel)
+                    .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?
                 {
-                    found = Some((root, path, bytes));
+                    found = Some((root, pinned_read));
                     break;
                 }
             }
-            let Some((found_root, path, bytes)) = found else {
+            let Some((found_root, pinned_read)) = found else {
                 return Err(fdo::Error::Failed(format!(
                     "Profile '{}' not found in search directories",
                     profile_or_path
                 )));
             };
-            LoadedSignedFile::from_opened_root(found_root, rel, path, bytes, ctx)
-                .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?
+            LoadedSignedFile::from_opened_root_with_parent(
+                found_root,
+                pinned_read.leaf_parent_fd,
+                rel,
+                pinned_read.path,
+                pinned_read.bytes,
+                ctx,
+            )
         };
 
         let target_sig = detached_sig_target_for_loaded(
@@ -1186,10 +1215,10 @@ impl SecureProfileService {
                         &profile_name,
                         None,
                         "failed",
-                        Some(format!("Signing key unavailable before save: {}", e)),
+                        Some(format!("Signing key unavailable before save: {:#}", e)),
                     );
                     fdo::Error::Failed(format!(
-                        "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {}",
+                        "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {:#}",
                         e
                     ))
                 })?;
@@ -1198,7 +1227,7 @@ impl SecureProfileService {
                     &self.cfg.profiles_dir,
                     &self.cfg.signatures_dir,
                 )
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+                .map_err(|e| fdo::Error::Failed(format!("{e:#}")))?;
                 self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
                 let create_sig_parents =
                     should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
@@ -1211,14 +1240,14 @@ impl SecureProfileService {
             let safe_target = SafeDirectFileTarget::open(&target_path, self.cfg.dry_run_root_opt())
                 .map_err(|e| {
                     fdo::Error::Failed(format!(
-                        "Failed preparing safe write target '{}': {}",
+                        "Failed preparing safe write target '{}': {:#}",
                         target_path.display(),
                         e
                     ))
                 })?;
             let previous_snapshot = safe_target.read_existing().map_err(|e| {
                 fdo::Error::Failed(format!(
-                    "Failed reading existing profile '{}': {}",
+                    "Failed reading existing profile '{}': {:#}",
                     target_path.display(),
                     e
                 ))
@@ -1240,14 +1269,14 @@ impl SecureProfileService {
                     }
                     .map_err(|e| {
                         fdo::Error::Failed(format!(
-                            "Failed preparing safe signature target '{}': {}",
+                            "Failed preparing safe signature target '{}': {:#}",
                             target_sig.display(),
                             e
                         ))
                     })?;
                     let previous_sig = sig_target.read_existing().map_err(|e| {
                         fdo::Error::Failed(format!(
-                            "Failed reading existing signature '{}': {}",
+                            "Failed reading existing signature '{}': {:#}",
                             target_sig.display(),
                             e
                         ))

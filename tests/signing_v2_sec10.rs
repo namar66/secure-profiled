@@ -3232,14 +3232,20 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
     )
     .await
     .unwrap();
-    // Pre-sign leaf `(dev, ino)` continuity guard: even with identical content, a mismatched
-    // expected `(dev, ino)` MUST be refused before signing!
+    // Pre-sign leaf `(dev, ino)` continuity guard with a REAL on-disk inode replacement:
+    // atomically replace `gen2_old/genprof2.toml` with a brand-new inode carrying the EXACT SAME
+    // content, then call `sign_wizard_profile_verified_in_target` -> MUST fail closed on
+    // `leaf identity (dev/ino)` AND leave the existing `.toml.sig` bytes untouched!
+    let existing_sig_bytes = fs::read(gen2_old.join("genprof2.toml.sig")).unwrap();
+    let replacement_tmp = gen2_old.join(".genprof2-replaced.tmp");
+    fs::write(&replacement_tmp, content).unwrap();
+    fs::rename(&replacement_tmp, gen2_old.join("genprof2.toml")).unwrap();
     let leaf_mismatch_err = sign_wizard_profile_verified_in_target(
         &paths,
         "genprof2",
         &target2,
         content,
-        (written_id2.0, written_id2.1.wrapping_add(1)),
+        written_id2,
         &pinned2,
         &env.priv_key,
         &sig_target2,
@@ -3247,10 +3253,15 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
         None,
     )
     .await
-    .expect_err("F-01: pre-sign leaf (dev, ino) mismatch must fail closed");
+    .expect_err("F-01: real pre-sign leaf inode replacement must fail closed");
     assert!(
         format!("{leaf_mismatch_err:#}").contains("leaf identity (dev/ino)"),
         "unexpected leaf mismatch error: {leaf_mismatch_err:#}"
+    );
+    assert_eq!(
+        fs::read(gen2_old.join("genprof2.toml.sig")).unwrap(),
+        existing_sig_bytes,
+        "F-01: existing signature must remain unchanged when pre-sign leaf identity check fails"
     );
     assert!(
         gen2_old.join("genprof2.toml").exists() && gen2_old.join("genprof2.toml.sig").exists(),
@@ -3683,6 +3694,72 @@ async fn sec10_f02_unused_broken_signatures_dir_does_not_block_signing() {
         !oor_central_out.status.success(),
         "F-02 / R5-B: out-of-root explicit --sig-out inside symlinked signatures_dir must fail closed"
     );
+
+    //    e) Missing-at-gate explicit central `--sig-out` (`create_parents = false`):
+    //       when `signatures_dir` does not exist at gate time, BOTH managed AND out-of-root CLI
+    //       runs MUST fail closed immediately with explicit missing-central-dir error (never
+    //       falling back to unpinned path open)!
+    let missing_sigs = root.join("f02-nonexistent-sigs");
+    let missing_central_sig = missing_sigs.join("explicit.toml.sig");
+    for extra_args in [
+        vec![
+            "sign",
+            vendor_prof.to_str().unwrap(),
+            "--private-key",
+            env.priv_key.to_str().unwrap(),
+            "--sig-out",
+            missing_central_sig.to_str().unwrap(),
+        ],
+        vec![
+            "sign",
+            out_of_root.to_str().unwrap(),
+            "--profile-name",
+            "f02stage",
+            "--private-key",
+            env.priv_key.to_str().unwrap(),
+            "--sig-out",
+            missing_central_sig.to_str().unwrap(),
+        ],
+    ] {
+        let missing_out = Command::new(ctl)
+            .args([
+                "--offline",
+                "--no-watchdog",
+                "--signature-policy",
+                "enforce",
+                "--facts-export",
+                "false",
+                "--profiles-dir",
+                env.cfg.profiles_dir.to_str().unwrap(),
+                "--etc-profiles-dir",
+                env.cfg.etc_profiles_dir.to_str().unwrap(),
+                "--signatures-dir",
+                missing_sigs.to_str().unwrap(),
+                "--trusted-keys-dir",
+                env.cfg.trusted_keys_dir.to_str().unwrap(),
+                "--vendor-trusted-keys-dir",
+                env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+                "--state-dir",
+                env.cfg.state_dir.to_str().unwrap(),
+                "--run-root",
+                env.cfg.run_root.to_str().unwrap(),
+                "--etc-root",
+                env.cfg.etc_root.to_str().unwrap(),
+            ])
+            .args(&extra_args)
+            .output()
+            .unwrap();
+        assert!(
+            !missing_out.status.success(),
+            "F-02: missing-at-gate explicit central --sig-out must fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&missing_out.stderr)
+                .contains("does not exist for explicit --sig-out"),
+            "F-02: expected explicit central gate error, got: {}",
+            String::from_utf8_lossy(&missing_out.stderr)
+        );
+    }
 }
 
 #[tokio::test]
@@ -3814,19 +3891,14 @@ async fn sec10_f04_online_preflight_tolerates_client_eacces_while_direct_fails_c
 
     // Symlink at daemon target (pointing inside `d_root` so it exercises BOTH dry-run
     // confinement AND `SafeDirectFileTarget::preflight_readonly_or_open_existing` symlink check!)
-    // -> daemon preflight rejects BEFORE probe would run.
+    // -> daemon preflight rejects the symlinked target.
     let inside_other = d_etc_prof.join("other-real.toml");
     fs::write(&inside_other, "[meta]\nname = \"other-real\"\n").unwrap();
     symlink(&inside_other, d_etc_prof.join("badtarget.toml")).unwrap();
-    let mut probe_executed = false;
     let pre_err = svc
         .preflight_custom_profile_save(hdr.clone(), "badtarget".to_string(), true)
         .await
-        .expect_err("F-04: daemon preflight must reject symlinked daemon target before probe");
-    if pre_err.to_string().is_empty() {
-        probe_executed = true;
-    }
-    assert!(!probe_executed);
+        .expect_err("F-04: daemon preflight must reject symlinked daemon target");
     assert!(
         format!("{pre_err:#}").contains("failed filesystem preflight")
             || format!("{pre_err:#}").contains("symlink")
@@ -3954,6 +4026,166 @@ async fn sec10_f04_online_preflight_tolerates_client_eacces_while_direct_fails_c
         .etc_profiles_dir
         .join("vendname.toml")
         .exists());
+
+    // 5. F-04 unsigned wrong-stem AND nested override `--out` inside `etc_profiles_dir`:
+    //    MUST fail closed BEFORE `build_wizard_profile()` (even with nonexistent `--inherits`,
+    //    proving preflight rejects BEFORE build/probe!) and leave active/nested targets untouched.
+    let active_file = alias_env.cfg.etc_profiles_dir.join("active-child.toml");
+    fs::write(&active_file, "[meta]\nname = \"active-child\"\n").unwrap();
+    let wrong_stem_out = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            alias_env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            alias_env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            alias_env.cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            alias_env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            alias_env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            alias_env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            alias_env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            alias_env.cfg.etc_root.to_str().unwrap(),
+            "wizard",
+            "--name",
+            "fresh",
+            "--role",
+            "server",
+            "--inherits",
+            "nonexistent-parent-proves-pre-build",
+            "--out",
+            active_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_stem_out.status.success());
+    let ws_stderr = String::from_utf8_lossy(&wrong_stem_out.stderr);
+    assert!(
+        ws_stderr.contains("managed profile output must be")
+            && !ws_stderr.contains("not found in search directories"),
+        "F-04: wrong-stem unsigned --out must fail before build/probe, got: {ws_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&active_file).unwrap(),
+        "[meta]\nname = \"active-child\"\n"
+    );
+
+    let nested_ov = alias_env
+        .cfg
+        .etc_profiles_dir
+        .join("overrides.d/child.d/10-gen.toml");
+    let nested_out = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            alias_env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            alias_env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            alias_env.cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            alias_env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            alias_env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            alias_env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            alias_env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            alias_env.cfg.etc_root.to_str().unwrap(),
+            "wizard",
+            "--name",
+            "child",
+            "--role",
+            "server",
+            "--inherits",
+            "nonexistent-parent-proves-pre-build",
+            "--out",
+            nested_ov.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!nested_out.status.success());
+    let nest_stderr = String::from_utf8_lossy(&nested_out.stderr);
+    assert!(
+        nest_stderr.contains("managed profile output must be")
+            && !nest_stderr.contains("not found in search directories"),
+        "F-04: nested unsigned --out must fail before build/probe, got: {nest_stderr}"
+    );
+    assert!(!nested_ov.exists());
+
+    // 6. F-04 direct `--sign` signature target symlink preflight BEFORE `build_wizard_profile()`:
+    //    with valid signing key and nonexistent `--inherits`, a symlinked `.toml.sig` MUST fail on
+    //    signature filesystem preflight BEFORE build/probe tries to load `nonexistent-parent`!
+    let key_dir = alias_env.cfg.etc_root.join("secure-profiled");
+    fs::create_dir_all(&key_dir).unwrap();
+    let priv_k = key_dir.join("signing.key");
+    fs::copy(&alias_env.priv_key, &priv_k).unwrap();
+    fs::set_permissions(&priv_k, fs::Permissions::from_mode(0o600)).unwrap();
+    let sig_preflight_prof = alias_env.cfg.etc_profiles_dir.join("sigpre.toml");
+    let sig_outside = alias_env._tmp.path().join("outside.sig");
+    fs::write(&sig_outside, "outside").unwrap();
+    symlink(&sig_outside, sig_path_for(&sig_preflight_prof)).unwrap();
+    let sig_pre_out = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            alias_env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            alias_env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            alias_env.cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            alias_env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            alias_env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            alias_env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            alias_env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            alias_env.cfg.etc_root.to_str().unwrap(),
+            "wizard",
+            "--name",
+            "sigpre",
+            "--role",
+            "server",
+            "--sign",
+            "--inherits",
+            "nonexistent-parent-proves-pre-build",
+            "--out",
+            sig_preflight_prof.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!sig_pre_out.status.success());
+    let sp_stderr = String::from_utf8_lossy(&sig_pre_out.stderr);
+    assert!(
+        sp_stderr.contains("signature output path")
+            && sp_stderr.contains("failed filesystem preflight")
+            && !sp_stderr.contains("not found in search directories"),
+        "F-04: direct --sign must reject symlinked .sig BEFORE build/probe, got: {sp_stderr}"
+    );
 }
 
 #[test]

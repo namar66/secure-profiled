@@ -703,9 +703,16 @@ impl DryRunRoot {
         mode: Option<u32>,
         owner: Option<(u32, u32)>,
     ) -> Result<()> {
-        self.atomic_write_in_dir_with_sync_hook(parent, name, path, content, mode, owner, |dir| {
-            dir.sync_all().map_err(anyhow::Error::from)
-        })
+        self.atomic_write_in_dir_with_sync_hook(
+            parent,
+            name,
+            path,
+            content,
+            mode,
+            owner,
+            None,
+            |dir| dir.sync_all().map_err(anyhow::Error::from),
+        )
         .map(|_| ())
         .map_err(|err| match err {
             DryRunAtomicWriteError::PreRename(e) => e,
@@ -722,6 +729,7 @@ impl DryRunRoot {
         content: &[u8],
         mode: Option<u32>,
         owner: Option<(u32, u32)>,
+        expected_previous: Option<(u64, u64)>,
         sync_parent: F,
     ) -> std::result::Result<(u64, u64), DryRunAtomicWriteError>
     where
@@ -772,6 +780,24 @@ impl DryRunRoot {
         if let Err(error) = Self::ensure_regular_or_missing(parent, name, path) {
             rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
             return Err(DryRunAtomicWriteError::PreRename(error));
+        }
+        if let Some((prev_dev, prev_ino)) = expected_previous {
+            let match_err = match rx::statat(parent, name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) if st.st_dev == prev_dev && st.st_ino == prev_ino => None,
+                Ok(_) => Some(anyhow::anyhow!(
+                    "Refusing to overwrite '{}': leaf file generation changed concurrently since snapshot",
+                    path.display()
+                )),
+                Err(rustix::io::Errno::NOENT) => Some(anyhow::anyhow!(
+                    "Refusing to overwrite '{}': snapshotted file vanished concurrently before rename",
+                    path.display()
+                )),
+                Err(err) => Some(anyhow::Error::from(err)),
+            };
+            if let Some(error) = match_err {
+                rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();
+                return Err(DryRunAtomicWriteError::PreRename(error));
+            }
         }
         if let Err(error) = rx::renameat(parent, &temp_name, parent, name) {
             rx::unlinkat(parent, &temp_name, rx::AtFlags::empty()).ok();

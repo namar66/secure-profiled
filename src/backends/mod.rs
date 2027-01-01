@@ -1212,6 +1212,7 @@ impl SafeDirectFileTarget {
                     content,
                     Some(mode & 0o7777),
                     restore_owner,
+                    previous.map(|p| (p.dev, p.ino)),
                     sync_parent,
                 ) {
                     Ok(written_id) => Ok(written_id),
@@ -1329,6 +1330,32 @@ impl SafeDirectFileTarget {
                 {
                     rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
                     return Err(err);
+                }
+
+                // F-03: if overwriting a snapshotted file, verify right before `renameat` that the
+                // leaf `(dev, ino)` still matches the captured snapshot (best-effort pre-rename
+                // guard against overwriting a concurrent writer's newer generation).
+                if let Some(prev) = previous {
+                    let match_err = match rx::statat(
+                        parent_dir,
+                        file_name,
+                        rx::AtFlags::SYMLINK_NOFOLLOW,
+                    ) {
+                        Ok(st) if st.st_dev == prev.dev && st.st_ino == prev.ino => None,
+                        Ok(_) => Some(anyhow::anyhow!(
+                            "Refusing to overwrite '{}': leaf file generation changed concurrently since snapshot",
+                            target_path.display()
+                        )),
+                        Err(Errno::NOENT) => Some(anyhow::anyhow!(
+                            "Refusing to overwrite '{}': snapshotted file vanished concurrently before rename",
+                            target_path.display()
+                        )),
+                        Err(err) => Some(anyhow::Error::from(err)),
+                    };
+                    if let Some(err) = match_err {
+                        rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                        return Err(err);
+                    }
                 }
 
                 if let Err(err) = rx::renameat(parent_dir, &temp_name, parent_dir, file_name) {
@@ -1475,6 +1502,7 @@ impl SafeDirectFileTarget {
                             &prev.content,
                             Some(prev.mode & 0o7777),
                             Some((prev.uid, prev.gid)),
+                            None,
                             sync_parent,
                         )
                         .map(|_| ())
@@ -1735,6 +1763,34 @@ mod f03_sync_rollback_tests {
         assert!(
             format!("{sync_err:#}").contains("injected rollback parent sync failure"),
             "unexpected error: {sync_err:#}"
+        );
+    }
+
+    #[test]
+    fn snapshot_to_rename_leaf_replacement_refuses_overwrite() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("snap-guard.toml");
+        fs::write(&p, b"v1-snap").unwrap();
+        let target = SafeDirectFileTarget::open(&p, None).unwrap();
+        let prev = target.read_existing().unwrap();
+
+        // Concurrent writer replaces `p` with a brand-new inode (`v2-concurrent`) AFTER snapshot
+        // and BEFORE initial `renameat`.
+        let other = tmp.path().join(".v2.tmp");
+        fs::write(&other, b"v2-concurrent").unwrap();
+        fs::rename(&other, &p).unwrap();
+
+        let err = target
+            .atomic_write_with_rollback_tracked(b"v3-stale", 0o644, None, prev.as_ref())
+            .expect_err("F-03: snapshot-to-rename leaf replacement must refuse overwrite");
+        assert!(
+            format!("{err:#}").contains("leaf file generation changed concurrently since snapshot"),
+            "unexpected snapshot-to-rename error: {err:#}"
+        );
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            b"v2-concurrent",
+            "concurrent writer's file must remain untouched"
         );
     }
 }

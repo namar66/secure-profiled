@@ -14,7 +14,8 @@ use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::profile_review::one_way_sysctl_selections;
 use secure_profiled::signing::{
-    detached_sig_target_strict, same_normalized_path, should_create_sig_parents,
+    detached_sig_target_strict, path_is_inside_dir_normalized, same_normalized_path,
+    should_create_sig_parents,
 };
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
@@ -24,23 +25,34 @@ fn target_is_in_etc_profiles(
     target_path: &std::path::Path,
     etc_profiles_dir: &std::path::Path,
 ) -> bool {
-    match target_path.parent() {
-        Some(parent) => {
-            let effective_parent = if parent.as_os_str().is_empty() {
-                std::path::Path::new(".")
-            } else {
-                parent
-            };
-            same_normalized_path(effective_parent, etc_profiles_dir)
-        }
-        None => false,
-    }
+    path_is_inside_dir_normalized(target_path, etc_profiles_dir)
 }
 
 fn check_vendor_profile_not_present(
     profiles_dir: &std::path::Path,
     profile_name: &str,
 ) -> Result<()> {
+    // F-04: verify `profiles_dir` itself first so a dangling symlink on the vendor root or an
+    // unreadable ancestor fails closed instead of producing `NotFound => Ok(())`.
+    match std::fs::symlink_metadata(profiles_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::metadata(profiles_dir).is_err() {
+                bail!(
+                    "Refusing to save profile '{}' because vendor profile directory '{}' is a dangling or unreadable symlink",
+                    profile_name,
+                    profiles_dir.display()
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bail!(
+            "Refusing to save profile '{}' because vendor profile directory '{}' could not be verified: {}",
+            profile_name,
+            profiles_dir.display(),
+            e
+        ),
+    }
     let vendor_candidate = profiles_dir.join(format!("{}.toml", profile_name));
     match std::fs::symlink_metadata(&vendor_candidate) {
         Ok(_) => bail!(
@@ -552,20 +564,35 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     if should_sign {
         validate_wizard_sign_output_path(&profile_name, &target_path)?;
     }
+    // F-04: for BOTH signed AND unsigned wizard runs, any output path inside `etc_profiles_dir`
+    // (including nested `overrides.d/...` subdirectories) MUST match the exact canonical
+    // `<etc_profiles_dir>/<profile_name>.toml` target — preventing wrong-stem overwrites of
+    // active/vendor profiles and nested override bypasses before `build_wizard_profile()` / probe!
+    if target_is_in_etc_profiles(&target_path, &cfg.etc_profiles_dir)
+        && !same_normalized_path(&target_path, &canonical_etc_target)
+    {
+        bail!(
+            "Refusing wizard output '{}' inside '{}': managed profile output must be '{}' (matching --name '{}', not a different profile filename or nested overrides.d/ path)",
+            target_path.display(),
+            cfg.etc_profiles_dir.display(),
+            canonical_etc_target.display(),
+            profile_name
+        );
+    }
     // N3 / R8-A / F-04: perform preflight BEFORE `build_wizard_profile()` / `--probe-units`.
     // Compare normalized absolute paths so relative/`./` `--out` aliases cannot bypass daemon
     // selection or direct `/etc/secure-profiled/profiles` active/pending/vendor guards.
     let will_try_dbus = !offline && same_normalized_path(&target_path, &canonical_etc_target);
     let mut daemon_preflight_done = false;
     if will_try_dbus {
-        let conn = if cfg.dry_run_mode {
+        let conn_res = if cfg.dry_run_mode {
             Connection::session().await
         } else {
             Connection::system().await
         };
-        if let Ok(c) = conn {
-            if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
-                match proxy
+        match conn_res {
+            Ok(c) => match SecureProfileManagerProxy::new(&c).await {
+                Ok(proxy) => match proxy
                     .preflight_custom_profile_save(&profile_name, should_sign)
                     .await
                 {
@@ -583,7 +610,29 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                     Err(_) => {
                         // Daemon unreachable; fall through to strict local direct preflight below.
                     }
+                },
+                Err(e) if !is_dbus_unreachable_error(&e) => {
+                    return Err(anyhow::Error::from(e)).with_context(|| {
+                        format!(
+                            "D-Bus proxy initialization failed for '{}' before wizard build/probe; refusing direct fallback",
+                            profile_name
+                        )
+                    });
                 }
+                Err(_) => {
+                    // Daemon unreachable; fall through to strict local direct preflight below.
+                }
+            },
+            Err(e) if !is_dbus_unreachable_error(&e) => {
+                return Err(anyhow::Error::from(e)).with_context(|| {
+                    format!(
+                        "D-Bus connection failed with non-unreachable error for '{}' before wizard build/probe; refusing direct fallback",
+                        profile_name
+                    )
+                });
+            }
+            Err(_) => {
+                // Bus unreachable; fall through to strict local direct preflight below.
             }
         }
     }
@@ -607,6 +656,20 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         if should_sign {
             secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
                 "Refusing wizard build/save with --sign because signing key cannot be loaded"
+            })?;
+            // F-04: also preflight the direct signature target BEFORE `build_wizard_profile()` /
+            // `--probe-units` so an existing symlink or non-regular `.sig` fails fast before probe!
+            let preflight_sig =
+                detached_sig_target_strict(&target_path, &cfg.profiles_dir, &cfg.signatures_dir)?;
+            secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing(
+                &preflight_sig,
+                cfg.dry_run_root_opt(),
+            )
+            .with_context(|| {
+                format!(
+                    "Wizard signature output path '{}' failed filesystem preflight before build/probe",
+                    preflight_sig.display()
+                )
             })?;
         }
         target
@@ -837,6 +900,18 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         ) {
             Ok(id) => id,
             Err(e) => {
+                AuditLogger::with_dry_run_root(
+                    cfg.state_dir.clone(),
+                    cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
+                )
+                .append(
+                    &AuditActor::current_process_async("offline-cli").await,
+                    "wizard_save",
+                    &profile_name,
+                    None,
+                    "failed",
+                    Some(format!("Profile write failed: {:#}", e)),
+                );
                 return Err(e).with_context(|| {
                     format!(
                         "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
@@ -871,9 +946,25 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                             .downcast_ref::<secure_profiled::backends::PostRenameRollbackFailed>()
                             .is_some()
                     });
+                    let audit_logger = AuditLogger::with_dry_run_root(
+                        cfg.state_dir.clone(),
+                        cfg.dry_run_root_opt().map(|root| root.to_path_buf()),
+                    );
+                    let actor = AuditActor::current_process_async("offline-cli").await;
                     if let Err(re) = safe_target
                         .rollback_if_unchanged(previous_snapshot.as_ref(), Some(written_profile_id))
                     {
+                        audit_logger.append(
+                            &actor,
+                            "wizard_save",
+                            &profile_name,
+                            None,
+                            "failed",
+                            Some(format!(
+                                "Signing failed AND profile revert failed (manual inspection required): {:#}; revert error: {:#}",
+                                e, re
+                            )),
+                        );
                         return Err(e).with_context(|| {
                             format!(
                                 "Signing failed and reverting {} also failed (manual inspection required): {:#}",
@@ -883,6 +974,17 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                         });
                     }
                     if sig_rollback_failed {
+                        audit_logger.append(
+                            &actor,
+                            "wizard_save",
+                            &profile_name,
+                            None,
+                            "failed",
+                            Some(format!(
+                                "Signing failed AND signature rollback failed (profile reverted, signature state may be inconsistent — manual inspection required): {:#}",
+                                e
+                            )),
+                        );
                         return Err(e).with_context(|| {
                             format!(
                                 "Signing failed AND signature rollback failed (profile {} reverted, signature state may be inconsistent — manual inspection required)",
@@ -890,6 +992,14 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                             )
                         });
                     }
+                    audit_logger.append(
+                        &actor,
+                        "wizard_save",
+                        &profile_name,
+                        None,
+                        "failed",
+                        Some(format!("Signing failed after save (reverted): {:#}", e)),
+                    );
                     return Err(e)
                         .with_context(|| "Signing failed; reverted saved profile and signature");
                 }

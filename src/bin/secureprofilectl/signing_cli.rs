@@ -5,12 +5,12 @@ use zbus::Connection;
 use crate::SecureProfileManagerProxy;
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::signing::{
-    detached_sig_target_for_loaded, generate_keypair_with_root, open_and_read_beneath_opened_root,
-    open_and_validate_profile_roots, open_and_validate_sig_dirs,
-    open_managed_toml_from_opened_roots, should_create_sig_parents, sig_path_for,
-    sign_file_with_context_and_opened_sig_dir, sign_loaded_file_with_opened_sig_dir,
-    targets_central_sig_dir, LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot,
-    SignatureContext, SignatureOrigin,
+    detached_sig_target_for_loaded, generate_keypair_with_root,
+    open_and_read_beneath_opened_root_pinned, open_and_validate_profile_roots,
+    open_and_validate_sig_dirs, open_managed_toml_from_opened_roots, should_create_sig_parents,
+    sig_path_for, sign_file_with_context_and_opened_sig_dir, sign_loaded_file_with_opened_sig_dir,
+    targets_central_sig_dir, LoadedSignedFile, OpenedProfileRoot, PinnedReadFile,
+    ProfileSearchRoot, SignatureContext, SignatureOrigin,
 };
 use secure_profiled::{build_loader, AppConfig};
 
@@ -157,12 +157,21 @@ pub(crate) async fn run_sign(
                 }
                 // F-02 / R5-B: open central `signatures_dir` FD whenever `target_sig` actually
                 // targets `cfg.signatures_dir` (including explicit `--sig-out <signatures_dir>/...`
-                // where `create_parents == false`), while skipping unused `signatures_dir` for
-                // local sidecars, out-of-root files, and `--sig-out` outside `signatures_dir`.
+                // where `create_parents == false`), failing closed if an explicit central output
+                // directory is missing at gate time.
                 let uses_central_sig_dir =
                     targets_central_sig_dir(&target_sig, &cfg.signatures_dir);
                 let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
-                    open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?
+                    let dirs =
+                        open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?;
+                    if !create_parents && dirs.is_empty() {
+                        bail!(
+                            "Central signature directory '{}' does not exist for explicit --sig-out '{}'",
+                            cfg.signatures_dir.display(),
+                            target_sig.display()
+                        );
+                    }
+                    dirs
                 } else {
                     Vec::new()
                 };
@@ -192,11 +201,21 @@ pub(crate) async fn run_sign(
                     cfg.validate_dry_run_output_path(&target_sig)?;
                 }
                 // F-02 / R5-B: if an out-of-root `--sig-out` explicitly targets `cfg.signatures_dir`,
-                // open and pin `OpenedSignatureDir` up front just like managed paths!
+                // require a validated pinned `OpenedSignatureDir` FD (never fall back to unpinned
+                // path open if `signatures_dir` was missing at gate time!).
                 let uses_central_sig_dir =
                     targets_central_sig_dir(&target_sig, &cfg.signatures_dir);
                 let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
-                    open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?
+                    let dirs =
+                        open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?;
+                    if !create_parents && dirs.is_empty() {
+                        bail!(
+                            "Central signature directory '{}' does not exist for explicit --sig-out '{}'",
+                            cfg.signatures_dir.display(),
+                            target_sig.display()
+                        );
+                    }
+                    dirs
                 } else {
                     Vec::new()
                 };
@@ -227,23 +246,25 @@ pub(crate) async fn run_sign(
                 ProfileSearchRoot::vendor(&cfg.profiles_dir),
             ])?;
             let rel = PathBuf::from(format!("{}.toml", args.profile));
-            let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
+            let mut found: Option<(&OpenedProfileRoot, PinnedReadFile)> = None;
             for root in &opened_roots {
-                if let Some((path, bytes)) = open_and_read_beneath_opened_root(root, &rel)? {
-                    found = Some((root, path, bytes));
+                if let Some(pinned_read) = open_and_read_beneath_opened_root_pinned(root, &rel)? {
+                    found = Some((root, pinned_read));
                     break;
                 }
             }
-            let Some((found_root, path, bytes)) = found else {
+            let Some((found_root, pinned_read)) = found else {
                 bail!("Profile '{}' not found in search directories", args.profile);
             };
-            let loaded = LoadedSignedFile::from_opened_root(
+            let path = pinned_read.path.clone();
+            let loaded = LoadedSignedFile::from_opened_root_with_parent(
                 found_root,
+                pinned_read.leaf_parent_fd,
                 rel,
-                path.clone(),
-                bytes,
+                pinned_read.path,
+                pinned_read.bytes,
                 ctx.clone(),
-            )?;
+            );
             let (target_sig, create_parents) = match args.sig_out {
                 Some(out) => (out.to_path_buf(), false),
                 None => {
@@ -260,10 +281,19 @@ pub(crate) async fn run_sign(
                 cfg.validate_dry_run_output_path(&target_sig)?;
             }
             // F-02 / R5-B: open central `signatures_dir` FD whenever `target_sig` targets
-            // `cfg.signatures_dir` (independent of `create_parents`).
+            // `cfg.signatures_dir` (independent of `create_parents`), failing closed if an
+            // explicit central `--sig-out` (`create_parents=false`) finds no existing directory.
             let uses_central_sig_dir = targets_central_sig_dir(&target_sig, &cfg.signatures_dir);
             let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
-                open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?
+                let dirs = open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?;
+                if !create_parents && dirs.is_empty() {
+                    bail!(
+                        "Central signature directory '{}' does not exist for explicit --sig-out '{}'",
+                        cfg.signatures_dir.display(),
+                        target_sig.display()
+                    );
+                }
+                dirs
             } else {
                 Vec::new()
             };
