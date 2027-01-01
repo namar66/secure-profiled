@@ -1215,15 +1215,24 @@ fn validate_relative_subpath(rel_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Result of a single root-pinned descriptor read beneath an `OpenedProfileRoot`, carrying the
+/// logical path, exact bytes, and opened immediate parent directory FD (`leaf_parent_fd`).
+#[derive(Debug)]
+pub struct PinnedReadFile {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub leaf_parent_fd: std::sync::Arc<fs::File>,
+}
+
 /// Opens and reads a regular `.toml` file strictly beneath an already-opened `OpenedProfileRoot`,
-/// returning `(full_path, bytes, leaf_parent_fd)` where `leaf_parent_fd` pins the exact immediate
-/// parent directory (either `root.dir_fd` for top-level profiles or the opened
-/// `overrides.d/<profile>.d` directory FD for override drop-ins) so subsequent sidecar reads and
-/// writes never re-traverse `rel_parent` (V2-2, R5-B).
+/// returning `PinnedReadFile` where `leaf_parent_fd` pins the exact immediate parent directory
+/// (either `root.dir_fd` for top-level profiles or the opened `overrides.d/<profile>.d` directory
+/// FD for override drop-ins) so subsequent sidecar reads and writes never re-traverse `rel_parent`
+/// (V2-2, R5-B).
 pub fn open_and_read_beneath_opened_root_pinned(
     root: &OpenedProfileRoot,
     rel_path: &Path,
-) -> Result<Option<(PathBuf, Vec<u8>, std::sync::Arc<fs::File>)>> {
+) -> Result<Option<PinnedReadFile>> {
     validate_relative_subpath(rel_path)?;
     let full_path = root.logical_path.join(rel_path);
     let rel_parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
@@ -1318,7 +1327,11 @@ pub fn open_and_read_beneath_opened_root_pinned(
         &full_path,
         "profile/override",
     )?;
-    Ok(Some((full_path, bytes, leaf_parent_fd)))
+    Ok(Some(PinnedReadFile {
+        path: full_path,
+        bytes,
+        leaf_parent_fd,
+    }))
 }
 
 /// Opens and reads a regular `.toml` file strictly beneath an already-opened `OpenedProfileRoot`
@@ -1328,7 +1341,7 @@ pub fn open_and_read_beneath_opened_root(
     rel_path: &Path,
 ) -> Result<Option<(PathBuf, Vec<u8>)>> {
     Ok(open_and_read_beneath_opened_root_pinned(root, rel_path)?
-        .map(|(full_path, bytes, _parent_fd)| (full_path, bytes)))
+        .map(|read| (read.path, read.bytes)))
 }
 
 /// Lists sorted `*.toml` filenames inside `overrides.d/<profile_name>.d` directly beneath an
@@ -1513,18 +1526,16 @@ pub fn open_managed_toml_from_opened_roots(
         }
     };
 
-    let Some((full_path, bytes, leaf_parent_fd)) =
-        open_and_read_beneath_opened_root_pinned(root, &rel)?
-    else {
+    let Some(read) = open_and_read_beneath_opened_root_pinned(root, &rel)? else {
         bail!("Profile or override '{}' does not exist", path.display());
     };
 
     Ok(LoadedSignedFile::from_opened_root_with_parent(
         root,
-        leaf_parent_fd,
+        read.leaf_parent_fd,
         rel,
-        full_path,
-        bytes,
+        read.path,
+        read.bytes,
         context,
     ))
 }

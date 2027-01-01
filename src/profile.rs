@@ -695,15 +695,16 @@ impl ProfileLoader {
             let rel = PathBuf::from("overrides.d")
                 .join(format!("{}.d", name))
                 .join(filename);
-            let Some((dropin_path, bytes, leaf_parent_fd)) =
-                open_and_read_beneath_opened_root_pinned(root, &rel)?
-            else {
+            let Some(read) = open_and_read_beneath_opened_root_pinned(root, &rel)? else {
                 bail!(
                     "Listed override drop-in '{}' for profile '{}' disappeared before open",
                     root.logical_path.join(&rel).display(),
                     name
                 );
             };
+            let dropin_path = read.path;
+            let bytes = read.bytes;
+            let leaf_parent_fd = read.leaf_parent_fd;
             if let Some(ref mut target_val) = merged_value {
                 let raw = std::str::from_utf8(&bytes).with_context(|| {
                     format!("Override {} is not valid UTF-8", dropin_path.display())
