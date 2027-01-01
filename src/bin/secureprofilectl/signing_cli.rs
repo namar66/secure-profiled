@@ -6,9 +6,10 @@ use crate::SecureProfileManagerProxy;
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::signing::{
     detached_sig_target_for_loaded, generate_keypair_with_root, open_and_read_beneath_opened_root,
-    open_and_validate_profile_roots, open_managed_toml_from_opened_roots,
-    should_create_sig_parents, sig_path_for, sign_file_with_context, sign_loaded_file_with_key,
-    LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot, SignatureContext, SignatureOrigin,
+    open_and_validate_profile_roots, open_and_validate_sig_dirs,
+    open_managed_toml_from_opened_roots, should_create_sig_parents, sig_path_for,
+    sign_file_with_context, sign_loaded_file_with_opened_sig_dir, LoadedSignedFile,
+    OpenedProfileRoot, ProfileSearchRoot, SignatureContext, SignatureOrigin,
 };
 use secure_profiled::{build_loader, AppConfig};
 
@@ -121,6 +122,11 @@ pub(crate) async fn run_sign(
                 ProfileSearchRoot::etc(&cfg.etc_profiles_dir),
                 ProfileSearchRoot::vendor(&cfg.profiles_dir),
             ])?;
+            let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() {
+                open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?
+            } else {
+                Vec::new()
+            };
             let inside_managed = opened_roots.iter().any(|root| {
                 abs_candidate.starts_with(&root.logical_path)
                     || abs_candidate.starts_with(&root.canonical_path)
@@ -153,10 +159,11 @@ pub(crate) async fn run_sign(
                 if cfg.dry_run_mode {
                     cfg.validate_dry_run_output_path(&target_sig)?;
                 }
-                let sig_p = sign_loaded_file_with_key(
+                let sig_p = sign_loaded_file_with_opened_sig_dir(
                     &loaded,
                     args.private_key,
                     &target_sig,
+                    opened_sig_dirs.first(),
                     cfg.dry_run_root_opt(),
                     create_parents,
                 )?;
@@ -202,6 +209,11 @@ pub(crate) async fn run_sign(
                 ProfileSearchRoot::etc(&cfg.etc_profiles_dir),
                 ProfileSearchRoot::vendor(&cfg.profiles_dir),
             ])?;
+            let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() {
+                open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?
+            } else {
+                Vec::new()
+            };
             let rel = PathBuf::from(format!("{}.toml", args.profile));
             let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
             for root in &opened_roots {
@@ -235,10 +247,11 @@ pub(crate) async fn run_sign(
             if cfg.dry_run_mode {
                 cfg.validate_dry_run_output_path(&target_sig)?;
             }
-            let sig_p = sign_loaded_file_with_key(
+            let sig_p = sign_loaded_file_with_opened_sig_dir(
                 &loaded,
                 args.private_key,
                 &target_sig,
+                opened_sig_dirs.first(),
                 cfg.dry_run_root_opt(),
                 create_parents,
             )?;

@@ -565,10 +565,14 @@ impl DryRunRoot {
         .with_context(|| format!("Failed opening dry-run file '{}'", path.display()))?;
         let file = File::from(fd);
         let meta = file.metadata()?;
-        if !meta.is_file() {
+        if !meta.file_type().is_file()
+            || meta.uid() != self.uid.as_raw()
+            || meta.permissions().mode() & 0o022 != 0
+        {
             bail!(
-                "Refusing to read non-regular dry-run file '{}'",
-                path.display()
+                "Dry-run file '{}' must be a regular file owned by UID {} and not group/world-writable",
+                path.display(),
+                self.uid.as_raw()
             );
         }
         if let Some(limit) = max_bytes {

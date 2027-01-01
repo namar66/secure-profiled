@@ -453,6 +453,138 @@ impl SafeDirectFileTarget {
         }
     }
 
+    /// Read-only filesystem preflight for an output path before running expensive or side-effecting
+    /// steps such as `build_wizard_profile()` / `--probe-units` (N3 / R8-A):
+    /// - Rejects `..` traversal components and invalid file names.
+    /// - Walks all existing ancestor/parent components with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
+    ///   (without calling `mkdirat`, so missing ancestors are permitted and non-root online callers
+    ///   can preflight `/etc/secure-profiled/profiles` without write permissions).
+    /// - If the parent directory already exists, inspects the final entry with `SYMLINK_NOFOLLOW`
+    ///   and rejects any existing symlink (valid or dangling) or non-regular file.
+    /// - Returns `Ok(Some(Self))` pinned to the existing parent directory when the parent already
+    ///   exists (so direct callers can reuse the exact pinned `SafeDirectFileTarget`), or
+    ///   `Ok(None)` when an ancestor directory does not yet exist.
+    pub fn preflight_readonly_or_open_existing(
+        target_path: &Path,
+        dry_run_root: Option<&Path>,
+    ) -> Result<Option<Self>> {
+        if target_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!(
+                "Refusing target path '{}' containing '..'",
+                target_path.display()
+            );
+        }
+        let file_name = target_path
+            .file_name()
+            .filter(|n| !n.is_empty() && *n != OsStr::new(".") && *n != OsStr::new(".."))
+            .map(OsStr::to_os_string)
+            .with_context(|| {
+                format!(
+                    "Target path '{}' has no valid file name",
+                    target_path.display()
+                )
+            })?;
+
+        let raw_parent = target_path.parent().unwrap_or_else(|| Path::new(""));
+        let parent = if raw_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            raw_parent
+        };
+
+        if let Some(root) = dry_run_root {
+            let dry_root = crate::dry_run::DryRunRoot::open(root)?;
+            dry_root.validate_path(target_path)?;
+            return match dry_root.open_directory(parent) {
+                Ok(parent_dir) => {
+                    ensure_target_not_symlink_or_special(&parent_dir, &file_name, target_path)?;
+                    Ok(Some(Self {
+                        inner: SafeTargetInner::DryRun {
+                            root: dry_root,
+                            target_path: target_path.to_path_buf(),
+                            pinned_parent: Some((parent_dir, file_name)),
+                        },
+                    }))
+                }
+                Err(err) => {
+                    let is_not_found = err.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<Errno>()
+                            .is_some_and(|e| *e == Errno::NOENT)
+                            || cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                    });
+                    if is_not_found {
+                        Ok(None)
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+        }
+
+        let abs_parent = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .context("Failed resolving current working directory for output path")?
+                .join(parent)
+        };
+        let mut components: Vec<OsString> = Vec::new();
+        for comp in abs_parent.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(part) => components.push(part.to_os_string()),
+                Component::ParentDir => {
+                    bail!(
+                        "Refusing output path '{}' containing parent directory traversal ('..')",
+                        target_path.display()
+                    );
+                }
+                Component::Prefix(_) => {
+                    bail!("Unsupported path prefix in '{}'", target_path.display());
+                }
+            }
+        }
+
+        let root_fd = rx::openat(
+            rx::CWD,
+            "/",
+            rx::OFlags::RDONLY | rx::OFlags::DIRECTORY | rx::OFlags::CLOEXEC,
+            rx::Mode::empty(),
+        )
+        .context("Failed opening root directory '/'")?;
+        let mut current = File::from(root_fd);
+        let resolve = rx::ResolveFlags::BENEATH | rx::ResolveFlags::NO_SYMLINKS;
+
+        for component in &components {
+            match rx::openat2(
+                &current,
+                component,
+                SAFE_DIR_FLAGS,
+                rx::Mode::empty(),
+                resolve,
+            ) {
+                Ok(fd) => current = File::from(fd),
+                Err(Errno::NOENT) => return Ok(None),
+                Err(err) => return Err(map_dir_open_error(err, component, target_path)),
+            }
+        }
+
+        ensure_target_not_symlink_or_special(&current, &file_name, target_path)?;
+        Ok(Some(Self {
+            inner: SafeTargetInner::Live {
+                parent_dir: current,
+                file_name,
+                target_path: target_path.to_path_buf(),
+            },
+        }))
+    }
+
     fn open_internal(
         target_path: &Path,
         dry_run_root: Option<&Path>,

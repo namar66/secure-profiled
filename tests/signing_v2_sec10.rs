@@ -15,10 +15,10 @@ use secure_profiled::signing::{
     open_managed_toml_from_opened_roots, open_managed_toml_with_context,
     open_out_of_root_parent_dir, open_out_of_root_toml_single_read,
     read_out_of_root_toml_from_parent, resolve_detached_sig_file_with_vendor_root, sig_path_for,
-    sign_file_with_context, sign_loaded_file_with_key, sign_payload_with_context,
-    sign_profile_file, verify_detached_signature_for_context, verify_payload_signature,
-    DetachedSignature, LoadedSignedFile, ProfileSearchRoot, SignatureContext, SignatureOrigin,
-    SignaturePolicy, SignatureRole, MAX_SIGNED_PAYLOAD_BYTES,
+    sign_file_with_context, sign_loaded_file_with_key, sign_loaded_file_with_opened_sig_dir,
+    sign_payload_with_context, sign_profile_file, verify_detached_signature_for_context,
+    verify_payload_signature, DetachedSignature, LoadedSignedFile, ProfileSearchRoot,
+    SignatureContext, SignatureOrigin, SignaturePolicy, SignatureRole, MAX_SIGNED_PAYLOAD_BYTES,
 };
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 use sha2::{Digest, Sha256};
@@ -2120,13 +2120,13 @@ fn sec10_r5b_pinned_sig_dir_and_pinned_signer_output_resist_swaps() {
         "unexpected error: {err:#}"
     );
 
-    // 2. Pinned signer output identity for vendor central target:
-    //    swap vendor_dir -> vendor_moved + symlink vendor_dir -> other_dir AFTER open -> target
-    //    hash MUST still match original H(vendor_dir), never H(other_dir).
+    // 2. Pinned signer output identity for vendor central target + ACTUAL central write into
+    //    pinned OpenedSignatureDir FD after renaming sig_dir -> sig_dir_moved + empty sig_dir:
     let vendor_moved = root.join("r5b-vendor-moved");
     let vendor_other = root.join("r5b-vendor-other");
     fs::create_dir_all(&vendor_other).unwrap();
     let expected_h0 = detached_sig_target_strict(&v_toml, &vendor_dir, &sig_dir).unwrap();
+    let pinned_write_sig_dir = open_and_validate_sig_dirs(std::slice::from_ref(&sig_dir)).unwrap();
     fs::rename(&vendor_dir, &vendor_moved).unwrap();
     symlink(&vendor_other, &vendor_dir).unwrap();
     let pinned_target = detached_sig_target_for_loaded(&loaded, &vendor_dir, &sig_dir).unwrap();
@@ -2134,23 +2134,77 @@ fn sec10_r5b_pinned_sig_dir_and_pinned_signer_output_resist_swaps() {
         pinned_target, expected_h0,
         "R5-B: pinned vendor signer target must stay bound to original H0 after root swap"
     );
+    let sig_dir_moved = root.join("r5b-sigs-write-moved");
+    fs::rename(&sig_dir, &sig_dir_moved).unwrap();
+    fs::create_dir_all(&sig_dir).unwrap();
+    sign_loaded_file_with_opened_sig_dir(
+        &loaded,
+        &env.priv_key,
+        &pinned_target,
+        pinned_write_sig_dir.first(),
+        None,
+        false,
+    )
+    .unwrap();
+    let target_fname = pinned_target.file_name().unwrap();
+    assert!(
+        sig_dir_moved.join(target_fname).exists(),
+        "R5-B: central signer write must land inside pinned OpenedSignatureDir FD"
+    );
+    assert!(
+        !sig_dir.join(target_fname).exists(),
+        "R5-B: replacement empty sig_dir must NOT receive central signer write"
+    );
 
-    // 3. Pinned signer local sidecar write beneath opened /etc root FD:
-    //    swap etc_dir -> etc_moved + symlink etc_dir -> attacker_dir AFTER open -> sidecar MUST
-    //    still be written inside etc_moved (original FD) and NEVER into attacker_dir.
+    // 3. Pinned signer local sidecar write beneath opened /etc root FD (both top-level profile
+    //    AND nested override drop-in whose `overrides.d/<profile>.d` directory is swapped):
     let etc_dir = root.join("r5b-etc");
     let etc_moved = root.join("r5b-etc-moved");
     let attacker_dir = root.join("r5b-attacker");
-    fs::create_dir_all(&etc_dir).unwrap();
+    let ov_dir = etc_dir.join("overrides.d/localp.d");
+    fs::create_dir_all(&ov_dir).unwrap();
     fs::create_dir_all(&attacker_dir).unwrap();
     let e_toml = etc_dir.join("localp.toml");
     fs::write(&e_toml, "[meta]\nname = \"localp\"\n").unwrap();
+    let ov_toml = ov_dir.join("10-pin.toml");
+    fs::write(&ov_toml, "[kernel.sysctl]\n\"kernel.kptr_restrict\" = 2\n").unwrap();
 
     let etc_roots = open_and_validate_profile_roots(&[ProfileSearchRoot::etc(&etc_dir)]).unwrap();
     let loaded_etc = open_managed_toml_from_opened_roots(&e_toml, &etc_roots).unwrap();
+    let loaded_ov = open_managed_toml_from_opened_roots(&ov_toml, &etc_roots).unwrap();
     let sidecar_target =
         detached_sig_target_for_loaded(&loaded_etc, &vendor_other, &sig_dir).unwrap();
     assert_eq!(sidecar_target, sig_path_for(&e_toml));
+    let ov_sidecar_target =
+        detached_sig_target_for_loaded(&loaded_ov, &vendor_other, &sig_dir).unwrap();
+    assert_eq!(ov_sidecar_target, sig_path_for(&ov_toml));
+
+    // Replace nested override directory `overrides.d/localp.d` with a brand-new real directory
+    // before signing and verifying -> pinned `leaf_parent_fd` must keep both write and verify
+    // anchored to the original directory!
+    let ov_moved = etc_dir.join("overrides.d/localp.d-moved");
+    fs::rename(&ov_dir, &ov_moved).unwrap();
+    fs::create_dir_all(&ov_dir).unwrap();
+    sign_loaded_file_with_key(&loaded_ov, &env.priv_key, &ov_sidecar_target, None, false).unwrap();
+    assert!(
+        ov_moved.join("10-pin.toml.sig").exists(),
+        "R5-B: nested override sidecar write must land inside pinned leaf_parent_fd"
+    );
+    assert!(
+        !ov_dir.join("10-pin.toml.sig").exists(),
+        "R5-B: replacement nested override dir must NOT receive signer output"
+    );
+    let ov_verify = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+        "localp",
+        std::slice::from_ref(&loaded_ov),
+        SignaturePolicy::Enforce,
+        std::slice::from_ref(&env.cfg.trusted_keys_dir),
+        &[],
+        &[],
+        Some(&vendor_other),
+    )
+    .unwrap();
+    assert!(ov_verify.verified);
 
     fs::rename(&etc_dir, &etc_moved).unwrap();
     symlink(&attacker_dir, &etc_dir).unwrap();
@@ -2350,6 +2404,60 @@ fn sec10_r4a_readme_phase2_script_enforces_checks_under_pythonoptimize() {
         "unexpected stderr: {}",
         String::from_utf8_lossy(&bad_run.stderr)
     );
+
+    // Also prove BOTH extracted Python snippets genuinely fail under active bytecode optimization
+    // (`python3 -O -c`, where `-E` does NOT strip `-O`!) for:
+    //  1) first snippet with explicit `"origin": null`,
+    //  2) second snippet with `verified: false`,
+    //  3) second snippet with non-empty `legacy_v1_files`,
+    //  4) second snippet with missing `legacy_v1_files` key.
+    let extract_py_snippets = |src: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = src;
+        while let Some(pos) = rest.find("python3 -E -c '") {
+            let after = &rest[pos + "python3 -E -c '".len()..];
+            let end = after.find('\'').expect("closing quote for python snippet");
+            out.push(after[..end].to_string());
+            rest = &after[end + 1..];
+        }
+        out
+    };
+    let py_snippets = extract_py_snippets(script);
+    assert_eq!(
+        py_snippets.len(),
+        2,
+        "README Phase-2 script must have exactly 2 python3 -E -c verification blocks"
+    );
+
+    let opt_sig_fail = Command::new("python3")
+        .args([
+            "-O",
+            "-c",
+            &py_snippets[0],
+            base_sig.to_str().unwrap(),
+            "base",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !opt_sig_fail.status.success(),
+        "R4-A: first Python check must fail under active `python3 -O`"
+    );
+
+    for bad_verify_json in [
+        r#"{"verified": false, "legacy_v1_files": []}"#,
+        r#"{"verified": true, "legacy_v1_files": ["/etc/secure-profiled/profiles/base.toml"]}"#,
+        r#"{"verified": true}"#,
+    ] {
+        let opt_rep_fail = Command::new("python3")
+            .args(["-O", "-c", &py_snippets[1], bad_verify_json])
+            .output()
+            .unwrap();
+        assert!(
+            !opt_rep_fail.status.success(),
+            "R4-A: second Python check must fail under active `python3 -O` for {bad_verify_json}"
+        );
+    }
 }
 
 #[test]
@@ -2423,4 +2531,545 @@ fn sec10_r3b_dry_run_open_existing_parent_pins_read_write_and_rollback() {
     target.rollback(Some(&prev)).unwrap();
     assert_eq!(fs::read(sub_old.join("a.toml")).unwrap(), b"original-A");
     assert_eq!(fs::read(sub.join("a.toml")).unwrap(), b"replacement-B");
+
+    // R3-B metadata security invariant: world/group-writable regular file (0666) inside the
+    // pinned dry-run parent MUST be refused by read_existing().
+    fs::set_permissions(sub_old.join("a.toml"), fs::Permissions::from_mode(0o666)).unwrap();
+    let perm_err = target
+        .read_existing()
+        .expect_err("R3-B: pinned dry-run read_existing must reject mode 0666 file");
+    assert!(
+        format!("{perm_err:#}").contains("not group/world-writable"),
+        "unexpected error: {perm_err:#}"
+    );
+    fs::set_permissions(sub_old.join("a.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[tokio::test]
+async fn sec10_n1_signed_save_target_error_and_post_write_failure_rollback_cleanly() {
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::RwLock;
+
+    let tmp = TempDir::new().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let _dry_root = DryRunRoot::create(tmp.path()).unwrap();
+    let root = tmp.path();
+
+    let vendor_dir = root.join("vendor-profiles");
+    let etc_root = root.join("etc");
+    let sp_etc = etc_root.join("secure-profiled");
+    let etc_prof_dir = sp_etc.join("profiles");
+    let sigs_dir = sp_etc.join("signatures");
+    let trusted_keys = sp_etc.join("trusted-keys.d");
+    let vendor_keys = root.join("vendor-trusted-keys.d");
+    let state_dir = root.join("state");
+    let run_root = root.join("run");
+    for d in [
+        &vendor_dir,
+        &etc_prof_dir,
+        &sigs_dir,
+        &trusted_keys,
+        &vendor_keys,
+        &state_dir,
+        &run_root,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let priv_key = sp_etc.join("signing.key");
+    let pub_key = trusted_keys.join("admin.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+    fs::write(vendor_dir.join("base.toml"), "[meta]\nname = \"base\"\n").unwrap();
+
+    let cfg = AppConfig {
+        profiles_dir: vendor_dir.clone(),
+        etc_profiles_dir: etc_prof_dir.clone(),
+        signatures_dir: sigs_dir.clone(),
+        trusted_keys_dir: trusted_keys.clone(),
+        vendor_trusted_keys_dir: vendor_keys.clone(),
+        state_dir: state_dir.clone(),
+        run_root: run_root.clone(),
+        etc_root: etc_root.clone(),
+        dry_run_root: root.to_path_buf(),
+        dry_run_mode: true,
+        signature_policy: SignaturePolicy::Off,
+        ..AppConfig::default()
+    };
+
+    let svc = SecureProfileService::new(
+        Arc::new(OnceLock::new()),
+        true,
+        cfg.clone(),
+        build_loader(&cfg),
+        Arc::new(RwLock::new(build_tx_manager(&cfg))),
+    );
+    let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+        .build(&())
+        .unwrap();
+    let hdr = msg.header();
+
+    // 1. D-Bus SaveCustomProfile: pre-existing profile (0640) + symlink at `.toml.sig` causes
+    //    signing failure -> original bytes & mode 0640 MUST be restored!
+    let existing = etc_prof_dir.join("rb-exist.toml");
+    let orig_bytes = "[meta]\nname = \"rb-exist\"\ndescription = \"original\"\n";
+    fs::write(&existing, orig_bytes).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(root.join("victim.sig"), sig_path_for(&existing)).unwrap();
+
+    assert!(svc
+        .save_custom_profile(
+            hdr.clone(),
+            "rb-exist".to_string(),
+            "[meta]\nname = \"rb-exist\"\ndescription = \"modified\"\n".to_string(),
+            true,
+        )
+        .await
+        .is_err());
+    assert_eq!(fs::read_to_string(&existing).unwrap(), orig_bytes);
+    assert_eq!(
+        fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    // 2. D-Bus SaveCustomProfile: brand-new profile + symlink at `.toml.sig` -> newly written
+    //    profile MUST be removed by rollback!
+    let fresh = etc_prof_dir.join("rb-fresh.toml");
+    symlink(root.join("victim2.sig"), sig_path_for(&fresh)).unwrap();
+    assert!(svc
+        .save_custom_profile(
+            hdr.clone(),
+            "rb-fresh".to_string(),
+            "[meta]\nname = \"rb-fresh\"\ndescription = \"fresh\"\n".to_string(),
+            true,
+        )
+        .await
+        .is_err());
+    assert!(
+        !fresh.exists(),
+        "N1: brand-new D-Bus profile must be removed on signing failure"
+    );
+
+    // 3. D-Bus SaveCustomProfile: pre-write `detached_sig_target_strict` EACCES on vendor parent
+    //    must fail BEFORE touching existing profile!
+    if rustix::process::geteuid().as_raw() != 0 {
+        let locked_parent = root.join("n1-locked");
+        let locked_vendor = locked_parent.join("vendor");
+        fs::create_dir_all(&locked_vendor).unwrap();
+        let mut locked_cfg = cfg.clone();
+        locked_cfg.profiles_dir = locked_vendor.clone();
+        let locked_svc = SecureProfileService::new(
+            Arc::new(OnceLock::new()),
+            true,
+            locked_cfg.clone(),
+            build_loader(&locked_cfg),
+            Arc::new(RwLock::new(build_tx_manager(&locked_cfg))),
+        );
+        let pre_existing = etc_prof_dir.join("rb-eacces.toml");
+        fs::write(
+            &pre_existing,
+            "[meta]\nname = \"rb-eacces\"\ndescription = \"keep\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+        let eacces_res = locked_svc
+            .save_custom_profile(
+                hdr.clone(),
+                "rb-eacces".to_string(),
+                "[meta]\nname = \"rb-eacces\"\ndescription = \"overwrite\"\n".to_string(),
+                true,
+            )
+            .await;
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(eacces_res.is_err());
+        assert!(
+            fs::read_to_string(&pre_existing).unwrap().contains("keep"),
+            "N1: D-Bus strict target resolution error must happen BEFORE writing profile"
+        );
+    }
+
+    // 4. Direct CLI wizard `--offline --sign`: pre-existing profile (0640) + symlink at `.toml.sig`
+    //    -> original bytes & mode 0640 restored; brand-new profile -> removed on rollback!
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+    let cli_exist = etc_prof_dir.join("cli-exist.toml");
+    let cli_orig = "[meta]\nname = \"cli-exist\"\ndescription = \"cli-keep\"\n";
+    fs::write(&cli_exist, cli_orig).unwrap();
+    fs::set_permissions(&cli_exist, fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(root.join("cli-victim.sig"), sig_path_for(&cli_exist)).unwrap();
+
+    let cli_rb_exist = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            vendor_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            etc_prof_dir.to_str().unwrap(),
+            "--signatures-dir",
+            sigs_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            trusted_keys.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            vendor_keys.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--run-root",
+            run_root.to_str().unwrap(),
+            "--etc-root",
+            etc_root.to_str().unwrap(),
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+            "--name",
+            "cli-exist",
+            "--role",
+            "server",
+            "--inherits",
+            "base",
+            "--sign",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_rb_exist.status.success());
+    assert_eq!(fs::read_to_string(&cli_exist).unwrap(), cli_orig);
+    assert_eq!(
+        fs::metadata(&cli_exist).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    let cli_fresh = etc_prof_dir.join("cli-fresh.toml");
+    symlink(root.join("cli-victim2.sig"), sig_path_for(&cli_fresh)).unwrap();
+    let cli_rb_fresh = Command::new(ctl)
+        .args([
+            "--offline",
+            "--no-watchdog",
+            "--signature-policy",
+            "off",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            vendor_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            etc_prof_dir.to_str().unwrap(),
+            "--signatures-dir",
+            sigs_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            trusted_keys.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            vendor_keys.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--run-root",
+            run_root.to_str().unwrap(),
+            "--etc-root",
+            etc_root.to_str().unwrap(),
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+            "--name",
+            "cli-fresh",
+            "--role",
+            "server",
+            "--inherits",
+            "base",
+            "--sign",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_rb_fresh.status.success());
+    assert!(
+        !cli_fresh.exists(),
+        "N1: brand-new direct CLI wizard profile must be removed on signing rollback"
+    );
+}
+
+#[test]
+fn sec10_n2_post_open_vendor_to_etc_swap_never_reclassifies_etc_file() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let root = env._tmp.path();
+
+    let etc_dir = root.join("n2-etc");
+    let vendor_dir = root.join("n2-vendor");
+    let vendor_old = root.join("n2-vendor-old");
+    let sig_dir = root.join("n2-sigs");
+    fs::create_dir_all(&etc_dir).unwrap();
+    fs::create_dir_all(&vendor_dir).unwrap();
+    fs::create_dir_all(&sig_dir).unwrap();
+
+    let p_toml = etc_dir.join("etcprof.toml");
+    let payload = b"[meta]\nname = \"etcprof\"\n";
+    fs::write(&p_toml, payload).unwrap();
+
+    // Local sidecar in E is INVALID (signed by untrusted rogue key).
+    let rogue_priv = root.join("n2-rogue.key");
+    let rogue_pub = root.join("n2-rogue.pub");
+    generate_keypair(&rogue_priv, &rogue_pub).unwrap();
+    sign_profile_file(&p_toml, &rogue_priv).unwrap();
+
+    // Central sig dir S holds a VALID trusted v2 signature for the exact same payload/context
+    // under hash H(E).
+    let sk = load_signing_key(&env.priv_key).unwrap();
+    let valid_central =
+        sign_payload_with_context(&SignatureContext::profile("etcprof").unwrap(), payload, &sk)
+            .unwrap();
+    let central_h_e = sig_dir.join(located_sig_name_strict(&p_toml).unwrap());
+    fs::write(
+        &central_h_e,
+        serde_json::to_string_pretty(&valid_central).unwrap(),
+    )
+    .unwrap();
+
+    let opened_roots = open_and_validate_profile_roots(&[
+        ProfileSearchRoot::etc(&etc_dir),
+        ProfileSearchRoot::vendor(&vendor_dir),
+    ])
+    .unwrap();
+    let opened_sig_dirs = open_and_validate_sig_dirs(std::slice::from_ref(&sig_dir)).unwrap();
+    let loaded = open_managed_toml_from_opened_roots(&p_toml, &opened_roots).unwrap();
+
+    // Post-open swap: rename V -> V-old and symlink V -> E!
+    fs::rename(&vendor_dir, &vendor_old).unwrap();
+    symlink(&etc_dir, &vendor_dir).unwrap();
+
+    // 1. Verifier MUST preserve Etc local-first precedence and FAIL CLOSED on invalid local sidecar.
+    let err = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+        "etcprof",
+        std::slice::from_ref(&loaded),
+        SignaturePolicy::Enforce,
+        std::slice::from_ref(&env.cfg.trusted_keys_dir),
+        &opened_sig_dirs,
+        std::slice::from_ref(&sig_dir),
+        Some(&vendor_dir),
+    )
+    .expect_err("N2: post-open V -> E swap must NOT reclassify Etc file to vendor central-first");
+    assert!(
+        format!("{err:#}").contains("not trusted"),
+        "expected invalid local sidecar failure, got: {err:#}"
+    );
+
+    // 2. Signer target MUST likewise remain local sidecar E/etcprof.toml.sig (never central S).
+    let target = detached_sig_target_for_loaded(&loaded, &vendor_dir, &sig_dir).unwrap();
+    assert_eq!(
+        target,
+        sig_path_for(&p_toml),
+        "N2: post-open V -> E swap must NOT reclassify Etc signer target to central sig_dir"
+    );
+}
+
+#[test]
+fn sec10_n3_wizard_filesystem_preflight_rejects_symlinks_before_build_and_probe() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+    let root = env._tmp.path();
+
+    // 1. Existing final symlink (and dangling symlink) at target_path -> rejected BEFORE
+    //    build_wizard_profile() / --probe-units (even with nonexistent --inherits!).
+    let victim = root.join("victim.toml");
+    fs::write(&victim, "keep-victim").unwrap();
+    let final_sym = env.cfg.etc_profiles_dir.join("symprof.toml");
+    symlink(&victim, &final_sym).unwrap();
+
+    for offline_flag in [false, true] {
+        let mut cmd = Command::new(ctl);
+        if offline_flag {
+            cmd.arg("--offline");
+        }
+        cmd.args([
+            "--no-watchdog",
+            "--signature-policy",
+            "enforce",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            env.cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            env.cfg.etc_root.to_str().unwrap(),
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+            "--name",
+            "symprof",
+            "--role",
+            "server",
+            "--inherits",
+            "definitely-nonexistent-parent",
+            "--probe-units",
+            "--sign",
+        ]);
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("symlink"),
+            "N3 (offline={offline_flag}): final symlink must be rejected BEFORE build/probe; stderr={stderr}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-victim");
+    }
+
+    // 2. Symlink in parent directory component -> rejected BEFORE build/probe!
+    let real_parent = root.join("n3-real-parent");
+    fs::create_dir_all(&real_parent).unwrap();
+    let link_parent = root.join("n3-link-parent");
+    symlink(&real_parent, &link_parent).unwrap();
+    let parent_sym_out = link_parent.join("symprof.toml");
+
+    let out_parent = Command::new(ctl)
+        .args([
+            "--no-watchdog",
+            "--signature-policy",
+            "enforce",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            env.cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            env.cfg.etc_root.to_str().unwrap(),
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+            "--name",
+            "symprof",
+            "--role",
+            "server",
+            "--inherits",
+            "definitely-nonexistent-parent",
+            "--probe-units",
+            "--out",
+            parent_sym_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_parent.status.success());
+    let stderr_parent = String::from_utf8_lossy(&out_parent.stderr);
+    assert!(
+        stderr_parent.contains("failed filesystem preflight")
+            && (stderr_parent.contains("symlink") || stderr_parent.contains("Not a directory"))
+            && !stderr_parent.contains("not found in search directories"),
+        "N3: parent symlink must be rejected BEFORE build/probe; stderr={stderr_parent}"
+    );
+    assert!(!real_parent.join("symprof.toml").exists());
+
+    // 3. Direct SafeDirectFileTarget::preflight_readonly_or_open_existing unit checks
+    assert!(SafeDirectFileTarget::preflight_readonly_or_open_existing(&final_sym, None).is_err());
+    assert!(
+        SafeDirectFileTarget::preflight_readonly_or_open_existing(&parent_sym_out, None).is_err()
+    );
+    let missing_ancestor_target = root.join("not-created-yet/newprof.toml");
+    assert!(
+        SafeDirectFileTarget::preflight_readonly_or_open_existing(&missing_ancestor_target, None)
+            .unwrap()
+            .is_none(),
+        "missing ancestor must return Ok(None) without creating directories"
+    );
+    assert!(!root.join("not-created-yet").exists());
+}
+
+#[test]
+fn sec10_n4_sig_dir_open_error_warns_under_warn_and_blocks_under_enforce() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let root = env._tmp.path();
+
+    let p_toml = env.cfg.etc_profiles_dir.join("n4prof.toml");
+    fs::write(&p_toml, "[meta]\nname = \"n4prof\"\n").unwrap();
+    sign_profile_file(&p_toml, &env.priv_key).unwrap();
+
+    // Symlinked central signatures_dir triggers a non-ENOENT error in open_and_validate_sig_dirs
+    // regardless of whether tests run as root or non-root.
+    let real_sigs = root.join("n4-real-sigs");
+    let sym_sigs = root.join("n4-sym-sigs");
+    fs::create_dir_all(&real_sigs).unwrap();
+    symlink(&real_sigs, &sym_sigs).unwrap();
+
+    let mut enforce_cfg = env.cfg.clone();
+    enforce_cfg.signatures_dir = sym_sigs.clone();
+    enforce_cfg.signature_policy = SignaturePolicy::Enforce;
+
+    let mut warn_cfg = enforce_cfg.clone();
+    warn_cfg.signature_policy = SignaturePolicy::Warn;
+
+    // Under Enforce: load_resolved, load_inherited_base, resolve_candidate_profile, and
+    // verify_profile_signatures MUST all fail closed.
+    let enforce_loader = build_loader(&enforce_cfg);
+    assert!(enforce_loader.load_resolved("n4prof").is_err());
+    assert!(enforce_loader.load_inherited_base("n4prof").is_err());
+    assert!(enforce_loader
+        .resolve_candidate_profile(
+            "n4child",
+            "[meta]\nname = \"n4child\"\ninherits = \"n4prof\"\n"
+        )
+        .is_err());
+    assert!(enforce_loader.verify_profile_signatures("n4prof").is_err());
+
+    // Under Warn: load_resolved, load_inherited_base, and resolve_candidate_profile MUST continue
+    // non-blocking, while enforce_policy_on_loaded_contexts records the warning and verified=false.
+    let warn_loader = build_loader(&warn_cfg);
+    assert!(
+        warn_loader.load_resolved("n4prof").is_ok(),
+        "N4: Warn policy must not abort load_resolved on sig_dir open error"
+    );
+    assert!(
+        warn_loader.load_inherited_base("n4prof").is_ok(),
+        "N4: Warn policy must not abort load_inherited_base on sig_dir open error"
+    );
+    assert!(
+        warn_loader
+            .resolve_candidate_profile(
+                "n4child",
+                "[meta]\nname = \"n4child\"\ninherits = \"n4prof\"\n"
+            )
+            .is_ok(),
+        "N4: Warn policy must not abort resolve_candidate_profile on sig_dir open error"
+    );
+
+    let loaded =
+        open_managed_toml_with_context(&p_toml, &warn_cfg.etc_profiles_dir, &warn_cfg.profiles_dir)
+            .unwrap();
+    let warn_rep = enforce_policy_on_loaded_contexts(
+        "n4prof",
+        std::slice::from_ref(&loaded),
+        SignaturePolicy::Warn,
+        std::slice::from_ref(&warn_cfg.trusted_keys_dir),
+        std::slice::from_ref(&sym_sigs),
+        Some(&warn_cfg.profiles_dir),
+    )
+    .unwrap();
+    assert!(
+        !warn_rep.verified,
+        "N4: report.verified must be false when sig_dir open warned"
+    );
+    assert!(
+        warn_rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("central signature directory")),
+        "N4: expected sig_dir open warning in report.warnings: {:?}",
+        warn_rep.warnings
+    );
 }

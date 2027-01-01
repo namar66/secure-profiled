@@ -13,10 +13,10 @@ use crate::profile_review::{
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
     detached_sig_target_for_loaded, detached_sig_target_strict, generate_keypair_with_root,
-    open_and_read_beneath_opened_root, open_and_validate_profile_roots,
+    open_and_read_beneath_opened_root, open_and_validate_profile_roots, open_and_validate_sig_dirs,
     open_managed_toml_with_context, should_create_sig_parents, sig_path_for,
-    sign_loaded_file_with_key, LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot,
-    SignatureContext,
+    sign_loaded_file_with_key, sign_loaded_file_with_opened_sig_dir, LoadedSignedFile,
+    OpenedProfileRoot, ProfileSearchRoot, SignatureContext,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -717,6 +717,12 @@ impl SecureProfileService {
         let actor = self.caller_actor(&hdr).await?;
         let sig_path = {
             let _mut_guard = self.mutation_lock.lock().await;
+            let opened_sig_dirs = if self.cfg.dry_run_root_opt().is_none() {
+                open_and_validate_sig_dirs(std::slice::from_ref(&self.cfg.signatures_dir))
+                    .map_err(|e| fdo::Error::Failed(e.to_string()))?
+            } else {
+                Vec::new()
+            };
             let loaded = if candidate.is_absolute() {
                 open_managed_toml_with_context(
                     &candidate,
@@ -760,10 +766,11 @@ impl SecureProfileService {
             let create_sig_parents =
                 should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
             self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
-            let sig_path = sign_loaded_file_with_key(
+            let sig_path = sign_loaded_file_with_opened_sig_dir(
                 &loaded,
                 &priv_p,
                 &target_sig,
+                opened_sig_dirs.first(),
                 self.cfg.dry_run_root_opt(),
                 create_sig_parents,
             )
@@ -1018,8 +1025,10 @@ impl SecureProfileService {
                 )));
             }
 
+            // N1: resolve signature target, signing key, and dry-run signature allowance BEFORE
+            // writing the profile so no post-write error can bypass `safe_target.rollback(...)`.
             let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
-            if sign_after_save {
+            let precomputed_sig = if sign_after_save {
                 crate::signing::load_signing_key(&priv_p).map_err(|e| {
                     mgr.audit_logger().append(
                         &actor,
@@ -1034,7 +1043,19 @@ impl SecureProfileService {
                         e
                     ))
                 })?;
-            }
+                let target_sig = detached_sig_target_strict(
+                    &target_path,
+                    &self.cfg.profiles_dir,
+                    &self.cfg.signatures_dir,
+                )
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+                self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
+                let create_sig_parents =
+                    should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
+                Some((target_sig, create_sig_parents))
+            } else {
+                None
+            };
 
             // R9: use descriptor-pinned, 4 MiB-bounded backup read and atomic write/rollback.
             let safe_target = SafeDirectFileTarget::open(&target_path, self.cfg.dry_run_root_opt())
@@ -1064,16 +1085,7 @@ impl SecureProfileService {
                 LiveSystemOps::default().restorecon(&target_path).await;
             }
 
-            if sign_after_save {
-                let target_sig = detached_sig_target_strict(
-                    &target_path,
-                    &self.cfg.profiles_dir,
-                    &self.cfg.signatures_dir,
-                )
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-                let create_sig_parents =
-                    should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
-                self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
+            if let Some((target_sig, create_sig_parents)) = precomputed_sig {
                 let loaded = safe_target.read_existing().and_then(|snap_opt| {
                     let Some(snap) = snap_opt else {
                         anyhow::bail!(

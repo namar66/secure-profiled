@@ -1,7 +1,9 @@
 use crate::signing::{
-    enforce_policy_on_loaded_contexts_with_opened_sig_dirs, list_override_filenames_beneath_root,
+    enforce_policy_on_loaded_contexts_with_opened_sig_dirs,
+    enforce_policy_on_loaded_contexts_with_sig_dir_warnings, list_override_filenames_beneath_root,
     list_profile_names_beneath_root, open_and_read_beneath_opened_root,
-    open_and_validate_profile_roots, open_and_validate_sig_dirs, LoadedSignedFile,
+    open_and_read_beneath_opened_root_pinned, open_and_validate_profile_roots,
+    open_and_validate_sig_dirs, open_and_validate_sig_dirs_for_policy, LoadedSignedFile,
     OpenedProfileRoot, ProfileSearchRoot, SignatureContext, SignatureOrigin, SignaturePolicy,
     VerificationReport,
 };
@@ -693,7 +695,9 @@ impl ProfileLoader {
             let rel = PathBuf::from("overrides.d")
                 .join(format!("{}.d", name))
                 .join(filename);
-            let Some((dropin_path, bytes)) = open_and_read_beneath_opened_root(root, &rel)? else {
+            let Some((dropin_path, bytes, leaf_parent_fd)) =
+                open_and_read_beneath_opened_root_pinned(root, &rel)?
+            else {
                 bail!(
                     "Listed override drop-in '{}' for profile '{}' disappeared before open",
                     root.logical_path.join(&rel).display(),
@@ -723,8 +727,9 @@ impl ProfileLoader {
                 }
                 merge_toml_ast(target_val, dropin_val);
             }
-            loaded_files.push(LoadedSignedFile::from_opened_root(
+            loaded_files.push(LoadedSignedFile::from_opened_root_with_parent(
                 root,
+                leaf_parent_fd,
                 rel,
                 dropin_path,
                 bytes,
@@ -793,11 +798,8 @@ impl ProfileLoader {
     pub fn resolve_candidate_profile(&self, name: &str, raw_toml: &str) -> Result<Profile> {
         Self::validate_profile_name(name)?;
         let opened_roots = open_and_validate_profile_roots(&self.search_roots)?;
-        let opened_sig_dirs = if self.signature_policy == SignaturePolicy::Off {
-            Vec::new()
-        } else {
-            open_and_validate_sig_dirs(&self.signature_dirs)?
-        };
+        let (opened_sig_dirs, sig_dir_warnings) =
+            open_and_validate_sig_dirs_for_policy(&self.signature_dirs, self.signature_policy)?;
         let child_val: toml::Value = toml::from_str(raw_toml)
             .with_context(|| format!("Failed to parse TOML for candidate profile '{}'", name))?;
         let layer_meta_name = child_val
@@ -841,12 +843,13 @@ impl ProfileLoader {
         // SEC-10 (D4): enforce signature policy on all existing on-disk ancestors and
         // overrides.d/<name>.d/*.toml drop-ins referenced during candidate resolution.
         if !loaded_files.is_empty() {
-            enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+            enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
                 name,
                 &loaded_files,
                 self.signature_policy,
                 &self.trusted_key_dirs,
                 &opened_sig_dirs,
+                &sig_dir_warnings,
                 &self.signature_dirs,
                 self.vendor_root.as_deref(),
             )?;
@@ -982,22 +985,20 @@ impl ProfileLoader {
     pub fn load_inherited_base(&self, name: &str) -> Result<Profile> {
         Self::validate_profile_name(name)?;
         let opened_roots = open_and_validate_profile_roots(&self.search_roots)?;
-        let opened_sig_dirs = if self.signature_policy == SignaturePolicy::Off {
-            Vec::new()
-        } else {
-            open_and_validate_sig_dirs(&self.signature_dirs)?
-        };
+        let (opened_sig_dirs, sig_dir_warnings) =
+            open_and_validate_sig_dirs_for_policy(&self.signature_dirs, self.signature_policy)?;
         let mut visited = Vec::new();
         let mut loaded_files = Vec::new();
         let merged_value =
             self.load_ast_recursive(name, &opened_roots, &mut visited, &mut loaded_files)?;
 
-        enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+        enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
             name,
             &loaded_files,
             self.signature_policy,
             &self.trusted_key_dirs,
             &opened_sig_dirs,
+            &sig_dir_warnings,
             &self.signature_dirs,
             self.vendor_root.as_deref(),
         )?;
@@ -1013,11 +1014,8 @@ impl ProfileLoader {
     pub fn load_resolved(&self, name: &str) -> Result<(Profile, String, String)> {
         Self::validate_profile_name(name)?;
         let opened_roots = open_and_validate_profile_roots(&self.search_roots)?;
-        let opened_sig_dirs = if self.signature_policy == SignaturePolicy::Off {
-            Vec::new()
-        } else {
-            open_and_validate_sig_dirs(&self.signature_dirs)?
-        };
+        let (opened_sig_dirs, sig_dir_warnings) =
+            open_and_validate_sig_dirs_for_policy(&self.signature_dirs, self.signature_policy)?;
         let mut visited = Vec::new();
         let mut loaded_files = Vec::new();
         let mut merged_value =
@@ -1036,12 +1034,13 @@ impl ProfileLoader {
             &mut loaded_files,
         )?;
 
-        enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+        enforce_policy_on_loaded_contexts_with_sig_dir_warnings(
             name,
             &loaded_files,
             self.signature_policy,
             &self.trusted_key_dirs,
             &opened_sig_dirs,
+            &sig_dir_warnings,
             &self.signature_dirs,
             self.vendor_root.as_deref(),
         )?;

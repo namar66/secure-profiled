@@ -474,6 +474,20 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     if should_sign {
         validate_wizard_sign_output_path(&profile_name, &target_path)?;
     }
+    // N3 / R8-A: perform read-only filesystem preflight (parent symlinks, existing final symlink
+    // or non-regular target) BEFORE `build_wizard_profile()` / `--probe-units` on both online
+    // D-Bus and direct/offline paths, retaining the pinned target when the parent already exists.
+    let preflight_target =
+        secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing(
+            &target_path,
+            cfg.dry_run_root_opt(),
+        )
+        .with_context(|| {
+            format!(
+                "Wizard output path '{}' failed filesystem preflight",
+                target_path.display()
+            )
+        })?;
     if cfg.dry_run_mode {
         cfg.validate_dry_run_output_path(&target_path)?;
         if should_sign {
@@ -648,7 +662,9 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
                 profile_name
             );
         }
-        if should_sign {
+        // N1: resolve signature target and validate signing prerequisites BEFORE writing disk so
+        // no post-write error can bypass `safe_target.rollback(...)`.
+        let precomputed_sig = if should_sign {
             secure_profiled::advisor::validate_wizard_sign_output_path(
                 &profile_name,
                 &target_path,
@@ -656,17 +672,29 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             secure_profiled::signing::load_signing_key(&priv_key_path).with_context(|| {
                 "Refusing to save profile with --sign because signing key cannot be loaded"
             })?;
-        }
-        let safe_target = secure_profiled::backends::SafeDirectFileTarget::open(
-            &target_path,
-            cfg.dry_run_root_opt(),
-        )
-        .with_context(|| {
-            format!(
-                "Failed preparing safe direct write target {}",
-                target_path.display()
+            let target_sig =
+                detached_sig_target_strict(&target_path, &cfg.profiles_dir, &cfg.signatures_dir)?;
+            if cfg.dry_run_mode {
+                cfg.validate_dry_run_output_path(&target_sig)?;
+            }
+            let create_sig_parents = should_create_sig_parents(&target_sig, &cfg.signatures_dir);
+            Some((target_sig, create_sig_parents))
+        } else {
+            None
+        };
+        let safe_target = match preflight_target {
+            Some(target) => target,
+            None => secure_profiled::backends::SafeDirectFileTarget::open(
+                &target_path,
+                cfg.dry_run_root_opt(),
             )
-        })?;
+            .with_context(|| {
+                format!(
+                    "Failed preparing safe direct write target {}",
+                    target_path.display()
+                )
+            })?,
+        };
         let previous_snapshot = safe_target.read_existing().with_context(|| {
             format!("Failed reading existing profile {}", target_path.display())
         })?;
@@ -688,10 +716,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             paths.ops.restorecon(&target_path).await;
         }
         let mut detail = format!("Saved {}", target_path.display());
-        if should_sign {
-            let target_sig =
-                detached_sig_target_strict(&target_path, &cfg.profiles_dir, &cfg.signatures_dir)?;
-            let create_sig_parents = should_create_sig_parents(&target_sig, &cfg.signatures_dir);
+        if let Some((target_sig, create_sig_parents)) = precomputed_sig {
             let sig_p = match sign_wizard_profile_verified(
                 &paths,
                 &profile_name,
