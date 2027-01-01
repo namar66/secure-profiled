@@ -332,15 +332,18 @@ Reproducible Phase 2 re-signing and machine verification for the 9 bundled vendo
   for f in "$REPO"/profiles/*.toml; do
     name="$(basename "$f" .toml)"
     test -f "${f}.sig"
-    python3 -c '
+    python3 -E -c '
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     sig = json.load(fh)
-assert sig["version"] == 2, sig
-assert sig["role"] == "profile", sig
-assert "origin" not in sig, sig
-assert sig["target_profile"] == sys.argv[2], sig
-assert sig["relative_layer"] == sys.argv[2] + ".toml", sig
+if (
+    sig.get("version") != 2
+    or sig.get("role") != "profile"
+    or "origin" in sig
+    or sig.get("target_profile") != sys.argv[2]
+    or sig.get("relative_layer") != sys.argv[2] + ".toml"
+):
+    raise SystemExit(f"Invalid v2 signature metadata in {sys.argv[1]}: {sig}")
 ' "${f}.sig" "$name"
     verify_json="$(secureprofilectl --offline \
       --state-dir "$EMPTY_STATE" \
@@ -351,11 +354,11 @@ assert sig["relative_layer"] == sys.argv[2] + ".toml", sig
       --vendor-trusted-keys-dir "$REPO/keys" \
       --signature-policy enforce \
       verify "$name" --json)"
-    python3 -c '
+    python3 -E -c '
 import json, sys
 rep = json.loads(sys.argv[1])
-assert rep["verified"] is True, rep
-assert "legacy_v1_files" in rep and rep["legacy_v1_files"] == [], rep
+if rep.get("verified") is not True or "legacy_v1_files" not in rep or rep["legacy_v1_files"] != []:
+    raise SystemExit(f"Verification failed or legacy v1 remained: {rep}")
 ' "$verify_json"
     verified_count=$((verified_count + 1))
   done

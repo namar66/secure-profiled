@@ -5,10 +5,10 @@ use zbus::Connection;
 use crate::SecureProfileManagerProxy;
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::signing::{
-    detached_sig_target, generate_keypair_with_root, open_and_read_beneath_opened_root,
+    detached_sig_target_for_loaded, generate_keypair_with_root, open_and_read_beneath_opened_root,
     open_and_validate_profile_roots, open_managed_toml_from_opened_roots,
     should_create_sig_parents, sig_path_for, sign_file_with_context, sign_loaded_file_with_key,
-    LoadedSignedFile, ProfileSearchRoot, SignatureContext, SignatureOrigin,
+    LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot, SignatureContext, SignatureOrigin,
 };
 use secure_profiled::{build_loader, AppConfig};
 
@@ -141,11 +141,11 @@ pub(crate) async fn run_sign(
                 let (target_sig, create_parents) = match args.sig_out {
                     Some(out) => (out.to_path_buf(), false),
                     None => {
-                        let sig = detached_sig_target(
-                            &loaded.path,
+                        let sig = detached_sig_target_for_loaded(
+                            &loaded,
                             &cfg.profiles_dir,
                             &cfg.signatures_dir,
-                        );
+                        )?;
                         let create = should_create_sig_parents(&sig, &cfg.signatures_dir);
                         (sig, create)
                     }
@@ -203,21 +203,31 @@ pub(crate) async fn run_sign(
                 ProfileSearchRoot::vendor(&cfg.profiles_dir),
             ])?;
             let rel = PathBuf::from(format!("{}.toml", args.profile));
-            let mut found: Option<(PathBuf, Vec<u8>)> = None;
+            let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
             for root in &opened_roots {
-                if let Some(entry) = open_and_read_beneath_opened_root(root, &rel)? {
-                    found = Some(entry);
+                if let Some((path, bytes)) = open_and_read_beneath_opened_root(root, &rel)? {
+                    found = Some((root, path, bytes));
                     break;
                 }
             }
-            let Some((path, bytes)) = found else {
+            let Some((found_root, path, bytes)) = found else {
                 bail!("Profile '{}' not found in search directories", args.profile);
             };
-            let loaded = LoadedSignedFile::new(path.clone(), bytes, ctx.clone());
+            let loaded = LoadedSignedFile::from_opened_root(
+                found_root,
+                rel,
+                path.clone(),
+                bytes,
+                ctx.clone(),
+            );
             let (target_sig, create_parents) = match args.sig_out {
                 Some(out) => (out.to_path_buf(), false),
                 None => {
-                    let sig = detached_sig_target(&path, &cfg.profiles_dir, &cfg.signatures_dir);
+                    let sig = detached_sig_target_for_loaded(
+                        &loaded,
+                        &cfg.profiles_dir,
+                        &cfg.signatures_dir,
+                    )?;
                     let create = should_create_sig_parents(&sig, &cfg.signatures_dir);
                     (sig, create)
                 }

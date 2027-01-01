@@ -403,10 +403,37 @@ pub fn detect_installed_wizard_units(etc_root: &std::path::Path) -> Vec<String> 
         .collect()
 }
 
-/// Validates that a wizard `--sign` output path is an unambiguous `<profile_name>.toml` file
-/// and never an `overrides.d` / `*.d/` drop-in path (SEC-10 / D2).
+/// Validates that a wizard output path complies with `SafeDirectFileTarget` rules before
+/// running `build_wizard_profile` or live unit probing (R8-A: rejects `..` traversal components
+/// and missing/invalid file names).
+pub fn validate_wizard_output_path(target_path: &Path) -> Result<()> {
+    if target_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!(
+            "Refusing wizard output path '{}' containing '..'",
+            target_path.display()
+        );
+    }
+    let valid_name = target_path
+        .file_name()
+        .is_some_and(|n| !n.is_empty() && n != "." && n != "..");
+    if !valid_name {
+        bail!(
+            "Wizard output path '{}' has no valid file name",
+            target_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Validates that a wizard `--sign` output path is an unambiguous `<profile_name>.toml` file,
+/// contains no `..` traversal components, and is never an `overrides.d` / `*.d/` drop-in path
+/// (SEC-10 / D2 / R8-A).
 pub fn validate_wizard_sign_output_path(profile_name: &str, target_path: &Path) -> Result<()> {
     crate::profile::ProfileLoader::validate_profile_name(profile_name)?;
+    validate_wizard_output_path(target_path)?;
     if target_path.components().any(|c| {
         matches!(c, std::path::Component::Normal(s) if s == "overrides.d" || s.to_str().is_some_and(|n| n.ends_with(".d")))
     }) {
@@ -429,6 +456,11 @@ pub fn validate_wizard_sign_output_path(profile_name: &str, target_path: &Path) 
     Ok(())
 }
 
+/// Compatibility wizard signing helper that reads `target_path` from disk via pinned parent FD
+/// and writes a sidecar `.sig` without creating parent directories (`create_parents = false`).
+///
+/// Production CLI/D-Bus callers must use `sign_wizard_profile_verified` so post-write on-disk
+/// bytes are verified byte-for-byte against the validated profile buffer before signing (R2).
 pub async fn sign_wizard_profile(
     paths: &SystemPaths,
     profile_name: &str,
@@ -438,14 +470,13 @@ pub async fn sign_wizard_profile(
 ) -> Result<PathBuf> {
     validate_wizard_sign_output_path(profile_name, target_path)?;
     let ctx = crate::signing::SignatureContext::profile(profile_name)?;
-    let create_parents = target_sig.parent() != target_path.parent();
     let signature = crate::signing::sign_file_with_context(
         target_path,
         &ctx,
         priv_key_path,
         target_sig,
         paths.dry_run_root_opt(),
-        create_parents,
+        false,
     )?;
     relabel_if_selinux(paths, &signature).await;
     Ok(signature)

@@ -6,13 +6,14 @@ use zbus::Connection;
 use crate::SecureProfileManagerProxy;
 use secure_profiled::advisor::{
     build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile_verified,
-    suggest_profile, AdvisorRole, AdvisorStrictness, WizardSpec,
+    suggest_profile, validate_wizard_output_path, validate_wizard_sign_output_path, AdvisorRole,
+    AdvisorStrictness, WizardSpec,
 };
 use secure_profiled::audit_log::{AuditActor, AuditLogger};
 use secure_profiled::backends::SystemPaths;
 use secure_profiled::capabilities::SystemCapabilities;
 use secure_profiled::profile_review::one_way_sysctl_selections;
-use secure_profiled::signing::{detached_sig_target, should_create_sig_parents};
+use secure_profiled::signing::{detached_sig_target_strict, should_create_sig_parents};
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 
 use super::is_dbus_unreachable_error;
@@ -449,13 +450,37 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
 
     let canonical_etc_target = cfg.etc_profiles_dir.join(format!("{}.toml", profile_name));
     let target_path = args.out.unwrap_or_else(|| canonical_etc_target.clone());
-    // R8: enforce `--sign` output-path guard as a true preflight BEFORE `build_wizard_profile`
-    // (avoiding live `--probe` side effects) and BEFORE both online D-Bus and direct writes.
-    if args.sign {
-        secure_profiled::advisor::validate_wizard_sign_output_path(&profile_name, &target_path)?;
+    // R8 / R8-A: validate output path (including `..` denial) and resolve signing intent BEFORE
+    // `build_wizard_profile` (avoiding live `--probe` side effects on invalid output paths) and
+    // BEFORE both online D-Bus and direct writes.
+    validate_wizard_output_path(&target_path)?;
+
+    let priv_key_path = cfg.etc_root.join("secure-profiled/signing.key");
+    let key_accessible = if offline {
+        std::fs::File::open(&priv_key_path).is_ok()
+    } else {
+        priv_key_path.exists()
+    };
+    let should_sign = if args.sign {
+        true
+    } else if interactive && key_accessible {
+        prompt_yes_no(
+            "12. Sign generated profile with /etc/secure-profiled/signing.key?",
+            true,
+        )?
+    } else {
+        false
+    };
+    if should_sign {
+        validate_wizard_sign_output_path(&profile_name, &target_path)?;
     }
     if cfg.dry_run_mode {
         cfg.validate_dry_run_output_path(&target_path)?;
+        if should_sign {
+            let target_sig =
+                detached_sig_target_strict(&target_path, &cfg.profiles_dir, &cfg.signatures_dir)?;
+            cfg.validate_dry_run_output_path(&target_sig)?;
+        }
     }
 
     let spec = WizardSpec {
@@ -478,26 +503,6 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     };
 
     let report = build_wizard_profile(cfg, &paths, &spec).await?;
-
-    let priv_key_path = cfg.etc_root.join("secure-profiled/signing.key");
-    let key_accessible = if offline {
-        std::fs::File::open(&priv_key_path).is_ok()
-    } else {
-        priv_key_path.exists()
-    };
-    let should_sign = if args.sign {
-        true
-    } else if interactive && key_accessible {
-        prompt_yes_no(
-            "12. Sign generated profile with /etc/secure-profiled/signing.key?",
-            true,
-        )?
-    } else {
-        false
-    };
-    if should_sign {
-        secure_profiled::advisor::validate_wizard_sign_output_path(&profile_name, &target_path)?;
-    }
 
     let one_way_selections = one_way_sysctl_selections(&report.rendered_profile_toml)?;
     let one_way_acknowledged = if one_way_selections.is_empty() {
@@ -526,15 +531,6 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             );
         }
     };
-
-    if cfg.dry_run_mode && should_sign {
-        let target_sig = secure_profiled::signing::detached_sig_target(
-            &target_path,
-            &cfg.profiles_dir,
-            &cfg.signatures_dir,
-        );
-        cfg.validate_dry_run_output_path(&target_sig)?;
-    }
 
     let saved_via_dbus = if !offline && target_path == canonical_etc_target {
         let conn = if cfg.dry_run_mode {
@@ -694,7 +690,7 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         let mut detail = format!("Saved {}", target_path.display());
         if should_sign {
             let target_sig =
-                detached_sig_target(&target_path, &cfg.profiles_dir, &cfg.signatures_dir);
+                detached_sig_target_strict(&target_path, &cfg.profiles_dir, &cfg.signatures_dir)?;
             let create_sig_parents = should_create_sig_parents(&target_sig, &cfg.signatures_dir);
             let sig_p = match sign_wizard_profile_verified(
                 &paths,

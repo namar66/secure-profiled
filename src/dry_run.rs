@@ -542,12 +542,28 @@ impl DryRunRoot {
         path: &Path,
         max_bytes: Option<u64>,
     ) -> Result<(Vec<u8>, u32, u32, u32)> {
-        let file = self.open_file(
-            path,
+        self.validate_path(path)?;
+        let (parent_components, name) = self.target_parts(path)?;
+        let parent = self.open_dir(&parent_components, false)?;
+        self.read_file_with_metadata_in_dir(&parent, &name, path, max_bytes)
+    }
+
+    pub(crate) fn read_file_with_metadata_in_dir(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<(Vec<u8>, u32, u32, u32)> {
+        let fd = openat2(
+            parent,
+            name,
             rx::OFlags::RDONLY | rx::OFlags::CLOEXEC | rx::OFlags::NOFOLLOW,
-            0,
-            false,
-        )?;
+            rx::Mode::empty(),
+            resolve_flags(),
+        )
+        .with_context(|| format!("Failed opening dry-run file '{}'", path.display()))?;
+        let file = File::from(fd);
         let meta = file.metadata()?;
         if !meta.is_file() {
             bail!(

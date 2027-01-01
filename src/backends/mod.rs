@@ -439,6 +439,20 @@ impl SafeDirectFileTarget {
         Self::open_internal(target_path, dry_run_root, false)
     }
 
+    pub(crate) fn from_open_parent_dir(
+        parent_dir: File,
+        file_name: OsString,
+        target_path: PathBuf,
+    ) -> Self {
+        Self {
+            inner: SafeTargetInner::Live {
+                parent_dir,
+                file_name,
+                target_path,
+            },
+        }
+    }
+
     fn open_internal(
         target_path: &Path,
         dry_run_root: Option<&Path>,
@@ -514,30 +528,41 @@ impl SafeDirectFileTarget {
             SafeTargetInner::DryRun {
                 root,
                 target_path,
-                pinned_parent: _,
-            } => match root.read_file_with_metadata(target_path, Some(MAX_SAFE_BACKUP_BYTES)) {
-                Ok((content, mode, uid, gid)) => Ok(Some(PreviousFileSnapshot {
-                    content,
-                    mode,
-                    uid,
-                    gid,
-                })),
-                Err(error) => {
-                    let not_found = error.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                            || cause
-                                .downcast_ref::<Errno>()
-                                .is_some_and(|io| *io == Errno::NOENT)
-                    });
-                    if not_found {
-                        Ok(None)
-                    } else {
-                        Err(error)
+                pinned_parent,
+            } => {
+                let read_res = match pinned_parent {
+                    Some((parent_dir, file_name)) => root.read_file_with_metadata_in_dir(
+                        parent_dir,
+                        file_name,
+                        target_path,
+                        Some(MAX_SAFE_BACKUP_BYTES),
+                    ),
+                    None => root.read_file_with_metadata(target_path, Some(MAX_SAFE_BACKUP_BYTES)),
+                };
+                match read_res {
+                    Ok((content, mode, uid, gid)) => Ok(Some(PreviousFileSnapshot {
+                        content,
+                        mode,
+                        uid,
+                        gid,
+                    })),
+                    Err(error) => {
+                        let not_found = error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                                || cause
+                                    .downcast_ref::<Errno>()
+                                    .is_some_and(|io| *io == Errno::NOENT)
+                        });
+                        if not_found {
+                            Ok(None)
+                        } else {
+                            Err(error)
+                        }
                     }
                 }
-            },
+            }
             SafeTargetInner::Live {
                 parent_dir,
                 file_name,

@@ -12,9 +12,11 @@ use crate::profile_review::{
 };
 use crate::repair::{run_repair, RepairOptions};
 use crate::signing::{
-    detached_sig_target, generate_keypair_with_root, open_and_read_beneath_opened_root,
-    open_and_validate_profile_roots, open_managed_toml_with_context, should_create_sig_parents,
-    sig_path_for, sign_loaded_file_with_key, LoadedSignedFile, ProfileSearchRoot, SignatureContext,
+    detached_sig_target_for_loaded, detached_sig_target_strict, generate_keypair_with_root,
+    open_and_read_beneath_opened_root, open_and_validate_profile_roots,
+    open_managed_toml_with_context, should_create_sig_parents, sig_path_for,
+    sign_loaded_file_with_key, LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot,
+    SignatureContext,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -731,29 +733,30 @@ impl SecureProfileService {
                 ])
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
                 let rel = PathBuf::from(format!("{}.toml", profile_or_path));
-                let mut found: Option<(PathBuf, Vec<u8>)> = None;
+                let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
                 for root in &opened_roots {
-                    if let Some(entry) = open_and_read_beneath_opened_root(root, &rel)
+                    if let Some((path, bytes)) = open_and_read_beneath_opened_root(root, &rel)
                         .map_err(|e| fdo::Error::Failed(e.to_string()))?
                     {
-                        found = Some(entry);
+                        found = Some((root, path, bytes));
                         break;
                     }
                 }
-                let Some((path, bytes)) = found else {
+                let Some((found_root, path, bytes)) = found else {
                     return Err(fdo::Error::Failed(format!(
                         "Profile '{}' not found in search directories",
                         profile_or_path
                     )));
                 };
-                LoadedSignedFile::new(path, bytes, ctx)
+                LoadedSignedFile::from_opened_root(found_root, rel, path, bytes, ctx)
             };
 
-            let target_sig = detached_sig_target(
-                &loaded.path,
+            let target_sig = detached_sig_target_for_loaded(
+                &loaded,
                 &self.cfg.profiles_dir,
                 &self.cfg.signatures_dir,
-            );
+            )
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
             let create_sig_parents =
                 should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
             self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
@@ -1062,11 +1065,12 @@ impl SecureProfileService {
             }
 
             if sign_after_save {
-                let target_sig = detached_sig_target(
+                let target_sig = detached_sig_target_strict(
                     &target_path,
                     &self.cfg.profiles_dir,
                     &self.cfg.signatures_dir,
-                );
+                )
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
                 let create_sig_parents =
                     should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
                 self.ensure_dry_run_output_allowed("Signature", &target_sig)?;

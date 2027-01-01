@@ -1,20 +1,24 @@
 use ed25519_dalek::Signer;
-use secure_profiled::advisor::sign_wizard_profile_verified;
+use secure_profiled::advisor::{
+    sign_wizard_profile_verified, validate_wizard_output_path, validate_wizard_sign_output_path,
+};
 use secure_profiled::backends::{SafeDirectFileTarget, SystemPaths};
 use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
 use secure_profiled::dry_run::DryRunRoot;
 use secure_profiled::repair::{run_repair, CheckHealth, RepairOptions};
 use secure_profiled::signing::{
-    build_v2_transcript, detached_sig_target, enforce_policy_on_loaded_contexts, generate_keypair,
-    key_fingerprint, load_signing_key, load_trusted_keys, located_sig_name,
-    open_and_read_beneath_opened_root, open_and_validate_profile_roots,
+    build_v2_transcript, detached_sig_target, detached_sig_target_for_loaded,
+    detached_sig_target_strict, enforce_policy_on_loaded_contexts,
+    enforce_policy_on_loaded_contexts_with_opened_sig_dirs, generate_keypair, key_fingerprint,
+    load_signing_key, load_trusted_keys, located_sig_name, located_sig_name_strict,
+    open_and_read_beneath_opened_root, open_and_validate_profile_roots, open_and_validate_sig_dirs,
     open_managed_toml_from_opened_roots, open_managed_toml_with_context,
     open_out_of_root_parent_dir, open_out_of_root_toml_single_read,
     read_out_of_root_toml_from_parent, resolve_detached_sig_file_with_vendor_root, sig_path_for,
-    sign_file_with_context, sign_payload_with_context, sign_profile_file,
-    verify_detached_signature_for_context, verify_payload_signature, DetachedSignature,
-    LoadedSignedFile, ProfileSearchRoot, SignatureContext, SignatureOrigin, SignaturePolicy,
-    SignatureRole, MAX_SIGNED_PAYLOAD_BYTES,
+    sign_file_with_context, sign_loaded_file_with_key, sign_payload_with_context,
+    sign_profile_file, verify_detached_signature_for_context, verify_payload_signature,
+    DetachedSignature, LoadedSignedFile, ProfileSearchRoot, SignatureContext, SignatureOrigin,
+    SignaturePolicy, SignatureRole, MAX_SIGNED_PAYLOAD_BYTES,
 };
 use secure_profiled::{build_loader, build_tx_manager, AppConfig};
 use sha2::{Digest, Sha256};
@@ -2056,4 +2060,367 @@ fn sec10_r10_bare_relative_path_preserves_vendor_precedence() {
         !sig_path_for(&rel_vendor).exists(),
         "bare relative vendor path must NOT write a sidecar into vendor root"
     );
+}
+
+#[test]
+fn sec10_r5b_pinned_sig_dir_and_pinned_signer_output_resist_swaps() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let root = env._tmp.path();
+
+    // 1. Central signatures_dir rename + empty directory replacement after open_and_validate_sig_dirs:
+    //    verifier MUST remain pinned to the original sig_dir FD and fail closed against the
+    //    invalid higher-priority central v2 signature instead of falling back to the local sidecar.
+    let vendor_dir = root.join("r5b-vendor");
+    let sig_dir = root.join("r5b-sigs");
+    let sig_dir_old = root.join("r5b-sigs-old");
+    fs::create_dir_all(&vendor_dir).unwrap();
+    fs::create_dir_all(&sig_dir).unwrap();
+
+    let v_toml = vendor_dir.join("cent.toml");
+    let v_payload = "[meta]\nname = \"cent\"\n";
+    fs::write(&v_toml, v_payload).unwrap();
+    sign_profile_file(&v_toml, &env.priv_key).unwrap();
+
+    let rogue_priv = root.join("r5b-rogue.key");
+    let rogue_pub = root.join("r5b-rogue.pub");
+    generate_keypair(&rogue_priv, &rogue_pub).unwrap();
+    let rogue_sk = load_signing_key(&rogue_priv).unwrap();
+    let central_sig = detached_sig_target_strict(&v_toml, &vendor_dir, &sig_dir).unwrap();
+    let bad_v2 = sign_payload_with_context(
+        &SignatureContext::profile("cent").unwrap(),
+        v_payload.as_bytes(),
+        &rogue_sk,
+    )
+    .unwrap();
+    fs::write(&central_sig, serde_json::to_string_pretty(&bad_v2).unwrap()).unwrap();
+
+    let opened_roots =
+        open_and_validate_profile_roots(&[ProfileSearchRoot::vendor(&vendor_dir)]).unwrap();
+    let opened_sig_dirs = open_and_validate_sig_dirs(std::slice::from_ref(&sig_dir)).unwrap();
+    let loaded = open_managed_toml_from_opened_roots(&v_toml, &opened_roots).unwrap();
+
+    // Rename sig_dir -> sig_dir_old and create a brand-new empty real directory at sig_dir.
+    fs::rename(&sig_dir, &sig_dir_old).unwrap();
+    fs::create_dir_all(&sig_dir).unwrap();
+
+    let err = enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
+        "cent",
+        std::slice::from_ref(&loaded),
+        SignaturePolicy::Enforce,
+        std::slice::from_ref(&env.cfg.trusted_keys_dir),
+        &opened_sig_dirs,
+        std::slice::from_ref(&sig_dir),
+        Some(&vendor_dir),
+    )
+    .expect_err(
+        "R5-B: renaming sig_dir to a new empty dir must NOT bypass pinned invalid central sig",
+    );
+    assert!(
+        format!("{err:#}").contains("not trusted"),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. Pinned signer output identity for vendor central target:
+    //    swap vendor_dir -> vendor_moved + symlink vendor_dir -> other_dir AFTER open -> target
+    //    hash MUST still match original H(vendor_dir), never H(other_dir).
+    let vendor_moved = root.join("r5b-vendor-moved");
+    let vendor_other = root.join("r5b-vendor-other");
+    fs::create_dir_all(&vendor_other).unwrap();
+    let expected_h0 = detached_sig_target_strict(&v_toml, &vendor_dir, &sig_dir).unwrap();
+    fs::rename(&vendor_dir, &vendor_moved).unwrap();
+    symlink(&vendor_other, &vendor_dir).unwrap();
+    let pinned_target = detached_sig_target_for_loaded(&loaded, &vendor_dir, &sig_dir).unwrap();
+    assert_eq!(
+        pinned_target, expected_h0,
+        "R5-B: pinned vendor signer target must stay bound to original H0 after root swap"
+    );
+
+    // 3. Pinned signer local sidecar write beneath opened /etc root FD:
+    //    swap etc_dir -> etc_moved + symlink etc_dir -> attacker_dir AFTER open -> sidecar MUST
+    //    still be written inside etc_moved (original FD) and NEVER into attacker_dir.
+    let etc_dir = root.join("r5b-etc");
+    let etc_moved = root.join("r5b-etc-moved");
+    let attacker_dir = root.join("r5b-attacker");
+    fs::create_dir_all(&etc_dir).unwrap();
+    fs::create_dir_all(&attacker_dir).unwrap();
+    let e_toml = etc_dir.join("localp.toml");
+    fs::write(&e_toml, "[meta]\nname = \"localp\"\n").unwrap();
+
+    let etc_roots = open_and_validate_profile_roots(&[ProfileSearchRoot::etc(&etc_dir)]).unwrap();
+    let loaded_etc = open_managed_toml_from_opened_roots(&e_toml, &etc_roots).unwrap();
+    let sidecar_target =
+        detached_sig_target_for_loaded(&loaded_etc, &vendor_other, &sig_dir).unwrap();
+    assert_eq!(sidecar_target, sig_path_for(&e_toml));
+
+    fs::rename(&etc_dir, &etc_moved).unwrap();
+    symlink(&attacker_dir, &etc_dir).unwrap();
+
+    sign_loaded_file_with_key(&loaded_etc, &env.priv_key, &sidecar_target, None, false).unwrap();
+    assert!(
+        etc_moved.join("localp.toml.sig").exists(),
+        "R5-B: pinned sidecar write must land in original opened root FD"
+    );
+    assert!(
+        !attacker_dir.join("localp.toml.sig").exists(),
+        "R5-B: swapped symlink target must NEVER receive signer output"
+    );
+}
+
+#[test]
+fn sec10_r8a_wizard_preflight_rejects_parent_dir_before_build_and_probe() {
+    let env = setup_env(SignaturePolicy::Enforce);
+    let ctl = env!("CARGO_BIN_EXE_secureprofilectl");
+
+    // Unit-level checks on validate_wizard_output_path & validate_wizard_sign_output_path
+    let dotdot_path = env
+        .cfg
+        .etc_profiles_dir
+        .join("sub")
+        .join("..")
+        .join("myprof.toml");
+    assert!(validate_wizard_output_path(&dotdot_path).is_err());
+    assert!(validate_wizard_sign_output_path("myprof", &dotdot_path).is_err());
+
+    // End-to-end CLI checks BOTH with `--sign` AND without `--sign`: pass a nonexistent
+    // `--inherits` parent so if `build_wizard_profile()` or probing ran before preflight, it
+    // would fail with "not found in search directories" instead of the `..` preflight error.
+    for with_sign in [true, false] {
+        let mut cmd = Command::new(ctl);
+        cmd.args([
+            "--no-watchdog",
+            "--signature-policy",
+            "enforce",
+            "--facts-export",
+            "false",
+            "--profiles-dir",
+            env.cfg.profiles_dir.to_str().unwrap(),
+            "--etc-profiles-dir",
+            env.cfg.etc_profiles_dir.to_str().unwrap(),
+            "--signatures-dir",
+            env.cfg.signatures_dir.to_str().unwrap(),
+            "--trusted-keys-dir",
+            env.cfg.trusted_keys_dir.to_str().unwrap(),
+            "--vendor-trusted-keys-dir",
+            env.cfg.vendor_trusted_keys_dir.to_str().unwrap(),
+            "--state-dir",
+            env.cfg.state_dir.to_str().unwrap(),
+            "--run-root",
+            env.cfg.run_root.to_str().unwrap(),
+            "--etc-root",
+            env.cfg.etc_root.to_str().unwrap(),
+            "wizard",
+            "--non-interactive",
+            "--acknowledge-one-way",
+            "--name",
+            "myprof",
+            "--role",
+            "server",
+            "--inherits",
+            "definitely-nonexistent-parent",
+            "--probe-units",
+            "--out",
+            dotdot_path.to_str().unwrap(),
+        ]);
+        if with_sign {
+            cmd.arg("--sign");
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("containing '..'"),
+            "R8-A (with_sign={with_sign}): '..' must be rejected BEFORE build/probe; stderr={stderr}"
+        );
+        assert!(!env.cfg.etc_profiles_dir.join("myprof.toml").exists());
+    }
+}
+
+#[test]
+fn sec10_r4a_readme_phase2_script_enforces_checks_under_pythonoptimize() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(manifest_dir.join("README.md")).unwrap();
+
+    // Extract the Phase-2 bash block right after "Reproducible Phase 2 re-signing"
+    let marker = "Reproducible Phase 2 re-signing";
+    let start_pos = readme
+        .find(marker)
+        .expect("README.md must contain Phase-2 re-signing section");
+    let after_marker = &readme[start_pos..];
+    let fence_start = after_marker
+        .find("```bash\n")
+        .expect("Phase-2 section must contain ```bash block")
+        + "```bash\n".len();
+    let after_fence = &after_marker[fence_start..];
+    let fence_end = after_fence
+        .find("\n```")
+        .expect("Phase-2 bash block must be closed");
+    let script = &after_fence[..fence_end];
+
+    // Static guards: must NOT rely on `assert ` and MUST use `python3 -E`
+    assert!(
+        !script.contains("assert "),
+        "R4-A: Phase-2 README script must not rely on Python assert statements"
+    );
+    assert!(
+        script.contains("python3 -E -c"),
+        "R4-A: Phase-2 README script must invoke python3 -E"
+    );
+
+    // Execute the exact README Phase-2 script against a temp copy of profiles + temp keypair
+    // with PYTHONOPTIMIZE=1!
+    let tmp = TempDir::new().unwrap();
+    let repo_copy = tmp.path().join("repo");
+    fs::create_dir_all(repo_copy.join("profiles")).unwrap();
+    fs::create_dir_all(repo_copy.join("keys")).unwrap();
+    for entry in fs::read_dir(manifest_dir.join("profiles")).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            fs::copy(&path, repo_copy.join("profiles").join(entry.file_name())).unwrap();
+        }
+    }
+    let priv_key = tmp.path().join("phase2.key");
+    let pub_key = repo_copy.join("keys/phase2.pub");
+    generate_keypair(&priv_key, &pub_key).unwrap();
+    fs::set_permissions(&pub_key, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let ctl = Path::new(env!("CARGO_BIN_EXE_secureprofilectl"));
+    let ctl_dir = ctl.parent().unwrap();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", ctl_dir.display(), orig_path);
+
+    let adapted_script = script
+        .replace(
+            "REPO=\"/abs/path/to/secure-profiled\"",
+            &format!("REPO=\"{}\"", repo_copy.display()),
+        )
+        .replace(
+            "PRIV_KEY=\"/abs/path/to/namar66-2026.key\"",
+            &format!("PRIV_KEY=\"{}\"", priv_key.display()),
+        );
+
+    let run = Command::new("bash")
+        .arg("-c")
+        .arg(&adapted_script)
+        .env("PATH", &new_path)
+        .env("PYTHONOPTIMIZE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "R4-A: README Phase-2 script failed under PYTHONOPTIMIZE=1:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Negative check under PYTHONOPTIMIZE=1: mutate one signature to `"origin": null` and run
+    // the exact signature verification snippet from README -> MUST fail non-zero!
+    let base_sig = repo_copy.join("profiles/base.toml.sig");
+    let mut bad_sig: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&base_sig).unwrap()).unwrap();
+    bad_sig["origin"] = serde_json::Value::Null;
+    fs::write(&base_sig, serde_json::to_string_pretty(&bad_sig).unwrap()).unwrap();
+
+    // Extract the verification loop (starting at `verified_count=0`) and run it alone under
+    // PYTHONOPTIMIZE=1 against the mutated signature.
+    let verify_idx = adapted_script
+        .find("verified_count=0")
+        .expect("README script must contain verified_count=0");
+    let header_idx = adapted_script
+        .find("signed_count=0")
+        .expect("README script must contain signed_count=0");
+    let verify_only_script = format!(
+        "{}\n{}",
+        &adapted_script[..header_idx],
+        &adapted_script[verify_idx..]
+    );
+    let bad_run = Command::new("bash")
+        .arg("-c")
+        .arg(&verify_only_script)
+        .env("PATH", &new_path)
+        .env("PYTHONOPTIMIZE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !bad_run.status.success(),
+        "R4-A: README Phase-2 verifier MUST fail on explicit origin:null even under PYTHONOPTIMIZE=1"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_run.stderr).contains("Invalid v2 signature metadata"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_run.stderr)
+    );
+}
+
+#[test]
+fn sec10_r10a_strict_sig_name_and_target_propagate_canonicalize_errors() {
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let locked = tmp.path().join("locked");
+    let sub = locked.join("sub");
+    let vendor = tmp.path().join("vendor");
+    let sigs = tmp.path().join("sigs");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&vendor).unwrap();
+    fs::create_dir_all(&sigs).unwrap();
+
+    let locked_file = sub.join("p.toml");
+    fs::write(&locked_file, "[meta]\nname = \"p\"\n").unwrap();
+    let normal_file = vendor.join("p.toml");
+    fs::write(&normal_file, "[meta]\nname = \"p\"\n").unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let name_res = located_sig_name_strict(&locked_file);
+    let target_parent_res = detached_sig_target_strict(&locked_file, &vendor, &sigs);
+    let target_vendor_res = detached_sig_target_strict(&normal_file, &sub, &sigs);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(
+        name_res.is_err(),
+        "R10-A: located_sig_name_strict must propagate EACCES"
+    );
+    assert!(
+        target_parent_res.is_err(),
+        "R10-A: detached_sig_target_strict must propagate parent EACCES instead of falling back to sidecar"
+    );
+    assert!(
+        target_vendor_res.is_err(),
+        "R10-A: detached_sig_target_strict must propagate vendor_root EACCES instead of falling back to sidecar"
+    );
+}
+
+#[test]
+fn sec10_r3b_dry_run_open_existing_parent_pins_read_write_and_rollback() {
+    let tmp = TempDir::new().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let _dry_root = DryRunRoot::create(tmp.path()).unwrap();
+
+    let sub = tmp.path().join("sub");
+    let sub_old = tmp.path().join("sub-old");
+    fs::create_dir_all(&sub).unwrap();
+    let file_path = sub.join("a.toml");
+    fs::write(&file_path, "original-A").unwrap();
+
+    let target = SafeDirectFileTarget::open_existing_parent(&file_path, Some(tmp.path())).unwrap();
+
+    // Rename `sub` -> `sub-old` and create a replacement directory `sub` with different content.
+    fs::rename(&sub, &sub_old).unwrap();
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("a.toml"), "replacement-B").unwrap();
+
+    // R3-B: read_existing MUST read from the pinned `sub-old` FD, NOT the recreated `sub`!
+    let prev = target.read_existing().unwrap().unwrap();
+    assert_eq!(prev.content, b"original-A");
+
+    // atomic_write and rollback MUST likewise operate strictly on pinned `sub-old`.
+    target.atomic_write(b"updated-A", 0o644, None).unwrap();
+    assert_eq!(fs::read(sub_old.join("a.toml")).unwrap(), b"updated-A");
+    assert_eq!(fs::read(sub.join("a.toml")).unwrap(), b"replacement-B");
+
+    target.rollback(Some(&prev)).unwrap();
+    assert_eq!(fs::read(sub_old.join("a.toml")).unwrap(), b"original-A");
+    assert_eq!(fs::read(sub.join("a.toml")).unwrap(), b"replacement-B");
 }

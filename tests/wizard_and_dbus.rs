@@ -783,8 +783,9 @@ fn offline_wizard_protects_active_pending_and_unreadable_state() {
 
 #[tokio::test]
 async fn wizard_signature_helper_relabels_detached_signature() {
-    use secure_profiled::advisor::sign_wizard_profile;
-    use secure_profiled::signing::{detached_sig_target, generate_keypair};
+    use secure_profiled::advisor::sign_wizard_profile_verified;
+    use secure_profiled::backends::SafeDirectFileTarget;
+    use secure_profiled::signing::{detached_sig_target_strict, generate_keypair};
 
     let (_tmp, cfg, host) = setup_host_env();
     let paths = SystemPaths {
@@ -801,12 +802,24 @@ async fn wizard_signature_helper_relabels_detached_signature() {
     let pub_key = cfg.trusted_keys_dir.join("wizard-signing.pub");
     generate_keypair(&priv_key, &pub_key).unwrap();
     let target = cfg.etc_profiles_dir.join("signed-profile.toml");
-    fs::write(&target, "[meta]\nname = \"signed-profile\"\n").unwrap();
-    let target_sig = detached_sig_target(&target, &cfg.profiles_dir, &cfg.signatures_dir);
+    let content = b"[meta]\nname = \"signed-profile\"\n";
+    let safe_target = SafeDirectFileTarget::open(&target, None).unwrap();
+    safe_target.atomic_write(content, 0o644, None).unwrap();
+    let target_sig =
+        detached_sig_target_strict(&target, &cfg.profiles_dir, &cfg.signatures_dir).unwrap();
 
-    let signature = sign_wizard_profile(&paths, "signed-profile", &target, &priv_key, &target_sig)
-        .await
-        .unwrap();
+    let signature = sign_wizard_profile_verified(
+        &paths,
+        "signed-profile",
+        &target,
+        content,
+        &safe_target,
+        &priv_key,
+        &target_sig,
+        false,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(signature, target_sig);
     assert!(signature.exists());
