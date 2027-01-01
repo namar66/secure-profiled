@@ -1838,7 +1838,7 @@ fn verify_loaded_pinned_leaf_unchanged(loaded: &LoadedSignedFile) -> Result<()> 
     let Some(ref pinned) = loaded.pinned else {
         return Ok(());
     };
-    let (Some(ref leaf_parent_fd), Some(exp_dev), Some(exp_ino)) = (
+    let (Some(leaf_parent_fd), Some(exp_dev), Some(exp_ino)) = (
         pinned.leaf_parent_fd.as_ref(),
         pinned.leaf_dev,
         pinned.leaf_ino,
