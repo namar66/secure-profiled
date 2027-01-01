@@ -586,60 +586,68 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         }
     };
 
-    let saved_via_dbus = if !offline && target_path == canonical_etc_target {
+    // F-04: maintain strict preflight-to-save channel consistency:
+    // - If daemon preflight succeeded (`daemon_preflight_done`), we MUST save via D-Bus; if the
+    //   daemon becomes unreachable after `build_wizard_profile()` / `--probe-units`, fail closed
+    //   instead of silently falling back to an un-preflighted direct write.
+    // - If daemon preflight was unreachable (`!daemon_preflight_done`), we already ran strict local
+    //   preflight before build/probe, so save directly via that preflighted target instead of
+    //   switching to an un-preflighted daemon save.
+    let saved_via_dbus = if daemon_preflight_done {
         let conn = if cfg.dry_run_mode {
             Connection::session().await
         } else {
             Connection::system().await
-        };
-        if let Ok(c) = conn {
-            if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
-                let save_result = if one_way_acknowledged {
-                    proxy
-                        .save_custom_profile_with_one_way_acknowledgment(
-                            &profile_name,
-                            &report.rendered_profile_toml,
-                            should_sign,
-                            true,
-                        )
-                        .await
-                } else {
-                    proxy
-                        .save_custom_profile(
-                            &profile_name,
-                            &report.rendered_profile_toml,
-                            should_sign,
-                        )
-                        .await
-                };
-                match save_result {
-                    Ok(saved) => {
-                        if !args.json {
-                            eprintln!("Saved profile via daemon to {}", saved);
-                        }
-                        true
-                    }
-                    Err(e) if !is_dbus_unreachable_error(&e) => {
-                        return Err(anyhow::Error::from(e)).with_context(|| {
-                            format!(
-                                "D-Bus SaveCustomProfile refused saving '{}'; not falling back to direct file write",
-                                profile_name
-                            )
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "Warning: secure-profiled D-Bus daemon is unreachable ({}); falling back to direct file write.",
-                            e
-                        );
-                        false
-                    }
-                }
-            } else {
-                false
-            }
+        }
+        .with_context(|| {
+            format!(
+                "D-Bus daemon became unreachable after PreflightCustomProfileSave for '{}'; refusing late direct fallback after build/probe (rerun with --offline to write directly)",
+                profile_name
+            )
+        })?;
+        let proxy = SecureProfileManagerProxy::new(&conn).await.with_context(|| {
+            format!(
+                "Failed reconnecting to secure-profiled D-Bus proxy after PreflightCustomProfileSave for '{}'",
+                profile_name
+            )
+        })?;
+        let save_result = if one_way_acknowledged {
+            proxy
+                .save_custom_profile_with_one_way_acknowledgment(
+                    &profile_name,
+                    &report.rendered_profile_toml,
+                    should_sign,
+                    true,
+                )
+                .await
         } else {
-            false
+            proxy
+                .save_custom_profile(&profile_name, &report.rendered_profile_toml, should_sign)
+                .await
+        };
+        match save_result {
+            Ok(saved) => {
+                if !args.json {
+                    eprintln!("Saved profile via daemon to {}", saved);
+                }
+                true
+            }
+            Err(e) if !is_dbus_unreachable_error(&e) => {
+                return Err(anyhow::Error::from(e)).with_context(|| {
+                    format!(
+                        "D-Bus SaveCustomProfile refused saving '{}'; not falling back to direct file write",
+                        profile_name
+                    )
+                });
+            }
+            Err(e) => {
+                return Err(anyhow::Error::from(e)).with_context(|| {
+                    format!(
+                        "D-Bus daemon became unreachable after PreflightCustomProfileSave and wizard build/probe for '{}'; refusing late direct fallback (rerun with --offline to write directly)",
+                        profile_name
+                    )
+                });
+            }
         }
     } else {
         false
@@ -814,18 +822,32 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
             {
                 Ok(res) => res,
                 Err(e) => {
+                    let sig_rollback_failed = e.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<secure_profiled::backends::PostRenameRollbackFailed>()
+                            .is_some()
+                    });
                     if let Err(re) = safe_target
                         .rollback_if_unchanged(previous_snapshot.as_ref(), Some(written_profile_id))
                     {
                         return Err(e).with_context(|| {
                             format!(
-                                "Signing failed and reverting {} also failed: {}",
+                                "Signing failed and reverting {} also failed (manual inspection required): {:#}",
                                 target_path.display(),
                                 re
                             )
                         });
                     }
-                    return Err(e).with_context(|| "Signing failed; reverted saved profile write");
+                    if sig_rollback_failed {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Signing failed AND signature rollback failed (profile {} reverted, signature state may be inconsistent — manual inspection required)",
+                                target_path.display()
+                            )
+                        });
+                    }
+                    return Err(e)
+                        .with_context(|| "Signing failed; reverted saved profile and signature");
                 }
             };
             detail.push_str(&format!(" (signed -> {})", sig_p.display()));

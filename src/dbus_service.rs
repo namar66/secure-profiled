@@ -916,16 +916,23 @@ impl SecureProfileService {
         }
         ProfileLoader::validate_profile_name(&profile_name)
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
-        if self
-            .cfg
-            .profiles_dir
-            .join(format!("{}.toml", profile_name))
-            .exists()
-        {
-            return Err(fdo::Error::InvalidArgs(format!(
-                "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
-                profile_name
-            )));
+        let vendor_candidate = self.cfg.profiles_dir.join(format!("{}.toml", profile_name));
+        match vendor_candidate.try_exists() {
+            Ok(true) => {
+                return Err(fdo::Error::InvalidArgs(format!(
+                    "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
+                    profile_name
+                )));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return Err(fdo::Error::Failed(format!(
+                    "Refusing to preflight profile '{}' because vendor profile directory '{}' could not be verified: {}",
+                    profile_name,
+                    self.cfg.profiles_dir.display(),
+                    e
+                )));
+            }
         }
         let target_path = self
             .cfg
@@ -1095,17 +1102,25 @@ impl SecureProfileService {
         }
 
         // A profile in /etc shadows a vendor profile of the same name. Refuse that so a
-        // `sign`-authorized caller cannot silently replace a curated baseline.
-        if self
-            .cfg
-            .profiles_dir
-            .join(format!("{}.toml", profile_name))
-            .exists()
-        {
-            return Err(fdo::Error::InvalidArgs(format!(
-                "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
-                profile_name
-            )));
+        // `sign`-authorized caller cannot silently replace a curated baseline (fail-closed on
+        // vendor metadata errors via `try_exists()`).
+        let vendor_candidate = self.cfg.profiles_dir.join(format!("{}.toml", profile_name));
+        match vendor_candidate.try_exists() {
+            Ok(true) => {
+                return Err(fdo::Error::InvalidArgs(format!(
+                    "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
+                    profile_name
+                )));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return Err(fdo::Error::Failed(format!(
+                    "Refusing to save profile '{}' because vendor profile directory '{}' could not be verified: {}",
+                    profile_name,
+                    self.cfg.profiles_dir.display(),
+                    e
+                )));
+            }
         }
 
         let actor = self.caller_actor(&hdr).await?;
@@ -1281,7 +1296,29 @@ impl SecureProfileService {
                 let sig_path = match loaded.and_then(|l| {
                     #[cfg(test)]
                     {
-                        if dbus_test_hooks::take_fail_next_sig_sync() {
+                        if let Some(double_fault) =
+                            dbus_test_hooks::take_fail_next_sig_sync(&profile_name)
+                        {
+                            if double_fault {
+                                return crate::signing::sign_loaded_file_into_target_with_hooks(
+                                    &l,
+                                    &priv_p,
+                                    &sig_target,
+                                    &target_sig,
+                                    previous_sig.as_ref(),
+                                    |_| {
+                                        anyhow::bail!(
+                                            "injected D-Bus post-rename signature sync error"
+                                        )
+                                    },
+                                    |_| {
+                                        anyhow::bail!(
+                                            "injected D-Bus signature rollback sync error"
+                                        )
+                                    },
+                                )
+                                .map(|(p, _)| p);
+                            }
                             return crate::signing::sign_loaded_file_into_target_with_sync_hook(
                                 &l,
                                 &priv_p,
@@ -1306,24 +1343,40 @@ impl SecureProfileService {
                 }) {
                     Ok(p) => p,
                     Err(e) => {
+                        let sig_rollback_failed = e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<crate::backends::PostRenameRollbackFailed>()
+                                .is_some()
+                        });
                         let revert_err = safe_target
                             .rollback_if_unchanged(
                                 previous_snapshot.as_ref(),
                                 Some(written_profile_id),
                             )
                             .err();
-                        let (audit_detail, err_msg) = match revert_err {
-                            None => (
-                                format!("Signing failed after save (reverted): {}", e),
-                                format!("Signing failed; profile write reverted: {}", e),
+                        let (audit_detail, err_msg) = match (sig_rollback_failed, revert_err) {
+                            (false, None) => (
+                                format!("Signing failed after save (reverted): {:#}", e),
+                                format!("Signing failed; profile write reverted: {:#}", e),
                             ),
-                            Some(re) => (
+                            (true, None) => (
                                 format!(
-                                    "Signing failed after save AND revert failed: {}; revert error: {}",
+                                    "Signing failed AND signature rollback failed (profile reverted, signature state may be inconsistent — manual inspection required): {:#}",
+                                    e
+                                ),
+                                format!(
+                                    "Signing failed AND signature rollback failed (profile {} reverted, signature state may be inconsistent — manual inspection required): {:#}",
+                                    target_path.display(),
+                                    e
+                                ),
+                            ),
+                            (_, Some(re)) => (
+                                format!(
+                                    "Signing failed after save AND profile revert failed (manual inspection required): {:#}; revert error: {:#}",
                                     e, re
                                 ),
                                 format!(
-                                    "Signing failed ({}) AND reverting {} failed: {}",
+                                    "Signing failed ({:#}) AND reverting {} failed (manual inspection required): {:#}",
                                     e,
                                     target_path.display(),
                                     re
@@ -1659,7 +1712,7 @@ mod tests {
         sign_profile_file(&exist_prof, &priv_key).unwrap();
         let orig_sig_bytes = std::fs::read(&exist_sig).unwrap();
 
-        dbus_test_hooks::arm_fail_next_sig_sync();
+        dbus_test_hooks::arm_fail_next_sig_sync("tx-exist");
         let err_exist = svc
             .save_custom_profile(
                 hdr.clone(),
@@ -1688,7 +1741,7 @@ mod tests {
         //    Post-rename signature parent sync failure MUST unlink BOTH profile AND signature!
         let fresh_prof = etc_prof.join("tx-fresh.toml");
         let fresh_sig = sig_path_for(&fresh_prof);
-        dbus_test_hooks::arm_fail_next_sig_sync();
+        dbus_test_hooks::arm_fail_next_sig_sync("tx-fresh");
         let err_fresh = svc
             .save_custom_profile(
                 hdr.clone(),
@@ -1792,19 +1845,137 @@ mod tests {
             "unexpected error: {vend_err:#}"
         );
     }
+
+    #[tokio::test]
+    async fn f03_dbus_double_fault_signature_sync_and_rollback_failure_reports_unreverted_chain() {
+        use crate::dry_run::DryRunRoot;
+        use crate::signing::{generate_keypair, SignaturePolicy};
+        use crate::{build_loader, build_tx_manager};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::OnceLock;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _dry = DryRunRoot::create(tmp.path()).unwrap();
+        let root = tmp.path();
+
+        let vendor_dir = root.join("vendor");
+        let etc_root = root.join("etc");
+        let sp_etc = etc_root.join("secure-profiled");
+        let etc_prof = sp_etc.join("profiles");
+        let sigs_dir = sp_etc.join("signatures");
+        let trusted_keys = sp_etc.join("trusted-keys.d");
+        let vendor_keys = root.join("vendor-keys");
+        let state_dir = root.join("state");
+        let run_root = root.join("run");
+        for d in [
+            &vendor_dir,
+            &etc_prof,
+            &sigs_dir,
+            &trusted_keys,
+            &vendor_keys,
+            &state_dir,
+            &run_root,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let priv_key = sp_etc.join("signing.key");
+        let pub_key = trusted_keys.join("admin.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+
+        let cfg = AppConfig {
+            profiles_dir: vendor_dir,
+            etc_profiles_dir: etc_prof.clone(),
+            signatures_dir: sigs_dir,
+            trusted_keys_dir: trusted_keys,
+            vendor_trusted_keys_dir: vendor_keys,
+            state_dir: state_dir.clone(),
+            run_root,
+            etc_root,
+            dry_run_root: root.to_path_buf(),
+            dry_run_mode: true,
+            signature_policy: SignaturePolicy::Off,
+            ..AppConfig::default()
+        };
+        let svc = SecureProfileService::new(
+            Arc::new(OnceLock::new()),
+            true,
+            cfg.clone(),
+            build_loader(&cfg),
+            Arc::new(RwLock::new(build_tx_manager(&cfg))),
+        );
+        let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+            .build(&())
+            .unwrap();
+        let hdr = msg.header();
+
+        // Double fault: BOTH post-rename signature sync AND signature rollback sync fail!
+        // D-Bus client error AND audit.jsonl MUST preserve the full cause chain and MUST NOT
+        // claim an unqualified clean `"Signing failed after save (reverted)"`.
+        dbus_test_hooks::arm_fail_next_sig_sync_double_fault("double-fault");
+        let err = svc
+            .save_custom_profile(
+                hdr,
+                "double-fault".to_string(),
+                "[meta]\nname = \"double-fault\"\n".to_string(),
+                true,
+            )
+            .await
+            .expect_err("F-03 double fault must fail");
+        let err_str = format!("{err:#}");
+        assert!(
+            err_str.contains("signature rollback failed")
+                && err_str.contains("manual inspection required"),
+            "F-03: double fault must report failed signature rollback explicitly, got: {err_str}"
+        );
+        assert!(
+            err_str.contains("injected D-Bus signature rollback sync error")
+                && err_str.contains("injected D-Bus post-rename signature sync error"),
+            "F-03: double fault must preserve full error chain, got: {err_str}"
+        );
+        assert!(
+            !err_str.contains("Signing failed; profile write reverted"),
+            "F-03: double fault must NEVER falsely claim clean reverted: {err_str}"
+        );
+        let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+        assert!(
+            audit_raw.contains("Signing failed AND signature rollback failed")
+                && audit_raw.contains("injected D-Bus signature rollback sync error"),
+            "F-03: audit log must record failed signature rollback + full chain: {audit_raw}"
+        );
+        assert!(
+            !audit_raw.contains("Signing failed after save (reverted)"),
+            "F-03: audit log must NOT emit unqualified clean reverted on double fault: {audit_raw}"
+        );
+    }
 }
 
 #[cfg(test)]
 mod dbus_test_hooks {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
 
-    static FAIL_NEXT_SIG_SYNC: AtomicBool = AtomicBool::new(false);
-
-    pub(crate) fn arm_fail_next_sig_sync() {
-        FAIL_NEXT_SIG_SYNC.store(true, Ordering::SeqCst);
+    // Keyed by profile_name so parallel tokio tests never steal each other's fault injection!
+    fn slots() -> &'static Mutex<HashMap<String, bool>> {
+        static SLOTS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+        SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    pub(crate) fn take_fail_next_sig_sync() -> bool {
-        FAIL_NEXT_SIG_SYNC.swap(false, Ordering::SeqCst)
+    pub(crate) fn arm_fail_next_sig_sync(profile_name: &str) {
+        slots()
+            .lock()
+            .unwrap()
+            .insert(profile_name.to_string(), false);
+    }
+
+    pub(crate) fn arm_fail_next_sig_sync_double_fault(profile_name: &str) {
+        slots()
+            .lock()
+            .unwrap()
+            .insert(profile_name.to_string(), true);
+    }
+
+    pub(crate) fn take_fail_next_sig_sync(profile_name: &str) -> Option<bool> {
+        slots().lock().unwrap().remove(profile_name)
     }
 }

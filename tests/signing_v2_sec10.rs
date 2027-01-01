@@ -1,6 +1,7 @@
 use ed25519_dalek::Signer;
 use secure_profiled::advisor::{
-    sign_wizard_profile_verified, validate_wizard_output_path, validate_wizard_sign_output_path,
+    sign_wizard_profile_verified, sign_wizard_profile_verified_in_target,
+    validate_wizard_output_path, validate_wizard_sign_output_path,
 };
 use secure_profiled::backends::{SafeDirectFileTarget, SystemPaths};
 use secure_profiled::dbus_service::{SecureProfileService, OBJECT_PATH};
@@ -3194,36 +3195,50 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
         "unexpected error: {swap_err:#}"
     );
 
-    // 2. Sibling sidecar write via `sign_wizard_profile_verified`: even if parent is swapped
-    //    between profile write and signing, BOTH profile AND `.toml.sig` land in the EXACT SAME
-    //    pinned parent directory FD (`gen_old`), never split across generations!
-    let content = b"[meta]\nname = \"genprof\"\ndescription = \"pinned-gen\"\n";
-    pinned.atomic_write(content, 0o644, None).unwrap();
-    let target_sig = sig_path_for(&target);
-    sign_wizard_profile_verified(
+    // 2. True between-write-and-sign swap using production `sign_wizard_profile_verified_in_target`:
+    //    Write profile into pinned parent `gen2_dir`, swap `gen2_dir -> gen2_old` AFTER profile
+    //    write and BEFORE signing -> BOTH profile AND `.toml.sig` land in the EXACT SAME pinned
+    //    parent directory FD (`gen2_old`), never split across generations!
+    let gen2_dir = root.join("f01-parent-between");
+    let gen2_old = root.join("f01-parent-between-old");
+    fs::create_dir_all(&gen2_dir).unwrap();
+    let target2 = gen2_dir.join("genprof2.toml");
+    let target2_sig = sig_path_for(&target2);
+    let pinned2 = SafeDirectFileTarget::preflight_readonly_or_open_existing(&target2, None)
+        .unwrap()
+        .expect("existing parent must return pinned SafeDirectFileTarget");
+    let sig_target2 = pinned2.sibling_target(target2_sig.clone()).unwrap();
+    let content = b"[meta]\nname = \"genprof2\"\ndescription = \"pinned-gen\"\n";
+    pinned2.atomic_write(content, 0o644, None).unwrap();
+    // Swap parent AFTER profile write and BEFORE signing!
+    fs::rename(&gen2_dir, &gen2_old).unwrap();
+    fs::create_dir_all(&gen2_dir).unwrap();
+    sign_wizard_profile_verified_in_target(
         &paths,
-        "genprof",
-        &target,
+        "genprof2",
+        &target2,
         content,
-        &pinned,
+        &pinned2,
         &env.priv_key,
-        &target_sig,
-        false,
+        &sig_target2,
+        &target2_sig,
+        None,
     )
     .await
     .unwrap();
     assert!(
-        gen_old.join("genprof.toml").exists() && gen_old.join("genprof.toml.sig").exists(),
+        gen2_old.join("genprof2.toml").exists() && gen2_old.join("genprof2.toml.sig").exists(),
         "F-01: profile and sidecar signature must land in the exact same pinned parent generation"
     );
     assert!(
-        !gen_dir.join("genprof.toml").exists() && !gen_dir.join("genprof.toml.sig").exists(),
+        !gen2_dir.join("genprof2.toml").exists() && !gen2_dir.join("genprof2.toml.sig").exists(),
         "F-01: replacement parent generation must receive neither profile nor signature"
     );
 
     // 3. Dry-run `SafeDirectFileTarget::open(..., Some(dry_root))` (`create_parents = true`):
     //    MUST pin parent_dir up front so `verify_parent_unchanged()` detects a parent swap AND
-    //    profile + `sibling_target` sidecar land in the exact same pinned dry-run parent FD!
+    //    profile + `sibling_target` sidecar via production `sign_wizard_profile_verified_in_target`
+    //    land in the exact same pinned dry-run parent FD!
     let dr_tmp = TempDir::new().unwrap();
     let dr_root = dr_tmp.path().to_path_buf();
     fs::set_permissions(&dr_root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3231,7 +3246,9 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
     let dr_parent = dr_root.join("etc/secure-profiled/profiles");
     let dr_parent_old = dr_root.join("etc/secure-profiled/profiles-old");
     let dr_target = dr_parent.join("drprof.toml");
+    let dr_sig = sig_path_for(&dr_target);
     let dr_pinned = SafeDirectFileTarget::open(&dr_target, Some(&dr_root)).unwrap();
+    let dr_sig_target = dr_pinned.sibling_target(dr_sig.clone()).unwrap();
     assert!(dr_pinned.verify_parent_unchanged().is_ok());
 
     let dr_content = b"[meta]\nname = \"drprof\"\ndescription = \"dry-run-pinned\"\n";
@@ -3251,16 +3268,16 @@ async fn sec10_f01_pinned_sibling_target_and_parent_identity_guard() {
         dr_root.clone(),
         true,
     );
-    let dr_sig = sig_path_for(&dr_target);
-    sign_wizard_profile_verified(
+    sign_wizard_profile_verified_in_target(
         &dr_paths,
         "drprof",
         &dr_target,
         dr_content,
         &dr_pinned,
         &env.priv_key,
+        &dr_sig_target,
         &dr_sig,
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -3508,10 +3525,15 @@ async fn sec10_f02_unused_broken_signatures_dir_does_not_block_signing() {
 
     // 3. F-02 / R5-B regression guard: explicit `--sig-out <cfg.signatures_dir>/...` has
     //    `create_parents == false`, yet STILL targets `cfg.signatures_dir`!
-    //    a) `targets_central_sig_dir` MUST return `true` for central `--sig-out` and `false` for
-    //       local sidecar / external `--sig-out`.
+    //    a) `targets_central_sig_dir` MUST return `true` for central `--sig-out` (including
+    //       normalized `./` path aliases!) and `false` for local sidecar / external `--sig-out`.
     let explicit_central_sig = broken_sigs.join("explicit-central.toml.sig");
+    let explicit_central_alias = broken_sigs.join(".").join("explicit-central.toml.sig");
     assert!(targets_central_sig_dir(&explicit_central_sig, &broken_sigs));
+    assert!(targets_central_sig_dir(
+        &explicit_central_alias,
+        &broken_sigs
+    ));
     assert!(!targets_central_sig_dir(
         &sig_path_for(&etc_prof),
         &broken_sigs
@@ -3571,7 +3593,7 @@ async fn sec10_f02_unused_broken_signatures_dir_does_not_block_signing() {
     let loaded_vend = open_managed_toml_from_opened_roots(&vendor_prof, &opened_roots).unwrap();
     fs::rename(&swap_sigs, &swap_sigs_old).unwrap();
     fs::create_dir_all(&swap_sigs).unwrap();
-    let explicit_swap_sig = swap_sigs.join("explicit-pinned.toml.sig");
+    let explicit_swap_sig = swap_sigs.join(".").join("explicit-pinned.toml.sig");
     sign_loaded_file_with_opened_sig_dir(
         &loaded_vend,
         &env.priv_key,
@@ -3583,7 +3605,7 @@ async fn sec10_f02_unused_broken_signatures_dir_does_not_block_signing() {
     .unwrap();
     assert!(
         swap_sigs_old.join("explicit-pinned.toml.sig").exists(),
-        "F-02 / R5-B: explicit central --sig-out (create_parents=false) must write through pinned OpenedSignatureDir FD"
+        "F-02 / R5-B: explicit central --sig-out (including `./` alias, create_parents=false) must write through pinned OpenedSignatureDir FD"
     );
     assert!(
         !swap_sigs.join("explicit-pinned.toml.sig").exists(),
@@ -3743,13 +3765,32 @@ async fn sec10_f04_online_preflight_tolerates_client_eacces_while_direct_fails_c
     // Valid daemon target -> daemon preflight succeeds and returns daemon's canonical target path,
     // even if a separate client-side directory is chmod 0000 (client/daemon privilege separation)!
     let daemon_target = svc
-        .preflight_custom_profile_save(hdr, "goodtarget".to_string(), true)
+        .preflight_custom_profile_save(hdr.clone(), "goodtarget".to_string(), true)
         .await
         .expect("F-04: daemon preflight must succeed on clean daemon target");
     assert_eq!(
         PathBuf::from(daemon_target),
         d_etc_prof.join("goodtarget.toml")
     );
+
+    // Fail-closed vendor metadata check (`try_exists()`): if daemon's `profiles_dir` returns
+    // `EACCES`, `preflight_custom_profile_save` MUST fail closed instead of treating EACCES as
+    // "vendor profile does not exist"!
+    if rustix::process::geteuid().as_raw() != 0 {
+        fs::set_permissions(&d_cfg.profiles_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let vendor_eacces = svc
+            .preflight_custom_profile_save(hdr, "goodtarget".to_string(), true)
+            .await;
+        fs::set_permissions(&d_cfg.profiles_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = vendor_eacces.expect_err(
+            "F-04: preflight_custom_profile_save must fail closed when vendor profiles_dir returns EACCES",
+        );
+        assert!(
+            format!("{err:#}").contains("vendor profile directory")
+                || format!("{err:#}").contains("could not be verified"),
+            "unexpected vendor EACCES error: {err:#}"
+        );
+    }
 }
 
 #[test]

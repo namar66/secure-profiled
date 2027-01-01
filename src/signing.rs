@@ -1746,12 +1746,33 @@ pub fn should_create_sig_parents(target_sig: &Path, signatures_dir: &Path) -> bo
     target_sig.parent() == Some(signatures_dir)
 }
 
+fn same_normalized_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (normalize_logical_abs_path(a), normalize_logical_abs_path(b)) {
+        (Ok(na), Ok(nb)) => na == nb,
+        _ => false,
+    }
+}
+
 /// Returns `true` whenever `target_sig` targets a file directly inside the configured central
 /// `signatures_dir` — regardless of whether parent creation is requested (`create_parents=false`
 /// for explicit `--sig-out <signatures_dir>/...` still targets the central directory and MUST
-/// pin its `OpenedSignatureDir` FD per F-02 / R5-B).
+/// pin its `OpenedSignatureDir` FD per F-02 / R5-B). Compares normalized absolute logical paths
+/// so relative/`.` path aliases are classified identically.
 pub fn targets_central_sig_dir(target_sig: &Path, signatures_dir: &Path) -> bool {
-    target_sig.parent() == Some(signatures_dir)
+    match target_sig.parent() {
+        Some(parent) => {
+            let effective_parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            same_normalized_path(effective_parent, signatures_dir)
+        }
+        None => false,
+    }
 }
 
 /// Atomically writes a detached `.sig` file via `SafeDirectFileTarget` (C2):
@@ -1784,8 +1805,14 @@ pub fn write_detached_signature_safe(
     } else {
         crate::backends::SafeDirectFileTarget::open_existing_parent(sig_file, dry_run_root)?
     };
+    let previous_sig = target.read_existing().with_context(|| {
+        format!(
+            "Failed reading existing signature '{}' before signing",
+            sig_file.display()
+        )
+    })?;
     target
-        .atomic_write_default_mode(json.as_bytes())
+        .atomic_write_default_mode_with_rollback(json.as_bytes(), previous_sig.as_ref())
         .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
     Ok(sig_file.to_path_buf())
 }
@@ -1852,8 +1879,14 @@ fn write_detached_signature_in_pinned_root(
         sig_name,
         sig_file.to_path_buf(),
     );
+    let previous_sig = target.read_existing().with_context(|| {
+        format!(
+            "Failed reading existing signature '{}' before signing",
+            sig_file.display()
+        )
+    })?;
     target
-        .atomic_write_default_mode(json.as_bytes())
+        .atomic_write_default_mode_with_rollback(json.as_bytes(), previous_sig.as_ref())
         .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
     Ok(sig_file.to_path_buf())
 }
@@ -1916,6 +1949,31 @@ pub(crate) fn sign_loaded_file_into_target_with_sync_hook<F>(
 where
     F: FnOnce(&fs::File) -> Result<()>,
 {
+    sign_loaded_file_into_target_with_hooks(
+        loaded,
+        priv_key_path,
+        sig_target,
+        sig_file,
+        previous_sig,
+        sync_parent,
+        |dir| dir.sync_all().map_err(anyhow::Error::from),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_loaded_file_into_target_with_hooks<F1, F2>(
+    loaded: &LoadedSignedFile,
+    priv_key_path: &Path,
+    sig_target: &crate::backends::SafeDirectFileTarget,
+    sig_file: &Path,
+    previous_sig: Option<&crate::backends::PreviousFileSnapshot>,
+    sync_parent: F1,
+    rollback_sync_parent: F2,
+) -> Result<(PathBuf, (u64, u64))>
+where
+    F1: FnOnce(&fs::File) -> Result<()>,
+    F2: FnOnce(&fs::File) -> Result<()>,
+{
     if sig_file.extension().and_then(|s| s.to_str()) != Some("sig") {
         bail!(
             "Refusing signature output '{}' without '.sig' extension",
@@ -1927,7 +1985,12 @@ where
     let detached = sign_payload_with_context(&loaded.context, &loaded.bytes, &sk)?;
     let json = serde_json::to_string_pretty(&detached)? + "\n";
     let written_id = sig_target
-        .atomic_write_default_mode_with_sync_hook(json.as_bytes(), previous_sig, sync_parent)
+        .atomic_write_default_mode_with_hooks(
+            json.as_bytes(),
+            previous_sig,
+            sync_parent,
+            rollback_sync_parent,
+        )
         .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
     Ok((sig_file.to_path_buf(), written_id))
 }
@@ -1957,8 +2020,14 @@ fn write_detached_signature_in_opened_sig_dir(
         sig_name,
         sig_file.to_path_buf(),
     );
+    let previous_sig = target.read_existing().with_context(|| {
+        format!(
+            "Failed reading existing signature '{}' before signing",
+            sig_file.display()
+        )
+    })?;
     target
-        .atomic_write_default_mode(json.as_bytes())
+        .atomic_write_default_mode_with_rollback(json.as_bytes(), previous_sig.as_ref())
         .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
     Ok(sig_file.to_path_buf())
 }
@@ -2000,13 +2069,13 @@ pub fn sign_loaded_file_with_opened_sig_dir(
     let sk = load_signing_key(priv_key_path)?;
     let detached = sign_payload_with_context(&loaded.context, &loaded.bytes, &sk)?;
     if dry_run_root.is_none() {
-        if sig_file == sig_path_for(&loaded.path) {
+        if same_normalized_path(sig_file, &sig_path_for(&loaded.path)) {
             if let Some(ref pinned) = loaded.pinned {
                 return write_detached_signature_in_pinned_root(pinned, sig_file, &detached);
             }
         }
         if let Some(osd) = opened_sig_dir {
-            if sig_file.parent() == Some(osd.logical_path.as_path()) {
+            if targets_central_sig_dir(sig_file, &osd.logical_path) {
                 return write_detached_signature_in_opened_sig_dir(osd, sig_file, &detached);
             }
         }
@@ -2017,9 +2086,9 @@ pub fn sign_loaded_file_with_opened_sig_dir(
 /// Reads an out-of-root `.toml` file once via pinned parent dirfd, validates it against explicit
 /// `ctx`, and writes a v2 detached signature to `sig_file` (D2, D3, C1, C2).
 ///
-/// When writing a live local sidecar (`sig_file == sig_path_for(toml_path)`), retains the EXACT
-/// pinned parent directory FD captured during payload read so post-read parent swaps cannot split
-/// payload and signature across different parent generations (F-01).
+/// When writing a live local sidecar (comparing normalized paths so relative/`.` aliases match),
+/// retains the EXACT pinned parent directory FD captured during payload read so post-read parent
+/// swaps cannot split payload and signature across different parent generations (F-01).
 pub fn sign_file_with_context(
     toml_path: &Path,
     ctx: &SignatureContext,
@@ -2030,8 +2099,10 @@ pub fn sign_file_with_context(
 ) -> Result<PathBuf> {
     ctx.validate()?;
     let (parent_fd, file_name, bytes) = open_out_of_root_toml_single_read_with_parent(toml_path)?;
+    #[cfg(test)]
+    r5a_test_hooks::invoke_oor_post_read_hook(toml_path);
     let loaded = LoadedSignedFile::new(toml_path.to_path_buf(), bytes, ctx.clone());
-    if dry_run_root.is_none() && sig_file == sig_path_for(toml_path) {
+    if dry_run_root.is_none() && same_normalized_path(sig_file, &sig_path_for(toml_path)) {
         let mut sig_name = file_name;
         sig_name.push(".sig");
         let sig_target = crate::backends::SafeDirectFileTarget::from_open_parent_dir(
@@ -3528,7 +3599,8 @@ mod descriptor_tests {
             assert_eq!(r5a_test_hooks::verifier_call_count(), 0);
         }
         // Positive control: move directory back WITHOUT rename hook — the exact same loader MUST
-        // succeed AND increment both real production counters (> 0).
+        // succeed AND increment both real production counters (> 0) for BOTH `load_resolved` AND
+        // `verify_profile_signatures`.
         fs::rename(&vendor_prod_moved, &vendor_prod).unwrap();
         {
             let _guard = r5a_test_hooks::reset_counters_only();
@@ -3543,6 +3615,15 @@ mod descriptor_tests {
                 r5a_test_hooks::verifier_call_count() > 0,
                 "F-05 positive control must prove real verifier counter fires"
             );
+        }
+        {
+            let _guard = r5a_test_hooks::reset_counters_only();
+            let rep = loader_bad_central.verify_profile_signatures("p").expect(
+                "F-05 positive control: unmodified root must verify_profile_signatures cleanly",
+            );
+            assert!(rep.verified);
+            assert!(r5a_test_hooks::payload_read_count() > 0);
+            assert!(r5a_test_hooks::verifier_call_count() > 0);
         }
 
         // Case 5: Standalone (dev, ino) / non-dir recheck identity unit check
@@ -3639,6 +3720,50 @@ mod descriptor_tests {
             "F-03: brand-new signature must be removed (no orphan sig) on post-rename sync failure"
         );
     }
+
+    #[test]
+    fn f01_out_of_root_post_read_parent_swap_lands_signature_in_original_generation() {
+        let tmp = TempDir::new().unwrap();
+        let priv_key = tmp.path().join("oor.key");
+        let pub_key = tmp.path().join("oor.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+
+        // 1. Swap parent directory RIGHT AFTER payload read inside `sign_file_with_context`:
+        //    even with a `./` path-aliased `sig_file`, signature MUST land strictly in the
+        //    original payload parent generation (`stage_old`), NEVER in replacement `stage`.
+        let stage = tmp.path().join("oor-stage");
+        let stage_old = tmp.path().join("oor-stage-old");
+        fs::create_dir_all(&stage).unwrap();
+        let toml_path = stage.join("staged.toml");
+        fs::write(&toml_path, "[meta]\nname = \"staged\"\n").unwrap();
+        // Use a normalized-equivalent `./` alias for sig_file to also prove path-alias pinning!
+        let aliased_sig = stage.join(".").join("staged.toml.sig");
+
+        {
+            let _guard = r5a_test_hooks::install_oor_swap_hook(
+                toml_path.clone(),
+                stage.clone(),
+                stage_old.clone(),
+            );
+            sign_file_with_context(
+                &toml_path,
+                &SignatureContext::profile("staged").unwrap(),
+                &priv_key,
+                &aliased_sig,
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        assert!(
+            stage_old.join("staged.toml.sig").exists(),
+            "F-01: out-of-root signature must land in the exact pinned parent generation that was read"
+        );
+        assert!(
+            !stage.join("staged.toml.sig").exists(),
+            "F-01: replacement parent generation must NOT receive signature for old payload"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3649,6 +3774,7 @@ mod r5a_test_hooks {
 
     thread_local! {
         static RENAME_HOOK: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+        static OOR_SWAP_HOOK: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
         static PAYLOAD_READS: Cell<usize> = const { Cell::new(0) };
         static VERIFIER_CALLS: Cell<usize> = const { Cell::new(0) };
     }
@@ -3658,6 +3784,7 @@ mod r5a_test_hooks {
     impl Drop for HookGuard {
         fn drop(&mut self) {
             RENAME_HOOK.with(|slot| *slot.borrow_mut() = None);
+            OOR_SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
             PAYLOAD_READS.with(|c| c.set(0));
             VERIFIER_CALLS.with(|c| c.set(0));
         }
@@ -3670,8 +3797,18 @@ mod r5a_test_hooks {
         HookGuard
     }
 
+    pub(crate) fn install_oor_swap_hook(
+        toml_path: PathBuf,
+        dir_from: PathBuf,
+        dir_to: PathBuf,
+    ) -> HookGuard {
+        OOR_SWAP_HOOK.with(|slot| *slot.borrow_mut() = Some((toml_path, dir_from, dir_to)));
+        HookGuard
+    }
+
     pub(crate) fn reset_counters_only() -> HookGuard {
         RENAME_HOOK.with(|slot| *slot.borrow_mut() = None);
+        OOR_SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
         PAYLOAD_READS.with(|c| c.set(0));
         VERIFIER_CALLS.with(|c| c.set(0));
         HookGuard
@@ -3689,6 +3826,23 @@ mod r5a_test_hooks {
         });
         if let Some((from, to)) = rename_pair {
             fs::rename(from, to).expect("test rename hook failed");
+        }
+    }
+
+    pub(crate) fn invoke_oor_post_read_hook(toml_path: &Path) {
+        let swap = OOR_SWAP_HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard
+                .as_ref()
+                .is_some_and(|(expected, _, _)| expected == toml_path)
+            {
+                return guard.take();
+            }
+            None
+        });
+        if let Some((_, dir_from, dir_to)) = swap {
+            fs::rename(&dir_from, &dir_to).expect("test oor rename failed");
+            fs::create_dir_all(&dir_from).expect("test oor recreate failed");
         }
     }
 

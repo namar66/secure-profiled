@@ -282,6 +282,35 @@ pub struct PreviousFileSnapshot {
     pub ino: u64,
 }
 
+/// Typed error marker attached to an `anyhow::Error` chain when a post-rename write error occurred
+/// AND the automatic rollback of that target ALSO failed (F-03). Callers check for this marker
+/// via `err.chain().any(|c| c.downcast_ref::<PostRenameRollbackFailed>().is_some())` so joint
+/// profile+signature transactions NEVER report an unqualified clean `"reverted"` when signature
+/// rollback failed.
+#[derive(Debug)]
+pub struct PostRenameRollbackFailed {
+    pub target: PathBuf,
+    pub rollback_error: String,
+    pub sync_error: anyhow::Error,
+}
+
+impl std::fmt::Display for PostRenameRollbackFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Parent sync failed after rename and rollback of '{}' also failed: {}",
+            self.target.display(),
+            self.rollback_error
+        )
+    }
+}
+
+impl std::error::Error for PostRenameRollbackFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.sync_error.as_ref())
+    }
+}
+
 enum SafeTargetInner {
     DryRun {
         root: crate::dry_run::DryRunRoot,
@@ -830,17 +859,26 @@ impl SafeDirectFileTarget {
         self.atomic_write_with_rollback_tracked(content, mode, None, previous)
     }
 
-    pub(crate) fn atomic_write_default_mode_with_sync_hook<F>(
+    pub(crate) fn atomic_write_default_mode_with_hooks<F1, F2>(
         &self,
         content: &[u8],
         previous: Option<&PreviousFileSnapshot>,
-        sync_parent: F,
+        sync_parent: F1,
+        rollback_sync_parent: F2,
     ) -> Result<(u64, u64)>
     where
-        F: FnOnce(&File) -> Result<()>,
+        F1: FnOnce(&File) -> Result<()>,
+        F2: FnOnce(&File) -> Result<()>,
     {
         let mode = 0o644 & !process_umask();
-        self.atomic_write_with_sync_hook(content, mode, None, previous, sync_parent)
+        self.atomic_write_with_sync_and_rollback_hooks(
+            content,
+            mode,
+            None,
+            previous,
+            sync_parent,
+            rollback_sync_parent,
+        )
     }
 
     pub fn read_existing(&self) -> Result<Option<PreviousFileSnapshot>> {
@@ -1136,6 +1174,30 @@ impl SafeDirectFileTarget {
     where
         F: FnOnce(&File) -> Result<()>,
     {
+        self.atomic_write_with_sync_and_rollback_hooks(
+            content,
+            mode,
+            restore_owner,
+            previous,
+            sync_parent,
+            |dir| dir.sync_all().map_err(anyhow::Error::from),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn atomic_write_with_sync_and_rollback_hooks<F1, F2>(
+        &self,
+        content: &[u8],
+        mode: u32,
+        restore_owner: Option<(u32, u32)>,
+        previous: Option<&PreviousFileSnapshot>,
+        sync_parent: F1,
+        rollback_sync_parent: F2,
+    ) -> Result<(u64, u64)>
+    where
+        F1: FnOnce(&File) -> Result<()>,
+        F2: FnOnce(&File) -> Result<()>,
+    {
         match &self.inner {
             SafeTargetInner::DryRun {
                 root,
@@ -1166,16 +1228,16 @@ impl SafeDirectFileTarget {
                             "Failed syncing dry-run parent directory of '{}'",
                             target_path.display()
                         ));
-                        if let Err(rb_err) =
-                            self.rollback_if_unchanged(previous, Some((written_dev, written_ino)))
-                        {
-                            return Err(err).with_context(|| {
-                                format!(
-                                    "Parent sync failed after rename and rollback of '{}' also failed: {}",
-                                    target_path.display(),
-                                    rb_err
-                                )
-                            });
+                        if let Err(rb_err) = self.rollback_with_sync_hook(
+                            previous,
+                            Some((written_dev, written_ino)),
+                            rollback_sync_parent,
+                        ) {
+                            return Err(anyhow::Error::new(PostRenameRollbackFailed {
+                                target: target_path.clone(),
+                                rollback_error: format!("{rb_err:#}"),
+                                sync_error: err,
+                            }));
                         }
                         Err(err).with_context(|| {
                             format!(
@@ -1284,16 +1346,16 @@ impl SafeDirectFileTarget {
                         target_path.display()
                     )
                 }) {
-                    if let Err(rb_err) =
-                        self.rollback_if_unchanged(previous, Some((written_dev, written_ino)))
-                    {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "Parent sync failed after rename and rollback of '{}' also failed: {}",
-                                target_path.display(),
-                                rb_err
-                            )
-                        });
+                    if let Err(rb_err) = self.rollback_with_sync_hook(
+                        previous,
+                        Some((written_dev, written_ino)),
+                        rollback_sync_parent,
+                    ) {
+                        return Err(anyhow::Error::new(PostRenameRollbackFailed {
+                            target: target_path.clone(),
+                            rollback_error: format!("{rb_err:#}"),
+                            sync_error: err,
+                        }));
                     }
                     return Err(err).with_context(|| {
                         format!(
@@ -1313,8 +1375,13 @@ impl SafeDirectFileTarget {
 
     /// Rolls back the target to `previous`, optionally verifying that the current leaf file still
     /// matches `expected_current = Some((dev, ino))` so a concurrent writer's newer file
-    /// generation cannot be overwritten or deleted (F-03). Propagates parent directory sync errors
+    /// generation is not overwritten or deleted (F-03). Propagates parent directory sync errors
     /// for both restored and unlinked targets.
+    ///
+    /// Threat-model scope: POSIX/Linux does not provide an atomic `renameat_if_inode_matches` or
+    /// `unlinkat_if_inode_matches` syscall, so leaf `(dev, ino)` checking is serialized within the
+    /// daemon mutation lock and provides best-effort detection against concurrent writers outside
+    /// the daemon lock (uncooperating concurrent root/same-UID directory writers are out of scope).
     pub fn rollback_if_unchanged(
         &self,
         previous: Option<&PreviousFileSnapshot>,
