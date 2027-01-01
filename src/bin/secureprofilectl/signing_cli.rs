@@ -8,8 +8,8 @@ use secure_profiled::signing::{
     detached_sig_target_for_loaded, generate_keypair_with_root, open_and_read_beneath_opened_root,
     open_and_validate_profile_roots, open_and_validate_sig_dirs,
     open_managed_toml_from_opened_roots, should_create_sig_parents, sig_path_for,
-    sign_file_with_context, sign_loaded_file_with_opened_sig_dir, LoadedSignedFile,
-    OpenedProfileRoot, ProfileSearchRoot, SignatureContext, SignatureOrigin,
+    sign_file_with_context, sign_loaded_file_with_opened_sig_dir, targets_central_sig_dir,
+    LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot, SignatureContext, SignatureOrigin,
 };
 use secure_profiled::{build_loader, AppConfig};
 
@@ -154,10 +154,13 @@ pub(crate) async fn run_sign(
                 if cfg.dry_run_mode {
                     cfg.validate_dry_run_output_path(&target_sig)?;
                 }
-                // F-02: open central `signatures_dir` FD ONLY when the signature actually targets
-                // `cfg.signatures_dir` (never fail-stop on unused `signatures_dir` for local
-                // sidecars, out-of-root files, or explicit `--sig-out`).
-                let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() && create_parents {
+                // F-02 / R5-B: open central `signatures_dir` FD whenever `target_sig` actually
+                // targets `cfg.signatures_dir` (including explicit `--sig-out <signatures_dir>/...`
+                // where `create_parents == false`), while skipping unused `signatures_dir` for
+                // local sidecars, out-of-root files, and `--sig-out` outside `signatures_dir`.
+                let uses_central_sig_dir =
+                    targets_central_sig_dir(&target_sig, &cfg.signatures_dir);
+                let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
                     open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?
                 } else {
                     Vec::new()
@@ -245,8 +248,10 @@ pub(crate) async fn run_sign(
             if cfg.dry_run_mode {
                 cfg.validate_dry_run_output_path(&target_sig)?;
             }
-            // F-02: open central `signatures_dir` FD ONLY when targeting `cfg.signatures_dir`.
-            let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() && create_parents {
+            // F-02 / R5-B: open central `signatures_dir` FD whenever `target_sig` targets
+            // `cfg.signatures_dir` (independent of `create_parents`).
+            let uses_central_sig_dir = targets_central_sig_dir(&target_sig, &cfg.signatures_dir);
+            let opened_sig_dirs = if cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
                 open_and_validate_sig_dirs(std::slice::from_ref(&cfg.signatures_dir))?
             } else {
                 Vec::new()

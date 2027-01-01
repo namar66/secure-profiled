@@ -5,7 +5,7 @@ use zbus::Connection;
 
 use crate::SecureProfileManagerProxy;
 use secure_profiled::advisor::{
-    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile_verified,
+    build_wizard_profile, detect_installed_wizard_units, sign_wizard_profile_verified_in_target,
     suggest_profile, validate_wizard_output_path, validate_wizard_sign_output_path, AdvisorRole,
     AdvisorStrictness, WizardSpec,
 };
@@ -474,24 +474,60 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
     if should_sign {
         validate_wizard_sign_output_path(&profile_name, &target_path)?;
     }
-    // N3 / R8-A / F-04: perform read-only filesystem preflight (parent symlinks, existing final
-    // symlink or non-regular target) BEFORE `build_wizard_profile()` / `--probe-units`.
-    // On the online D-Bus path (`will_try_dbus`), tolerate client-side `EACCES`/`EPERM` on
-    // root-owned ancestors so an unprivileged Polkit-authorized client is not blocked before
-    // calling the privileged daemon (which independently enforces `SafeDirectFileTarget::open`).
+    // N3 / R8-A / F-04: perform preflight BEFORE `build_wizard_profile()` / `--probe-units`.
+    // When targeting the online D-Bus daemon (`will_try_dbus`), first ask the daemon to preflight
+    // its OWN target, Polkit authorization, vendor shadow, active/pending protection, and signing
+    // key via read-only `PreflightCustomProfileSave` — so client/daemon config or mount-namespace
+    // mismatches and client-side `EACCES` on root-owned ancestors are handled against the real
+    // daemon target before any probe side effects run. Only if the daemon is unreachable do we
+    // fall back to strict local direct preflight (`allow_eacces = false`).
     let will_try_dbus = !offline && target_path == canonical_etc_target;
-    let preflight_target =
+    let mut daemon_preflight_done = false;
+    if will_try_dbus {
+        let conn = if cfg.dry_run_mode {
+            Connection::session().await
+        } else {
+            Connection::system().await
+        };
+        if let Ok(c) = conn {
+            if let Ok(proxy) = SecureProfileManagerProxy::new(&c).await {
+                match proxy
+                    .preflight_custom_profile_save(&profile_name, should_sign)
+                    .await
+                {
+                    Ok(_) => {
+                        daemon_preflight_done = true;
+                    }
+                    Err(e) if !is_dbus_unreachable_error(&e) => {
+                        return Err(anyhow::Error::from(e)).with_context(|| {
+                            format!(
+                                "D-Bus PreflightCustomProfileSave refused target '{}' before wizard build/probe",
+                                profile_name
+                            )
+                        });
+                    }
+                    Err(_) => {
+                        // Daemon unreachable; fall through to strict local direct preflight below.
+                    }
+                }
+            }
+        }
+    }
+    let preflight_target = if daemon_preflight_done {
+        None
+    } else {
         secure_profiled::backends::SafeDirectFileTarget::preflight_readonly_or_open_existing_opts(
             &target_path,
             cfg.dry_run_root_opt(),
-            will_try_dbus,
+            false,
         )
         .with_context(|| {
             format!(
                 "Wizard output path '{}' failed filesystem preflight",
                 target_path.display()
             )
-        })?;
+        })?
+    };
     if cfg.dry_run_mode {
         cfg.validate_dry_run_output_path(&target_path)?;
         if should_sign {
@@ -712,43 +748,75 @@ pub(crate) async fn run_wizard(cfg: &AppConfig, offline: bool, args: WizardCliAr
         let previous_snapshot = safe_target.read_existing().with_context(|| {
             format!("Failed reading existing profile {}", target_path.display())
         })?;
+        // F-01 / F-03: derive and snapshot the signature target BEFORE mutating the profile so
+        // profile + signature share a single joint rollback transaction (with same pinned parent
+        // FD for local sidecars).
+        let prepared_sig_tx = match precomputed_sig {
+            Some((target_sig, create_sig_parents)) => {
+                let sig_target =
+                    if target_sig == secure_profiled::signing::sig_path_for(&target_path) {
+                        safe_target.sibling_target(target_sig.clone())?
+                    } else if create_sig_parents {
+                        secure_profiled::backends::SafeDirectFileTarget::open(
+                            &target_sig,
+                            cfg.dry_run_root_opt(),
+                        )?
+                    } else {
+                        secure_profiled::backends::SafeDirectFileTarget::open_existing_parent(
+                            &target_sig,
+                            cfg.dry_run_root_opt(),
+                        )?
+                    };
+                let previous_sig = sig_target.read_existing().with_context(|| {
+                    format!("Failed reading existing signature {}", target_sig.display())
+                })?;
+                Some((target_sig, sig_target, previous_sig))
+            }
+            None => None,
+        };
         let write_mode = previous_snapshot
             .as_ref()
             .map(|prev| prev.mode & 0o777)
             .unwrap_or(0o644);
-        if let Err(e) = safe_target.atomic_write_with_rollback(
+        let written_profile_id = match safe_target.atomic_write_with_rollback_tracked(
             report.rendered_profile_toml.as_bytes(),
             write_mode,
             None,
             previous_snapshot.as_ref(),
         ) {
-            return Err(e).with_context(|| {
-                format!(
-                    "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
-                    target_path.display()
-                )
-            });
-        }
+            Ok(id) => id,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed saving profile to {} (run without --offline to save via Polkit/D-Bus daemon, run with sudo, or pass --out <path>)",
+                        target_path.display()
+                    )
+                });
+            }
+        };
         if !cfg.dry_run_mode {
             paths.ops.restorecon(&target_path).await;
         }
         let mut detail = format!("Saved {}", target_path.display());
-        if let Some((target_sig, create_sig_parents)) = precomputed_sig {
-            let sig_p = match sign_wizard_profile_verified(
+        if let Some((target_sig, sig_target, previous_sig)) = prepared_sig_tx {
+            let (sig_p, _) = match sign_wizard_profile_verified_in_target(
                 &paths,
                 &profile_name,
                 &target_path,
                 report.rendered_profile_toml.as_bytes(),
                 &safe_target,
                 &priv_key_path,
+                &sig_target,
                 &target_sig,
-                create_sig_parents,
+                previous_sig.as_ref(),
             )
             .await
             {
-                Ok(p) => p,
+                Ok(res) => res,
                 Err(e) => {
-                    if let Err(re) = safe_target.rollback(previous_snapshot.as_ref()) {
+                    if let Err(re) = safe_target
+                        .rollback_if_unchanged(previous_snapshot.as_ref(), Some(written_profile_id))
+                    {
                         return Err(e).with_context(|| {
                             format!(
                                 "Signing failed and reverting {} also failed: {}",

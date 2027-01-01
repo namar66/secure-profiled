@@ -1017,7 +1017,16 @@ fn verify_opened_root_recheck_identity(
 pub fn open_and_validate_profile_roots(
     roots: &[ProfileSearchRoot],
 ) -> Result<Vec<OpenedProfileRoot>> {
-    open_and_validate_profile_roots_with_hook(roots, |_, _| {})
+    #[cfg(test)]
+    {
+        open_and_validate_profile_roots_with_hook(roots, |path, fd| {
+            r5a_test_hooks::invoke_root_open_hook(path, fd);
+        })
+    }
+    #[cfg(not(test))]
+    {
+        open_and_validate_profile_roots_with_hook(roots, |_, _| {})
+    }
 }
 
 fn open_and_validate_profile_roots_with_hook<F>(
@@ -1262,6 +1271,8 @@ pub fn open_and_read_beneath_opened_root_pinned(
     root: &OpenedProfileRoot,
     rel_path: &Path,
 ) -> Result<Option<PinnedReadFile>> {
+    #[cfg(test)]
+    r5a_test_hooks::record_payload_read();
     validate_relative_subpath(rel_path)?;
     let full_path = root.logical_path.join(rel_path);
     let rel_parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
@@ -1655,8 +1666,16 @@ pub fn read_out_of_root_toml_from_parent(
 /// Opens and reads an out-of-root `.toml` file using a pinned existing parent directory FD
 /// (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`) so parent-swap races cannot occur (C1).
 pub fn open_out_of_root_toml_single_read(path: &Path) -> Result<Vec<u8>> {
+    let (_parent_fd, _file_name, bytes) = open_out_of_root_toml_single_read_with_parent(path)?;
+    Ok(bytes)
+}
+
+fn open_out_of_root_toml_single_read_with_parent(
+    path: &Path,
+) -> Result<(fs::File, std::ffi::OsString, Vec<u8>)> {
     let (parent_fd, file_name) = open_out_of_root_parent_dir(path)?;
-    read_out_of_root_toml_from_parent(&parent_fd, &file_name, path)
+    let bytes = read_out_of_root_toml_from_parent(&parent_fd, &file_name, path)?;
+    Ok((parent_fd, file_name, bytes))
 }
 
 /// Validates exact single-read TOML bytes against `ctx` before signing (D3, V2-2).
@@ -1724,6 +1743,14 @@ pub fn sign_payload_with_context(
 /// vendor profile). Sidecar `.toml.sig` files next to an existing `.toml` file always return
 /// `false` so `SafeDirectFileTarget::open_existing_parent` never calls `mkdirat` (C2).
 pub fn should_create_sig_parents(target_sig: &Path, signatures_dir: &Path) -> bool {
+    target_sig.parent() == Some(signatures_dir)
+}
+
+/// Returns `true` whenever `target_sig` targets a file directly inside the configured central
+/// `signatures_dir` — regardless of whether parent creation is requested (`create_parents=false`
+/// for explicit `--sig-out <signatures_dir>/...` still targets the central directory and MUST
+/// pin its `OpenedSignatureDir` FD per F-02 / R5-B).
+pub fn targets_central_sig_dir(target_sig: &Path, signatures_dir: &Path) -> bool {
     target_sig.parent() == Some(signatures_dir)
 }
 
@@ -1834,13 +1861,61 @@ fn write_detached_signature_in_pinned_root(
 /// Validates and signs `loaded` and atomically writes the detached v2 signature directly through
 /// an already-pinned `SafeDirectFileTarget` (such as `profile_target.sibling_target(...)`),
 /// guaranteeing that profile and sidecar signature land in the exact same parent directory
-/// generation (F-01).
+/// generation (F-01) and rolling back the signature itself on post-rename `sync_all` failure
+/// (F-03).
 pub fn sign_loaded_file_into_target(
     loaded: &LoadedSignedFile,
     priv_key_path: &Path,
     sig_target: &crate::backends::SafeDirectFileTarget,
     sig_file: &Path,
 ) -> Result<PathBuf> {
+    let previous_sig = sig_target.read_existing().with_context(|| {
+        format!(
+            "Failed reading existing signature '{}' before signing",
+            sig_file.display()
+        )
+    })?;
+    let (path, _) = sign_loaded_file_into_target_with_previous(
+        loaded,
+        priv_key_path,
+        sig_target,
+        sig_file,
+        previous_sig.as_ref(),
+    )?;
+    Ok(path)
+}
+
+/// Like `sign_loaded_file_into_target`, using a caller-captured `previous_sig` snapshot so outer
+/// profile+signature transactions can coordinate joint rollback and verify written leaf `(dev, ino)`
+/// identity (F-03).
+pub fn sign_loaded_file_into_target_with_previous(
+    loaded: &LoadedSignedFile,
+    priv_key_path: &Path,
+    sig_target: &crate::backends::SafeDirectFileTarget,
+    sig_file: &Path,
+    previous_sig: Option<&crate::backends::PreviousFileSnapshot>,
+) -> Result<(PathBuf, (u64, u64))> {
+    sign_loaded_file_into_target_with_sync_hook(
+        loaded,
+        priv_key_path,
+        sig_target,
+        sig_file,
+        previous_sig,
+        |dir| dir.sync_all().map_err(anyhow::Error::from),
+    )
+}
+
+pub(crate) fn sign_loaded_file_into_target_with_sync_hook<F>(
+    loaded: &LoadedSignedFile,
+    priv_key_path: &Path,
+    sig_target: &crate::backends::SafeDirectFileTarget,
+    sig_file: &Path,
+    previous_sig: Option<&crate::backends::PreviousFileSnapshot>,
+    sync_parent: F,
+) -> Result<(PathBuf, (u64, u64))>
+where
+    F: FnOnce(&fs::File) -> Result<()>,
+{
     if sig_file.extension().and_then(|s| s.to_str()) != Some("sig") {
         bail!(
             "Refusing signature output '{}' without '.sig' extension",
@@ -1851,10 +1926,10 @@ pub fn sign_loaded_file_into_target(
     let sk = load_signing_key(priv_key_path)?;
     let detached = sign_payload_with_context(&loaded.context, &loaded.bytes, &sk)?;
     let json = serde_json::to_string_pretty(&detached)? + "\n";
-    sig_target
-        .atomic_write_default_mode(json.as_bytes())
+    let written_id = sig_target
+        .atomic_write_default_mode_with_sync_hook(json.as_bytes(), previous_sig, sync_parent)
         .with_context(|| format!("Failed writing signature file {}", sig_file.display()))?;
-    Ok(sig_file.to_path_buf())
+    Ok((sig_file.to_path_buf(), written_id))
 }
 
 fn write_detached_signature_in_opened_sig_dir(
@@ -1941,6 +2016,10 @@ pub fn sign_loaded_file_with_opened_sig_dir(
 
 /// Reads an out-of-root `.toml` file once via pinned parent dirfd, validates it against explicit
 /// `ctx`, and writes a v2 detached signature to `sig_file` (D2, D3, C1, C2).
+///
+/// When writing a live local sidecar (`sig_file == sig_path_for(toml_path)`), retains the EXACT
+/// pinned parent directory FD captured during payload read so post-read parent swaps cannot split
+/// payload and signature across different parent generations (F-01).
 pub fn sign_file_with_context(
     toml_path: &Path,
     ctx: &SignatureContext,
@@ -1950,8 +2029,18 @@ pub fn sign_file_with_context(
     create_parents: bool,
 ) -> Result<PathBuf> {
     ctx.validate()?;
-    let bytes = open_out_of_root_toml_single_read(toml_path)?;
+    let (parent_fd, file_name, bytes) = open_out_of_root_toml_single_read_with_parent(toml_path)?;
     let loaded = LoadedSignedFile::new(toml_path.to_path_buf(), bytes, ctx.clone());
+    if dry_run_root.is_none() && sig_file == sig_path_for(toml_path) {
+        let mut sig_name = file_name;
+        sig_name.push(".sig");
+        let sig_target = crate::backends::SafeDirectFileTarget::from_open_parent_dir(
+            parent_fd,
+            sig_name,
+            sig_file.to_path_buf(),
+        );
+        return sign_loaded_file_into_target(&loaded, priv_key_path, &sig_target, sig_file);
+    }
     sign_loaded_file_with_key(
         &loaded,
         priv_key_path,
@@ -2609,6 +2698,8 @@ fn verify_loaded_file_signature(
     sig_dirs: &[PathBuf],
     vendor_root: Option<&Path>,
 ) -> Result<VerifiedSignature> {
+    #[cfg(test)]
+    r5a_test_hooks::record_verifier_call();
     if let Some(ref pinned) = loaded.pinned {
         let rel_parent = pinned.rel_path.parent().unwrap_or_else(|| Path::new(""));
         let pinned_canon_parent = if rel_parent.as_os_str().is_empty() {
@@ -2760,6 +2851,11 @@ pub fn enforce_policy_on_loaded_contexts(
 /// Enforces the signature policy using already-pinned `OpenedSignatureDir` descriptors captured
 /// before payload reads so central `signatures_dir` renames cannot hide higher-priority central
 /// signatures (C1, R5-B).
+///
+/// NOTE (N4): This 7-argument helper assumes `opened_sig_dirs` was opened under `Enforce` with no
+/// open warnings. Callers using `open_and_validate_sig_dirs_for_policy(..., Warn)` MUST call
+/// `enforce_policy_on_loaded_contexts_with_sig_dir_warnings` so `Warn`-mode `sig_dir` open
+/// warnings are preserved and `report.verified` stays `false`.
 pub fn enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
     profile_name: &str,
     files: &[LoadedSignedFile],
@@ -3325,52 +3421,290 @@ mod descriptor_tests {
             "F-05: verifier fallback must never run after root identity mismatch"
         );
 
-        // Case 4b (F-05 control run): WITHOUT any invalid central signature (only valid trusted
-        // local sidecar, so regressing the early identity abort would falsely return Ok!).
-        let vendor_ctrl = root.join("r5a-ctrl");
-        let vendor_ctrl1 = root.join("r5a-ctrl-moved");
-        fs::create_dir_all(&vendor_ctrl).unwrap();
-        let ctrl_toml = vendor_ctrl.join("p.toml");
-        fs::write(&ctrl_toml, payload).unwrap();
-        sign_profile_file(&ctrl_toml, &priv_key).unwrap();
-        let ctrl_read_ran = std::sync::atomic::AtomicBool::new(false);
-        let ctrl_verify_ran = std::sync::atomic::AtomicBool::new(false);
-        let ctrl_err = open_and_validate_profile_roots_with_hook(
-            &[ProfileSearchRoot::vendor(&vendor_ctrl)],
-            |path, _fd| {
-                if path == vendor_ctrl {
-                    fs::rename(&vendor_ctrl, &vendor_ctrl1).unwrap();
-                }
-            },
+        // Case 4b (F-05 production-path ProfileLoader proof):
+        // Drive the REAL `ProfileLoader::load_resolved("p")` AND
+        // `ProfileLoader::verify_profile_signatures("p")` with thread-local hooks/counters
+        // instrumented directly inside `open_and_validate_profile_roots`,
+        // `open_and_read_beneath_opened_root_pinned`, and `verify_loaded_file_signature`.
+        // 1) With valid local sidecar + invalid central sig at H(R):
+        let etc_empty = root.join("r5a-prod-etc");
+        let vendor_prod = root.join("r5a-prod-vendor");
+        let vendor_prod_moved = root.join("r5a-prod-vendor-moved");
+        fs::create_dir_all(&etc_empty).unwrap();
+        fs::create_dir_all(&vendor_prod).unwrap();
+        let prod_toml = vendor_prod.join("p.toml");
+        fs::write(&prod_toml, payload).unwrap();
+        sign_profile_file(&prod_toml, &priv_key).unwrap();
+        let prod_bad_central_sig =
+            detached_sig_target_strict(&prod_toml, &vendor_prod, &sigs_dir).unwrap();
+        fs::write(
+            &prod_bad_central_sig,
+            serde_json::to_string_pretty(&bad_central).unwrap(),
         )
-        .and_then(|roots| {
-            ctrl_read_ran.store(true, std::sync::atomic::Ordering::SeqCst);
-            let loaded = open_managed_toml_from_opened_roots(&ctrl_toml, &roots)?;
-            ctrl_verify_ran.store(true, std::sync::atomic::Ordering::SeqCst);
-            enforce_policy_on_loaded_contexts_with_opened_sig_dirs(
-                "p",
-                std::slice::from_ref(&loaded),
-                SignaturePolicy::Enforce,
-                std::slice::from_ref(&keys_dir),
-                &[],
-                &[],
-                Some(&vendor_ctrl),
-            )
-        })
-        .expect_err(
-            "F-05 control run: must still fail on root identity mismatch without bad central sig",
+        .unwrap();
+
+        let loader_bad_central = crate::profile::ProfileLoader::with_roots_and_signing(
+            vec![
+                ProfileSearchRoot::etc(&etc_empty),
+                ProfileSearchRoot::vendor(&vendor_prod),
+            ],
+            vec![keys_dir.clone()],
+            vec![sigs_dir.clone()],
+            SignaturePolicy::Enforce,
         );
-        assert!(
-            format!("{ctrl_err:#}").contains("moved or changed canonical path during open"),
-            "F-05 control run: unexpected error: {ctrl_err:#}"
-        );
-        assert!(!ctrl_read_ran.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!ctrl_verify_ran.load(std::sync::atomic::Ordering::SeqCst));
+        {
+            let _guard =
+                r5a_test_hooks::install_rename_hook(vendor_prod.clone(), vendor_prod_moved.clone());
+            let load_err = loader_bad_central
+                .load_resolved("p")
+                .expect_err("F-05: ProfileLoader::load_resolved must fail closed on root rename");
+            assert!(
+                format!("{load_err:#}").contains("moved or changed canonical path during open"),
+                "F-05: load_resolved failed with unexpected error: {load_err:#}"
+            );
+            assert_eq!(
+                r5a_test_hooks::payload_read_count(),
+                0,
+                "F-05: real payload read must not execute after root identity mismatch"
+            );
+            assert_eq!(
+                r5a_test_hooks::verifier_call_count(),
+                0,
+                "F-05: real verifier must not execute after root identity mismatch"
+            );
+        }
+        // Move directory back and test `verify_profile_signatures("p")` too.
+        fs::rename(&vendor_prod_moved, &vendor_prod).unwrap();
+        {
+            let _guard =
+                r5a_test_hooks::install_rename_hook(vendor_prod.clone(), vendor_prod_moved.clone());
+            let verify_err = loader_bad_central
+                .verify_profile_signatures("p")
+                .expect_err(
+                "F-05: ProfileLoader::verify_profile_signatures must fail closed on root rename",
+            );
+            assert!(
+                format!("{verify_err:#}").contains("moved or changed canonical path during open"),
+                "F-05: verify_profile_signatures failed with unexpected error: {verify_err:#}"
+            );
+            assert_eq!(r5a_test_hooks::payload_read_count(), 0);
+            assert_eq!(r5a_test_hooks::verifier_call_count(), 0);
+        }
+
+        // 2) Control run WITH THE EXACT SAME central `signature_dirs: vec![sigs_dir]` config
+        //    (removing only the bad central sig file, so without the rename abort the exact same
+        //    ProfileLoader succeeds with trusted local sidecar!).
+        fs::rename(&vendor_prod_moved, &vendor_prod).unwrap();
+        fs::remove_file(&prod_bad_central_sig).unwrap();
+        {
+            let _guard =
+                r5a_test_hooks::install_rename_hook(vendor_prod.clone(), vendor_prod_moved.clone());
+            let ctrl_load_err = loader_bad_central.load_resolved("p").expect_err(
+                "F-05 control: load_resolved must still fail on root identity mismatch",
+            );
+            assert!(
+                format!("{ctrl_load_err:#}")
+                    .contains("moved or changed canonical path during open"),
+                "F-05 control: unexpected load_resolved error: {ctrl_load_err:#}"
+            );
+            assert_eq!(r5a_test_hooks::payload_read_count(), 0);
+            assert_eq!(r5a_test_hooks::verifier_call_count(), 0);
+        }
+        fs::rename(&vendor_prod_moved, &vendor_prod).unwrap();
+        {
+            let _guard =
+                r5a_test_hooks::install_rename_hook(vendor_prod.clone(), vendor_prod_moved.clone());
+            let ctrl_verify_err = loader_bad_central
+                .verify_profile_signatures("p")
+                .expect_err(
+                "F-05 control: verify_profile_signatures must still fail on root identity mismatch",
+            );
+            assert!(
+                format!("{ctrl_verify_err:#}")
+                    .contains("moved or changed canonical path during open"),
+                "F-05 control: unexpected verify_profile_signatures error: {ctrl_verify_err:#}"
+            );
+            assert_eq!(r5a_test_hooks::payload_read_count(), 0);
+            assert_eq!(r5a_test_hooks::verifier_call_count(), 0);
+        }
+        // Positive control: move directory back WITHOUT rename hook — the exact same loader MUST
+        // succeed AND increment both real production counters (> 0).
+        fs::rename(&vendor_prod_moved, &vendor_prod).unwrap();
+        {
+            let _guard = r5a_test_hooks::reset_counters_only();
+            loader_bad_central
+                .load_resolved("p")
+                .expect("F-05 positive control: unmodified root must load_resolved cleanly");
+            assert!(
+                r5a_test_hooks::payload_read_count() > 0,
+                "F-05 positive control must prove real payload read counter fires"
+            );
+            assert!(
+                r5a_test_hooks::verifier_call_count() > 0,
+                "F-05 positive control must prove real verifier counter fires"
+            );
+        }
 
         // Case 5: Standalone (dev, ino) / non-dir recheck identity unit check
         assert!(verify_opened_root_recheck_identity(&vendor_v, 10, 20, true, 10, 20).is_ok());
         assert!(verify_opened_root_recheck_identity(&vendor_v, 10, 20, true, 11, 20).is_err());
         assert!(verify_opened_root_recheck_identity(&vendor_v, 10, 20, true, 10, 21).is_err());
         assert!(verify_opened_root_recheck_identity(&vendor_v, 10, 20, false, 10, 20).is_err());
+    }
+
+    #[test]
+    fn f03_joint_profile_and_signature_post_rename_sync_failure_rolls_back_both() {
+        let tmp = TempDir::new().unwrap();
+        let priv_key = tmp.path().join("tx.key");
+        let pub_key = tmp.path().join("tx.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+
+        // 1. Pre-existing profile + pre-existing signature:
+        //    Profile write succeeds, then signature post-rename parent sync fails.
+        //    Signature rolls back to original signature AND profile rolls back to original bytes.
+        let exist_prof = tmp.path().join("exist.toml");
+        let exist_sig = sig_path_for(&exist_prof);
+        let orig_prof_bytes = b"[meta]\nname = \"exist\"\ndescription = \"orig\"\n";
+        let new_prof_bytes = b"[meta]\nname = \"exist\"\ndescription = \"updated\"\n";
+        fs::write(&exist_prof, orig_prof_bytes).unwrap();
+        sign_profile_file(&exist_prof, &priv_key).unwrap();
+        let orig_sig_bytes = fs::read(&exist_sig).unwrap();
+
+        let prof_target = crate::backends::SafeDirectFileTarget::open(&exist_prof, None).unwrap();
+        let sig_target = prof_target.sibling_target(exist_sig.clone()).unwrap();
+        let prev_prof = prof_target.read_existing().unwrap();
+        let prev_sig = sig_target.read_existing().unwrap();
+
+        let written_prof_id = prof_target
+            .atomic_write_with_rollback_tracked(new_prof_bytes, 0o644, None, prev_prof.as_ref())
+            .unwrap();
+        let loaded = LoadedSignedFile::new(
+            exist_prof.clone(),
+            new_prof_bytes.to_vec(),
+            SignatureContext::profile("exist").unwrap(),
+        );
+        let sign_err = sign_loaded_file_into_target_with_sync_hook(
+            &loaded,
+            &priv_key,
+            &sig_target,
+            &exist_sig,
+            prev_sig.as_ref(),
+            |_| bail!("injected post-rename signature parent sync failure"),
+        )
+        .expect_err("F-03: injected post-rename signature sync failure must fail");
+        assert!(format!("{sign_err:#}").contains("Parent sync failed after rename; reverted"));
+        // Outer transaction rolls back the profile bound to its written leaf (dev, ino).
+        prof_target
+            .rollback_if_unchanged(prev_prof.as_ref(), Some(written_prof_id))
+            .unwrap();
+        assert_eq!(fs::read(&exist_prof).unwrap(), orig_prof_bytes);
+        assert_eq!(fs::read(&exist_sig).unwrap(), orig_sig_bytes);
+
+        // 2. Brand-new profile + brand-new signature:
+        //    Profile write succeeds, then signature post-rename parent sync fails.
+        //    BOTH brand-new profile AND brand-new signature must be removed (zero orphan sig!).
+        let fresh_prof = tmp.path().join("fresh.toml");
+        let fresh_sig = sig_path_for(&fresh_prof);
+        let fresh_bytes = b"[meta]\nname = \"fresh\"\n";
+        let fresh_prof_target =
+            crate::backends::SafeDirectFileTarget::open(&fresh_prof, None).unwrap();
+        let fresh_sig_target = fresh_prof_target.sibling_target(fresh_sig.clone()).unwrap();
+        let fresh_written_id = fresh_prof_target
+            .atomic_write_with_rollback_tracked(fresh_bytes, 0o644, None, None)
+            .unwrap();
+        let fresh_loaded = LoadedSignedFile::new(
+            fresh_prof.clone(),
+            fresh_bytes.to_vec(),
+            SignatureContext::profile("fresh").unwrap(),
+        );
+        let fresh_sign_err = sign_loaded_file_into_target_with_sync_hook(
+            &fresh_loaded,
+            &priv_key,
+            &fresh_sig_target,
+            &fresh_sig,
+            None,
+            |_| bail!("injected post-rename signature parent sync failure"),
+        )
+        .expect_err("F-03: injected post-rename signature sync failure on new file must fail");
+        assert!(format!("{fresh_sign_err:#}").contains("Parent sync failed after rename; reverted"));
+        fresh_prof_target
+            .rollback_if_unchanged(None, Some(fresh_written_id))
+            .unwrap();
+        assert!(
+            !fresh_prof.exists(),
+            "F-03: brand-new profile must be removed on post-rename signature sync failure"
+        );
+        assert!(
+            !fresh_sig.exists(),
+            "F-03: brand-new signature must be removed (no orphan sig) on post-rename sync failure"
+        );
+    }
+}
+
+#[cfg(test)]
+mod r5a_test_hooks {
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static RENAME_HOOK: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+        static PAYLOAD_READS: Cell<usize> = const { Cell::new(0) };
+        static VERIFIER_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) struct HookGuard;
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            RENAME_HOOK.with(|slot| *slot.borrow_mut() = None);
+            PAYLOAD_READS.with(|c| c.set(0));
+            VERIFIER_CALLS.with(|c| c.set(0));
+        }
+    }
+
+    pub(crate) fn install_rename_hook(from: PathBuf, to: PathBuf) -> HookGuard {
+        PAYLOAD_READS.with(|c| c.set(0));
+        VERIFIER_CALLS.with(|c| c.set(0));
+        RENAME_HOOK.with(|slot| *slot.borrow_mut() = Some((from, to)));
+        HookGuard
+    }
+
+    pub(crate) fn reset_counters_only() -> HookGuard {
+        RENAME_HOOK.with(|slot| *slot.borrow_mut() = None);
+        PAYLOAD_READS.with(|c| c.set(0));
+        VERIFIER_CALLS.with(|c| c.set(0));
+        HookGuard
+    }
+
+    pub(crate) fn invoke_root_open_hook(path: &Path, _fd: &fs::File) {
+        let rename_pair = RENAME_HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some((ref from, _)) = *guard {
+                if from == path {
+                    return guard.take();
+                }
+            }
+            None
+        });
+        if let Some((from, to)) = rename_pair {
+            fs::rename(from, to).expect("test rename hook failed");
+        }
+    }
+
+    pub(crate) fn record_payload_read() {
+        PAYLOAD_READS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn record_verifier_call() {
+        VERIFIER_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn payload_read_count() -> usize {
+        PAYLOAD_READS.with(Cell::get)
+    }
+
+    pub(crate) fn verifier_call_count() -> usize {
+        VERIFIER_CALLS.with(Cell::get)
     }
 }

@@ -77,6 +77,11 @@ trait SecureProfileManager {
     fn review_profile(&self, profile_name: &str) -> zbus::Result<String>;
     fn review_custom_profile(&self, profile_name: &str, toml_content: &str)
         -> zbus::Result<String>;
+    fn preflight_custom_profile_save(
+        &self,
+        profile_name: &str,
+        sign_after_save: bool,
+    ) -> zbus::Result<String>;
     fn save_custom_profile(
         &self,
         profile_name: &str,

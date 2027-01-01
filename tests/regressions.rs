@@ -1358,9 +1358,11 @@ fn safe_direct_file_target_refuses_symlinks_and_preserves_mode_on_rollback() {
     let escaped_dry = SafeDirectFileTarget::open(
         std::path::Path::new("/etc/secure-profiled/profiles/escape.toml"),
         Some(dry_root.path()),
-    )
-    .unwrap();
-    assert!(escaped_dry.atomic_write(b"nope", 0o600, None).is_err());
+    );
+    assert!(
+        escaped_dry.is_err(),
+        "Dry-run SafeDirectFileTarget::open must fail fast when target escapes dry-run root"
+    );
 
     let dry_dir = dry_root.path().join("etc/secure-profiled/profiles");
     fs::create_dir_all(&dry_dir).unwrap();

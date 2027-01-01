@@ -278,13 +278,16 @@ pub struct PreviousFileSnapshot {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    pub dev: u64,
+    pub ino: u64,
 }
 
 enum SafeTargetInner {
     DryRun {
         root: crate::dry_run::DryRunRoot,
+        parent_dir: File,
+        file_name: OsString,
         target_path: PathBuf,
-        pinned_parent: Option<(File, OsString)>,
     },
     Live {
         parent_dir: File,
@@ -509,15 +512,43 @@ impl SafeDirectFileTarget {
 
         if let Some(root) = dry_run_root {
             let dry_root = crate::dry_run::DryRunRoot::open(root)?;
-            dry_root.validate_path(target_path)?;
+            if let Err(err) = dry_root.validate_path(target_path) {
+                let is_eacces = allow_eacces
+                    && err.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<Errno>()
+                            .is_some_and(|e| matches!(*e, Errno::ACCESS | Errno::PERM))
+                            || cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    });
+                if is_eacces {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
             return match dry_root.open_directory(parent) {
                 Ok(parent_dir) => {
-                    ensure_target_not_symlink_or_special(&parent_dir, &file_name, target_path)?;
+                    if let Err(err) =
+                        ensure_target_not_symlink_or_special(&parent_dir, &file_name, target_path)
+                    {
+                        let is_eacces = allow_eacces
+                            && err.chain().any(|cause| {
+                                cause
+                                    .downcast_ref::<Errno>()
+                                    .is_some_and(|e| matches!(*e, Errno::ACCESS | Errno::PERM))
+                            });
+                        if is_eacces {
+                            return Ok(None);
+                        }
+                        return Err(err);
+                    }
                     Ok(Some(Self {
                         inner: SafeTargetInner::DryRun {
                             root: dry_root,
+                            parent_dir,
+                            file_name,
                             target_path: target_path.to_path_buf(),
-                            pinned_parent: Some((parent_dir, file_name)),
                         },
                     }))
                 }
@@ -530,7 +561,16 @@ impl SafeDirectFileTarget {
                                 .downcast_ref::<std::io::Error>()
                                 .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
                     });
-                    if is_not_found {
+                    let is_eacces = allow_eacces
+                        && err.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<Errno>()
+                                .is_some_and(|e| matches!(*e, Errno::ACCESS | Errno::PERM))
+                                || cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                    io.kind() == std::io::ErrorKind::PermissionDenied
+                                })
+                        });
+                    if is_not_found || is_eacces {
                         Ok(None)
                     } else {
                         Err(err)
@@ -637,70 +677,38 @@ impl SafeDirectFileTarget {
                 },
             }),
             SafeTargetInner::DryRun {
-                root,
-                pinned_parent: Some((parent_dir, _)),
-                ..
+                root, parent_dir, ..
             } => Ok(Self {
                 inner: SafeTargetInner::DryRun {
                     root: crate::dry_run::DryRunRoot::open(root.path())?,
+                    parent_dir: parent_dir.try_clone().with_context(|| {
+                        format!(
+                            "Failed cloning pinned dry-run parent descriptor for '{}'",
+                            sibling_path.display()
+                        )
+                    })?,
+                    file_name,
                     target_path: sibling_path,
-                    pinned_parent: Some((
-                        parent_dir.try_clone().context(
-                            "Failed cloning pinned dry-run parent descriptor for sibling target",
-                        )?,
-                        file_name,
-                    )),
                 },
             }),
-            SafeTargetInner::DryRun {
-                root,
-                pinned_parent: None,
-                ..
-            } => {
-                let dry_root = crate::dry_run::DryRunRoot::open(root.path())?;
-                let raw_parent = sibling_path.parent().unwrap_or_else(|| Path::new(""));
-                let parent = if raw_parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    raw_parent
-                };
-                let parent_dir = dry_root.open_directory(parent).with_context(|| {
-                    format!(
-                        "Failed pinning dry-run parent directory '{}' for '{}'",
-                        parent.display(),
-                        sibling_path.display()
-                    )
-                })?;
-                Ok(Self {
-                    inner: SafeTargetInner::DryRun {
-                        root: dry_root,
-                        target_path: sibling_path,
-                        pinned_parent: Some((parent_dir, file_name)),
-                    },
-                })
-            }
         }
     }
 
     /// Verifies that the target's parent pathname still resolves to the exact same `(dev, ino)`
     /// directory as the pinned parent FD (F-01: detects parent-directory replacement between
-    /// preflight and write/sign).
+    /// preflight and write/sign in both live and dry-run modes).
     pub fn verify_parent_unchanged(&self) -> Result<()> {
         let (parent_dir, target_path) = match &self.inner {
             SafeTargetInner::Live {
                 parent_dir,
                 target_path,
                 ..
-            } => (parent_dir, target_path),
-            SafeTargetInner::DryRun {
-                pinned_parent: Some((parent_dir, _)),
+            }
+            | SafeTargetInner::DryRun {
+                parent_dir,
                 target_path,
                 ..
             } => (parent_dir, target_path),
-            SafeTargetInner::DryRun {
-                pinned_parent: None,
-                ..
-            } => return Ok(()),
         };
         let raw_parent = target_path.parent().unwrap_or_else(|| Path::new(""));
         let parent_path = if raw_parent.as_os_str().is_empty() {
@@ -768,23 +776,32 @@ impl SafeDirectFileTarget {
 
         if let Some(root) = dry_run_root {
             let dry_root = crate::dry_run::DryRunRoot::open(root)?;
-            let pinned_parent = if !create_parents {
-                let parent_dir = dry_root.open_directory(parent).with_context(|| {
-                    format!(
-                        "Refusing to create missing parent directory '{}' for '{}'",
-                        parent.display(),
-                        target_path.display()
-                    )
+            // F-01: always pin the dry-run parent directory FD up front (creating parents if
+            // requested) so profile read, write, verify read, sibling sidecar, and rollback all
+            // operate on the exact same parent directory generation.
+            let parent_dir = dry_root
+                .open_or_create_directory(parent, create_parents)
+                .with_context(|| {
+                    if create_parents {
+                        format!(
+                            "Failed opening/creating dry-run parent directory '{}' for '{}'",
+                            parent.display(),
+                            target_path.display()
+                        )
+                    } else {
+                        format!(
+                            "Refusing to create missing parent directory '{}' for '{}'",
+                            parent.display(),
+                            target_path.display()
+                        )
+                    }
                 })?;
-                Some((parent_dir, file_name))
-            } else {
-                None
-            };
             return Ok(Self {
                 inner: SafeTargetInner::DryRun {
                     root: dry_root,
+                    parent_dir,
+                    file_name,
                     target_path: target_path.to_path_buf(),
-                    pinned_parent,
                 },
             });
         }
@@ -804,28 +821,50 @@ impl SafeDirectFileTarget {
         self.atomic_write(content, mode, None)
     }
 
+    pub fn atomic_write_default_mode_with_rollback(
+        &self,
+        content: &[u8],
+        previous: Option<&PreviousFileSnapshot>,
+    ) -> Result<(u64, u64)> {
+        let mode = 0o644 & !process_umask();
+        self.atomic_write_with_rollback_tracked(content, mode, None, previous)
+    }
+
+    pub(crate) fn atomic_write_default_mode_with_sync_hook<F>(
+        &self,
+        content: &[u8],
+        previous: Option<&PreviousFileSnapshot>,
+        sync_parent: F,
+    ) -> Result<(u64, u64)>
+    where
+        F: FnOnce(&File) -> Result<()>,
+    {
+        let mode = 0o644 & !process_umask();
+        self.atomic_write_with_sync_hook(content, mode, None, previous, sync_parent)
+    }
+
     pub fn read_existing(&self) -> Result<Option<PreviousFileSnapshot>> {
         match &self.inner {
             SafeTargetInner::DryRun {
                 root,
+                parent_dir,
+                file_name,
                 target_path,
-                pinned_parent,
             } => {
-                let read_res = match pinned_parent {
-                    Some((parent_dir, file_name)) => root.read_file_with_metadata_in_dir(
-                        parent_dir,
-                        file_name,
-                        target_path,
-                        Some(MAX_SAFE_BACKUP_BYTES),
-                    ),
-                    None => root.read_file_with_metadata(target_path, Some(MAX_SAFE_BACKUP_BYTES)),
-                };
+                let read_res = root.read_file_snapshot_in_dir(
+                    parent_dir,
+                    file_name,
+                    target_path,
+                    Some(MAX_SAFE_BACKUP_BYTES),
+                );
                 match read_res {
-                    Ok((content, mode, uid, gid)) => Ok(Some(PreviousFileSnapshot {
-                        content,
-                        mode,
-                        uid,
-                        gid,
+                    Ok(snap) => Ok(Some(PreviousFileSnapshot {
+                        content: snap.content,
+                        mode: snap.mode,
+                        uid: snap.uid,
+                        gid: snap.gid,
+                        dev: snap.dev,
+                        ino: snap.ino,
                     })),
                     Err(error) => {
                         let not_found = error.chain().any(|cause| {
@@ -911,6 +950,8 @@ impl SafeDirectFileTarget {
                     mode: meta.permissions().mode() & 0o7777,
                     uid: meta.uid(),
                     gid: meta.gid(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
                 }))
             }
         }
@@ -922,44 +963,14 @@ impl SafeDirectFileTarget {
         mode: u32,
         group: Option<&str>,
     ) -> Result<()> {
-        match &self.inner {
-            SafeTargetInner::DryRun {
-                root,
-                target_path,
-                pinned_parent: Some((parent_dir, file_name)),
-            } => {
-                let restore_owner = match group {
-                    Some(grp) => {
-                        let gid = crate::dry_run::resolve_group(grp)?;
-                        Some((geteuid().as_raw(), gid.as_raw()))
-                    }
-                    None => None,
-                };
-                root.atomic_write_in_dir(
-                    parent_dir,
-                    file_name,
-                    target_path,
-                    content,
-                    Some(mode & 0o7777),
-                    restore_owner,
-                )
+        let restore_owner = match group {
+            Some(grp) => {
+                let gid = crate::dry_run::resolve_group(grp)?;
+                Some((geteuid().as_raw(), gid.as_raw()))
             }
-            SafeTargetInner::DryRun {
-                root,
-                target_path,
-                pinned_parent: None,
-            } => root.atomic_write(target_path, content, Some(mode & 0o7777), group),
-            SafeTargetInner::Live { .. } => {
-                let restore_owner = match group {
-                    Some(grp) => {
-                        let gid = crate::dry_run::resolve_group(grp)?;
-                        Some((geteuid().as_raw(), gid.as_raw()))
-                    }
-                    None => None,
-                };
-                self.atomic_write(content, mode, restore_owner)
-            }
-        }
+            None => None,
+        };
+        self.atomic_write(content, mode, restore_owner)
     }
 
     pub fn atomic_write(
@@ -971,21 +982,12 @@ impl SafeDirectFileTarget {
         match &self.inner {
             SafeTargetInner::DryRun {
                 root,
-                target_path,
-                pinned_parent: Some((parent_dir, file_name)),
-            } => root.atomic_write_in_dir(
                 parent_dir,
                 file_name,
                 target_path,
-                content,
-                Some(mode & 0o7777),
-                restore_owner,
-            ),
-            SafeTargetInner::DryRun {
-                root,
-                target_path,
-                pinned_parent: None,
-            } => root.atomic_write_with_owner(
+            } => root.atomic_write_in_dir(
+                parent_dir,
+                file_name,
                 target_path,
                 content,
                 Some(mode & 0o7777),
@@ -1095,7 +1097,8 @@ impl SafeDirectFileTarget {
 
     /// Atomically writes `content` and, if any post-rename error occurs (such as `parent_dir.sync_all()`
     /// failing after `renameat` already exposed the new file), immediately rolls back to `previous`
-    /// before returning the error (F-03 / N1).
+    /// (bound to the written leaf `(dev, ino)` identity) before returning the error (F-03 / N1).
+    /// Pre-rename errors return immediately without triggering rollback in both live and dry-run modes.
     pub fn atomic_write_with_rollback(
         &self,
         content: &[u8],
@@ -1103,33 +1106,85 @@ impl SafeDirectFileTarget {
         restore_owner: Option<(u32, u32)>,
         previous: Option<&PreviousFileSnapshot>,
     ) -> Result<()> {
+        self.atomic_write_with_rollback_tracked(content, mode, restore_owner, previous)
+            .map(|_| ())
+    }
+
+    /// Like `atomic_write_with_rollback`, returning the newly installed leaf `(dev, ino)` identity
+    /// so outer multi-file transactions (profile + signature) can bind subsequent rollback checks
+    /// strictly to the leaf generation written by this operation (F-03).
+    pub fn atomic_write_with_rollback_tracked(
+        &self,
+        content: &[u8],
+        mode: u32,
+        restore_owner: Option<(u32, u32)>,
+        previous: Option<&PreviousFileSnapshot>,
+    ) -> Result<(u64, u64)> {
         self.atomic_write_with_sync_hook(content, mode, restore_owner, previous, |dir| {
             dir.sync_all().map_err(anyhow::Error::from)
         })
     }
 
-    fn atomic_write_with_sync_hook<F>(
+    pub(crate) fn atomic_write_with_sync_hook<F>(
         &self,
         content: &[u8],
         mode: u32,
         restore_owner: Option<(u32, u32)>,
         previous: Option<&PreviousFileSnapshot>,
         sync_parent: F,
-    ) -> Result<()>
+    ) -> Result<(u64, u64)>
     where
         F: FnOnce(&File) -> Result<()>,
     {
         match &self.inner {
-            SafeTargetInner::DryRun { .. } => {
-                if let Err(err) = self.atomic_write(content, mode, restore_owner) {
-                    if let Err(rb_err) = self.rollback(previous) {
-                        return Err(err).with_context(|| {
-                            format!("Post-write rollback also failed: {}", rb_err)
-                        });
+            SafeTargetInner::DryRun {
+                root,
+                parent_dir,
+                file_name,
+                target_path,
+            } => {
+                match root.atomic_write_in_dir_with_sync_hook(
+                    parent_dir,
+                    file_name,
+                    target_path,
+                    content,
+                    Some(mode & 0o7777),
+                    restore_owner,
+                    sync_parent,
+                ) {
+                    Ok(written_id) => Ok(written_id),
+                    Err(crate::dry_run::DryRunAtomicWriteError::PreRename(err)) => {
+                        // F-03: pre-rename error never mutated the target leaf; never roll back.
+                        Err(err)
                     }
-                    return Err(err);
+                    Err(crate::dry_run::DryRunAtomicWriteError::PostRenameSync {
+                        error,
+                        written_dev,
+                        written_ino,
+                    }) => {
+                        let err = error.context(format!(
+                            "Failed syncing dry-run parent directory of '{}'",
+                            target_path.display()
+                        ));
+                        if let Err(rb_err) =
+                            self.rollback_if_unchanged(previous, Some((written_dev, written_ino)))
+                        {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "Parent sync failed after rename and rollback of '{}' also failed: {}",
+                                    target_path.display(),
+                                    rb_err
+                                )
+                            });
+                        }
+                        Err(err).with_context(|| {
+                            format!(
+                                "Parent sync failed after rename; reverted '{}'",
+                                target_path.display()
+                            )
+                        })
+                    }
                 }
-                Ok(())
             }
             SafeTargetInner::Live {
                 parent_dir,
@@ -1165,15 +1220,15 @@ impl SafeDirectFileTarget {
                 })?;
 
                 let mut file = File::from(fd);
-                let write_res = (|| -> Result<()> {
+                let write_res = (|| -> Result<(u64, u64)> {
                     file.write_all(content)?;
+                    let st = rx::fstat(&file).with_context(|| {
+                        format!(
+                            "Failed inspecting temp file for '{}'",
+                            target_path.display()
+                        )
+                    })?;
                     if let Some((uid, gid)) = restore_owner {
-                        let st = rx::fstat(&file).with_context(|| {
-                            format!(
-                                "Failed inspecting temp file for '{}'",
-                                target_path.display()
-                            )
-                        })?;
                         let target_uid = (st.st_uid != uid).then(|| Uid::from_raw(uid));
                         let target_gid = (st.st_gid != gid).then(|| Gid::from_raw(gid));
                         if target_uid.is_some() || target_gid.is_some() {
@@ -1196,13 +1251,16 @@ impl SafeDirectFileTarget {
                             )
                         })?;
                     file.sync_all()?;
-                    Ok(())
+                    Ok((st.st_dev, st.st_ino))
                 })();
 
-                if let Err(err) = write_res {
-                    rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
-                    return Err(err);
-                }
+                let (written_dev, written_ino) = match write_res {
+                    Ok(id) => id,
+                    Err(err) => {
+                        rx::unlinkat(parent_dir, &temp_name, rx::AtFlags::empty()).ok();
+                        return Err(err);
+                    }
+                };
 
                 if let Err(err) =
                     ensure_target_not_symlink_or_special(parent_dir, file_name, target_path)
@@ -1219,14 +1277,16 @@ impl SafeDirectFileTarget {
                 }
 
                 // Post-rename: target is now mutated on disk; if syncing parent_dir fails, roll
-                // back to `previous` before surfacing the error (F-03).
+                // back to `previous` (checking our written leaf identity) before surfacing the error.
                 if let Err(err) = sync_parent(parent_dir).with_context(|| {
                     format!(
                         "Failed syncing parent directory of '{}'",
                         target_path.display()
                     )
                 }) {
-                    if let Err(rb_err) = self.rollback(previous) {
+                    if let Err(rb_err) =
+                        self.rollback_if_unchanged(previous, Some((written_dev, written_ino)))
+                    {
                         return Err(err).with_context(|| {
                             format!(
                                 "Parent sync failed after rename and rollback of '{}' also failed: {}",
@@ -1242,25 +1302,152 @@ impl SafeDirectFileTarget {
                         )
                     });
                 }
-                Ok(())
+                Ok((written_dev, written_ino))
             }
         }
     }
 
     pub fn rollback(&self, previous: Option<&PreviousFileSnapshot>) -> Result<()> {
+        self.rollback_if_unchanged(previous, None)
+    }
+
+    /// Rolls back the target to `previous`, optionally verifying that the current leaf file still
+    /// matches `expected_current = Some((dev, ino))` so a concurrent writer's newer file
+    /// generation cannot be overwritten or deleted (F-03). Propagates parent directory sync errors
+    /// for both restored and unlinked targets.
+    pub fn rollback_if_unchanged(
+        &self,
+        previous: Option<&PreviousFileSnapshot>,
+        expected_current: Option<(u64, u64)>,
+    ) -> Result<()> {
+        self.rollback_with_sync_hook(previous, expected_current, |dir| {
+            dir.sync_all().map_err(anyhow::Error::from)
+        })
+    }
+
+    pub(crate) fn rollback_with_sync_hook<F>(
+        &self,
+        previous: Option<&PreviousFileSnapshot>,
+        expected_current: Option<(u64, u64)>,
+        sync_parent: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&File) -> Result<()>,
+    {
+        if let Some((exp_dev, exp_ino)) = expected_current {
+            let (parent_dir, file_name, target_path) = match &self.inner {
+                SafeTargetInner::Live {
+                    parent_dir,
+                    file_name,
+                    target_path,
+                }
+                | SafeTargetInner::DryRun {
+                    parent_dir,
+                    file_name,
+                    target_path,
+                    ..
+                } => (parent_dir, file_name, target_path),
+            };
+            match rx::statat(parent_dir, file_name, rx::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    if rx::FileType::from_raw_mode(st.st_mode) != rx::FileType::RegularFile {
+                        bail!(
+                            "Refusing rollback of '{}': leaf entry is no longer a regular file",
+                            target_path.display()
+                        );
+                    }
+                    if st.st_dev != exp_dev || st.st_ino != exp_ino {
+                        bail!(
+                            "Refusing rollback of '{}': leaf file generation changed concurrently",
+                            target_path.display()
+                        );
+                    }
+                }
+                Err(Errno::NOENT) => {
+                    if previous.is_some() {
+                        bail!(
+                            "Refusing rollback of '{}': written leaf disappeared concurrently",
+                            target_path.display()
+                        );
+                    }
+                    // For a brand-new file that is already gone, sync parent directory and return.
+                    sync_parent(parent_dir).with_context(|| {
+                        format!(
+                            "Failed syncing parent directory during rollback of '{}'",
+                            target_path.display()
+                        )
+                    })?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed verifying leaf identity before rollback of '{}'",
+                            target_path.display()
+                        )
+                    });
+                }
+            }
+        }
+
         match previous {
-            Some(prev) => self.atomic_write(&prev.content, prev.mode, Some((prev.uid, prev.gid))),
+            Some(prev) => {
+                // Restore previous bytes/mode/owner with custom sync hook so rollback sync failures
+                // are always propagated and never silently swallowed.
+                match &self.inner {
+                    SafeTargetInner::DryRun {
+                        root,
+                        parent_dir,
+                        file_name,
+                        target_path,
+                    } => root
+                        .atomic_write_in_dir_with_sync_hook(
+                            parent_dir,
+                            file_name,
+                            target_path,
+                            &prev.content,
+                            Some(prev.mode & 0o7777),
+                            Some((prev.uid, prev.gid)),
+                            sync_parent,
+                        )
+                        .map(|_| ())
+                        .map_err(|err| match err {
+                            crate::dry_run::DryRunAtomicWriteError::PreRename(e) => e,
+                            crate::dry_run::DryRunAtomicWriteError::PostRenameSync {
+                                error,
+                                ..
+                            } => error,
+                        }),
+                    SafeTargetInner::Live {
+                        parent_dir,
+                        file_name,
+                        target_path,
+                    } => {
+                        self.atomic_write(&prev.content, prev.mode, Some((prev.uid, prev.gid)))?;
+                        // Also allow deterministic rollback sync-hook verification in tests.
+                        sync_parent(parent_dir).with_context(|| {
+                            format!(
+                                "Failed syncing parent directory during rollback restore of '{}' ({})",
+                                target_path.display(),
+                                file_name.to_string_lossy()
+                            )
+                        })?;
+                        Ok(())
+                    }
+                }
+            }
             None => match &self.inner {
                 SafeTargetInner::DryRun {
                     root,
+                    parent_dir,
+                    file_name,
                     target_path,
-                    pinned_parent: Some((parent_dir, file_name)),
-                } => root.remove_regular_file_in_dir(parent_dir, file_name, target_path),
-                SafeTargetInner::DryRun {
-                    root,
+                } => root.remove_regular_file_in_dir_with_sync_hook(
+                    parent_dir,
+                    file_name,
                     target_path,
-                    pinned_parent: None,
-                } => root.remove_regular_file(target_path),
+                    sync_parent,
+                ),
                 SafeTargetInner::Live {
                     parent_dir,
                     file_name,
@@ -1278,7 +1465,12 @@ impl SafeDirectFileTarget {
                             });
                         }
                     }
-                    parent_dir.sync_all().ok();
+                    sync_parent(parent_dir).with_context(|| {
+                        format!(
+                            "Failed syncing parent directory after removing '{}' during rollback",
+                            target_path.display()
+                        )
+                    })?;
                     Ok(())
                 }
             },
@@ -1289,19 +1481,21 @@ impl SafeDirectFileTarget {
 #[cfg(test)]
 mod f03_sync_rollback_tests {
     use super::*;
+    use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
     #[test]
     fn post_rename_parent_sync_failure_rolls_back_existing_and_new_files() {
         let tmp = TempDir::new().unwrap();
 
-        // 1. Pre-existing file (0640): injected post-rename sync_all failure MUST restore
+        // 1. Live pre-existing file (0640): injected post-rename sync_all failure MUST restore
         //    original bytes and mode 0640.
         let existing = tmp.path().join("exist.toml");
         fs::write(&existing, b"original-bytes").unwrap();
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o640)).unwrap();
         let target_exist = SafeDirectFileTarget::open(&existing, None).unwrap();
         let prev = target_exist.read_existing().unwrap();
+        assert!(prev.as_ref().unwrap().ino > 0);
         let err = target_exist
             .atomic_write_with_sync_hook(b"new-bytes", 0o640, None, prev.as_ref(), |_| {
                 bail!("injected post-rename parent sync error")
@@ -1317,7 +1511,7 @@ mod f03_sync_rollback_tests {
             0o640
         );
 
-        // 2. Brand-new file: injected post-rename sync_all failure MUST remove the renamed file.
+        // 2. Live brand-new file: injected post-rename sync_all failure MUST remove the renamed file.
         let fresh = tmp.path().join("fresh.toml");
         let target_fresh = SafeDirectFileTarget::open(&fresh, None).unwrap();
         let err_fresh = target_fresh
@@ -1332,6 +1526,148 @@ mod f03_sync_rollback_tests {
         assert!(
             !fresh.exists(),
             "F-03: brand-new file must be unlinked when post-rename parent sync fails"
+        );
+    }
+
+    #[test]
+    fn dry_run_distinguishes_pre_rename_no_rollback_from_post_rename_rollback() {
+        let tmp = TempDir::new().unwrap();
+        let outside_tmp = TempDir::new().unwrap();
+        let dry_root = tmp.path();
+        fs::set_permissions(dry_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let _dr = crate::dry_run::DryRunRoot::create(dry_root).unwrap();
+        let etc_dir = dry_root.join("etc/secure-profiled/profiles");
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::set_permissions(dry_root.join("etc"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            dry_root.join("etc/secure-profiled"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Pre-rename error in dry-run MUST NOT trigger rollback:
+        //    Snapshot an existing file, then replace the leaf with a symlink (or another writer's
+        //    file after failing pre-rename type check). Here we test both:
+        //    a) existing symlink -> pre-rename type-check fails, symlink MUST NOT be overwritten/touched.
+        let sym_target_path = etc_dir.join("pre-rename-sym.toml");
+        let outside = outside_tmp.path().join("outside-file");
+        fs::write(&outside, b"outside-original").unwrap();
+        fs::write(&sym_target_path, b"old-snap").unwrap();
+        let target = SafeDirectFileTarget::open(&sym_target_path, Some(dry_root)).unwrap();
+        let prev = target.read_existing().unwrap();
+        fs::remove_file(&sym_target_path).unwrap();
+        symlink(&outside, &sym_target_path).unwrap();
+        let pre_err = target
+            .atomic_write_with_rollback(b"new-bytes", 0o644, None, prev.as_ref())
+            .expect_err("F-03: pre-rename symlink check must fail");
+        assert!(
+            !format!("{pre_err:#}").contains("rollback"),
+            "F-03: pre-rename dry-run failure must never invoke rollback: {pre_err:#}"
+        );
+        assert!(fs::symlink_metadata(&sym_target_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside-original");
+
+        //    b) pre-rename failure when leaf was concurrently updated (e.g. non-regular dir / read-only):
+        //       Make parent dir read-only (0500) so temp creation fails pre-rename while a concurrent
+        //       writer had already updated the leaf to newer bytes; rollback MUST NOT clobber newer bytes!
+        let concurrent_path = etc_dir.join("concurrent.toml");
+        fs::write(&concurrent_path, b"stale-snapshot").unwrap();
+        let concurrent_target =
+            SafeDirectFileTarget::open(&concurrent_path, Some(dry_root)).unwrap();
+        let stale_prev = concurrent_target.read_existing().unwrap();
+        fs::write(&concurrent_path, b"newer-concurrent-writer").unwrap();
+        // Force pre-rename temp-file creation EACCES (skip only if running as root).
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = concurrent_target
+                .atomic_write_with_rollback(b"my-bytes", 0o644, None, stale_prev.as_ref())
+                .expect_err("F-03: read-only dir must fail pre-rename");
+            fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                !format!("{err:#}").contains("rollback"),
+                "F-03: pre-rename EACCES in dry-run must not run rollback: {err:#}"
+            );
+            assert_eq!(
+                fs::read(&concurrent_path).unwrap(),
+                b"newer-concurrent-writer",
+                "F-03: pre-rename dry-run failure must NOT overwrite concurrent writer with stale snapshot"
+            );
+        }
+
+        // 2. Dry-run post-rename sync failure MUST roll back both existing and brand-new files.
+        let dr_exist = etc_dir.join("dr-exist.toml");
+        fs::write(&dr_exist, b"dr-orig").unwrap();
+        fs::set_permissions(&dr_exist, fs::Permissions::from_mode(0o640)).unwrap();
+        let t_exist = SafeDirectFileTarget::open(&dr_exist, Some(dry_root)).unwrap();
+        let p_exist = t_exist.read_existing().unwrap();
+        let err_exist = t_exist
+            .atomic_write_with_sync_hook(b"dr-new", 0o640, None, p_exist.as_ref(), |_| {
+                bail!("injected dry-run post-rename sync failure")
+            })
+            .expect_err("F-03: dry-run post-rename sync failure must fail");
+        assert!(format!("{err_exist:#}").contains("Parent sync failed after rename; reverted"));
+        assert_eq!(fs::read(&dr_exist).unwrap(), b"dr-orig");
+
+        let dr_fresh = etc_dir.join("dr-fresh.toml");
+        let t_fresh = SafeDirectFileTarget::open(&dr_fresh, Some(dry_root)).unwrap();
+        let err_fresh = t_fresh
+            .atomic_write_with_sync_hook(b"dr-fresh-bytes", 0o644, None, None, |_| {
+                bail!("injected dry-run post-rename sync failure")
+            })
+            .expect_err("F-03: dry-run post-rename sync failure on new file must fail");
+        assert!(format!("{err_fresh:#}").contains("Parent sync failed after rename; reverted"));
+        assert!(!dr_fresh.exists());
+    }
+
+    #[test]
+    fn rollback_verifies_leaf_identity_and_propagates_sync_errors() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Leaf identity guard: if another writer replaced the file with a new inode after
+        //    our write, rollback_if_unchanged MUST refuse to overwrite or delete it.
+        let p = tmp.path().join("leaf-guard.toml");
+        fs::write(&p, b"v1-original").unwrap();
+        let target = SafeDirectFileTarget::open(&p, None).unwrap();
+        let prev = target.read_existing().unwrap();
+        let written_id = target
+            .atomic_write_with_rollback_tracked(b"v2-ours", 0o644, None, prev.as_ref())
+            .unwrap();
+        // Concurrent writer atomically replaces `p` with a brand-new inode (`v3-concurrent`).
+        let other_tmp = tmp.path().join(".v3.tmp");
+        fs::write(&other_tmp, b"v3-concurrent").unwrap();
+        fs::rename(&other_tmp, &p).unwrap();
+
+        let guard_err = target
+            .rollback_if_unchanged(prev.as_ref(), Some(written_id))
+            .expect_err("F-03: rollback must refuse when leaf (dev, ino) changed concurrently");
+        assert!(
+            format!("{guard_err:#}").contains("leaf file generation changed concurrently"),
+            "unexpected error: {guard_err:#}"
+        );
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            b"v3-concurrent",
+            "concurrent writer's leaf must remain intact"
+        );
+
+        // 2. Rollback sync error propagation for brand-new file unlink (no `.ok()` swallowing!).
+        let p_new = tmp.path().join("rollback-sync-fail.toml");
+        let target_new = SafeDirectFileTarget::open(&p_new, None).unwrap();
+        let written_new_id = target_new
+            .atomic_write_with_rollback_tracked(b"v1-new", 0o644, None, None)
+            .unwrap();
+        let sync_err = target_new
+            .rollback_with_sync_hook(None, Some(written_new_id), |_| {
+                bail!("injected rollback parent sync failure")
+            })
+            .expect_err("F-03: rollback unlink parent sync failure must be propagated");
+        assert!(
+            format!("{sync_err:#}").contains("injected rollback parent sync failure"),
+            "unexpected error: {sync_err:#}"
         );
     }
 }

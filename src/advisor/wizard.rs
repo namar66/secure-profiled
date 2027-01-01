@@ -548,6 +548,59 @@ pub async fn sign_wizard_profile_verified(
     Ok(signature)
 }
 
+/// Like `sign_wizard_profile_verified`, writing the signature directly through a pre-pinned
+/// `sig_target` with a pre-captured `previous_sig` snapshot so profile + signature share a single
+/// clean rollback transaction on any post-rename `sync_all` or signing error (F-01, F-03).
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_wizard_profile_verified_in_target(
+    paths: &SystemPaths,
+    profile_name: &str,
+    target_path: &Path,
+    expected_toml: &[u8],
+    safe_target: &crate::backends::SafeDirectFileTarget,
+    priv_key_path: &Path,
+    sig_target: &crate::backends::SafeDirectFileTarget,
+    target_sig: &Path,
+    previous_sig: Option<&crate::backends::PreviousFileSnapshot>,
+) -> Result<(PathBuf, (u64, u64))> {
+    validate_wizard_sign_output_path(profile_name, target_path)?;
+    let on_disk = safe_target.read_existing().with_context(|| {
+        format!(
+            "Failed verifying written profile '{}' before signing",
+            target_path.display()
+        )
+    })?;
+    let Some(snapshot) = on_disk else {
+        bail!(
+            "Refusing to sign wizard profile '{}': written file '{}' disappeared before signing",
+            profile_name,
+            target_path.display()
+        );
+    };
+    if snapshot.content != expected_toml {
+        bail!(
+            "Refusing to sign wizard profile '{}': on-disk content at '{}' does not match the validated profile bytes",
+            profile_name,
+            target_path.display()
+        );
+    }
+    let ctx = crate::signing::SignatureContext::profile(profile_name)?;
+    let loaded = crate::signing::LoadedSignedFile::new(
+        target_path.to_path_buf(),
+        expected_toml.to_vec(),
+        ctx,
+    );
+    let (signature, written_sig_id) = crate::signing::sign_loaded_file_into_target_with_previous(
+        &loaded,
+        priv_key_path,
+        sig_target,
+        target_sig,
+        previous_sig,
+    )?;
+    relabel_if_selinux(paths, &signature).await;
+    Ok((signature, written_sig_id))
+}
+
 pub async fn build_wizard_profile(
     cfg: &AppConfig,
     paths: &SystemPaths,

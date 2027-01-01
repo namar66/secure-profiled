@@ -15,8 +15,9 @@ use crate::signing::{
     detached_sig_target_for_loaded, detached_sig_target_strict, generate_keypair_with_root,
     open_and_read_beneath_opened_root, open_and_validate_profile_roots, open_and_validate_sig_dirs,
     open_managed_toml_with_context, should_create_sig_parents, sig_path_for,
-    sign_loaded_file_into_target, sign_loaded_file_with_key, sign_loaded_file_with_opened_sig_dir,
-    LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot, SignatureContext,
+    sign_loaded_file_into_target_with_previous, sign_loaded_file_with_opened_sig_dir,
+    targets_central_sig_dir, LoadedSignedFile, OpenedProfileRoot, ProfileSearchRoot,
+    SignatureContext,
 };
 use crate::sys_ops::{LiveSystemOps, SystemOps};
 use crate::transaction::TransactionManager;
@@ -437,6 +438,75 @@ impl SecureProfileService {
         *cache = Some((std::time::Instant::now(), rendered.clone()));
         Ok(rendered)
     }
+
+    fn sign_profile_core(
+        &self,
+        profile_or_path: &str,
+        priv_p: &Path,
+    ) -> Result<(PathBuf, LoadedSignedFile), fdo::Error> {
+        let candidate = PathBuf::from(profile_or_path);
+        let loaded = if candidate.is_absolute() {
+            open_managed_toml_with_context(
+                &candidate,
+                &self.cfg.etc_profiles_dir,
+                &self.cfg.profiles_dir,
+            )
+            .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?
+        } else {
+            let ctx = SignatureContext::profile(profile_or_path)
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            let opened_roots = open_and_validate_profile_roots(&[
+                ProfileSearchRoot::etc(&self.cfg.etc_profiles_dir),
+                ProfileSearchRoot::vendor(&self.cfg.profiles_dir),
+            ])
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            let rel = PathBuf::from(format!("{}.toml", profile_or_path));
+            let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
+            for root in &opened_roots {
+                if let Some((path, bytes)) = open_and_read_beneath_opened_root(root, &rel)
+                    .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                {
+                    found = Some((root, path, bytes));
+                    break;
+                }
+            }
+            let Some((found_root, path, bytes)) = found else {
+                return Err(fdo::Error::Failed(format!(
+                    "Profile '{}' not found in search directories",
+                    profile_or_path
+                )));
+            };
+            LoadedSignedFile::from_opened_root(found_root, rel, path, bytes, ctx)
+        };
+
+        let target_sig = detached_sig_target_for_loaded(
+            &loaded,
+            &self.cfg.profiles_dir,
+            &self.cfg.signatures_dir,
+        )
+        .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let create_sig_parents = should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
+        self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
+        // F-02 / R5-B: open central `signatures_dir` FD whenever `target_sig` targets
+        // `cfg.signatures_dir` (independent of `create_parents`).
+        let uses_central_sig_dir = targets_central_sig_dir(&target_sig, &self.cfg.signatures_dir);
+        let opened_sig_dirs = if self.cfg.dry_run_root_opt().is_none() && uses_central_sig_dir {
+            open_and_validate_sig_dirs(std::slice::from_ref(&self.cfg.signatures_dir))
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?
+        } else {
+            Vec::new()
+        };
+        let sig_path = sign_loaded_file_with_opened_sig_dir(
+            &loaded,
+            priv_p,
+            &target_sig,
+            opened_sig_dirs.first(),
+            self.cfg.dry_run_root_opt(),
+            create_sig_parents,
+        )
+        .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        Ok((sig_path, loaded))
+    }
 }
 
 #[interface(name = "io.github.namar66.SecureProfile1.Manager")]
@@ -705,7 +775,6 @@ impl SecureProfileService {
                 .await
                 .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
         }
-        let candidate = PathBuf::from(&profile_or_path);
         let default_priv_dir = self.cfg.etc_root.join("secure-profiled");
         let priv_p = if private_key_path.is_empty() {
             default_priv_dir.join("signing.key")
@@ -717,65 +786,7 @@ impl SecureProfileService {
         let actor = self.caller_actor(&hdr).await?;
         let sig_path = {
             let _mut_guard = self.mutation_lock.lock().await;
-            let loaded = if candidate.is_absolute() {
-                open_managed_toml_with_context(
-                    &candidate,
-                    &self.cfg.etc_profiles_dir,
-                    &self.cfg.profiles_dir,
-                )
-                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?
-            } else {
-                let ctx = SignatureContext::profile(&profile_or_path)
-                    .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-                let opened_roots = open_and_validate_profile_roots(&[
-                    ProfileSearchRoot::etc(&self.cfg.etc_profiles_dir),
-                    ProfileSearchRoot::vendor(&self.cfg.profiles_dir),
-                ])
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-                let rel = PathBuf::from(format!("{}.toml", profile_or_path));
-                let mut found: Option<(&OpenedProfileRoot, PathBuf, Vec<u8>)> = None;
-                for root in &opened_roots {
-                    if let Some((path, bytes)) = open_and_read_beneath_opened_root(root, &rel)
-                        .map_err(|e| fdo::Error::Failed(e.to_string()))?
-                    {
-                        found = Some((root, path, bytes));
-                        break;
-                    }
-                }
-                let Some((found_root, path, bytes)) = found else {
-                    return Err(fdo::Error::Failed(format!(
-                        "Profile '{}' not found in search directories",
-                        profile_or_path
-                    )));
-                };
-                LoadedSignedFile::from_opened_root(found_root, rel, path, bytes, ctx)
-            };
-
-            let target_sig = detached_sig_target_for_loaded(
-                &loaded,
-                &self.cfg.profiles_dir,
-                &self.cfg.signatures_dir,
-            )
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-            let create_sig_parents =
-                should_create_sig_parents(&target_sig, &self.cfg.signatures_dir);
-            self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
-            // F-02: open central `signatures_dir` FD ONLY when writing a central signature.
-            let opened_sig_dirs = if self.cfg.dry_run_root_opt().is_none() && create_sig_parents {
-                open_and_validate_sig_dirs(std::slice::from_ref(&self.cfg.signatures_dir))
-                    .map_err(|e| fdo::Error::Failed(e.to_string()))?
-            } else {
-                Vec::new()
-            };
-            let sig_path = sign_loaded_file_with_opened_sig_dir(
-                &loaded,
-                &priv_p,
-                &target_sig,
-                opened_sig_dirs.first(),
-                self.cfg.dry_run_root_opt(),
-                create_sig_parents,
-            )
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            let (sig_path, loaded) = self.sign_profile_core(&profile_or_path, &priv_p)?;
             if !self.cfg.dry_run_mode {
                 LiveSystemOps::default().restorecon(&sig_path).await;
             }
@@ -878,6 +889,127 @@ impl SecureProfileService {
         let selections = review_profile_toml(&self.loader, &profile_name, &toml_content)
             .map_err(|e| fdo::Error::InvalidArgs(format!("{e:#}")))?;
         serde_json::to_string_pretty(&selections).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    /// Read-only daemon-side preflight for online `wizard` saves (F-04): validates Polkit
+    /// authorization, profile name, vendor shadow, active/pending inheritance-chain protection,
+    /// dry-run output allowance, daemon signing key (when `sign_after_save`), and read-only
+    /// filesystem safety on the daemon's OWN `etc_profiles_dir` target BEFORE the client performs
+    /// `build_wizard_profile()` / `--probe-units` side effects.
+    pub async fn preflight_custom_profile_save(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile_name: String,
+        sign_after_save: bool,
+    ) -> fdo::Result<String> {
+        self.ensure_persistent_mutation_allowed()?;
+        if !self.session_bus {
+            let sender = hdr.sender().map(|s| s.as_str());
+            let required_action = if sign_after_save {
+                POLKIT_ACTION_SIGN
+            } else {
+                POLKIT_ACTION_WIZARD
+            };
+            check_bus_caller_authorized(self.bus_conn()?, sender, required_action, true)
+                .await
+                .map_err(|e| fdo::Error::AccessDenied(e.to_string()))?;
+        }
+        ProfileLoader::validate_profile_name(&profile_name)
+            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        if self
+            .cfg
+            .profiles_dir
+            .join(format!("{}.toml", profile_name))
+            .exists()
+        {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "Profile name '{}' belongs to a vendor profile and cannot be overridden; choose another name",
+                profile_name
+            )));
+        }
+        let target_path = self
+            .cfg
+            .etc_profiles_dir
+            .join(format!("{}.toml", profile_name));
+        self.ensure_dry_run_output_allowed("Profile", &target_path)?;
+
+        let mgr = self.tx_manager.read().await;
+        let state = mgr.load_state().map_err(|e| {
+            fdo::Error::Failed(format!(
+                "Refusing to save profile because transaction state cannot be verified: {}",
+                e
+            ))
+        })?;
+        let mut protected: Vec<String> = Vec::new();
+        if let Some(active) = state.active_profile.as_deref() {
+            let chain = self.loader.inheritance_chain_checked(active).map_err(|e| {
+                fdo::Error::Failed(format!(
+                    "Refusing to save profile '{}' because active profile '{}' inheritance chain cannot be verified: {}",
+                    profile_name, active, e
+                ))
+            })?;
+            protected.extend(chain);
+        }
+        if let Some(pending) = state.pending_transaction.as_ref() {
+            let chain = self
+                .loader
+                .inheritance_chain_checked(&pending.target_profile)
+                .map_err(|e| {
+                    fdo::Error::Failed(format!(
+                        "Refusing to save profile '{}' because pending profile '{}' inheritance chain cannot be verified: {}",
+                        profile_name, pending.target_profile, e
+                    ))
+                })?;
+            protected.extend(chain);
+        }
+        if protected.iter().any(|n| n == &profile_name) {
+            return Err(fdo::Error::Failed(format!(
+                "Refusing to overwrite profile '{}': it is the active or pending profile or one of its parents; save under a new name",
+                profile_name
+            )));
+        }
+
+        if sign_after_save {
+            let priv_p = self.cfg.etc_root.join("secure-profiled/signing.key");
+            crate::signing::load_signing_key(&priv_p).map_err(|e| {
+                fdo::Error::Failed(format!(
+                    "Refusing to save profile with sign_after_save=true because signing key cannot be loaded: {}",
+                    e
+                ))
+            })?;
+            let target_sig = detached_sig_target_strict(
+                &target_path,
+                &self.cfg.profiles_dir,
+                &self.cfg.signatures_dir,
+            )
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            self.ensure_dry_run_output_allowed("Signature", &target_sig)?;
+            SafeDirectFileTarget::preflight_readonly_or_open_existing(
+                &target_sig,
+                self.cfg.dry_run_root_opt(),
+            )
+            .map_err(|e| {
+                fdo::Error::Failed(format!(
+                    "Daemon signature target '{}' failed filesystem preflight: {}",
+                    target_sig.display(),
+                    e
+                ))
+            })?;
+        }
+
+        SafeDirectFileTarget::preflight_readonly_or_open_existing(
+            &target_path,
+            self.cfg.dry_run_root_opt(),
+        )
+        .map_err(|e| {
+            fdo::Error::Failed(format!(
+                "Daemon profile target '{}' failed filesystem preflight: {}",
+                target_path.display(),
+                e
+            ))
+        })?;
+
+        Ok(target_path.to_string_lossy().to_string())
     }
 
     pub async fn save_custom_profile(
@@ -1074,12 +1206,45 @@ impl SecureProfileService {
                     e
                 ))
             })?;
+            // F-01 / F-03: prepare and snapshot the signature target BEFORE mutating the profile
+            // so profile + signature share one joint rollback transaction (using the same pinned
+            // parent FD for local sidecars in both live and dry-run modes).
+            let prepared_sig_tx = match precomputed_sig {
+                Some((target_sig, create_sig_parents)) => {
+                    let sig_target = if target_sig == sig_path_for(&target_path) {
+                        safe_target.sibling_target(target_sig.clone())
+                    } else if create_sig_parents {
+                        SafeDirectFileTarget::open(&target_sig, self.cfg.dry_run_root_opt())
+                    } else {
+                        SafeDirectFileTarget::open_existing_parent(
+                            &target_sig,
+                            self.cfg.dry_run_root_opt(),
+                        )
+                    }
+                    .map_err(|e| {
+                        fdo::Error::Failed(format!(
+                            "Failed preparing safe signature target '{}': {}",
+                            target_sig.display(),
+                            e
+                        ))
+                    })?;
+                    let previous_sig = sig_target.read_existing().map_err(|e| {
+                        fdo::Error::Failed(format!(
+                            "Failed reading existing signature '{}': {}",
+                            target_sig.display(),
+                            e
+                        ))
+                    })?;
+                    Some((target_sig, sig_target, previous_sig))
+                }
+                None => None,
+            };
             let write_mode = previous_snapshot
                 .as_ref()
                 .map(|prev| prev.mode & 0o777)
                 .unwrap_or(0o644);
-            safe_target
-                .atomic_write_with_rollback(
+            let written_profile_id = safe_target
+                .atomic_write_with_rollback_tracked(
                     toml_content.as_bytes(),
                     write_mode,
                     None,
@@ -1091,7 +1256,7 @@ impl SecureProfileService {
                 LiveSystemOps::default().restorecon(&target_path).await;
             }
 
-            if let Some((target_sig, create_sig_parents)) = precomputed_sig {
+            if let Some((target_sig, sig_target, previous_sig)) = prepared_sig_tx {
                 let loaded = safe_target.read_existing().and_then(|snap_opt| {
                     let Some(snap) = snap_opt else {
                         anyhow::bail!(
@@ -1114,22 +1279,39 @@ impl SecureProfileService {
                     })
                 });
                 let sig_path = match loaded.and_then(|l| {
-                    if target_sig == sig_path_for(&target_path) {
-                        let sig_target = safe_target.sibling_target(target_sig.clone())?;
-                        sign_loaded_file_into_target(&l, &priv_p, &sig_target, &target_sig)
-                    } else {
-                        sign_loaded_file_with_key(
-                            &l,
-                            &priv_p,
-                            &target_sig,
-                            self.cfg.dry_run_root_opt(),
-                            create_sig_parents,
-                        )
+                    #[cfg(test)]
+                    {
+                        if dbus_test_hooks::take_fail_next_sig_sync() {
+                            return crate::signing::sign_loaded_file_into_target_with_sync_hook(
+                                &l,
+                                &priv_p,
+                                &sig_target,
+                                &target_sig,
+                                previous_sig.as_ref(),
+                                |_| {
+                                    anyhow::bail!("injected D-Bus post-rename signature sync error")
+                                },
+                            )
+                            .map(|(p, _)| p);
+                        }
                     }
+                    sign_loaded_file_into_target_with_previous(
+                        &l,
+                        &priv_p,
+                        &sig_target,
+                        &target_sig,
+                        previous_sig.as_ref(),
+                    )
+                    .map(|(p, _)| p)
                 }) {
                     Ok(p) => p,
                     Err(e) => {
-                        let revert_err = safe_target.rollback(previous_snapshot.as_ref()).err();
+                        let revert_err = safe_target
+                            .rollback_if_unchanged(
+                                previous_snapshot.as_ref(),
+                                Some(written_profile_id),
+                            )
+                            .err();
                         let (audit_detail, err_msg) = match revert_err {
                             None => (
                                 format!("Signing failed after save (reverted): {}", e),
@@ -1401,5 +1583,228 @@ mod tests {
             check_key_parent_confined_with(&path, expected, "Private key", false, &not_found,)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn f03_dbus_save_custom_profile_post_rename_sig_sync_failure_rolls_back_profile_and_sig()
+    {
+        use crate::dry_run::DryRunRoot;
+        use crate::signing::{generate_keypair, sign_profile_file, SignaturePolicy};
+        use crate::{build_loader, build_tx_manager};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::OnceLock;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _dry = DryRunRoot::create(tmp.path()).unwrap();
+        let root = tmp.path();
+
+        let vendor_dir = root.join("vendor");
+        let etc_root = root.join("etc");
+        let sp_etc = etc_root.join("secure-profiled");
+        let etc_prof = sp_etc.join("profiles");
+        let sigs_dir = sp_etc.join("signatures");
+        let trusted_keys = sp_etc.join("trusted-keys.d");
+        let vendor_keys = root.join("vendor-keys");
+        let state_dir = root.join("state");
+        let run_root = root.join("run");
+        for d in [
+            &vendor_dir,
+            &etc_prof,
+            &sigs_dir,
+            &trusted_keys,
+            &vendor_keys,
+            &state_dir,
+            &run_root,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let priv_key = sp_etc.join("signing.key");
+        let pub_key = trusted_keys.join("admin.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+
+        let cfg = AppConfig {
+            profiles_dir: vendor_dir,
+            etc_profiles_dir: etc_prof.clone(),
+            signatures_dir: sigs_dir,
+            trusted_keys_dir: trusted_keys,
+            vendor_trusted_keys_dir: vendor_keys,
+            state_dir: state_dir.clone(),
+            run_root,
+            etc_root,
+            dry_run_root: root.to_path_buf(),
+            dry_run_mode: true,
+            signature_policy: SignaturePolicy::Off,
+            ..AppConfig::default()
+        };
+        let svc = SecureProfileService::new(
+            Arc::new(OnceLock::new()),
+            true,
+            cfg.clone(),
+            build_loader(&cfg),
+            Arc::new(RwLock::new(build_tx_manager(&cfg))),
+        );
+        let msg = zbus::message::Message::method_call(OBJECT_PATH, "SaveCustomProfile")
+            .build(&())
+            .unwrap();
+        let hdr = msg.header();
+
+        // 1. Pre-existing profile (0640) + pre-existing signature:
+        //    Post-rename signature parent sync failure MUST revert BOTH profile AND signature!
+        let exist_prof = etc_prof.join("tx-exist.toml");
+        let exist_sig = sig_path_for(&exist_prof);
+        let orig_toml = "[meta]\nname = \"tx-exist\"\ndescription = \"orig\"\n";
+        std::fs::write(&exist_prof, orig_toml).unwrap();
+        std::fs::set_permissions(&exist_prof, std::fs::Permissions::from_mode(0o640)).unwrap();
+        sign_profile_file(&exist_prof, &priv_key).unwrap();
+        let orig_sig_bytes = std::fs::read(&exist_sig).unwrap();
+
+        dbus_test_hooks::arm_fail_next_sig_sync();
+        let err_exist = svc
+            .save_custom_profile(
+                hdr.clone(),
+                "tx-exist".to_string(),
+                "[meta]\nname = \"tx-exist\"\ndescription = \"mutated\"\n".to_string(),
+                true,
+            )
+            .await
+            .expect_err("F-03: post-rename D-Bus signature sync failure must fail");
+        assert!(
+            format!("{err_exist:#}").contains("profile write reverted"),
+            "unexpected error: {err_exist:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&exist_prof).unwrap(), orig_toml);
+        assert_eq!(
+            std::fs::metadata(&exist_prof).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            std::fs::read(&exist_sig).unwrap(),
+            orig_sig_bytes,
+            "F-03: previous signature must be cleanly restored on post-rename signature sync failure"
+        );
+
+        // 2. Brand-new profile + brand-new signature:
+        //    Post-rename signature parent sync failure MUST unlink BOTH profile AND signature!
+        let fresh_prof = etc_prof.join("tx-fresh.toml");
+        let fresh_sig = sig_path_for(&fresh_prof);
+        dbus_test_hooks::arm_fail_next_sig_sync();
+        let err_fresh = svc
+            .save_custom_profile(
+                hdr.clone(),
+                "tx-fresh".to_string(),
+                "[meta]\nname = \"tx-fresh\"\ndescription = \"new\"\n".to_string(),
+                true,
+            )
+            .await
+            .expect_err("F-03: post-rename D-Bus signature sync failure on new file must fail");
+        assert!(format!("{err_fresh:#}").contains("profile write reverted"));
+        assert!(!fresh_prof.exists(), "F-03: new profile must be removed");
+        assert!(
+            !fresh_sig.exists(),
+            "F-03: new signature must be removed (no orphan sig)"
+        );
+        let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+        assert!(audit_raw.contains("Signing failed after save (reverted)"));
+    }
+
+    #[test]
+    fn f02_live_dbus_sign_profile_core_skips_unused_broken_sig_dir_but_enforces_used_sig_dir() {
+        use crate::signing::{generate_keypair, SignaturePolicy};
+        use crate::{build_loader, build_tx_manager};
+        use std::os::unix::fs::symlink;
+        use std::sync::OnceLock;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let vendor_dir = root.join("vendor");
+        let etc_root = root.join("etc");
+        let sp_etc = etc_root.join("secure-profiled");
+        let etc_prof = sp_etc.join("profiles");
+        let real_sigs = root.join("real-sigs");
+        let sym_sigs = root.join("sym-sigs");
+        let trusted_keys = sp_etc.join("trusted-keys.d");
+        let vendor_keys = root.join("vendor-keys");
+        let state_dir = root.join("state");
+        let run_root = root.join("run");
+        for d in [
+            &vendor_dir,
+            &etc_prof,
+            &real_sigs,
+            &trusted_keys,
+            &vendor_keys,
+            &state_dir,
+            &run_root,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        symlink(&real_sigs, &sym_sigs).unwrap();
+        let priv_key = sp_etc.join("signing.key");
+        let pub_key = trusted_keys.join("admin.pub");
+        generate_keypair(&priv_key, &pub_key).unwrap();
+
+        let etc_p = etc_prof.join("liveetc.toml");
+        std::fs::write(&etc_p, "[meta]\nname = \"liveetc\"\n").unwrap();
+        let vend_p = vendor_dir.join("livevend.toml");
+        std::fs::write(&vend_p, "[meta]\nname = \"livevend\"\n").unwrap();
+
+        // Live mode (`dry_run_mode: false`, `dry_run_root_opt() == None`) with symlinked `signatures_dir`:
+        let cfg = AppConfig {
+            profiles_dir: vendor_dir,
+            etc_profiles_dir: etc_prof,
+            signatures_dir: sym_sigs,
+            trusted_keys_dir: trusted_keys,
+            vendor_trusted_keys_dir: vendor_keys,
+            state_dir,
+            run_root,
+            etc_root,
+            dry_run_mode: false,
+            signature_policy: SignaturePolicy::Enforce,
+            ..AppConfig::default()
+        };
+        let svc = SecureProfileService::new(
+            Arc::new(OnceLock::new()),
+            false,
+            cfg.clone(),
+            build_loader(&cfg),
+            Arc::new(RwLock::new(build_tx_manager(&cfg))),
+        );
+
+        // 1. Local /etc sidecar (by path AND by name): unused broken `signatures_dir` MUST NOT block!
+        let (sig1, _) = svc
+            .sign_profile_core(&etc_p.to_string_lossy(), &priv_key)
+            .expect(
+            "F-02 live D-Bus: local /etc path signing must ignore unused symlinked signatures_dir",
+        );
+        assert!(sig1.exists());
+        let (sig2, _) = svc.sign_profile_core("liveetc", &priv_key).expect(
+            "F-02 live D-Bus: local /etc name signing must ignore unused symlinked signatures_dir",
+        );
+        assert!(sig2.exists());
+
+        // 2. Vendor profile targeting central `signatures_dir`: MUST fail closed on symlinked `signatures_dir`!
+        let vend_err = svc.sign_profile_core("livevend", &priv_key).expect_err(
+            "F-02 live D-Bus: vendor central signing must fail closed on symlinked signatures_dir",
+        );
+        assert!(
+            format!("{vend_err:#}").contains("symlink")
+                || format!("{vend_err:#}").contains("Failed opening central signature directory"),
+            "unexpected error: {vend_err:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dbus_test_hooks {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static FAIL_NEXT_SIG_SYNC: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn arm_fail_next_sig_sync() {
+        FAIL_NEXT_SIG_SYNC.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_fail_next_sig_sync() -> bool {
+        FAIL_NEXT_SIG_SYNC.swap(false, Ordering::SeqCst)
     }
 }
