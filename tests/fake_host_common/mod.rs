@@ -17,6 +17,12 @@ pub(crate) struct FakeHostState {
     /// Simulated `/proc/sys` keys. Missing keys behave as unsupported by the running kernel.
     pub(crate) proc_sys: BTreeMap<String, String>,
     pub(crate) network_interfaces: Vec<String>,
+    /// Typed per-interface faults, keyed by `(interface, parameter)`. These keep the
+    /// production NotFound-versus-other-I/O paths hermetic and distinguishable.
+    pub(crate) interface_read_faults: BTreeMap<(String, String), std::io::ErrorKind>,
+    pub(crate) interface_write_faults: BTreeMap<(String, String), std::io::ErrorKind>,
+    pub(crate) interface_write_attempts: Vec<(String, String, String)>,
+    pub(crate) proc_sys_write_attempts: Vec<(String, String)>,
     /// Keys that cannot be lowered at runtime once set to their one-way lock value.
     pub(crate) locked_sysctl: BTreeSet<String>,
 
@@ -228,6 +234,8 @@ impl SystemOps for FakeHost {
 
     fn write_proc_sys(&self, key: &str, value: &str) -> Result<()> {
         let mut st = self.inner.lock().unwrap();
+        st.proc_sys_write_attempts
+            .push((key.to_string(), value.to_string()));
         if !st.proc_sys.contains_key(key) {
             bail!("Sysctl key '{}' does not exist in /proc/sys", key);
         }
@@ -245,6 +253,59 @@ impl SystemOps for FakeHost {
         {
             st.locked_sysctl.insert(key.to_string());
         }
+        Ok(())
+    }
+
+    fn read_ipv4_interface_sysctl(
+        &self,
+        interface: &str,
+        parameter: &str,
+    ) -> Result<Option<String>> {
+        let fault_key = (interface.to_string(), parameter.to_string());
+        let key = format!("net.ipv4.conf.{interface}.{parameter}");
+        let st = self.inner.lock().unwrap();
+        if let Some(kind) = st.interface_read_faults.get(&fault_key).copied() {
+            if kind == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(kind, format!("injected read fault for {key}")).into());
+        }
+        Ok(st.proc_sys.get(&key).cloned())
+    }
+
+    fn write_ipv4_interface_sysctl(
+        &self,
+        interface: &str,
+        parameter: &str,
+        value: &str,
+    ) -> Result<()> {
+        let fault_key = (interface.to_string(), parameter.to_string());
+        let key = format!("net.ipv4.conf.{interface}.{parameter}");
+        let mut st = self.inner.lock().unwrap();
+        st.interface_write_attempts.push((
+            interface.to_string(),
+            parameter.to_string(),
+            value.to_string(),
+        ));
+        if let Some(kind) = st.interface_write_faults.get(&fault_key).copied() {
+            return Err(
+                std::io::Error::new(kind, format!("injected write fault for {key}")).into(),
+            );
+        }
+        if !st.proc_sys.contains_key(&key) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Sysctl key '{key}' does not exist in /proc/sys"),
+            )
+            .into());
+        }
+        if st.locked_sysctl.contains(&key) {
+            let cur = st.proc_sys.get(&key).cloned().unwrap_or_default();
+            if cur != value {
+                bail!("EPERM writing {}={} (locked at {})", key, value, cur);
+            }
+        }
+        st.proc_sys.insert(key, value.to_string());
         Ok(())
     }
 
