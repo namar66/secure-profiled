@@ -2,9 +2,9 @@ use super::{
     atomic_write_synced_and_root, relabel_if_selinux, AuditItem, AuditStatus, BackendOutcome,
     DiffItem, SubsystemBackend, SystemPaths,
 };
-use crate::profile::{resolve_installed_units, unit_file_exists, Profile};
+use crate::profile::{resolve_installed_units_checked, unit_file_state, Profile, UnitFileState};
 use crate::validation::is_additive_list_directive;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,41 +71,54 @@ impl SystemdUnitsBackend {
         lines.join("\n") + "\n"
     }
 
-    fn resolve_targets(profile: &Profile, paths: &SystemPaths) -> ResolvedUnitTargets {
+    fn resolve_targets(profile: &Profile, paths: &SystemPaths) -> Result<ResolvedUnitTargets> {
         let mut configured = BTreeMap::new();
         let mut missing_set = BTreeSet::new();
         let check_host = !paths.dry_run_mode;
 
         for raw_target in &profile.services.hardening.targets {
             if raw_target.starts_with('@') {
-                for unit in resolve_installed_units(raw_target, &paths.etc_root, check_host) {
+                for unit in
+                    resolve_installed_units_checked(raw_target, &paths.etc_root, check_host)?
+                {
                     let content = Self::render_unit_dropin(profile, &unit);
                     configured.insert(unit, content);
                 }
-            } else if !check_host || unit_file_exists(raw_target, &paths.etc_root) {
+            } else if !check_host {
                 let content = Self::render_unit_dropin(profile, raw_target);
                 configured.insert(raw_target.clone(), content);
             } else {
-                missing_set.insert(raw_target.clone());
+                match unit_file_state(raw_target, &paths.etc_root)? {
+                    UnitFileState::Present => {
+                        let content = Self::render_unit_dropin(profile, raw_target);
+                        configured.insert(raw_target.clone(), content);
+                    }
+                    UnitFileState::Missing | UnitFileState::Masked => {
+                        missing_set.insert(raw_target.clone());
+                    }
+                }
             }
         }
 
         for raw_target in &profile.services.hardening.optional_targets {
-            for unit in resolve_installed_units(raw_target, &paths.etc_root, check_host) {
+            for unit in resolve_installed_units_checked(raw_target, &paths.etc_root, check_host)? {
                 configured
                     .entry(unit.clone())
                     .or_insert_with(|| Self::render_unit_dropin(profile, &unit));
             }
         }
 
-        ResolvedUnitTargets {
+        Ok(ResolvedUnitTargets {
             configured,
             missing_required: missing_set.into_iter().collect(),
-        }
+        })
     }
 
-    fn resolved_targets(profile: &Profile, paths: &SystemPaths) -> BTreeMap<String, String> {
-        Self::resolve_targets(profile, paths).configured
+    fn resolved_targets(
+        profile: &Profile,
+        paths: &SystemPaths,
+    ) -> Result<BTreeMap<String, String>> {
+        Ok(Self::resolve_targets(profile, paths)?.configured)
     }
 
     fn find_existing_managed_units(etc_root: &Path) -> Vec<String> {
@@ -195,26 +208,58 @@ impl SystemdUnitsBackend {
         if paths.dry_run_mode {
             return Ok(());
         }
+        let mut errors = Vec::new();
         for unit in units {
-            // Skip unloaded units and only call `reset-failed` when the unit is actually in
-            // `failed` state so systemd does not log "Unit ... not loaded." warnings.
-            let mut is_failed = false;
-            if let Ok(props) = paths
+            // Unknown state is an error, not permission to mutate the unit. Missing and masked
+            // units are skipped before any reset/restart operation.
+            let props = match paths
                 .ops
                 .query_unit_properties(unit, &["LoadState", "ActiveState"])
                 .await
             {
-                if props.get("LoadState").map(String::as_str) == Some("not-found") {
+                Ok(props) => props,
+                Err(error) => {
+                    errors.push(format!("Failed querying properties for {unit}: {error:#}"));
                     continue;
                 }
-                is_failed = props.get("ActiveState").map(String::as_str) == Some("failed");
+            };
+            match props.get("LoadState").map(String::as_str) {
+                Some("not-found") | Some("masked") => continue,
+                Some("loaded") => {}
+                Some(other) => {
+                    errors.push(format!(
+                        "Failed querying properties for {unit}: unexpected LoadState '{other}'"
+                    ));
+                    continue;
+                }
+                None => {
+                    errors.push(format!(
+                        "Failed querying properties for {unit}: missing LoadState"
+                    ));
+                    continue;
+                }
             }
+            let Some(active_state) = props
+                .get("ActiveState")
+                .map(String::as_str)
+                .filter(|state| !state.is_empty())
+            else {
+                errors.push(format!(
+                    "Failed querying properties for {unit}: missing ActiveState"
+                ));
+                continue;
+            };
+            let is_failed = active_state == "failed";
             if is_failed {
-                paths
+                if let Err(error) = paths
                     .ops
                     .run_systemctl(&["reset-failed", "--quiet", unit])
                     .await
-                    .with_context(|| format!("Failed resetting failed state for {unit}"))?;
+                    .with_context(|| format!("Failed resetting failed state for {unit}"))
+                {
+                    errors.push(format!("{error:#}"));
+                    continue;
+                }
             }
             // Fresh `exec()` is required for sandboxing directives; rollback also revives units
             // that were active before the transaction, while `try-restart` preserves inactive ones.
@@ -223,9 +268,20 @@ impl SystemdUnitsBackend {
             } else {
                 "try-restart"
             };
-            paths.ops.run_systemctl(&[verb, unit]).await?;
+            if let Err(error) = paths
+                .ops
+                .run_systemctl(&[verb, unit])
+                .await
+                .with_context(|| format!("Failed running systemctl {verb} for unit {unit}"))
+            {
+                errors.push(format!("{error:#}"));
+            }
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!("{}", errors.join("; "))
+        }
     }
 }
 
@@ -237,7 +293,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
 
     async fn diff(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<DiffItem>> {
         let mut items = Vec::new();
-        let resolved = Self::resolve_targets(profile, paths);
+        let resolved = Self::resolve_targets(profile, paths)?;
         let targets = &resolved.configured;
 
         for (unit, target_content) in targets {
@@ -290,7 +346,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
 
     async fn audit(&self, profile: &Profile, paths: &SystemPaths) -> Result<Vec<AuditItem>> {
         let mut items = Vec::new();
-        let resolved = Self::resolve_targets(profile, paths);
+        let resolved = Self::resolve_targets(profile, paths)?;
         let targets = &resolved.configured;
         for (unit, expected) in targets {
             let etc_dropin = paths
@@ -439,7 +495,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
         snap_dir: &Path,
     ) -> Result<()> {
         let previous_units = Self::find_existing_managed_units(&paths.etc_root);
-        let new_units: Vec<String> = Self::resolved_targets(profile, paths)
+        let new_units: Vec<String> = Self::resolved_targets(profile, paths)?
             .keys()
             .cloned()
             .collect();
@@ -491,7 +547,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
         paths: &SystemPaths,
         _timeout_secs: u64,
     ) -> Result<BackendOutcome> {
-        let resolved = Self::resolve_targets(profile, paths);
+        let resolved = Self::resolve_targets(profile, paths)?;
         if !resolved.missing_required.is_empty() {
             warn!(
                 units = ?resolved.missing_required,
@@ -526,7 +582,7 @@ impl SubsystemBackend for SystemdUnitsBackend {
         paths: &SystemPaths,
         snap_dir: &Path,
     ) -> Result<BackendOutcome> {
-        let targets = Self::resolved_targets(profile, paths);
+        let targets = Self::resolved_targets(profile, paths)?;
         let mut affected = Vec::new();
 
         for (unit, content) in &targets {
