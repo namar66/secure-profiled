@@ -598,6 +598,7 @@ impl TransactionManager {
             started_epoch_secs: Self::now_epoch_secs(),
         };
 
+        let snap_dir = self.state_dir.join("snapshots").join(&tx_id);
         let prev_signature_policy = {
             let _lock = self.acquire_lock().await?;
             let mut state = self.load_and_reconcile_locked()?;
@@ -617,7 +618,6 @@ impl TransactionManager {
                 );
             }
 
-            let snap_dir = self.state_dir.join("snapshots").join(&tx_id);
             crate::dry_run::create_dir_all_with_root(self.paths.dry_run_root_opt(), &snap_dir)?;
             crate::dry_run::write_with_root(
                 self.paths.dry_run_root_opt(),
@@ -689,7 +689,10 @@ impl TransactionManager {
                     .revert_after_concurrent_rollback_unlocked(&pending, actor)
                     .await);
             }
-            match backend.apply_runtime(profile, &self.paths, timeout).await {
+            match backend
+                .apply_runtime_with_snapshot(profile, &self.paths, &snap_dir, timeout)
+                .await
+            {
                 Ok(outcome) => {
                     reboot_reasons.extend(outcome.pending_reboot_reasons);
                 }

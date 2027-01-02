@@ -116,6 +116,19 @@ pub trait SubsystemBackend: Send + Sync {
         paths: &SystemPaths,
         timeout_secs: u64,
     ) -> Result<BackendOutcome>;
+
+    /// Snapshot-aware apply path. Backends that do not need transaction
+    /// snapshot data keep their existing behavior through this default.
+    async fn apply_runtime_with_snapshot(
+        &self,
+        profile: &Profile,
+        paths: &SystemPaths,
+        _snap_dir: &Path,
+        timeout_secs: u64,
+    ) -> Result<BackendOutcome> {
+        self.apply_runtime(profile, paths, timeout_secs).await
+    }
+
     async fn persist_confirmed(
         &self,
         profile: &Profile,

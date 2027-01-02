@@ -148,8 +148,12 @@ pub trait SystemOps: Send + Sync {
     fn write_proc_sys(&self, key: &str, value: &str) -> Result<()>;
     fn network_interfaces(&self) -> Result<Vec<String>>;
 
-    fn read_ipv4_interface_sysctl(&self, interface: &str, parameter: &str) -> Option<String> {
-        self.read_proc_sys(&format!("net.ipv4.conf.{interface}.{parameter}"))
+    fn read_ipv4_interface_sysctl(
+        &self,
+        interface: &str,
+        parameter: &str,
+    ) -> Result<Option<String>> {
+        Ok(self.read_proc_sys(&format!("net.ipv4.conf.{interface}.{parameter}")))
     }
 
     fn write_ipv4_interface_sysctl(
@@ -324,20 +328,34 @@ impl LiveSystemOps {
     }
 }
 
-fn read_sysctl_path(path: &Path) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+fn read_sysctl_path(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(
+            content.split_whitespace().collect::<Vec<_>>().join(" "),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("Failed reading sysctl path '{}'", path.display()))
+        }
+    }
 }
 
 fn write_sysctl_path(path: &Path, key: &str, value: &str) -> Result<()> {
-    if !path.exists() {
-        bail!("Sysctl key '{}' does not exist at {}", key, path.display());
-    }
     fs::write(path, format!("{}\n", value))
         .with_context(|| format!("Failed writing {}={} to {}", key, value, path.display()))?;
     let normalized_target = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    let verify = read_sysctl_path(path).unwrap_or_default();
+    let verify = read_sysctl_path(path)?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "Sysctl '{}' disappeared during read-back at {}",
+                    key,
+                    path.display()
+                ),
+            )
+        })
+        .with_context(|| format!("Failed reading back sysctl '{}' at {}", key, path.display()))?;
     if verify != normalized_target {
         bail!(
             "Verification failed for sysctl '{}': wrote '{}', read back '{}'",
@@ -349,30 +367,52 @@ fn write_sysctl_path(path: &Path, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn ipv4_interface_sysctl_path(interface: &str, parameter: &str) -> Result<PathBuf> {
+fn validate_ipv4_interface_parameter(interface: &str, parameter: &str) -> Result<()> {
     if interface.is_empty() || matches!(interface, "." | "..") || interface.contains(['/', '\0']) {
         bail!("Unsafe network interface name '{}'", interface);
     }
     if parameter.is_empty() || matches!(parameter, "." | "..") || parameter.contains(['/', '\0']) {
         bail!("Unsafe IPv4 interface sysctl parameter '{}'", parameter);
     }
+    Ok(())
+}
+
+/// Splits `net.ipv4.conf.<interface>.<parameter>` from the right so interface
+/// names containing dots (for example VLAN `eth0.100`) remain one component.
+pub(crate) fn parse_ipv4_conf_key(key: &str) -> Result<Option<(&str, &str)>> {
+    let Some(rest) = key.strip_prefix("net.ipv4.conf.") else {
+        return Ok(None);
+    };
+    let Some((interface, parameter)) = rest.rsplit_once('.') else {
+        return Ok(None);
+    };
+    validate_ipv4_interface_parameter(interface, parameter)?;
+    Ok(Some((interface, parameter)))
+}
+
+fn ipv4_interface_sysctl_path(interface: &str, parameter: &str) -> Result<PathBuf> {
+    validate_ipv4_interface_parameter(interface, parameter)?;
     Ok(Path::new("/proc/sys/net/ipv4/conf")
         .join(interface)
         .join(parameter))
 }
 
+fn proc_sys_path(key: &str) -> Result<PathBuf> {
+    if let Some((interface, parameter)) = parse_ipv4_conf_key(key)? {
+        return ipv4_interface_sysctl_path(interface, parameter);
+    }
+    Ok(Path::new("/proc/sys").join(key.replace('.', "/")))
+}
+
 #[async_trait]
 impl SystemOps for LiveSystemOps {
     fn read_proc_sys(&self, key: &str) -> Option<String> {
-        read_sysctl_path(&Path::new("/proc/sys").join(key.replace('.', "/")))
+        let path = proc_sys_path(key).ok()?;
+        read_sysctl_path(&path).ok().flatten()
     }
 
     fn write_proc_sys(&self, key: &str, value: &str) -> Result<()> {
-        write_sysctl_path(
-            &Path::new("/proc/sys").join(key.replace('.', "/")),
-            key,
-            value,
-        )
+        write_sysctl_path(&proc_sys_path(key)?, key, value)
     }
 
     fn network_interfaces(&self) -> Result<Vec<String>> {
@@ -392,8 +432,12 @@ impl SystemOps for LiveSystemOps {
         Ok(interfaces)
     }
 
-    fn read_ipv4_interface_sysctl(&self, interface: &str, parameter: &str) -> Option<String> {
-        read_sysctl_path(&ipv4_interface_sysctl_path(interface, parameter).ok()?)
+    fn read_ipv4_interface_sysctl(
+        &self,
+        interface: &str,
+        parameter: &str,
+    ) -> Result<Option<String>> {
+        read_sysctl_path(&ipv4_interface_sysctl_path(interface, parameter)?)
     }
 
     fn write_ipv4_interface_sysctl(
@@ -1102,7 +1146,7 @@ mod ipv6_mapped_loopback_tests {
 
 #[cfg(test)]
 mod ipv4_interface_sysctl_path_tests {
-    use super::ipv4_interface_sysctl_path;
+    use super::{ipv4_interface_sysctl_path, proc_sys_path};
     use std::path::PathBuf;
 
     #[test]
@@ -1111,6 +1155,14 @@ mod ipv4_interface_sysctl_path_tests {
             ipv4_interface_sysctl_path("eth0.100", "log_martians").unwrap(),
             PathBuf::from("/proc/sys/net/ipv4/conf/eth0.100/log_martians")
         );
+        assert_eq!(
+            proc_sys_path("net.ipv4.conf.eth0.100.log_martians").unwrap(),
+            PathBuf::from("/proc/sys/net/ipv4/conf/eth0.100/log_martians")
+        );
+        assert_eq!(
+            proc_sys_path("net.ipv4.conf.all.log_martians").unwrap(),
+            PathBuf::from("/proc/sys/net/ipv4/conf/all/log_martians")
+        );
     }
 
     #[test]
@@ -1118,6 +1170,7 @@ mod ipv4_interface_sysctl_path_tests {
         assert!(ipv4_interface_sysctl_path("../eth0", "log_martians").is_err());
         assert!(ipv4_interface_sysctl_path("eth0", "../log_martians").is_err());
         assert!(ipv4_interface_sysctl_path("eth0/other", "log_martians").is_err());
+        assert!(proc_sys_path("net.ipv4.conf.eth0/other.log_martians").is_err());
     }
 }
 
