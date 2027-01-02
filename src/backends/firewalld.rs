@@ -246,19 +246,42 @@ impl FirewalldBackend {
         Ok(matches!(active_state, "active" | "reloading"))
     }
 
+    /// TX-14: D-Bus errors that are transient while firewalld (re)starts and are therefore
+    /// retryable in `default_zone_for_rollback`. The allowlist is deliberately exactly these
+    /// four well-known `org.freedesktop.DBus.Error.*` names: `Spawn.*` activation failures
+    /// stay in separate triage and every other error (`AccessDenied`, `AuthFailed`,
+    /// `InvalidArgs`, I/O failures, ...) fails closed immediately without a retry.
+    ///
+    /// Matching is fully typed instead of substring matching on the rendered message: the
+    /// production `firewalld_default_zone` path only surfaces `zbus::Error` (the anyhow
+    /// downcast also sees through any context added later), and zbus delivers D-Bus error
+    /// replies whose name is defined by `zbus::fdo::Error` — which covers all four
+    /// allowlisted names — as `zbus::Error::FDO`. An unrelated error that merely mentions
+    /// an error name can therefore never trigger a retry.
+    fn is_retryable_rollback_dbus_error(error: &anyhow::Error) -> bool {
+        let Some(zbus::Error::FDO(source)) = error.downcast_ref::<zbus::Error>() else {
+            return false;
+        };
+        matches!(
+            source.as_ref(),
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::NoReply(_)
+                | zbus::fdo::Error::Disconnected(_)
+        )
+    }
+
     async fn default_zone_for_rollback(paths: &SystemPaths) -> Result<String> {
         for attempt in 1..=FIREWALLD_DBUS_READY_ATTEMPTS {
             match paths.ops.firewalld_default_zone().await {
                 Ok(zone) => return Ok(zone),
                 Err(error)
                     if attempt < FIREWALLD_DBUS_READY_ATTEMPTS
-                        && error
-                            .to_string()
-                            .contains("org.freedesktop.DBus.Error.ServiceUnknown") =>
+                        && Self::is_retryable_rollback_dbus_error(&error) =>
                 {
                     if attempt == 1 {
                         warn!(
-                            "firewalld D-Bus name is not ready during rollback; retrying for up to 30 seconds"
+                            "firewalld D-Bus is not ready during rollback; retrying for up to 30 seconds"
                         );
                     }
                     tokio::time::sleep(FIREWALLD_DBUS_RETRY_DELAY).await;
@@ -2292,5 +2315,103 @@ impl SubsystemBackend for FirewalldBackend {
         }
         Self::save_manifest(paths, &clean_prev_manifest)?;
         Ok(BackendOutcome::default())
+    }
+}
+
+#[cfg(test)]
+mod tx14_classifier_tests {
+    //! Unit coverage for the TX-14 retry classifier
+    //! `FirewalldBackend::is_retryable_rollback_dbus_error`. The integration tests in
+    //! `tests/firewalld_scenarios.rs` prove the observable retry contract (call counts);
+    //! these tests pin the classifier's typed matching rules: allowlisted
+    //! `zbus::fdo::Error` variants retry even when wrapped in anyhow context, while
+    //! plain-string or lookalike errors that merely contain a canonical D-Bus error name
+    //! must never retry.
+
+    use super::FirewalldBackend;
+
+    fn classify(error: &anyhow::Error) -> bool {
+        FirewalldBackend::is_retryable_rollback_dbus_error(error)
+    }
+
+    fn fdo_error(error: zbus::fdo::Error) -> anyhow::Error {
+        anyhow::Error::new(zbus::Error::from(error))
+    }
+
+    #[test]
+    fn allowlisted_variants_wrapped_in_anyhow_context_are_retryable() {
+        let allowlisted = [
+            zbus::fdo::Error::ServiceUnknown("The name is not activatable".to_string()),
+            zbus::fdo::Error::NameHasNoOwner("The name has no owner".to_string()),
+            zbus::fdo::Error::NoReply(
+                "Message recipient disconnected from message bus without replying".to_string(),
+            ),
+            zbus::fdo::Error::Disconnected("Connection is closed".to_string()),
+        ];
+        for variant in allowlisted {
+            // Anyhow context layers must not hide the typed zbus error from the downcast.
+            let error = fdo_error(variant).context("Failed reading current default firewalld zone");
+            assert!(
+                classify(&error),
+                "allowlisted variant wrapped in context must be retryable: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_string_with_canonical_service_unknown_text_is_not_retryable() {
+        // Strict typed contract: the canonical ServiceUnknown text as a plain anyhow
+        // message (no `zbus::Error` inside) must not trigger a retry, with or without
+        // an added context layer.
+        let error = anyhow::anyhow!(
+            "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable"
+        );
+        assert!(!classify(&error));
+        let wrapped = error.context("Failed reading current default firewalld zone");
+        assert!(!classify(&wrapped));
+    }
+
+    #[test]
+    fn typed_lookalike_description_mentioning_service_unknown_is_not_retryable() {
+        // A typed but non-allowlisted variant whose description contains the canonical
+        // ServiceUnknown text must not retry: matching is by variant, never substring.
+        let error = fdo_error(zbus::fdo::Error::Failed(
+            "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable".to_string(),
+        ));
+        assert!(!classify(&error));
+    }
+
+    #[test]
+    fn permanent_and_spawn_variants_are_not_retryable() {
+        let not_retryable = [
+            zbus::fdo::Error::AccessDenied("Access denied".to_string()),
+            zbus::fdo::Error::AuthFailed("Authentication failed".to_string()),
+            zbus::fdo::Error::InvalidArgs("Invalid arguments".to_string()),
+            zbus::fdo::Error::SpawnFailed("Could not spawn firewalld".to_string()),
+            zbus::fdo::Error::NoServer("No server is running".to_string()),
+            zbus::fdo::Error::TimedOut("Connection timed out".to_string()),
+        ];
+        for variant in not_retryable {
+            let rendered = format!("{variant:?}");
+            let error = fdo_error(variant);
+            assert!(
+                !classify(&error),
+                "non-allowlisted variant must not be retryable: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_dbus_errors_are_not_retryable() {
+        let io_error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "ECONNREFUSED",
+        ));
+        assert!(!classify(&io_error));
+
+        let zbus_io = anyhow::Error::new(zbus::Error::InputOutput(std::sync::Arc::new(
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "ECONNREFUSED"),
+        )));
+        assert!(!classify(&zbus_io));
     }
 }
