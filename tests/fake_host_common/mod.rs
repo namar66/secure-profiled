@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 use secure_profiled::sys_ops::{ListeningPort, SystemOps};
 use secure_profiled::AppConfig;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,8 +39,14 @@ pub(crate) struct FakeHostState {
 
     /// Simulated firewalld zones -> enabled services (runtime and permanent).
     pub(crate) fw_default_zone: String,
-    pub(crate) fw_default_zone_error_remaining: usize,
-    pub(crate) fw_default_zone_error_message: String,
+    /// Typed D-Bus faults returned by `firewalld_default_zone` before it starts succeeding
+    /// again, in call order (TX-14 rollback retry tests). Stored as `zbus::Error` so tests
+    /// inject the exact error shapes the real system bus produces; once the queue is
+    /// drained the call succeeds unless `fw_default_zone_persistent_error` is set.
+    pub(crate) fw_default_zone_error_script: VecDeque<zbus::Error>,
+    /// When set, every `firewalld_default_zone` call keeps failing with a clone of this
+    /// error after the script is drained (models a firewalld that never becomes ready).
+    pub(crate) fw_default_zone_persistent_error: Option<zbus::Error>,
     pub(crate) fw_default_zone_calls: usize,
     pub(crate) fw_permanent_default_zone: String,
     pub(crate) fw_runtime_zones: BTreeMap<String, BTreeSet<String>>,
@@ -560,14 +566,10 @@ impl SystemOps for FakeHost {
     async fn firewalld_default_zone(&self) -> Result<String> {
         let mut st = self.inner.lock().unwrap();
         st.fw_default_zone_calls += 1;
-        if st.fw_default_zone_error_remaining > 0 {
-            st.fw_default_zone_error_remaining -= 1;
-            let message = if st.fw_default_zone_error_message.is_empty() {
-                "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable".to_string()
-            } else {
-                st.fw_default_zone_error_message.clone()
-            };
-            bail!("{}", message);
+        let fault = st.fw_default_zone_error_script.pop_front();
+        let fault = fault.or_else(|| st.fw_default_zone_persistent_error.clone());
+        if let Some(fault) = fault {
+            return Err(anyhow::Error::new(fault));
         }
         Ok(st.fw_default_zone.clone())
     }

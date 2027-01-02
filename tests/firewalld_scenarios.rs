@@ -695,11 +695,54 @@ open_services = ["mdns"]
     }
 }
 
-fn inject_default_zone_errors(host: &FakeHost, remaining: usize, message: &str) {
+/// Queues typed D-Bus faults for `firewalld_default_zone` (returned in call order, then
+/// the call succeeds) and resets the call counter (TX-14 rollback retry tests).
+fn inject_default_zone_error_script(host: &FakeHost, script: &[zbus::Error]) {
     let mut st = host.inner.lock().unwrap();
-    st.fw_default_zone_error_remaining = remaining;
-    st.fw_default_zone_error_message = message.to_string();
+    st.fw_default_zone_error_script = script.iter().cloned().collect();
+    st.fw_default_zone_persistent_error = None;
     st.fw_default_zone_calls = 0;
+}
+
+/// Makes every `firewalld_default_zone` call fail with a clone of `error` (models a
+/// firewalld that never becomes ready) and resets the call counter.
+fn inject_default_zone_persistent_error(host: &FakeHost, error: zbus::Error) {
+    let mut st = host.inner.lock().unwrap();
+    st.fw_default_zone_error_script.clear();
+    st.fw_default_zone_persistent_error = Some(error);
+    st.fw_default_zone_calls = 0;
+}
+
+/// Applies `desktop-gaming` on a fresh fake host, injects the given `firewalld_default_zone`
+/// faults, runs a rollback and returns (rollback result, `firewalld_default_zone` call
+/// count, recovery-required flag) so tests can assert the observable retry contract.
+async fn rollback_with_default_zone_faults(
+    script: &[zbus::Error],
+    persistent: Option<zbus::Error>,
+) -> (anyhow::Result<String>, usize, bool) {
+    use secure_profiled::audit_log::AuditActor;
+
+    let (_tmp, cfg, host) = setup_host_env();
+    let mgr = build_tx_manager_with_ops(&cfg, Arc::new(host.clone()));
+    let loader = build_loader(&cfg);
+    let (profile, toml, sha) = loader.load_resolved("desktop-gaming").unwrap();
+    let tx = mgr
+        .begin_apply(&profile, &toml, sha, Some(30))
+        .await
+        .unwrap();
+    match persistent {
+        Some(error) => inject_default_zone_persistent_error(&host, error),
+        None => inject_default_zone_error_script(&host, script),
+    }
+    let result = mgr
+        .rollback_with_actor(
+            Some(&tx.transaction_id),
+            &AuditActor::system("daemon-startup"),
+        )
+        .await;
+    let calls = host.inner.lock().unwrap().fw_default_zone_calls;
+    let recovery_required = mgr.load_state().unwrap().recovery_required;
+    (result, calls, recovery_required)
 }
 
 #[tokio::test(start_paused = true)]
@@ -715,10 +758,16 @@ async fn rollback_retries_firewalld_service_unknown_until_dbus_is_ready() {
         .begin_apply(&profile, &toml, sha, Some(30))
         .await
         .unwrap();
-    inject_default_zone_errors(
+    inject_default_zone_error_script(
         &host,
-        2,
-        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+        &[
+            zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+                "The name is not activatable".to_string(),
+            )),
+            zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+                "The name is not activatable".to_string(),
+            )),
+        ],
     );
 
     mgr.rollback_with_actor(
@@ -760,10 +809,11 @@ async fn rollback_service_unknown_retry_is_bounded_and_fail_closed() {
         .begin_apply(&profile, &toml, sha, Some(30))
         .await
         .unwrap();
-    inject_default_zone_errors(
+    inject_default_zone_persistent_error(
         &host,
-        usize::MAX,
-        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+        zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+            "The name is not activatable".to_string(),
+        )),
     );
 
     let error = mgr
@@ -810,7 +860,12 @@ async fn rollback_does_not_retry_other_firewalld_errors() {
         .begin_apply(&profile, &toml, sha, Some(30))
         .await
         .unwrap();
-    inject_default_zone_errors(&host, 1, "org.freedesktop.DBus.Error.AuthFailed: denied");
+    inject_default_zone_error_script(
+        &host,
+        &[zbus::Error::from(zbus::fdo::Error::AuthFailed(
+            "denied".to_string(),
+        ))],
+    );
 
     let error = mgr
         .rollback_with_actor(
@@ -823,6 +878,276 @@ async fn rollback_does_not_retry_other_firewalld_errors() {
     assert!(error.to_string().contains("AuthFailed"));
     assert_eq!(host.inner.lock().unwrap().fw_default_zone_calls, 1);
     assert!(mgr.load_state().unwrap().recovery_required);
+}
+
+/// TX-14 allowlist: every approved transient D-Bus error is retried and the rollback then
+/// succeeds once firewalld answers. Two failures are scripted per variant, so the retry
+/// loop calls `firewalld_default_zone` 3 times (2 failures + 1 success) and the
+/// post-rollback verification calls it once more.
+#[tokio::test(start_paused = true)]
+async fn rollback_retries_each_allowlisted_transient_dbus_error_then_succeeds() {
+    let allowlisted = [
+        (
+            "ServiceUnknown",
+            zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+                "The name is not activatable".to_string(),
+            )),
+        ),
+        (
+            "NameHasNoOwner",
+            zbus::Error::from(zbus::fdo::Error::NameHasNoOwner(
+                "The name has no owner".to_string(),
+            )),
+        ),
+        (
+            "NoReply",
+            zbus::Error::from(zbus::fdo::Error::NoReply(
+                "Message recipient disconnected from message bus without replying".to_string(),
+            )),
+        ),
+        (
+            "Disconnected",
+            zbus::Error::from(zbus::fdo::Error::Disconnected(
+                "Connection is closed".to_string(),
+            )),
+        ),
+    ];
+    for (name, error) in allowlisted {
+        let script = [error.clone(), error];
+        let (result, calls, recovery_required) =
+            rollback_with_default_zone_faults(&script, None).await;
+        assert_eq!(
+            calls, 4,
+            "{name}: expected 2 failed attempts + 1 success + 1 post-rollback verification"
+        );
+        assert!(
+            !recovery_required,
+            "{name}: successful rollback must not require recovery"
+        );
+        if let Err(error) = &result {
+            panic!("{name} must be retried and then succeed, got: {error:?}");
+        }
+    }
+}
+
+/// TX-14 bound: a newly allowlisted transient error that never clears still stops after
+/// `FIREWALLD_DBUS_READY_ATTEMPTS` (300) calls and the rollback fails closed.
+#[tokio::test(start_paused = true)]
+async fn rollback_no_reply_retry_is_bounded_and_fail_closed() {
+    let persistent = zbus::Error::from(zbus::fdo::Error::NoReply(
+        "Message recipient disconnected from message bus without replying".to_string(),
+    ));
+    let (result, calls, recovery_required) =
+        rollback_with_default_zone_faults(&[], Some(persistent)).await;
+    let error = result.expect_err("bounded NoReply retry must fail closed");
+    assert!(
+        error.to_string().contains("NoReply"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        calls, 300,
+        "retry must stay bounded at FIREWALLD_DBUS_READY_ATTEMPTS"
+    );
+    assert!(recovery_required);
+}
+
+/// TX-14 fail-closed: permanent and otherwise unapproved errors (including transient-looking
+/// ones that are NOT on the allowlist, and non-D-Bus I/O failures) are never retried.
+#[tokio::test(start_paused = true)]
+async fn rollback_does_not_retry_permanent_or_unapproved_errors() {
+    let cases: [(&str, zbus::Error, &str); 7] = [
+        (
+            "AccessDenied",
+            zbus::Error::from(zbus::fdo::Error::AccessDenied("Access denied".to_string())),
+            "org.freedesktop.DBus.Error.AccessDenied",
+        ),
+        (
+            "InvalidArgs",
+            zbus::Error::from(zbus::fdo::Error::InvalidArgs(
+                "Invalid arguments".to_string(),
+            )),
+            "org.freedesktop.DBus.Error.InvalidArgs",
+        ),
+        (
+            "AuthFailed",
+            zbus::Error::from(zbus::fdo::Error::AuthFailed(
+                "Authentication failed".to_string(),
+            )),
+            "org.freedesktop.DBus.Error.AuthFailed",
+        ),
+        (
+            "Failed",
+            zbus::Error::from(zbus::fdo::Error::Failed("Generic failure".to_string())),
+            "org.freedesktop.DBus.Error.Failed",
+        ),
+        (
+            "NoServer",
+            zbus::Error::from(zbus::fdo::Error::NoServer(
+                "No server is running".to_string(),
+            )),
+            "org.freedesktop.DBus.Error.NoServer",
+        ),
+        (
+            "TimedOut",
+            zbus::Error::from(zbus::fdo::Error::TimedOut(
+                "Connection timed out".to_string(),
+            )),
+            "org.freedesktop.DBus.Error.TimedOut",
+        ),
+        (
+            "InputOutput",
+            zbus::Error::InputOutput(Arc::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "ECONNREFUSED",
+            ))),
+            "ECONNREFUSED",
+        ),
+    ];
+    for (name, error, expected_message) in cases {
+        let (result, calls, recovery_required) =
+            rollback_with_default_zone_faults(&[error], None).await;
+        assert_eq!(
+            calls, 1,
+            "{name} must fail closed on the first call without any retry"
+        );
+        assert!(
+            recovery_required,
+            "{name}: failed rollback must require recovery"
+        );
+        let error = result.expect_err("unapproved error must fail the rollback");
+        assert!(
+            error.to_string().contains(expected_message),
+            "{name}: unexpected error: {error}"
+        );
+    }
+}
+
+/// TX-14: `Spawn.*` activation failures stay in separate triage and are never retried here.
+/// The expected strings are the canonical dotted D-Bus error names
+/// (`org.freedesktop.DBus.Error.Spawn.*`) that zbus renders for these variants.
+#[tokio::test(start_paused = true)]
+async fn rollback_does_not_retry_spawn_dbus_errors() {
+    let cases = [
+        (
+            "SpawnFailed",
+            zbus::Error::from(zbus::fdo::Error::SpawnFailed(
+                "Could not spawn firewalld".to_string(),
+            )),
+            "org.freedesktop.DBus.Error.Spawn.Failed",
+        ),
+        (
+            "SpawnChildExited",
+            zbus::Error::from(zbus::fdo::Error::SpawnChildExited(
+                "Spawned process exited".to_string(),
+            )),
+            "org.freedesktop.DBus.Error.Spawn.ChildExited",
+        ),
+        (
+            "SpawnExecFailed",
+            zbus::Error::from(zbus::fdo::Error::SpawnExecFailed("Exec failed".to_string())),
+            "org.freedesktop.DBus.Error.Spawn.ExecFailed",
+        ),
+    ];
+    for (name, error, expected_name) in cases {
+        let (result, calls, recovery_required) =
+            rollback_with_default_zone_faults(&[error], None).await;
+        assert_eq!(
+            calls, 1,
+            "{name} (Spawn.*) must fail closed on the first call without any retry"
+        );
+        assert!(
+            recovery_required,
+            "{name}: failed rollback must require recovery"
+        );
+        let error = result.expect_err("Spawn.* error must fail the rollback");
+        assert!(
+            error.to_string().contains(expected_name),
+            "{name}: unexpected error: {error}"
+        );
+    }
+}
+
+/// TX-14 mixed sequence: several different allowlisted transient errors in a row are all
+/// retried and the rollback still succeeds (4 failures + 1 success + 1 verification).
+#[tokio::test(start_paused = true)]
+async fn rollback_retries_mixed_transient_sequence_then_succeeds() {
+    let script = [
+        zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+            "The name is not activatable".to_string(),
+        )),
+        zbus::Error::from(zbus::fdo::Error::NameHasNoOwner(
+            "The name has no owner".to_string(),
+        )),
+        zbus::Error::from(zbus::fdo::Error::NoReply(
+            "Message recipient disconnected from message bus without replying".to_string(),
+        )),
+        zbus::Error::from(zbus::fdo::Error::Disconnected(
+            "Connection is closed".to_string(),
+        )),
+    ];
+    let (result, calls, recovery_required) = rollback_with_default_zone_faults(&script, None).await;
+    assert_eq!(
+        calls, 6,
+        "expected 4 failed attempts + 1 success + 1 post-rollback verification"
+    );
+    assert!(!recovery_required);
+    if let Err(error) = &result {
+        panic!("mixed transient sequence must be retried and then succeed, got: {error:?}");
+    }
+}
+
+/// TX-14 mixed sequence: a transient error followed by a permanent one retries the first,
+/// then fails closed on the permanent error immediately — the rest of the script (another
+/// retryable error) is never consumed.
+#[tokio::test(start_paused = true)]
+async fn rollback_mixed_transient_then_permanent_fails_closed_without_further_retry() {
+    let script = [
+        zbus::Error::from(zbus::fdo::Error::NoReply(
+            "Message recipient disconnected from message bus without replying".to_string(),
+        )),
+        zbus::Error::from(zbus::fdo::Error::AccessDenied("Access denied".to_string())),
+        zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+            "The name is not activatable".to_string(),
+        )),
+    ];
+    let (result, calls, recovery_required) = rollback_with_default_zone_faults(&script, None).await;
+    assert_eq!(
+        calls, 2,
+        "NoReply is retried once, then AccessDenied must fail closed immediately"
+    );
+    assert!(recovery_required);
+    let error = result.expect_err("mixed sequence must fail closed on the permanent error");
+    assert!(
+        error
+            .to_string()
+            .contains("org.freedesktop.DBus.Error.AccessDenied"),
+        "unexpected error: {error}"
+    );
+}
+
+/// TX-14 mixed sequence: a permanent error first stops the whole sequence immediately;
+/// the following retryable error is never consumed.
+#[tokio::test(start_paused = true)]
+async fn rollback_permanent_error_first_stops_sequence_immediately() {
+    let script = [
+        zbus::Error::from(zbus::fdo::Error::AccessDenied("Access denied".to_string())),
+        zbus::Error::from(zbus::fdo::Error::ServiceUnknown(
+            "The name is not activatable".to_string(),
+        )),
+    ];
+    let (result, calls, recovery_required) = rollback_with_default_zone_faults(&script, None).await;
+    assert_eq!(
+        calls, 1,
+        "permanent error must fail closed on the first call without any retry"
+    );
+    assert!(recovery_required);
+    let error = result.expect_err("permanent error must fail the rollback");
+    assert!(
+        error
+            .to_string()
+            .contains("org.freedesktop.DBus.Error.AccessDenied"),
+        "unexpected error: {error}"
+    );
 }
 
 #[tokio::test]
