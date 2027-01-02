@@ -1210,21 +1210,65 @@ fn apply_target_removals(hardening: &mut ServiceHardeningConfig) {
     }
 }
 
-pub fn unit_file_exists(unit: &str, etc_root: &Path) -> bool {
-    let search_bases = [
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnitFileState {
+    Present,
+    Missing,
+    Masked,
+}
+
+fn unit_file_state_in_bases(unit: &str, search_bases: &[PathBuf]) -> Result<UnitFileState> {
+    for base in search_bases {
+        let path = base.join(unit);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed inspecting unit path '{}'", path.display()));
+            }
+        };
+        if !metadata.file_type().is_symlink() {
+            return Ok(UnitFileState::Present);
+        }
+        match std::fs::canonicalize(&path) {
+            Ok(target) if target == Path::new("/dev/null") => return Ok(UnitFileState::Masked),
+            Ok(_) => return Ok(UnitFileState::Present),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed resolving unit symlink '{}'", path.display())
+                });
+            }
+        }
+    }
+    Ok(UnitFileState::Missing)
+}
+
+fn unit_file_exists_in_bases(unit: &str, search_bases: &[PathBuf]) -> bool {
+    matches!(
+        unit_file_state_in_bases(unit, search_bases),
+        Ok(UnitFileState::Present)
+    )
+}
+
+fn unit_search_bases(etc_root: &Path) -> [PathBuf; 3] {
+    [
         etc_root.join("systemd/system"),
         PathBuf::from("/usr/lib/systemd/system"),
         PathBuf::from("/lib/systemd/system"),
-    ];
-    search_bases.iter().any(|b| b.join(unit).exists())
+    ]
 }
 
-pub fn resolve_installed_units(
-    target: &str,
-    etc_root: &Path,
-    check_host_units: bool,
-) -> Vec<String> {
-    let candidates: Vec<String> = if target.starts_with('@') {
+pub(crate) fn unit_file_state(unit: &str, etc_root: &Path) -> Result<UnitFileState> {
+    unit_file_state_in_bases(unit, &unit_search_bases(etc_root))
+}
+
+pub fn unit_file_exists(unit: &str, etc_root: &Path) -> bool {
+    unit_file_exists_in_bases(unit, &unit_search_bases(etc_root))
+}
+
+fn installed_unit_candidates(target: &str) -> Vec<String> {
+    if target.starts_with('@') {
         let list: &[&str] = match target {
             "@ssh-server" => &["sshd.service", "ssh.service"],
             "@web-server" => &["nginx.service", "httpd.service", "apache2.service"],
@@ -1234,8 +1278,15 @@ pub fn resolve_installed_units(
         list.iter().map(|s| (*s).to_string()).collect()
     } else {
         vec![target.to_string()]
-    };
+    }
+}
 
+pub fn resolve_installed_units(
+    target: &str,
+    etc_root: &Path,
+    check_host_units: bool,
+) -> Vec<String> {
+    let candidates = installed_unit_candidates(target);
     if !check_host_units {
         return candidates;
     }
@@ -1244,6 +1295,25 @@ pub fn resolve_installed_units(
         .into_iter()
         .filter(|u| unit_file_exists(u, etc_root))
         .collect()
+}
+
+pub(crate) fn resolve_installed_units_checked(
+    target: &str,
+    etc_root: &Path,
+    check_host_units: bool,
+) -> Result<Vec<String>> {
+    let candidates = installed_unit_candidates(target);
+    if !check_host_units {
+        return Ok(candidates);
+    }
+
+    let mut installed = Vec::new();
+    for unit in candidates {
+        if unit_file_state(&unit, etc_root)? == UnitFileState::Present {
+            installed.push(unit);
+        }
+    }
+    Ok(installed)
 }
 
 #[cfg(test)]
@@ -1286,5 +1356,155 @@ mod sec10_r7_tests {
             "unexpected error: {err:#}"
         );
         assert!(loaded.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod unit_file_exists_tests {
+    use super::{
+        resolve_installed_units, unit_file_exists_in_bases, unit_file_state_in_bases, UnitFileState,
+    };
+    use std::fs;
+    use std::path::{Component, Path, PathBuf};
+    use tempfile::TempDir;
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+
+    fn link(target: &Path, path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    fn relative_dev_null(base: &Path) -> PathBuf {
+        let mut target = PathBuf::new();
+        for component in base.components() {
+            if matches!(component, Component::Normal(_)) {
+                target.push("..");
+            }
+        }
+        target.push("dev/null");
+        target
+    }
+
+    #[test]
+    fn regular_files_missing_paths_and_precedence_are_first_hit() {
+        let tmp = TempDir::new().unwrap();
+        let etc = tmp.path().join("etc");
+        let vendor = tmp.path().join("vendor");
+        let bases = vec![etc.clone(), vendor.clone()];
+        let unit = "demo.service";
+
+        assert!(!unit_file_exists_in_bases(unit, &bases));
+        assert_eq!(
+            unit_file_state_in_bases(unit, &bases).unwrap(),
+            UnitFileState::Missing
+        );
+        touch(&vendor.join(unit));
+        assert!(unit_file_exists_in_bases(unit, &bases));
+        assert_eq!(
+            unit_file_state_in_bases(unit, &bases).unwrap(),
+            UnitFileState::Present
+        );
+
+        link(Path::new("/dev/null"), &etc.join(unit));
+        assert!(!unit_file_exists_in_bases(unit, &bases));
+        assert_eq!(
+            unit_file_state_in_bases(unit, &bases).unwrap(),
+            UnitFileState::Masked
+        );
+
+        fs::remove_file(etc.join(unit)).unwrap();
+        touch(&etc.join(unit));
+        assert!(unit_file_exists_in_bases(unit, &bases));
+
+        fs::remove_file(vendor.join(unit)).unwrap();
+        link(Path::new("/dev/null"), &vendor.join(unit));
+        assert!(unit_file_exists_in_bases(unit, &bases));
+    }
+
+    #[test]
+    fn absolute_and_relative_masks_at_every_base_do_not_fall_through() {
+        for masked_index in 0..3 {
+            for relative in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let bases: Vec<PathBuf> = (0..3)
+                    .map(|index| tmp.path().join(format!("base-{index}")))
+                    .collect();
+                let unit = "masked.service";
+                for base in bases.iter().skip(masked_index + 1) {
+                    touch(&base.join(unit));
+                }
+                let masked_path = bases[masked_index].join(unit);
+                let target = if relative {
+                    relative_dev_null(&bases[masked_index])
+                } else {
+                    PathBuf::from("/dev/null")
+                };
+                link(&target, &masked_path);
+                assert_eq!(
+                    fs::canonicalize(&masked_path).unwrap(),
+                    Path::new("/dev/null")
+                );
+                assert!(
+                    !unit_file_exists_in_bases(unit, &bases),
+                    "mask at base {masked_index}, relative={relative} fell through"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dangling_loops_and_other_io_errors_do_not_fall_through() {
+        let tmp = TempDir::new().unwrap();
+        let etc = tmp.path().join("etc");
+        let vendor = tmp.path().join("vendor");
+        let unit = "demo.service";
+        touch(&vendor.join(unit));
+
+        link(Path::new("missing-target"), &etc.join(unit));
+        assert!(!unit_file_exists_in_bases(
+            unit,
+            &[etc.clone(), vendor.clone()]
+        ));
+
+        fs::remove_file(etc.join(unit)).unwrap();
+        link(Path::new("loop-b"), &etc.join(unit));
+        link(Path::new(unit), &etc.join("loop-b"));
+        assert!(!unit_file_exists_in_bases(
+            unit,
+            &[etc.clone(), vendor.clone()]
+        ));
+        let error = unit_file_state_in_bases(unit, &[etc.clone(), vendor.clone()]).unwrap_err();
+        assert!(format!("{error:#}").contains("Failed resolving unit symlink"));
+
+        let not_a_directory = tmp.path().join("regular-file");
+        touch(&not_a_directory);
+        assert!(!unit_file_exists_in_bases(
+            unit,
+            &[not_a_directory.clone(), vendor.clone()]
+        ));
+        let error = unit_file_state_in_bases(unit, &[not_a_directory, vendor.clone()]).unwrap_err();
+        assert!(format!("{error:#}").contains("Failed inspecting unit path"));
+    }
+
+    #[test]
+    fn installed_unit_resolution_omits_a_masked_unit() {
+        let tmp = TempDir::new().unwrap();
+        let etc_root = tmp.path().join("etc-root");
+        let unit = "secure-profiled-tx09-mask-test.service";
+        let path = etc_root.join("systemd/system").join(unit);
+
+        link(Path::new("/dev/null"), &path);
+        assert!(resolve_installed_units(unit, &etc_root, true).is_empty());
+
+        fs::remove_file(&path).unwrap();
+        touch(&path);
+        assert_eq!(
+            resolve_installed_units(unit, &etc_root, true),
+            vec![unit.to_string()]
+        );
     }
 }
